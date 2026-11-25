@@ -1,0 +1,7 @@
+# ddf0773e: 41 unregistered report facts; local_auth.rs sends system,
+# not platform-admin. A row records that existing role, never promotes it.
+[[automation]]
+id = "automation:account-provisioning"
+role = "system"
+description = "The gateway's local account provisioning caller, preserving the system role its existing header sends."
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"

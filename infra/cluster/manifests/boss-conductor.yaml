@@ -93,14 +93,23 @@
 #   the SoR pod runs. It carries the `boss` CLI at /usr/local/bin/boss
 #   (the Dockerfile's runtime stage copies every `boss`/`boss-*` workspace
 #   binary into /usr/local/bin), so `command: [boss, train, cadence]`
-#   resolves. The tag committed here (:latest) is a PLACEHOLDER: on every
-#   converge cluster-deploy-runner.sh rewrites this Deployment's image to
+#   resolves. The tag committed here (:b2814ef, the same placeholder
+#   boss.yaml commits) is a PLACEHOLDER: on every converge
+#   cluster-deploy-runner.sh rewrites this Deployment's image to
 #   the freshly-built :$HEAD (one named image update advances the conductor and
 #   its private-journal preparation init container together). See the
 #   boss-conductor image update in that runner. The committed
-#   tag is never what actually runs after a converge; it only needs to be
-#   a valid pullable reference for a hand-apply before the first converge,
-#   which :latest is.
+#   tag is never what runs after a converge that rolls; it IS what the
+#   apply runs when the converge has no stamp — its first, or a host
+#   whose stamp is gone — because that apply stages these files with
+#   their tags untouched, and it stays until the roll's `set image`, or
+#   indefinitely if the converge stops between the two. So it is a short
+#   commit sha, an IMMUTABLE build, never :latest: under IfNotPresent a
+#   node holding an older :latest would run it and never ask the
+#   registry (review f2dbaa66 measured exactly that; backlog dafb35b4).
+#   manifests_with_image refuses to stage IfNotPresent over a moving tag,
+#   on either arm, so a return to :latest stops the converge before its
+#   apply instead of running a stale cache.
 #
 # ----------------------------------------------------------------------------
 # RBAC: THE GATES ROLE, and nothing else.
@@ -328,7 +337,10 @@ spec:
         runAsGroup: 1500
       initContainers:
         - name: prepare-diagnostics
-          image: 10.20.0.15:3000/david/boss:latest
+          image: 10.20.0.15:3000/david/boss:b2814ef
+          # Declared on both containers (backlog dafb35b4): see the
+          # conductor's own image line below.
+          imagePullPolicy: IfNotPresent
           command: ["/bin/bash", "/opt/boss/infra/train/prepare-diagnostics.sh", "/conductor-home"]
           securityContext:
             allowPrivilegeEscalation: false
@@ -342,9 +354,23 @@ spec:
         - name: conductor
           # Placeholder tag — cluster-deploy-runner.sh rewrites this to the
           # freshly-built :$HEAD on every converge (see the header + the
-          # boss-conductor patch in that runner). :latest is only what a
-          # hand-apply before the first converge would pull.
-          image: 10.20.0.15:3000/david/boss:latest
+          # boss-conductor patch in that runner). A converge with no stamp
+          # applies this committed tag as it stands, so it is a short sha
+          # (see the header), never :latest.
+          image: 10.20.0.15:3000/david/boss:b2814ef
+          # IfNotPresent, DECLARED (backlog dafb35b4, measured live by run
+          # 0a16d025 on 2026-11-20). Left unset, the API server defaulted
+          # this container to Always when the object was first created
+          # over the old :latest placeholder, and `set image` changes the
+          # tag and never the policy — so every conductor restart needed
+          # the forge registry, even on a node holding its image. Every
+          # tag a converge can hand this container is a short commit sha:
+          # the staged apply's :$LAST, or with no stamp this committed
+          # :b2814ef, then the roll's :$HEAD — immutable, so Always bought
+          # nothing. gate_runner_manifests.rs stages this file both ways
+          # through the converge's own helper, which refuses IfNotPresent
+          # over :latest or an untagged image.
+          imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/boss", "train", "cadence"]
           securityContext:
             allowPrivilegeEscalation: false

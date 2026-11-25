@@ -916,34 +916,147 @@ pub async fn patch(job_ref: &str, path: &std::path::Path) -> Result<()> {
         bail!("a metadata patch must be a JSON object of key -> value (null removes)");
     }
     let id = fetch_and_resolve(&http, job_ref).await?;
-    crate::sor_client::api(
-        &http,
+    let jobs_base = crate::sor_client::resolve_jobs_base(None)?;
+    let content = crate::tenant_publish::service_on_door(&jobs_base, "content")?;
+    let path = format!("/api/jobs/{id}/metadata");
+    let signature =
+        crate::identity::signature_for(&reqwest::Method::PATCH, &path, crate::identity::caller());
+    let report = patch_at(&http, &jobs_base, &content, signature, &id, &sent).await?;
+    print!("{report}");
+    Ok(())
+}
+
+/// [`patch`] against explicit bases, signed by the caller's decision —
+/// the seam its wire tests go through.
+///
+/// A value over `boss_core::evidence::EXTERNALISE_ABOVE_BYTES` is kept
+/// WHOLE in the file store, attached to this packet and read back, and
+/// the patch carries its verified `{"$evidence": …}` reference instead
+/// (backlog 4f8783fb, design 6ab85352 point 3): the specimen was this
+/// very write, a short note refused because the packet already held
+/// 146 KB evidence values inline. If any value cannot be stored and
+/// read back, nothing is patched — the refusal names the key, and every
+/// original already stored for an earlier key, by file id.
+///
+/// The same bytes already held for ANOTHER packet cannot be attached to
+/// this one: the store keeps one attachment per stored object (review
+/// 17c64e1a B1). Such a value goes inline, as it did before this verb
+/// stored anything, and the report says so by key; when inline is more
+/// than the packet admits, the refusal names the key, that limit, and
+/// what to do next.
+pub(crate) async fn patch_at(
+    http: &crate::machine_http::MachineClient,
+    jobs_base: &str,
+    content_base: &str,
+    signature: crate::identity::Signature,
+    id: &str,
+    sent: &Value,
+) -> Result<String> {
+    let object = sent
+        .as_object()
+        .context("a metadata patch must be a JSON object of key -> value (null removes)")?;
+    let store = crate::evidence_store::FileStore::new(http, content_base, signature.clone(), id);
+    let out = boss_core::evidence::externalise_large_values(&store, object)
+        .await
+        .with_context(|| format!("packet {id}"))?;
+    let sent = Value::Object(out.object.clone());
+    if let Err(e) = crate::sor_client::api_at_signed(
+        http,
+        jobs_base,
         reqwest::Method::PATCH,
         &format!("/api/jobs/{id}/metadata"),
         Some(sent.clone()),
+        signature.clone(),
     )
-    .await?;
+    .await
+    {
+        return Err(match refused_after_store(id, &out) {
+            Some(said) => e.context(said),
+            None => e,
+        });
+    }
 
     // The status code said yes; the packet is the authority.
-    let job = crate::sor_client::api(
-        &http,
+    let job = crate::sor_client::api_at_signed(
+        http,
+        jobs_base,
         reqwest::Method::GET,
         &format!("/api/jobs/{id}"),
         None,
+        signature,
     )
     .await?
     .context("could not read the patched job back")?;
     let now = job.get("metadata").cloned().unwrap_or_else(|| json!({}));
-    let (report, all_took) = confirm_patch(&now, &sent);
-    print!("{report}");
+    let (mut report, all_took) = confirm_patch(&now, &sent);
     if !all_took {
         bail!(
-            "the API answered 204 but the packet does not hold what was sent — \
+            "{report}the API answered 204 but the packet does not hold what was sent — \
              a silent no-op (write-once field, or a key the API ignores)"
         );
     }
-    println!("boss job: {id} patched — confirmed by reading it back");
-    Ok(())
+    for (key, r) in &out.by_reference {
+        report.push_str(&format!(
+            "  {key}: held whole as file {} ({} bytes, sha256 {}), attached to the packet \
+             and read back; the packet carries the verified reference\n",
+            r.file_id, r.size_bytes, r.sha256
+        ));
+    }
+    for (key, said) in &out.kept_inline {
+        report.push_str(&format!(
+            "  {key:?}: kept inline ({} bytes) — {}; it counts against this packet's budget \
+             ({said})\n",
+            inline_bytes(&sent[key]),
+            HELD_ELSEWHERE
+        ));
+    }
+    report.push_str(&format!(
+        "boss job: {id} patched — confirmed by reading it back\n"
+    ));
+    Ok(report)
+}
+
+/// Why a value over the line rode inline after all (review 17c64e1a B1).
+const HELD_ELSEWHERE: &str = "the file store already holds these exact bytes under another \
+     attachment, and it keeps one attachment per stored object, so they could not also be \
+     attached to this packet";
+
+fn inline_bytes(value: &Value) -> usize {
+    serde_json::to_vec(value)
+        .map(|b| b.len())
+        .unwrap_or_default()
+}
+
+/// What a refused PATCH owes its reader after the store was touched:
+/// each value that went inline because its bytes are held under another
+/// attachment — the key, the limit and the next step — and each original
+/// already stored, which stays attached. `None` when the store was not
+/// touched, so the refusal reads as it always did.
+fn refused_after_store(id: &str, out: &boss_core::evidence::Externalised) -> Option<String> {
+    let mut said = Vec::new();
+    for (key, why) in &out.kept_inline {
+        said.push(format!(
+            "metadata key {key:?} ({} bytes) went inline: {HELD_ELSEWHERE} ({why}). The patch \
+             carrying it was refused (below), so packet {id} was not patched. Next: patch a \
+             smaller excerpt of it here, or a short note naming the packet whose attachment \
+             already holds this original; one stored object under many packets is follow-up \
+             work on the file store (backlog 4f8783fb)",
+            inline_bytes(&out.object[key])
+        ));
+    }
+    if !out.by_reference.is_empty() {
+        let named: Vec<String> = out
+            .by_reference
+            .iter()
+            .map(|(key, r)| format!("{key:?} as file {}", r.file_id))
+            .collect();
+        said.push(format!(
+            "packet {id} was not patched; these originals were already stored and stay attached \
+             to it: {}; a re-run of the same patch reuses them",
+            named.join(", ")
+        ));
+    }
+    (!said.is_empty()).then(|| said.join(". "))
 }
 
 /// `--to 3` or `--to v3` — the version the way `boss job get` prints it
@@ -1022,15 +1135,18 @@ pub async fn convert(job_ref: &str, to: Option<&str>, dry_run: bool) -> Result<(
     let to = to.map(parse_version).transpose()?;
     let http = crate::sor_client::machine_client()?;
     let id = fetch_and_resolve(&http, job_ref).await?;
-    let query = to.map(|v| format!("?to_version={v}")).unwrap_or_default();
-    let preview = crate::sor_client::api(
-        &http,
-        reqwest::Method::GET,
-        &format!("/api/jobs/{id}/convert{query}"),
-        None,
-    )
-    .await?
-    .context("the conversion preview returned no body")?;
+    convert_on(&crate::steps::Wire::live()?, &id, to, dry_run).await
+}
+
+/// [`convert`] for one resolved packet, over any wire — the seam its
+/// tests and the cohort mode go through.
+pub(crate) async fn convert_on(
+    wire: &crate::steps::Wire,
+    id: &str,
+    to: Option<i32>,
+    dry_run: bool,
+) -> Result<()> {
+    let preview = judge(wire, id, to).await?;
     if preview.get("reason").is_some() {
         println!(
             "boss job convert: {id} — {} (v{})",
@@ -1040,7 +1156,7 @@ pub async fn convert(job_ref: &str, to: Option<&str>, dry_run: bool) -> Result<(
         return Ok(());
     }
     print!("{}", render_move(&preview));
-    let convertible = preview.get("convertible").and_then(Value::as_bool) == Some(true);
+    let convertible = is_convertible(&preview);
     if dry_run {
         println!(
             "boss job convert: {id} — dry run, nothing written ({})",
@@ -1058,21 +1174,51 @@ pub async fn convert(job_ref: &str, to: Option<&str>, dry_run: bool) -> Result<(
             preview["to"]
         );
     }
+    let now = move_judged(wire, id, to, &preview).await?;
+    println!("boss job convert: {id} moved to v{now} — confirmed by reading it back");
+    Ok(())
+}
 
-    let before = crate::sor_client::api(
-        &http,
+/// THE per-packet verdict: the body `GET /api/jobs/{id}/convert`
+/// answers — a READ, nothing written. One function for the single
+/// packet and the cohort (backlog 56b81861), so a cohort's verdict on a
+/// member cannot differ from the member's own.
+pub(crate) async fn judge(wire: &crate::steps::Wire, id: &str, to: Option<i32>) -> Result<Value> {
+    let query = to.map(|v| format!("?to_version={v}")).unwrap_or_default();
+    wire.call(
         reqwest::Method::GET,
-        &format!("/api/jobs/{id}"),
+        &format!("/api/jobs/{id}/convert{query}"),
         None,
     )
     .await?
-    .context("could not read the packet before moving it")?;
+    .context("the conversion preview returned no body")
+}
+
+/// Whether a judged move may be made: the verdict's own word, and
+/// nothing else read into it.
+pub(crate) fn is_convertible(preview: &Value) -> bool {
+    preview.get("convertible").and_then(Value::as_bool) == Some(true)
+}
+
+/// THE per-packet move, for a packet [`judge`] answered convertible:
+/// the POST, then the packet read back. CONFIRMATION OVER STATUS CODES
+/// — it FAILS unless the packet is pinned to the judged target and its
+/// `repins` record grew by one. Answers the version it now holds.
+pub(crate) async fn move_judged(
+    wire: &crate::steps::Wire,
+    id: &str,
+    to: Option<i32>,
+    preview: &Value,
+) -> Result<i64> {
+    let before = wire
+        .packet(id)
+        .await
+        .context("could not read the packet before moving it")?;
     let body = match to {
         Some(v) => json!({ "to_version": v }),
         None => json!({}),
     };
-    crate::sor_client::api(
-        &http,
+    wire.call(
         reqwest::Method::POST,
         &format!("/api/jobs/{id}/convert"),
         Some(body),
@@ -1080,14 +1226,10 @@ pub async fn convert(job_ref: &str, to: Option<&str>, dry_run: bool) -> Result<(
     .await?;
 
     // The status code said yes; the packet is the authority.
-    let after = crate::sor_client::api(
-        &http,
-        reqwest::Method::GET,
-        &format!("/api/jobs/{id}"),
-        None,
-    )
-    .await?
-    .context("could not read the moved packet back")?;
+    let after = wire
+        .packet(id)
+        .await
+        .context("could not read the moved packet back")?;
     let repins = |job: &Value| {
         job.pointer("/metadata/repins")
             .and_then(Value::as_array)
@@ -1102,11 +1244,9 @@ pub async fn convert(job_ref: &str, to: Option<&str>, dry_run: bool) -> Result<(
             repins(&before)
         );
     }
-    println!(
-        "boss job convert: {id} moved to v{} — confirmed by reading it back",
-        after["workflow_version"]
-    );
-    Ok(())
+    after["workflow_version"]
+        .as_i64()
+        .context("the moved packet reads back with no workflow_version")
 }
 
 /// The priority word as the API spells it, or the refusal naming the
@@ -2052,7 +2192,7 @@ mod tests {
                 Arc::new(boss_jobs::agents::InMemoryAgents::new().with_agent(AGENT, [LOGIN]));
             let state = boss_jobs::http::JobsApiState {
                 kind_registry: Some(kinds as Arc<dyn WorkflowRegistry>),
-                release_actors: Some(agents.clone()),
+                agents: Some(agents.clone()),
                 ..boss_jobs::http::JobsApiState::minimal(
                     jobs.clone(),
                     bus,
@@ -2594,7 +2734,16 @@ mod tests {
                 })
                 .collect();
             let _admitted = jobs
-                .create_job_with_steps_at(&car, &steps, stamp.timestamp, &[], &step_events)
+                .create_job_with_steps_at(
+                    &car,
+                    &steps,
+                    stamp.timestamp,
+                    &[stamp.event(
+                        boss_jobs::events::JOB_CREATED,
+                        serde_json::to_value(&car).expect("a car birth"),
+                    )],
+                    &step_events,
+                )
                 .await
                 .expect("the car stands at the dock");
         }
@@ -2836,6 +2985,249 @@ mod tests {
                 "{said}"
             );
             assert!(stored(&jobs).await.is_empty(), "nothing landed");
+        }
+
+        // --------------------------------------------------------------
+        // `boss job patch` keeps a large value WHOLE as verified
+        // evidence (backlog 4f8783fb, design 6ab85352 car 2). Through
+        // the real jobs router and its packet budget, and the real
+        // files router.
+        // --------------------------------------------------------------
+
+        async fn filed(base: &str, jobs: &InMemoryJobs) -> String {
+            file_on(&wire(base.to_string()), filing(None), no_origin())
+                .await
+                .expect("admitted");
+            stored(jobs).await[0].id.to_string()
+        }
+
+        fn signed() -> crate::identity::Signature {
+            crate::identity::Signature::As(LOGIN.into())
+        }
+
+        /// An original over the packet budget (737,280 bytes) on its own.
+        fn over_budget() -> serde_json::Value {
+            json!("é — the full original receipt\r\n".repeat(26_000))
+        }
+
+        /// The CAUSE first: inline, the budget refuses this patch, short
+        /// note and all — the specimen's shape on 6cd6c935. Through the
+        /// verb, the original is held whole and the note lands with it.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_patch_the_budget_refuses_inline_lands_with_its_original_by_reference() {
+            let (base, jobs) = serve().await;
+            let id = filed(&base, &jobs).await;
+            let content = crate::attach::tests::store().await;
+            let http = crate::sor_client::machine_client().unwrap();
+            let original = over_budget();
+            assert!(serde_json::to_vec(&original).unwrap().len() > 737_280);
+            let sent = json!({"note": "a short evidence note", "receipt": original});
+
+            let inline = crate::sor_client::api_at_signed(
+                &http,
+                &base,
+                reqwest::Method::PATCH,
+                &format!("/api/jobs/{id}/metadata"),
+                Some(sent.clone()),
+                signed(),
+            )
+            .await
+            .expect_err("inline, the packet budget refuses it");
+            assert!(format!("{inline:#}").contains("413"), "{inline:#}");
+
+            let report = super::super::patch_at(&http, &base, &content, signed(), &id, &sent)
+                .await
+                .expect("patched by reference");
+            assert!(report.contains("held whole as file"), "{report}");
+            assert!(report.contains("patched — confirmed"), "{report}");
+
+            let row = &stored(&jobs).await[0];
+            assert_eq!(row.metadata["note"], json!("a short evidence note"));
+            let held = &row.metadata["receipt"];
+            let reference = boss_core::evidence::EvidenceRef::from_value(held)
+                .expect("a reference")
+                .unwrap();
+            let store = crate::evidence_store::FileStore::new(&http, &content, signed(), &id);
+            // The original, byte for byte, from the store.
+            assert_eq!(
+                boss_core::evidence::resolve(&store, held).await.unwrap(),
+                sent["receipt"]
+            );
+            assert!(report.contains(&reference.file_id.to_string()), "{report}");
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_store_that_cannot_hold_the_original_patches_nothing() {
+            let (base, jobs) = serve().await;
+            let id = filed(&base, &jobs).await;
+            let http = crate::sor_client::machine_client().unwrap();
+            let before = stored(&jobs).await[0].metadata.clone();
+            // Nothing listens here: the upload cannot land.
+            let sent = json!({"note": "kept back too", "receipt": over_budget()});
+            let err =
+                super::super::patch_at(&http, &base, "http://127.0.0.1:9", signed(), &id, &sent)
+                    .await
+                    .expect_err("no original stored, no patch");
+            let said = format!("{err:#}");
+            assert!(said.contains("was not patched"), "{said}");
+            assert!(said.contains("\"receipt\""), "{said}");
+            assert_eq!(stored(&jobs).await[0].metadata, before, "nothing landed");
+        }
+
+        /// A patch of ordinary values needs no file store at all.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_small_patch_lands_inline_without_the_store() {
+            let (base, jobs) = serve().await;
+            let id = filed(&base, &jobs).await;
+            let http = crate::sor_client::machine_client().unwrap();
+            let sent = json!({"note": "x".repeat(60_000)});
+            let report =
+                super::super::patch_at(&http, &base, "http://127.0.0.1:9", signed(), &id, &sent)
+                    .await
+                    .expect("patched inline");
+            assert!(!report.contains("held whole"), "{report}");
+            assert_eq!(stored(&jobs).await[0].metadata["note"], sent["note"]);
+        }
+
+        // --------------------------------------------------------------
+        // Review run 17c64e1a of car b49db10f: what the store will not
+        // hold twice, and what a refusal after an upload owes its reader.
+        // --------------------------------------------------------------
+
+        /// File one more packet beside those already filed, and name it.
+        async fn filed_another(base: &str, jobs: &InMemoryJobs) -> String {
+            let before: Vec<_> = stored(jobs).await.iter().map(|j| j.id).collect();
+            file_on(&wire(base.to_string()), filing(None), no_origin())
+                .await
+                .expect("admitted");
+            stored(jobs)
+                .await
+                .into_iter()
+                .find(|j| !before.contains(&j.id))
+                .expect("a new packet")
+                .id
+                .to_string()
+        }
+
+        async fn metadata_of(jobs: &InMemoryJobs, id: &str) -> serde_json::Value {
+            stored(jobs)
+                .await
+                .into_iter()
+                .find(|j| j.id.to_string() == id)
+                .expect("the packet")
+                .metadata
+        }
+
+        /// Over the 64 KiB line, well under the packet budget.
+        fn copied_receipt() -> serde_json::Value {
+            json!("the same receipt copied onto a second packet\r\n".repeat(2_500))
+        }
+
+        /// B1. The file store holds ONE attachment per stored object, so
+        /// a value already held for packet A cannot also be attached to
+        /// packet B (409). Before this car B took it inline; it still
+        /// does when it fits, and the verb says so, naming the key.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_value_already_held_for_another_packet_lands_inline_and_says_so() {
+            let (base, jobs) = serve().await;
+            let a = filed_another(&base, &jobs).await;
+            let b = filed_another(&base, &jobs).await;
+            let content = crate::attach::tests::store().await;
+            let http = crate::sor_client::machine_client().unwrap();
+            let value = copied_receipt();
+            assert!(serde_json::to_vec(&value).unwrap().len() > 64 * 1024);
+            let sent = json!({"receipt": value});
+
+            super::super::patch_at(&http, &base, &content, signed(), &a, &sent)
+                .await
+                .expect("A holds it by reference");
+            assert!(
+                boss_core::evidence::EvidenceRef::from_value(
+                    &metadata_of(&jobs, &a).await["receipt"]
+                )
+                .is_some(),
+                "A carries a reference"
+            );
+
+            let report = super::super::patch_at(&http, &base, &content, signed(), &b, &sent)
+                .await
+                .expect("B takes the same bytes inline");
+            assert_eq!(
+                metadata_of(&jobs, &b).await["receipt"],
+                sent["receipt"],
+                "the original, inline on B"
+            );
+            assert!(report.contains("\"receipt\""), "{report}");
+            assert!(report.contains("kept inline"), "{report}");
+            assert!(report.contains("another attachment"), "{report}");
+            assert!(report.contains("patched — confirmed"), "{report}");
+        }
+
+        /// B1, when it does not fit: refused loudly, naming the key, the
+        /// limit, and what to do next; B unchanged.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_value_held_for_another_packet_that_cannot_fit_inline_is_refused_by_name() {
+            let (base, jobs) = serve().await;
+            let a = filed_another(&base, &jobs).await;
+            let b = filed_another(&base, &jobs).await;
+            let content = crate::attach::tests::store().await;
+            let http = crate::sor_client::machine_client().unwrap();
+            let sent = json!({"receipt": over_budget()});
+            super::super::patch_at(&http, &base, &content, signed(), &a, &sent)
+                .await
+                .expect("A holds it by reference");
+            let before = metadata_of(&jobs, &b).await;
+
+            let err = super::super::patch_at(&http, &base, &content, signed(), &b, &sent)
+                .await
+                .expect_err("too large for B inline, and not attachable to B");
+            let said = format!("{err:#}");
+            assert!(said.contains("\"receipt\""), "{said}");
+            assert!(said.contains("one attachment per stored object"), "{said}");
+            assert!(said.contains("413"), "the budget's own refusal: {said}");
+            assert!(said.contains("Next:"), "{said}");
+            assert_eq!(metadata_of(&jobs, &b).await, before, "nothing landed");
+        }
+
+        /// B2. The second of two large values is refused after the first
+        /// was attached: the error names the first's file id, and the
+        /// packet is not patched.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_later_key_refused_names_the_originals_already_attached() {
+            let (base, jobs) = serve().await;
+            let id = filed_another(&base, &jobs).await;
+            let content = crate::attach::tests::store().await;
+            let http = crate::sor_client::machine_client().unwrap();
+            let before = metadata_of(&jobs, &id).await;
+            // k2 is over the store's part limit, so its upload is refused
+            // after k1's has landed (keys go in order).
+            let sent = json!({"k1": copied_receipt(), "k2": "x".repeat(2_200_000)});
+
+            let err = super::super::patch_at(&http, &base, &content, signed(), &id, &sent)
+                .await
+                .expect_err("k2 cannot be stored");
+            let said = format!("{err:#}");
+            let listed: serde_json::Value = http
+                .get(format!(
+                    "{content}/api/files?target_kind=job&target_id={id}"
+                ))
+                .header("x-boss-user", crate::identity::header(LOGIN))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let files = listed.as_array().expect("a listing");
+            assert_eq!(files.len(), 1, "k1's original is attached: {listed}");
+            let k1 = files[0]["id"].as_str().unwrap();
+            assert!(said.contains("\"k2\""), "{said}");
+            assert!(said.contains(k1), "names k1's file: {said}");
+            assert!(said.contains("\"k1\""), "{said}");
+            assert!(!said.contains("nothing was sent"), "{said}");
+            assert!(said.contains("not patched"), "{said}");
+            assert!(said.contains("re-run"), "{said}");
+            assert_eq!(metadata_of(&jobs, &id).await, before, "nothing landed");
         }
     }
 }

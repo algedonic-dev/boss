@@ -167,6 +167,18 @@ fn the_steps_agents_execute_today_declare_their_agent_block() {
         "roll-the-dev-pod/conductor-up analyst $1.00 low",
         "roll-the-dev-pod/resumed-conductor analyst $1.00 low",
         "roll-the-dev-pod/review analyst $2.00 medium",
+        // The weekly capacity review (design 27c94d85, backlog
+        // f75cebe0): every step an agent works reads the record and
+        // records a finding, no car, so the analyst setting; high,
+        // because each one argues a hardware need from measurements
+        // and the scan prices a whole market. `decide` and `purchase`
+        // are David's and declare none.
+        "capacity-review/measure analyst $2.00 high",
+        "capacity-review/use-first analyst $2.00 high",
+        "capacity-review/scan analyst $3.00 high",
+        "capacity-review/propose analyst $2.00 high",
+        "capacity-review/place-and-bring-up analyst $2.00 high",
+        "capacity-review/prove analyst $2.00 high",
     ]
     .into_iter()
     .map(str::to_string)

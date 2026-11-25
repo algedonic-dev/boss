@@ -1140,6 +1140,11 @@ async fn finish(
         repoint_patch(tree, new_branch, &receipt, old_branch, origins, proof),
     );
     let stamps = rerail_stamps(&gate_runs, old_branch, new_branch);
+    // The re-gate a red train owed the car, paid by this green or not
+    // (backlog 316f50d4): decided on the car as read here, and sent after
+    // the repoint as its own write, which lands only while the car still
+    // carries the marker judged (review a1ae0317).
+    let payment = boss_jobs::car::regate_owed_payment(car, &receipt, uuid::Uuid::new_v4());
 
     // A DRY RUN STOPS HERE, BEFORE THE FIRST WRITE (backlog 1e9aeea9).
     // Everything above reads; everything below writes. `--finish
@@ -1183,6 +1188,9 @@ async fn finish(
         }
         if took_probe {
             println!("boss rerail: DRY — {id} would carry the re-gate's probe");
+        }
+        if let Some(note) = owed_dry_note(car, payment.as_ref()) {
+            println!("boss rerail: DRY — {note}");
         }
         if let Some(note) = kept {
             eprintln!("{note}");
@@ -1230,6 +1238,10 @@ async fn finish(
     door.send(reqwest::Method::PATCH, &path, Some(patch))
         .await?;
     finish_gate(door, car_id, gate_finish).await?;
+    // After the receipt it answers has landed, never before: a payment
+    // that landed ahead of a refused repoint would free a car no green
+    // vouches for.
+    let owed = pay_owed_regate(door, car, payment.as_ref()).await;
     // Record the rerail on the gate-runs themselves, so the original
     // branch's green stops reading as stranded. Best effort, after the
     // repoint: the car is already correct, and a missed stamp costs one
@@ -1265,10 +1277,111 @@ async fn finish(
             "boss rerail: {id} carries the re-gate's probe — its park intent replaced the old one"
         );
     }
+    match owed {
+        Some(Ok(note)) => println!("boss rerail: {note}"),
+        Some(Err(note)) => eprintln!("boss rerail: {note}"),
+        None => {}
+    }
     if let Some(note) = kept {
         eprintln!("{note}");
     }
     Ok(())
+}
+
+/// The car's short id and the marker a red train left on it — `None`
+/// for a car that owes no re-gate.
+fn owed_marker(car: &Value) -> Option<(&str, &Value)> {
+    let id = car.get("id").and_then(Value::as_str).unwrap_or("?");
+    let owed = car
+        .pointer(&format!("/metadata/{}", boss_jobs::car::REGATE_OWED))
+        .filter(|v| v.is_object())?;
+    Some((&id[..8.min(id.len())], owed))
+}
+
+fn field<'a>(v: &'a Value, k: &str) -> &'a str {
+    v.get(k).and_then(Value::as_str).unwrap_or("?")
+}
+
+/// The line for a car whose marker this green does not pay. Review
+/// c5d0ee82 P2: a green that differs is not enough — only one whose own
+/// timeline dates its gate after the red pays the marker.
+fn still_owes(id: &str, owed: &Value) -> String {
+    format!(
+        "{id} still owes a re-gate to red train {} (stamped {}) — this green is not a gate \
+         dated after that red (it is the one the car already carried, its gate ran before \
+         the red, or its receipt carries no timeline), so the dock still judges it for that \
+         re-gate on current main",
+        field(owed, "train"),
+        field(owed, "at")
+    )
+}
+
+/// PURE: what a `--dry-run` would do with the re-gate a red train owed
+/// the car (backlog 316f50d4) — `None` for a car that owes none.
+fn owed_dry_note(
+    car: &Value,
+    payment: Option<&boss_jobs::conditional_metadata::Command>,
+) -> Option<String> {
+    let (id, owed) = owed_marker(car)?;
+    Some(match payment {
+        None => still_owes(id, owed),
+        Some(c) => format!(
+            "{id} would pay its owed re-gate to red train {}: POST {} {}, landing only while \
+             the car still carries that marker",
+            field(owed, "train"),
+            boss_jobs::car::regate_owed_payment_path(car["id"].as_str().unwrap_or("?")),
+            serde_json::to_value(c).unwrap_or_default()
+        ),
+    })
+}
+
+/// Pay the re-gate a red train owed `car` with the green just copied onto
+/// it (backlog 316f50d4), and say what came of it where the verb prints
+/// its result: `Ok` a line for stdout, `Err` one for stderr, `None` for a
+/// car that owed none. `payment` is `boss_jobs::car::regate_owed_payment`
+/// decided on `car`, the car as the verb read it, and it is sent to the
+/// jobs API's CONDITIONAL door expecting the marker judged — never through
+/// a plain merge (review a1ae0317 of car a1a65381, P2): a newer red's
+/// marker stamped after the read is refused there, nothing is written, and
+/// that marker stays owed. `boss rerail --finish` and `boss park` both
+/// pay through here; the auto-park handler sends the same command.
+///
+/// A refusal is not a failure of the verb: the receipt it answers has
+/// already landed, and a marker left owed is the dock's ordinary re-gate
+/// — what every refresh did before 316f50d4. So it is printed, with the
+/// door's own words, and the verb goes on.
+pub(crate) async fn pay_owed_regate(
+    door: &dyn Door,
+    car: &Value,
+    payment: Option<&boss_jobs::conditional_metadata::Command>,
+) -> Option<std::result::Result<String, String>> {
+    let (id, owed) = owed_marker(car)?;
+    let train = field(owed, "train");
+    let Some(command) = payment else {
+        return Some(Ok(still_owes(id, owed)));
+    };
+    let path = boss_jobs::car::regate_owed_payment_path(car["id"].as_str().unwrap_or_default());
+    let sent = match serde_json::to_value(command) {
+        Ok(body) => door.send(reqwest::Method::POST, &path, Some(body)).await,
+        Err(e) => Err(e.into()),
+    };
+    Some(match sent {
+        Ok(_) => Ok(format!(
+            "{id} owed a re-gate to red train {train} — paid by this green, whose gate ran at {} \
+             (regate_owed_paid); the dock will not gate it again for that red",
+            command
+                .patch
+                .get(boss_jobs::car::REGATE_OWED_PAID)
+                .map(|p| field(p, "gate_ran_at"))
+                .unwrap_or("?")
+        )),
+        Err(e) => Err(format!(
+            "{id} owed a re-gate to red train {train} — NOT paid: the payment lands only while \
+             the car still carries the marker this verb read, and the jobs API refused it \
+             ({e:#}). The receipt above landed; the dock still judges the car for the marker \
+             it carries now"
+        )),
+    })
 }
 
 /// PURE: the proof intent the green `--finish` copies states — the
@@ -2334,6 +2447,193 @@ pub(crate) mod tests {
         );
     }
 
+    /// `--finish` PAYS THE RE-GATE A RED TRAIN OWED (backlog 316f50d4).
+    /// The packet's own sequence, 2026-10-17 ~23:50Z: red train 1042cc8a
+    /// released car bb81467a owing a re-gate, a builder re-gated it green
+    /// at 845c5896 (gate 45102ba7), and `boss rerail bb81467a --finish`
+    /// copied that green on and cleared the skip — leaving `regate_owed`
+    /// naming the red, so the dock would gate the green car once more on
+    /// the next landing into its files. The finish now deletes the
+    /// marker and keeps it, whole, under `regate_owed_paid` — in its own
+    /// write to the conditional door, expecting the marker it read
+    /// (review a1ae0317), and never inside the repoint's plain merge.
+    #[tokio::test]
+    async fn a_finish_pays_the_regate_a_red_train_owed_the_car() {
+        let (repoint, payment, marker) =
+            finish_an_owed_car_with_a_green_from("2026-10-17T23:30:00.000Z").await;
+        assert!(
+            repoint.get(boss_jobs::car::REGATE_OWED).is_none()
+                && repoint.get(boss_jobs::car::REGATE_OWED_PAID).is_none(),
+            "the plain merge pays nothing: {repoint}"
+        );
+        let payment = payment.expect("the payment was sent");
+        assert_eq!(
+            payment["expected"][boss_jobs::car::REGATE_OWED],
+            json!({ "present": true, "value": marker }),
+            "{payment}"
+        );
+        let patch = &payment["patch"];
+        assert_eq!(
+            patch.get(boss_jobs::car::REGATE_OWED),
+            Some(&Value::Null),
+            "{patch}"
+        );
+        assert_eq!(
+            patch[boss_jobs::car::REGATE_OWED_PAID]["owed"],
+            marker,
+            "{patch}"
+        );
+        assert_eq!(
+            patch[boss_jobs::car::REGATE_OWED_PAID]["head"],
+            OWED_HEAD,
+            "{patch}"
+        );
+    }
+
+    /// ...BUT ONLY WITH A GATE THAT RAN AFTER THE RED (review c5d0ee82
+    /// P2). The reviewer's sequence through the verb: the newest green
+    /// `receipt_for` finds for the head is one the car never carried, so
+    /// it differs from the car's receipt, yet its gate ran before the
+    /// red. Copying it pays nothing: the marker stays for the dock.
+    #[tokio::test]
+    async fn a_finish_with_an_uncopied_green_from_before_the_red_still_owes() {
+        let (repoint, payment, _) =
+            finish_an_owed_car_with_a_green_from("2026-10-17T22:00:00.000Z").await;
+        assert!(
+            repoint.get(boss_jobs::car::REGATE_OWED).is_none(),
+            "{repoint}"
+        );
+        assert_eq!(payment, None, "no payment is sent");
+    }
+
+    const OWED_HEAD: &str = "845c5896f5b4aaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const OWED_CAR: &str = "bb81467a-b213-4b23-92d6-4b90da170826";
+
+    /// Car bb81467a as red train 1042cc8a (23:00Z) left it: owing a
+    /// re-gate, still vouching with an older head's green. Its marker.
+    fn an_owed_car() -> (Value, Value) {
+        let marker = json!({"train": "1042cc8a", "failing": [], "met": [],
+                            "at": "2026-10-17T23:00:00+00:00"});
+        let car = json!({
+            "id": OWED_CAR,
+            "kind": "ship-a-change",
+            "status": "open",
+            // A probe, because a car that carries none is refused before
+            // any write (backlog 031a3ca9).
+            "metadata": { "branch": "fix/x", boss_jobs::car::REGATE_OWED: marker,
+                          "proof_probe": "echo ok", "proof_expect": "ok" },
+            "steps": [{ "id": "step-gate", "spec_slug": "gate", "status": "completed",
+                        "metadata": { "receipt": json!({ "head": "3e10f85cbb47", "mode": "auto" })
+                            .to_string() } }],
+        });
+        (car, marker)
+    }
+
+    /// A green at [`OWED_HEAD`] whose gate ran from `at`.
+    fn owed_green(at: &str) -> String {
+        json!({ "head": OWED_HEAD, "mode": "auto",
+                "timeline": { "phases": [{ "at": at, "phase": "prepare" }] } })
+        .to_string()
+    }
+
+    /// `--finish` on [`an_owed_car`], with one green on record for its
+    /// head whose gate ran from `at`; the repoint it sent, the payment it
+    /// sent to the conditional door (if any), and the marker it carried.
+    async fn finish_an_owed_car_with_a_green_from(at: &str) -> (Value, Option<Value>, Value) {
+        const CAR: &str = OWED_CAR;
+        let (owed, marker) = an_owed_car();
+        let receipt = owed_green(at);
+        let door = Recording::new(
+            owed.clone(),
+            vec![json!({ "id": "45102ba7", "metadata": { "branch": "fix/x" },
+                         "steps": [{ "metadata": { "verdict": "green", "receipt": receipt } }] })],
+        );
+        let tree = Fixed {
+            head: OWED_HEAD.to_string(),
+            judged: crate::mutating_verb::Judgement::Clear,
+        };
+        finish(&door, &tree, &owed, "fix/x", "fix/x", false)
+            .await
+            .expect("the refresh finishes");
+        let repoint = format!("/api/jobs/{CAR}/metadata");
+        let conditional = boss_jobs::car::regate_owed_payment_path(CAR);
+        let bodies = door.bodies.into_inner().expect("bodies");
+        let (_, patch) = bodies
+            .iter()
+            .find(|(path, _)| *path == repoint)
+            .expect("the repoint was sent");
+        let payment = bodies
+            .iter()
+            .find(|(path, _)| *path == conditional)
+            .map(|(_, body)| body.clone());
+        (patch.clone(), payment, marker)
+    }
+
+    /// A door that refuses every write, in the conditional door's words.
+    struct Refusing;
+
+    #[async_trait::async_trait]
+    impl Door for Refusing {
+        async fn send(
+            &self,
+            method: reqwest::Method,
+            path: &str,
+            _body: Option<Value>,
+        ) -> Result<Option<Value>> {
+            bail!(
+                "{method} {path} -> 409 Conflict: {{\"error\":\"job {OWED_CAR} changed since \
+                 this write was judged — nothing was written\"}}"
+            )
+        }
+    }
+
+    /// `--finish` says what came of the owed marker where it prints its
+    /// result (backlog 316f50d4): paid, still owed, or refused by the
+    /// door — and a refusal names what landed and is not a failure.
+    #[tokio::test]
+    async fn the_finish_line_names_the_owed_regate_paid_still_owed_or_refused() {
+        let (car, _) = an_owed_car();
+        let receipt = boss_jobs::car::Receipt {
+            raw: owed_green("2026-10-17T23:30:00Z"),
+            head: OWED_HEAD.into(),
+            mode: "auto".into(),
+        };
+        let payment = boss_jobs::car::regate_owed_payment(&car, &receipt, uuid::Uuid::new_v4())
+            .expect("a green after the red pays");
+        let ok = Recording::new(car.clone(), Vec::new());
+        let line = pay_owed_regate(&ok, &car, Some(&payment))
+            .await
+            .expect("owed")
+            .expect("paid");
+        assert!(
+            line.contains("1042cc8a") && line.contains("paid") && line.contains("23:30:00Z"),
+            "{line}"
+        );
+        let line = pay_owed_regate(&ok, &car, None)
+            .await
+            .expect("owed")
+            .expect("not sent");
+        assert!(
+            line.contains("1042cc8a") && line.contains("still owes"),
+            "{line}"
+        );
+        let line = pay_owed_regate(&Refusing, &car, Some(&payment))
+            .await
+            .expect("owed")
+            .expect_err("refused");
+        assert!(
+            line.contains("NOT paid")
+                && line.contains("changed since this write was judged")
+                && line.contains("receipt above landed"),
+            "{line}"
+        );
+        assert_eq!(
+            pay_owed_regate(&Refusing, &json!({"id": OWED_CAR}), Some(&payment)).await,
+            None,
+            "a car that owes nothing sends nothing"
+        );
+    }
+
     /// A REFRESH THAT MOVES THE CAR'S HEAD MOVES ITS HOLD'S HEAD (backlog
     /// 6b12a70f). The sequence measured on car eb86ac0c, 2026-11-05: a
     /// RELEASE at R (2b1591c1), a rerail by merge to A (29943365), the
@@ -2490,6 +2790,12 @@ pub(crate) mod tests {
     /// A held car at the dock, seeded into a fresh store behind the real
     /// router; the base, its id, and its review step's id.
     async fn served_held_car(review_md: Value) -> (String, String, String) {
+        served_car(json!({}), review_md).await
+    }
+
+    /// [`served_held_car`] with `car_md` merged into the car's own
+    /// metadata beside its branch.
+    async fn served_car(car_md: Value, review_md: Value) -> (String, String, String) {
         use boss_jobs::JobsRepository as _;
         use boss_policy_client::{Action, FakePolicyClient, PolicyClient, Resource, Scope};
         use std::sync::Arc;
@@ -2506,6 +2812,9 @@ pub(crate) mod tests {
             "branch": "feat/binding-plate-claims-lamps-car5",
             "proof_probe": "echo ok", "proof_expect": "ok",
         });
+        if let (Some(md), Some(extra)) = (job.metadata.as_object_mut(), car_md.as_object()) {
+            md.extend(extra.clone());
+        }
         job.status = boss_core::job::JobStatus::Open;
         jobs.create_job(&job).await.unwrap();
         let mut step = boss_core::job::Step::new(job.id, "task", boss_jobs::car::REVIEW, 4);
@@ -2626,6 +2935,82 @@ pub(crate) mod tests {
                 "{race}: the car is not repointed: {car}"
             );
         }
+    }
+
+    /// The marker a red train stamped at 23:00Z, which the refresh below
+    /// reads and judges.
+    fn old_red() -> Value {
+        json!({"train": "old-red", "failing": [], "met": [], "at": "2026-10-17T23:00:00Z"})
+    }
+
+    /// `finish` refreshing a car red train `old-red` owes a re-gate onto
+    /// a green whose gate ran at 23:30Z, with `race` landing on the CAR's
+    /// metadata after its read (through the same router, while the
+    /// gate-run list is answered). Its answer and the car's metadata after.
+    async fn finish_owed_racing(race: Option<Value>) -> (Result<()>, Value) {
+        let branch = "feat/binding-plate-claims-lamps-car5";
+        let (base, car_id, _) =
+            served_car(json!({ boss_jobs::car::REGATE_OWED: old_red() }), json!({})).await;
+        let receipt = json!({ "head": REFRESHED_TO, "mode": "auto",
+            "timeline": { "phases": [{ "at": "2026-10-17T23:30:00Z", "phase": "prepare" }] } })
+        .to_string();
+        let door = Racing {
+            wire: signed_wire(base),
+            gate_runs: vec![json!({ "id": "g-b", "metadata": { "branch": branch },
+                "steps": [{ "metadata": { "verdict": "green", "receipt": receipt } }] })],
+            race: race.map(|w| (format!("/api/jobs/{car_id}/metadata"), w)),
+            raced: std::sync::atomic::AtomicBool::new(false),
+        };
+        let judged = crate::car_retire::read_via(&door, &car_id).await.unwrap();
+        let tree = Fixed {
+            head: REFRESHED_TO.to_string(),
+            judged: crate::mutating_verb::Judgement::Clear,
+        };
+        let answer = finish(&door, &tree, &judged, branch, branch, false).await;
+        let after = crate::car_retire::read_via(&door, &car_id).await.unwrap();
+        (answer, after["metadata"].clone())
+    }
+
+    /// The control: nothing moved after the read, so the green whose gate
+    /// ran after the red pays the marker it judged, and the record of the
+    /// payment names that marker (backlog 316f50d4).
+    #[tokio::test]
+    async fn a_refresh_pays_the_owed_marker_it_judged() {
+        let (answer, car) = finish_owed_racing(None).await;
+        answer.expect("nothing moved");
+        assert!(
+            car.get(boss_jobs::car::REGATE_OWED).is_none(),
+            "paid: {car}"
+        );
+        assert_eq!(car[boss_jobs::car::REGATE_OWED_PAID]["owed"], old_red());
+        assert!(car.get("regate_receipt").is_some(), "refreshed: {car}");
+    }
+
+    /// THE RACE (review a1ae0317 P2). After the refresh read `old-red`, a
+    /// newer red train stamps its own marker on the car; the payment was
+    /// decided on `old-red`, so it must land only while the car still
+    /// carries `old-red`. Sent as a plain merge, it deleted the NEWER
+    /// marker and recorded `old-red` as paid, and the dock, which asks
+    /// only an owed car, lost the re-gate the newer red owed it. The
+    /// payment is refused instead and the newer marker stands; the fresh
+    /// receipt, which judged nothing about the marker, still lands.
+    #[tokio::test]
+    async fn a_refresh_does_not_pay_a_red_stamped_after_its_read() {
+        let new_red =
+            json!({"train": "new-red", "failing": [], "met": [], "at": "2026-10-17T23:45:00Z"});
+        let (answer, car) =
+            finish_owed_racing(Some(json!({ boss_jobs::car::REGATE_OWED: new_red }))).await;
+        answer.expect("the refresh itself still lands");
+        assert_eq!(
+            car[boss_jobs::car::REGATE_OWED],
+            new_red,
+            "the newer red's marker stands: {car}"
+        );
+        assert!(
+            car.get(boss_jobs::car::REGATE_OWED_PAID).is_none(),
+            "nothing is recorded as paid: {car}"
+        );
+        assert!(car.get("regate_receipt").is_some(), "refreshed: {car}");
     }
 
     /// THE HELPER EVERY JUDGED HOLD WRITE ADOPTS (backlog cd1f68c6) —

@@ -1289,14 +1289,18 @@ pub(crate) fn invariants_with(
     let mut worker_lines = worker_head;
     // How to use the controller is said only where there is one to use.
     if matches!(route, crate::door_env::DevChild::Forward(_)) {
+        // Backlog e5ac0174 (2026-11-21): this said rehearsals went through
+        // put, which refuses target/ and dirties the tree at a source path,
+        // and sent SoR probes to the forge account while builder rule 7
+        // rehearses them on the pod. Scripts ride stdin; rule 7 decides.
         worker_lines.extend::<[String; 7]>([
             "Run candidate pre-flight and direct interpreters through this published controller;".into(),
             "the controller maps the worktree cwd to the worker and refuses a missing or changed binding.".into(),
-            "Transfer changed files and rehearsals through the published put/get doors (the file goes on".into(),
-            "stdin: put <session> <path> < <file>, and zero bytes are refused); host scratch paths".into(),
-            "are not worker paths. Preserve returned output and exit status in the trusted run record.".into(),
-            "Pure source probes run in the worker; probes reading the system of record stay on the".into(),
-            "forge probe account under the approved network fence, never a worker credential or proxy.".into(),
+            "Changed source files go through the put/get doors (on stdin: put <session> <path> < <file>;".into(),
+            "zero bytes are refused); host scratch paths are not worker paths. A probe never enters the".into(),
+            "tree: exec --stdin <session> -- bash -s < <scratch>/probe.sh; one reading the system of record".into(),
+            "rehearses on the pod via infra/dev/probe-rehearsal (builder rule 7), never a worker credential".into(),
+            "or proxy. Preserve output and exit status in the trusted run record.".into(),
         ]);
     }
     worker_lines.extend([
@@ -2342,8 +2346,8 @@ pub(crate) async fn render_reading<F, Fut>(
     fetch: F,
 ) -> Result<String>
 where
-    F: Fn(String) -> Fut,
-    Fut: std::future::Future<Output = Result<Option<Value>>>,
+    F: Fn(String) -> Fut + Sync,
+    Fut: std::future::Future<Output = Result<Option<Value>>> + Send,
 {
     // What is already named (7562d7a0): read as the dispatch reads it,
     // so a human reading the brief before dispatching sees what the
@@ -2366,7 +2370,7 @@ where
         }),
         None => None,
     };
-    render_with(
+    let mut rendered = render_with(
         repo,
         job,
         // `boss brief --step` (05b9a54d): the step the profile was
@@ -2378,6 +2382,68 @@ where
         crate::documents::supplied_trailer().as_deref(),
         prior.as_ref(),
         repair.as_ref(),
+    )?;
+    rendered.push_str(&review_identity_section(job, profile, &fetch).await);
+    Ok(rendered)
+}
+
+struct ReviewIdentityReader<'a, F>(&'a F);
+
+#[async_trait::async_trait]
+impl<F, Fut> boss_jobs::car_release::ExecutorRecordReader for ReviewIdentityReader<'_, F>
+where
+    F: Fn(String) -> Fut + Sync,
+    Fut: std::future::Future<Output = Result<Option<Value>>> + Send,
+{
+    async fn release_actor_rows(&self) -> Result<Vec<Value>> {
+        boss_jobs::car_release::agents_snapshot((self.0)("/api/agents".into()).await?)
+    }
+
+    async fn job_packet(&self, id: &str) -> Result<Option<Value>> {
+        (self.0)(format!("/api/jobs/{id}")).await
+    }
+
+    async fn protocol_version(&self, _: &str, _: i64) -> Result<Option<Value>> {
+        bail!("the identity diagnostic does not read executor eligibility")
+    }
+
+    async fn executor_original(
+        &self,
+        _: uuid::Uuid,
+        _: uuid::Uuid,
+        _: &str,
+    ) -> Result<Option<boss_jobs::first_record::FirstRecord>> {
+        bail!("the identity diagnostic does not read native bindings")
+    }
+}
+
+/// The brief precedes run admission, so it names NO reviewer run or native
+/// invocation. Unknown reads remain visible; none can change dispatch's
+/// claim or the review/release doors' later judgement (d0c1d10f).
+pub(crate) async fn review_identity_section<F, Fut>(
+    job: Option<&Value>,
+    profile: &str,
+    fetch: F,
+) -> String
+where
+    F: Fn(String) -> Fut + Sync,
+    Fut: std::future::Future<Output = Result<Option<Value>>> + Send,
+{
+    let Some(car) = job.filter(|j| j["kind"] == "ship-a-change" && profile == "reviewer") else {
+        return String::new();
+    };
+    let builder =
+        boss_jobs::car_release::read_builder_actor(&ReviewIdentityReader(&fetch), car).await;
+    let why = builder.as_ref().err().map(|error| format!("{error:#}"));
+    let evidence = boss_jobs::car_release::review_identity_diagnostic(
+        car,
+        None,
+        builder
+            .as_ref()
+            .map_err(|_| why.as_deref().unwrap_or("identity read unavailable")),
+    );
+    format!(
+        "\n== REVIEW IDENTITY EVIDENCE — explanatory, no eligibility granted ==\n\n{evidence}\n"
     )
 }
 
@@ -2428,6 +2494,32 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_review_brief_names_recorded_identity_without_claiming_authentication() {
+        let car = json!({"kind":"ship-a-change", "metadata":{"built_by":"builder@example"}});
+        let section = render_reading(&repo(), Some(&car), None, "reviewer", None, |path| async move {
+            assert_eq!(path, "/api/agents");
+            Ok(Some(json!({"data":[{"id":"agent-builder","aliases":["builder@example"]}],"total":1})))
+        }).await.unwrap();
+        assert!(section.contains("REVIEW IDENTITY EVIDENCE"));
+        assert!(section.contains("agent-builder"));
+        assert!(section.contains("builder@example"));
+        assert!(section.contains("\"authenticated_principal\":\"unknown\""));
+        assert!(section.contains("not-judged: no reviewer run supplied"));
+        let unread = review_identity_section(Some(&car), "reviewer", |_| async {
+            Err(anyhow::anyhow!("registry unavailable"))
+        })
+        .await;
+        assert!(unread.contains("\"actor_check\":\"unknown\""));
+        let absent = review_identity_section(None, "builder", |_| async {
+            panic!("a non-review brief reads no review identities");
+            #[allow(unreachable_code)]
+            Ok(None)
+        })
+        .await;
+        assert!(absent.is_empty());
+    }
 
     /// `render_with` without prior work — the tests' shorthand. It was a
     /// top-level `pub(crate)` read only by these tests, dead in the bin's

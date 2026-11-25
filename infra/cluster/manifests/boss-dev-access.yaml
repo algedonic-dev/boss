@@ -240,16 +240,22 @@ subjects:
 # (ca3c5881) read 603.8 GiB available of 928.9, and Longhorn refuses a
 # replica under its 25% floor, so 371.6 GiB was placeable. The
 # controller in infra/dev/dev-build.py now reads that space before each
-# start, and these are the two reads it makes — nothing more:
+# start, and these are the three reads it makes — nothing more:
 #   - `list` on Longhorn Nodes, whose status names each disk's maximum,
-#     available and scheduled bytes and whether it may take a replica.
-#     It holds disk paths and conditions, no credential. The kubelet's
-#     /stats/summary was the other source, and it is nodes/proxy, the
-#     grant eeac3d56 removed from every in-cluster token and
-#     the_dev_session_writes_no_workload_in_boss refuses.
-#   - `get` on the ONE setting that names the floor, by name. Longhorn
-#     settings also name backup targets and their credential Secrets,
-#     so no list and no other name.
+#     available, reserved and scheduled bytes and whether it may take a
+#     replica. It holds disk paths and conditions, no credential. The
+#     kubelet's /stats/summary was the other source, and it is
+#     nodes/proxy, the grant eeac3d56 removed from every in-cluster token
+#     and the_dev_session_writes_no_workload_in_boss refuses.
+#   - `get` on storage-minimal-available-percentage, by name: the floor
+#     Longhorn refuses a replica under.
+#   - `get` on storage-over-provisioning-percentage, by name: the
+#     scheduling ledger's limit, (maximum - reserved) x this percentage,
+#     which scheduled bytes already consume (backlog aa9a84c7).
+#   Each of the two settings holds an integer percentage and no
+#   credential reference. Longhorn settings also name backup targets and
+#   their credential Secrets, so the grant is `get` on these two names
+#   and no list and no other name.
 # Read-only, in longhorn-system alone, and no write of any kind: a
 # Longhorn write here would be a placement decision, which is the
 # operator's through the replica verbs, never the build controller's.
@@ -264,7 +270,7 @@ rules:
     verbs: [list]
   - apiGroups: [longhorn.io]
     resources: [settings]
-    resourceNames: [storage-minimal-available-percentage]
+    resourceNames: [storage-minimal-available-percentage, storage-over-provisioning-percentage]
     verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

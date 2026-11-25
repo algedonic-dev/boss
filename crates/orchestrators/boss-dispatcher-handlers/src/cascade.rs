@@ -536,6 +536,14 @@ pub fn handler_emits() -> BTreeMap<&'static str, Vec<&'static str>> {
                 "jobs.step.completed",
             ],
         ),
+        (
+            "cadence.board_lock_alarm",
+            vec![
+                "jobs.job.created",
+                "jobs.job.updated",
+                "jobs.step.completed",
+            ],
+        ),
         // The credential broker (7ee101aa): fires on a rotation
         // packet's scope step, speaks to the forge admin API + the
         // k8s Secret store, and records issue/install/verify/revoke

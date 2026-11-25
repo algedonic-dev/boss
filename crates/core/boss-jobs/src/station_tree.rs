@@ -28,8 +28,14 @@
 //!   be allocated from: unknown is not zero, and it is not plenty either.
 //!
 //! What a row can be judged on alone (an id's shape, seats of at least
-//! one, machines that are automation ids) is the viability lint's
-//! ([`crate::station_lint`]), which every publish door runs.
+//! one) is the viability lint's ([`crate::station_lint`]), which every
+//! publish door runs.
+//!
+//! A STATION'S MACHINES ARE NOT ON ITS ROW (backlog 096a4354). Each
+//! automation row names the station it is provisioned in, so a station's
+//! machines are the automation rows that name it ([`machines_at`]), and
+//! [`validate_automation_stations`] holds every one to a standing station
+//! of the tree.
 //!
 //! ADDITIVE ONLY. A row with no `id` is outside the tree — every row an
 //! operator authored before this car, and every row a protocol projects
@@ -363,12 +369,38 @@ pub struct TreeNode {
     pub depth: usize,
     /// The names of the stations standing directly in this one.
     pub children: Vec<String>,
+    /// The software provisioned into this station, by the automation id
+    /// each signs with: the automation rows whose `station` is this row's
+    /// `id` ([`machines_at`]). Derived, never stored on the station row.
+    pub machines: Vec<String>,
+}
+
+/// A station's machines: the automation rows that name `station` (an
+/// `id`) as their host, by id in byte order. The automation row is the
+/// machine and its `station` says where it is provisioned
+/// (docs/design/station-tree.md §6, backlog 6ecb5480), so this is the one
+/// place the list comes from; the `machines` list the station rows used
+/// to carry was a second copy of the same fact, and partial (backlog
+/// 096a4354).
+pub fn machines_at(automations: &[crate::agents::AutomationActor], station: &str) -> Vec<String> {
+    let mut ids: Vec<String> = automations
+        .iter()
+        .filter(|a| a.station.as_deref() == Some(station))
+        .map(|a| a.id.clone())
+        .collect();
+    ids.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    ids
 }
 
 /// The subtree under the station whose `id` or `name` is `under`, root of
-/// the subtree first, then depth-first with siblings in name order. `Err`
-/// names why there is none: no tree row is called that.
-pub fn subtree(stations: &[StationSpec], under: &str) -> Result<Vec<TreeNode>, String> {
+/// the subtree first, then depth-first with siblings in name order, each
+/// node with the machines `automations` place in it. `Err` names why
+/// there is none: no tree row is called that.
+pub fn subtree(
+    stations: &[StationSpec],
+    automations: &[crate::agents::AutomationActor],
+    under: &str,
+) -> Result<Vec<TreeNode>, String> {
     let rows = tree_rows(stations);
     let ids = by_id(&rows);
     let top = rows
@@ -408,6 +440,11 @@ pub fn subtree(stations: &[StationSpec], under: &str) -> Result<Vec<TreeNode>, S
             address: at.clone(),
             depth,
             children: kids.iter().map(|k| k.name.clone()).collect(),
+            machines: station
+                .id
+                .as_deref()
+                .map(|id| machines_at(automations, id))
+                .unwrap_or_default(),
         });
         for kid in kids.into_iter().rev() {
             stack.push((kid, format!("{at}/{}", kid.name), depth + 1));
@@ -672,7 +709,9 @@ pub fn resolve_claim_station<'a>(
             let depth = chain(row, &ids).ok()?.len();
             let bound = row.bind_self(None)?;
             let holds = bound.predicate.matches(job, this) || {
-                let inside: BTreeSet<String> = subtree(stations, row.id.as_deref()?)
+                // Membership only: names and ids, never a node's machines,
+                // so it hands no automation rows (backlog 096a4354).
+                let inside: BTreeSet<String> = subtree(stations, &[], row.id.as_deref()?)
                     .ok()?
                     .into_iter()
                     .flat_map(|n| n.station.id.into_iter().chain([n.station.name]))
@@ -1048,7 +1087,7 @@ mod tests {
     #[test]
     fn a_subtree_is_its_root_then_its_descendants_depth_first() {
         let rows = company();
-        let nodes = subtree(&rows, "making").expect("making is a tree row");
+        let nodes = subtree(&rows, &[], "making").expect("making is a tree row");
         let walked: Vec<(&str, &str, usize)> = nodes
             .iter()
             .map(|n| (n.station.name.as_str(), n.address.as_str(), n.depth))
@@ -1061,10 +1100,14 @@ mod tests {
             ]
         );
         assert_eq!(nodes[0].children, vec!["bench".to_string()]);
-        let whole = subtree(&rows, "id-root").expect("an id names a row too");
+        let whole = subtree(&rows, &[], "id-root").expect("an id names a row too");
         let names: Vec<&str> = whole.iter().map(|n| n.station.name.as_str()).collect();
         assert_eq!(names, vec!["acme", "making", "bench", "running"]);
-        assert!(subtree(&rows, "nowhere").unwrap_err().contains("nowhere"));
+        assert!(
+            subtree(&rows, &[], "nowhere")
+                .unwrap_err()
+                .contains("nowhere")
+        );
     }
 
     // -- the station a claim stands at (D1 of design 305cf4ce) -------------

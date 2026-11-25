@@ -124,7 +124,10 @@ controls! {
     CREATE_INVOICE: Create "invoice", all;
     UPDATE_INVOICE: Update "invoice", all;
 
-    // asset — the same, for the asset write (backlog f922edea).
+    /// Asset data reads have no implemented scoped row predicate,
+    /// including aggregates, Parts and the stream (cda177ef).
+    READ_ASSET: Read "asset", all;
+    // Asset writes likewise require all (backlog f922edea).
     UPDATE_ASSET: Update "asset", all;
 
     CREATE_BUSINESS_CALENDAR: Create "business-calendar", all;
@@ -271,7 +274,7 @@ mod tests {
     /// a control read as held.
     #[test]
     fn the_scope_all_doors_are_declared_scope_all() {
-        let doors: [(Pair, &str); 38] = [
+        let doors: [(Pair, &str); 39] = [
             (
                 READ_MANUAL_INVENTORY,
                 "boss-content manual_baseline_http inventory",
@@ -287,6 +290,7 @@ mod tests {
             (UPDATE_POLICY_RULE, "boss-policy authority::may"),
             (DELETE_POLICY_RULE, "boss-policy authority::may"),
             (UPDATE_ASSET, "boss-assets require_asset_update_on"),
+            (READ_ASSET, "boss-assets require_asset_read_on"),
             (CREATE_INVOICE, "boss-commerce require_on"),
             (UPDATE_INVOICE, "boss-commerce require_on"),
             (CREATE_AGREEMENT, "boss-commerce require_on"),

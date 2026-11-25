@@ -20,9 +20,13 @@
 #                                 # artifacts need no rebuild. Clippy
 #                                 # is the red class
 #                                 # that buys the least: prefer this to
-#                                 # --quick before pushing. Still not a
-#                                 # gate — the build and the suites
-#                                 # remain unproven.
+#                                 # --quick before pushing. Also the
+#                                 # declared pins, the tests that read
+#                                 # a changed file (never one opening a
+#                                 # test database) and apps/web's unit
+#                                 # suite. Still not a gate — the
+#                                 # build and the suites remain
+#                                 # unproven.
 #   infra/gate.sh --auto          # car mode, scope DERIVED from the
 #                                 # tree. Skips cargo entirely when
 #                                 # nothing changed implies a crate —
@@ -1246,7 +1250,33 @@ TREE_WIDE_FILE_PATTERN='^//! tree-wide pin( —|$)'
 
 file_input_index() {
     local path crate
-    find crates -name '*.rs' -print0 2>/dev/null | xargs -0 awk -v global_marker="$TREE_WIDE_FILE_PATTERN" '
+    file_input_scan 0 | sort -u | while read -r path crate; do
+        case "$path" in
+            crates/*|infra/postgres/schema*|docs/design/*) continue ;;
+        esac
+        if [ -f "$path" ]; then printf '%s %s\n' "$path" "$crate"; fi
+    done
+}
+
+# THE ONE SCAN behind the index above and `reader_tests` below (backlog
+# 136d6b5b), so the two cannot disagree about which literal is a read
+# (CLAUDE.md §9a). With <want_tests> 0 it prints `<path> <crate>` per
+# literal, both resolutions, for the index to filter — byte for byte
+# what the index's own awk printed before this scan was shared; the
+# tests mode only ADDS (infra/tests/gate-input-scope-test.py holds both).
+# With 1 it prints `<path> <crate> <file> <test> <lines>`: <file> is the
+# .rs that holds the literal, <test> the `#[test]`-attributed fn around
+# it under src/ and <lines> its `<first>:<last>` line range (both `-`
+# for a tests/ file, or src/ code outside any test). Every src/ test fn
+# is also printed as `T <crate> <fn> <file> <first>:<last>`, because
+# `cargo test -- <name>` is a SUBSTRING filter and runs every test whose
+# name holds <name>; `reader_tests` reads those ranges for a database.
+#
+# A TEST FN ENDS at a line that is its own indent and `}` — rustfmt's
+# shape, which `cargo fmt` holds every file in this tree to — or on its
+# own line when it opens and closes there; <last> 0 is the end of file.
+file_input_scan() { # <want_tests: 0|1>
+    find crates -name '*.rs' -print0 2>/dev/null | xargs -0 awk -v global_marker="$TREE_WIDE_FILE_PATTERN" -v want_tests="$1" '
         # `a/b/../c` -> `a/c`, iteratively, with no realpath: GNU
         # realpath --relative-to does not exist on a Mac, and the Mac
         # gate and the runner must derive the same scope.
@@ -1257,7 +1287,15 @@ file_input_index() {
             }
             return (base == "" ? rel : base "/" rel)
         }
+        function flush_test(last,   i) {
+            for (i = 1; i <= nbuf; i++) print buf[i] " " test " " test_first ":" last
+            print "T " test_crate " " test " " test_file " " test_first ":" last
+            nbuf = 0
+            test = ""
+        }
         FNR == 1 {
+            if (test != "") flush_test(0)
+            pending = 0
             crate = ""
             global_target = 0
             n = split(FILENAME, p, "/")
@@ -1278,6 +1316,24 @@ file_input_index() {
         $0 ~ global_marker && intests && n == 5 { global_target = 1 }
         global_target { next }
         /^[[:space:]]*\/\// { next }
+        want_tests && !intests {
+            if (test == "" && $0 ~ /^[[:space:]]*#\[([A-Za-z0-9_]+::)*test([](]|$)/) {
+                pending = 1
+            } else if (test == "" && match($0, /(^|[^A-Za-z0-9_])fn [A-Za-z0-9_]+/)) {
+                if (pending) {
+                    test = substr($0, RSTART, RLENGTH)
+                    sub(/^.*fn /, "", test)
+                    test_crate = crate
+                    test_file = FILENAME
+                    test_first = FNR
+                    nbuf = 0
+                    indent = $0
+                    sub(/[^[:space:]].*$/, "", indent)
+                    closes = ($0 ~ /\{.*\}[[:space:]]*$/)
+                }
+                pending = 0
+            }
+        }
         {
             rest = $0
             while (match(rest, /"[^"]*"/)) {
@@ -1295,16 +1351,334 @@ file_input_index() {
                 # one being `.join`ed onto a base (backlog 1b52c278), or
                 # one that IS a const/static (backlog 6ac90873).
                 if (!intests && !joined && !named && spec !~ /^\.\.\//) continue
-                print resolve(dir, spec) " " crate
-                print resolve(root, spec) " " crate
+                if (!want_tests) {
+                    print resolve(dir, spec) " " crate
+                    print resolve(root, spec) " " crate
+                } else if (!intests && test != "") {
+                    buf[++nbuf] = resolve(dir, spec) " " crate " " FILENAME
+                    buf[++nbuf] = resolve(root, spec) " " crate " " FILENAME
+                } else {
+                    print resolve(dir, spec) " " crate " " FILENAME " - -"
+                    print resolve(root, spec) " " crate " " FILENAME " - -"
+                }
             }
         }
-    ' /dev/null | sort -u | while read -r path crate; do
-        case "$path" in
-            crates/*|infra/postgres/schema*|docs/design/*) continue ;;
+        want_tests && test != "" && (closes || $0 == indent "}") { flush_test(FNR); closes = 0 }
+        END { if (test != "") flush_test(0) }
+    ' /dev/null
+}
+
+# THE TESTS THAT READ A CHANGED FILE, for `--lint` (backlog 136d6b5b).
+# The index above answers "which CRATE reads this file", and `--lint`
+# used it only to scope clippy, so a test that reads the file was
+# compiled and never run. Three reds of 2026-11-20 were that gap: a lib
+# test in boss-dispatcher-handlers reading infra/dev/factory-loop.sh
+# (gate 6cca2a8f), and the two older items it folds in — a boss-testing
+# test of infra/dev/drain.md (6618d9ab) and the tests that lift blocks
+# out of infra/gate-runner/run.sh (888109b6).
+#
+# One row per read of a changed path, from the same scan as the index:
+#   run <crate> <selector> <name>   `--lint` runs it, as a crate pin runs
+#   db <crate> <selector> <name> <file>
+#                                   it opens a test database: still the
+#                                   gate's, because on the dev pod
+#                                   127.0.0.1 may be production
+#   unplaced <file> <path>          a read this map cannot tie to one
+#                                   test (src/ code outside a test, a
+#                                   tests/ module): still the gate's
+#   unread <name> <file> <module>   a tests/ reader with a module this
+#                                   cannot read, so cannot call clean:
+#                                   still the gate's
+# A tests/<file>.rs literal is the whole `test:<file>` target, held when
+# any file of its module tree — `#[path]` modules included, see
+# `rust_module_files` — opens a test database.
+# A src/ literal is the `#[test]` fn around it, held when that fn, or
+# any test fn of its crate whose name holds its name, opens one. "Opens"
+# is read as CODE, by `rust_ranges_name_a_test_database` below — never
+# a mention: the first form held any file whose TEXT held the word, and
+# so held gate_sh.rs, the main reader of this script, because its prose
+# and its string literals talk about the database; --lint passed and
+# gate a5e9a782 went red on gate_sh.rs (backlog 136d6b5b).
+# Paths the index leaves out (crates/, the schema, docs/design) are
+# left out here for the same reasons.
+reader_tests() { # <changed path>... (every changed path when none)
+    local changed rows specs held crate file test rel sel stem m roots tree unread
+    if [ "$#" -gt 0 ]; then changed=$(printf '%s\n' "$@"); else changed=$(changed_paths); fi
+    [ -n "$changed" ] || return 0
+    # `row <crate> <file> <test>` per read of a changed path, and `spec
+    # <key> <file> <first> <last>` per line range that decides whether a
+    # src/ reader is held: its own fn and every test fn of its crate its
+    # name is a substring of, keyed `<crate>:<fn>`.
+    rows=$(file_input_scan 1 | awk -v changed="$changed" '
+        BEGIN { n = split(changed, c, "\n"); for (i = 1; i <= n; i++) if (c[i] != "") want[c[i]] = 1 }
+        $1 == "T" { k = ++nt[$2]; tn[$2, k] = $3; tf[$2, k] = $4; tr[$2, k] = $5; next }
+        $1 ~ /^(crates\/|infra\/postgres\/schema|docs\/design\/)/ { next }
+        ($1 in want) && !(($2 " " $3 " " $4) in seen) { seen[$2 " " $3 " " $4] = 1; rows[++nr] = $2 " " $3 " " $4 }
+        END {
+            for (i = 1; i <= nr; i++) {
+                split(rows[i], f, " ")
+                print "row", f[1], f[2], f[3]
+                if (f[3] == "-") continue
+                for (j = 1; j <= nt[f[1]]; j++) {
+                    if (index(tn[f[1], j], f[3]) == 0) continue
+                    split(tr[f[1], j], r, ":")
+                    print "spec", f[1] ":" f[3], tf[f[1], j], r[1], r[2]
+                }
+            }
+        }') || return 1
+    [ -n "$rows" ] || return 0
+    # A tests/ reader's ranges are every file of its module tree, whole,
+    # keyed by the reader (see `rust_module_files`); a module that tree
+    # cannot read holds the reader as `unread`.
+    roots=$(printf '%s\n' "$rows" | sed -n 's/^row //p' | while read -r crate file test; do
+        rel=${file#crates/*/"$crate"/}
+        case "$rel" in tests/*/*) ;; tests/*.rs) printf '%s\n' "$file" ;; esac
+    done | sort -u)
+    tree=""
+    if [ -n "$roots" ]; then tree=$(printf '%s\n' "$roots" | rust_module_files) || return 1; fi
+    unread=$(printf '%s\n' "$tree" | awk 'NF == 2 && substr($2, 1, 1) == "!"')
+    specs=$(
+        printf '%s\n' "$rows" | sed -n 's/^spec //p'
+        printf '%s\n' "$tree" | awk 'NF == 2 && substr($2, 1, 1) != "!" { print $1, $2, 1, 0 }'
+    )
+    held=$(printf '%s\n' "$specs" | rust_ranges_name_a_test_database) || return 1
+    local out runs
+    out=$(printf '%s\n' "$rows" | sed -n 's/^row //p' | while read -r crate file test; do
+        [ -n "$crate" ] || continue
+        rel=${file#crates/*/"$crate"/}
+        case "$rel" in
+            tests/*/*)
+                printf 'unplaced %s\n' "$file"
+                ;;
+            tests/*.rs)
+                stem=${rel#tests/}
+                stem=${stem%.rs}
+                m=$(printf '%s\n' "$unread" | awk -v f="$file" '$1 == f && !said { print substr($2, 2); said = 1 }')
+                if [ -n "$m" ]; then
+                    printf 'unread %s %s %s\n' "$stem" "$file" "$m"
+                    continue
+                fi
+                case $'\n'"$held"$'\n' in
+                    *$'\n'"$file"$'\n'*) printf 'db %s test:%s %s %s\n' "$crate" "$stem" "$stem" "$file" ;;
+                    *) printf 'run %s test:%s %s\n' "$crate" "$stem" "$stem" ;;
+                esac
+                ;;
+            src/*)
+                if [ "$test" = "-" ]; then
+                    printf 'unplaced %s\n' "$file"
+                    continue
+                fi
+                sel=$(tree_wide_target "${file%%/src/*}" "${rel#src/}")
+                case $'\n'"$held"$'\n' in
+                    *$'\n'"$crate:$test"$'\n'*) printf 'db %s %s %s %s\n' "$crate" "$sel" "$test" "$file" ;;
+                    *) printf 'run %s %s %s\n' "$crate" "$sel" "$test" ;;
+                esac
+                ;;
+            *) printf 'unplaced %s\n' "$file" ;;
         esac
-        if [ -f "$path" ]; then printf '%s %s\n' "$path" "$crate"; fi
-    done
+    done | sort -u)
+    printf '%s\n' "$out" | awk 'NF && $1 != "run"'
+    # The run rows go through the integration-target map, which names
+    # the grouped boss-testing binary a tests/ file links into.
+    runs=$(printf '%s\n' "$out" | sed -n 's/^run //p')
+    [ -n "$runs" ] || return 0
+    runs=$(printf '%s\n' "$runs" | python3 infra/gate-runner/test-targets.py) || return 1
+    printf '%s\n' "$runs" | sed 's/^/run /'
+}
+
+# Which line ranges of Rust OPEN a test database, read as code: stdin is
+# `<key> <file> <first> <last>` (<last> 0 = end of file), and each key
+# with a range that does is printed once. A file is read from its first
+# line, so a string or block comment open at a range's start is known.
+#
+# Code is what is left of a line once its comments and its string, raw
+# string, byte string and char literals are dropped — the same TOKENS
+# the declared-pin guard reads (the_preflight_runs_the_tree_wide_pins.rs,
+# `names_the_database`): a doc comment, an assert message or a fixture
+# that spells the word opens nothing. Opening one is, as this tree does
+# it, the `TestDb` type (TestDb::new, a helper taking &TestDb, its
+# import), a path into or a call of `test_db` (boss_testing::test_db::),
+# or an `sqlx::test` attribute, which provisions a database per test
+# (none in this tree today; the next one opens a database all the same).
+# A helper defined elsewhere that opens one is not followed — the same
+# boundary that guard holds.
+#
+# `code` is shared with `rust_module_files` below, as an awk prelude run
+# with `-v q="'"`: what one reads as a string the other must too, or a
+# `"mod x;"` in a fixture would be a module to one and a word to the
+# other. It carries its lexer state in `st`, reset per file by its caller.
+RUST_CODE_AWK='
+        function code(s,   out, i, n, c, two, rest, h) {
+            if (st == 0 && index(s, "\"") == 0 && index(s, q) == 0 && index(s, "/") == 0) return s
+            if (st == 1 || st == 2) { if (index(s, "\"") == 0) return "" }
+            out = ""
+            n = length(s)
+            i = 1
+            while (i <= n) {
+                c = substr(s, i, 1)
+                if (st == 1) {
+                    if (c == "\\") { i += 2; continue }
+                    if (c == "\"") st = 0
+                    i++
+                    continue
+                }
+                if (st == 2) {
+                    if (c == "\"" && substr(s, i + 1, hashes) == closer) { st = 0; i += 1 + hashes; continue }
+                    i++
+                    continue
+                }
+                two = substr(s, i, 2)
+                if (st == 3) {
+                    if (two == "*/") { depth--; if (depth == 0) st = 0; i += 2; continue }
+                    if (two == "/*") { depth++; i += 2; continue }
+                    i++
+                    continue
+                }
+                if (two == "//") break
+                if (two == "/*") { st = 3; depth = 1; i += 2; continue }
+                if (c == "\"") { st = 1; out = out " "; i++; continue }
+                rest = substr(s, i)
+                if ((c == "r" || c == "b") && (i == 1 || substr(s, i - 1, 1) !~ /[A-Za-z0-9_]/) && match(rest, /^b?r#*"/)) {
+                    hashes = RLENGTH - 2 - (c == "b")
+                    closer = ""
+                    for (h = 0; h < hashes; h++) closer = closer "#"
+                    st = 2
+                    out = out " "
+                    i += RLENGTH
+                    continue
+                }
+                if (c == q && match(rest, charlit)) { out = out " "; i += RLENGTH; continue }
+                out = out c
+                i++
+            }
+            return out
+        }
+        BEGIN { charlit = "^" q "(\\\\u[{][0-9A-Fa-f]+[}]|\\\\.|[^" q "\\\\])" q }
+'
+rust_ranges_name_a_test_database() {
+    awk -v q="'" "$RUST_CODE_AWK"'
+        function opens(s) {
+            return s ~ /(^|[^A-Za-z0-9_])TestDb([^A-Za-z0-9_]|$)/ ||
+                s ~ /(^|[^A-Za-z0-9_])test_db[[:space:]]*(::|\()/ ||
+                s ~ /#[[:space:]]*\[[[:space:]]*sqlx[[:space:]]*::[[:space:]]*test/
+        }
+        NF == 4 { key[++nr] = $1; file[nr] = $2; first[nr] = $3; last[nr] = $4 }
+        END {
+            for (r = 1; r <= nr; r++) {
+                f = file[r]
+                if (!(f in lines)) {
+                    st = 0
+                    ln = 0
+                    while ((getline line < f) > 0) {
+                        ln++
+                        if (opens(code(line))) hit[f, ln] = 1
+                    }
+                    close(f)
+                    lines[f] = ln
+                }
+                hi = (last[r] == 0 || last[r] > lines[f]) ? lines[f] : last[r]
+                for (ln = first[r]; ln <= hi; ln++) {
+                    if (!((f, ln) in hit)) continue
+                    if (!(key[r] in said)) print key[r]
+                    said[key[r]] = 1
+                    break
+                }
+            }
+        }'
+}
+
+# THE MODULE TREE of each tests/ reader on stdin (one root file a line):
+# every file its test binary compiles in, printed `<root> <file>`, the
+# root first. Resolved as rustc resolves it, and as the declared-pin
+# guard's `module_tree` does (the_preflight_runs_the_tree_wide_pins.rs):
+# `mod x;` is x.rs or x/mod.rs in the declaring file's directory when
+# that file owns it (a crate root, a mod.rs, a `#[path]` file) and under
+# <stem>/ when it does not; inside an inline `mod y { … }` both move
+# under y/; and a `#[path = "…"]` names the file outright, from the
+# declaring file's directory or from the inline block's.
+#
+# The first form read `mod x;` as tests/x.rs or tests/x/** and nothing
+# else, so a reader whose `#[path = "support/db.rs"] mod helper;` opened
+# a test database was emitted `run` and `--lint` would have executed it
+# on a pod where 127.0.0.1 may be production (review 21afdc6d of car
+# 96257580). A module this cannot read — a declared file that is not
+# there, or a `#[cfg_attr(…, path = …)]` it cannot evaluate — is printed
+# `<root> !<what>`, and the reader is held for it: a module it did not
+# read is one it cannot call clean, the same refusal that guard makes.
+rust_module_files() {
+    awk -v q="'" "$RUST_CODE_AWK"'
+        function norm(p,   n, a, i, k, s, out) {
+            n = split(p, a, "/")
+            k = 0
+            for (i = 1; i <= n; i++) {
+                if (a[i] == "" || a[i] == ".") continue
+                if (a[i] == ".." && k > 0 && s[k] != "..") { k--; continue }
+                s[++k] = a[i]
+            }
+            out = ""
+            for (i = 1; i <= k; i++) out = out (i > 1 ? "/" : "") s[i]
+            return out
+        }
+        function dirof(p) { if (p !~ /\//) return "."; sub(/\/[^\/]*$/, "", p); return p }
+        function stem(p) { sub(/^.*\//, "", p); sub(/\.rs$/, "", p); return p }
+        # A file already walked exists, and must not be read here: one
+        # still open in the loop below would be closed under it.
+        function exists(p,   junk, r) { if (p in seen) return 1; r = (getline junk < p); close(p); return r >= 0 }
+        # The name out of a matched `mod <name>` (the match may open on
+        # the one non-word character before `mod`).
+        function name_of(s) { sub(/^[^A-Za-z0-9_]?mod[[:space:]]+(r#)?/, "", s); sub(/[^A-Za-z0-9_].*$/, "", s); return s }
+        NF {
+            root = $1
+            split("", seen)
+            nq = 1; qf[1] = root; qo[1] = 1; head = 0
+            while (head < nq) {
+                f = qf[++head]
+                owns = qo[head]
+                if (f in seen) continue
+                seen[f] = 1
+                print root, f
+                dir = dirof(f)
+                kids = owns ? dir : dir "/" stem(f)
+                # `bd` is brace depth; `depth` belongs to code(), for /* */.
+                st = 0; bd = 0; ns = 0; pend = ""
+                while ((getline line < f) > 0) {
+                    c = code(line)
+                    if (c ~ /#[[:space:]]*\[[[:space:]]*cfg_attr/ && c ~ /(^|[^A-Za-z0-9_])path[[:space:]]*=/) {
+                        pend = "?"
+                    } else if (c ~ /#[[:space:]]*\[[[:space:]]*path[[:space:]]*=/ && match(line, /path[[:space:]]*=[[:space:]]*"[^"]*"/)) {
+                        pend = substr(line, RSTART, RLENGTH)
+                        sub(/^[^"]*"/, "", pend)
+                        sub(/"$/, "", pend)
+                    }
+                    inner = ""
+                    for (i = 1; i <= ns; i++) inner = inner "/" sname[i]
+                    if (match(c, /(^|[^A-Za-z0-9_])mod[[:space:]]+(r#)?[A-Za-z0-9_]+[[:space:]]*;/)) {
+                        m = name_of(substr(c, RSTART, RLENGTH))
+                        if (pend == "?") {
+                            print root, "!" f ":cfg_attr-path-of-mod-" m
+                        } else if (pend != "") {
+                            t = norm((ns ? kids inner : dir) "/" pend)
+                            if (exists(t)) { qf[++nq] = t; qo[nq] = 1 } else print root, "!" t
+                        } else {
+                            t = norm(kids inner "/" m ".rs")
+                            t2 = norm(kids inner "/" m "/mod.rs")
+                            if (exists(t)) { qf[++nq] = t; qo[nq] = 0 }
+                            else if (exists(t2)) { qf[++nq] = t2; qo[nq] = 1 }
+                            else print root, "!" t
+                        }
+                        pend = ""
+                    } else if (match(c, /(^|[^A-Za-z0-9_])mod[[:space:]]+(r#)?[A-Za-z0-9_]+[[:space:]]*\{/)) {
+                        sname[++ns] = name_of(substr(c, RSTART, RLENGTH))
+                        slevel[ns] = bd
+                        pend = ""
+                    }
+                    if (c ~ /[;{]/) pend = ""
+                    bd += gsub(/\{/, "{", c) - gsub(/\}/, "}", c)
+                    while (ns > 0 && bd <= slevel[ns]) ns--
+                }
+                close(f)
+            }
+        }'
 }
 
 # One hop out of the index (backlog 6ac90873): for each `<toml> <crate>`
@@ -1896,17 +2270,37 @@ src_pin_records() { # <marker ERE> <src dir>...
 # runner, and held free of a test database by the same guard
 # (the_preflight_runs_the_tree_wide_pins.rs). The gate needs no second
 # copy: its `cargo test -p` already runs every test of the crate.
+#
+# AND A WHOLE tests/ FILE, by a `//! crate pin` line in its header
+# (backlog 136d6b5b), the sibling of `//! tree-wide pin`: a test that
+# walks only its own crate's tests/ — boss-testing's
+# a_test_that_signals_a_child_starts_it_with_default_signals reds every
+# car that adds a `kill -TERM` without the helper (gate c879eef5) — reads
+# no single file the map could attribute, and src/ was the only place
+# this scan looked. It runs through the integration-target map, so a
+# file grouped into a boss-testing binary runs as that binary filtered
+# to its module (`run_declared_pins`).
 CRATE_PIN_TEST_PATTERN='^[[:space:]]*// crate pin( —|$)'
+CRATE_PIN_FILE_PATTERN='^//! crate pin( —|$)'
 crate_pins() { # <crate>...
-    local name d
+    local name d files records
     local -a dirs=()
     for name in "$@"; do
         for d in crates/*/"$name"/src; do
             [ -d "$d" ] && dirs+=("$d")
         done
     done
-    [ "${#dirs[@]}" -gt 0 ] || return 0
-    src_pin_records "$CRATE_PIN_TEST_PATTERN" "${dirs[@]}" | sort
+    files=$(for name in "$@"; do
+        grep -lE "$CRATE_PIN_FILE_PATTERN" crates/*/"$name"/tests/*.rs 2>/dev/null
+    done | sed -n 's|^crates/[^/]*/\([^/]*\)/tests/\([^/]*\)\.rs$|\1 test:\2 \2|p')
+    if [ -n "$files" ]; then
+        files=$(printf '%s\n' "$files" | python3 infra/gate-runner/test-targets.py) || return 1
+    fi
+    records=$(
+        [ -z "$files" ] || printf '%s\n' "$files"
+        [ "${#dirs[@]}" -eq 0 ] || src_pin_records "$CRATE_PIN_TEST_PATTERN" "${dirs[@]}"
+    )
+    [ -z "$records" ] || printf '%s\n' "$records" | sort
 }
 
 # Which test binary holds a test in `<crate dir>/src/<rel>`: the binary
@@ -1944,11 +2338,18 @@ tree_wide_bin_name() { # <crate dir>
 
 # The names on the command line that `<log>` does not show passing — a
 # libtest `test <path>::<name> ... ok` line. Empty when every one did.
+# A name ending `::` is a module filter on a grouped binary (see
+# `run_declared_pins`): it counts once any test under it passed.
+# A qualified test name is exact: a passing sibling covers none of it.
 tree_wide_unreported() { # <log> <name>...
     local log="$1" name
     shift
     for name in "$@"; do
-        grep -qE "^test (.*::)?${name} \.\.\. ok$" "$log" || printf '%s\n' "$name"
+        case "$name" in
+            *::) grep -qE "^test ${name}.* \.\.\. ok$" "$log" || printf '%s\n' "$name" ;;
+            *::*) grep -qFx "test ${name} ... ok" "$log" || printf '%s\n' "$name" ;;
+            *) grep -qE "^test (.*::)?${name} \.\.\. ok$" "$log" || printf '%s\n' "$name" ;;
+        esac
     done
 }
 
@@ -1991,21 +2392,32 @@ status=$?
 printf "%s %s\n" "$status" "$SECONDS" > "$dir/$at.part" && mv "$dir/$at.part" "$dir/$at.done"
 '
 run_tree_wide_pins() {
-    run_declared_pins "tree-wide pin" ${TREE_WIDE[@]+"${TREE_WIDE[@]}"}
+    run_declared_pins "tree-wide pin" whole ${TREE_WIDE[@]+"${TREE_WIDE[@]}"}
 }
 
 # The crate pins `--lint` found for the crates the tree implies (see
 # `crate_pins`), through the same runner and the same refusals.
 run_crate_pins() {
-    run_declared_pins "crate pin" ${CRATE_PINS[@]+"${CRATE_PINS[@]}"}
+    run_declared_pins "crate pin" module ${CRATE_PINS[@]+"${CRATE_PINS[@]}"}
 }
 
-run_declared_pins() { # <label> <crate selector name>...
-    local label="$1"
-    shift
+# The tests that read a changed file (see `reader_tests`), the same way.
+run_reader_tests() {
+    run_declared_pins "reader test" module ${READERS[@]+"${READERS[@]}"}
+}
+
+# <grouping> says how a tests/ file grouped into a larger boss-testing
+# binary runs. `whole` runs the binary: test-targets.py refuses a group
+# that mixes tree-wide pins with other tests, so a pin group is all
+# pins. `module` selects native test names rooted at `<file>::`, because a crate pin or a
+# reader shares its group with tests nobody declared — some of them
+# slow, any of them free to need what this host does not have.
+run_declared_pins() { # <label> <whole|module> <crate selector name>...
+    local label="$1" grouping="$2"
+    shift 2
     local -a recs=("$@")
     local rc=0 crate rec c sel name target dir at=0 i width status took sum=0 t0=$SECONDS missing
-    local -a sels targets names labels filters test_targets test_runs
+    local -a sels targets names labels filters test_targets test_runs modules exact
     width=${CARGO_BUILD_JOBS:-1}
     case ${width:-empty} in empty|*[!0-9]*|0) width=1 ;; esac
     dir="$(mktemp -d)" || { echo "gate.sh: ${label}s cannot make a temp dir" >&2; return 1; }
@@ -2067,10 +2479,60 @@ run_declared_pins() { # <label> <crate selector name>...
                 read -r owner selection member_name <<< "$member"
                 if [ "$owner" = "$crate" ] && [ "$selection" = "$sel" ]; then names+=("$member_name"); fi
             done
-            at=$((at + 1))
-            printf '%s\0' test -p "$crate" --test "${sel#test:}" --all-features > "$dir/$at.argv"
+            modules=()
+            if [ "$grouping" = module ]; then
+                for member_name in "${names[@]}"; do
+                    # A member that IS the target is the whole binary.
+                    if [ "$member_name" = "${sel#test:}" ]; then modules=(); break; fi
+                    # The prefix is the MODULE, and Rust names a file's
+                    # module with `-` read as `_` (test-targets.py holds
+                    # each group to that rule): no-session-paths-proof.rs
+                    # is `mod no_session_paths_proof`, and the stem as
+                    # written selected no test (backlog 27167d0f). The
+                    # target comparison above keeps the stem: a Cargo
+                    # target name keeps its hyphens.
+                    modules+=("${member_name//-/_}::")
+                done
+            fi
+            if [ "${#modules[@]}" -gt 0 ]; then
+                # Libtest filters are substrings: root_tree_sh:: also
+                # runs gcp_root_tree_sh::. Enumerate the binary itself,
+                # then pass full names with --exact (backlog 6d6f438b).
+                # Every declared module must contribute tests, and every
+                # selected test must later leave its own passing line.
+                local inventory line test_name module found
+                inventory="$dir/inventory.log"
+                if ! cargo test -p "$crate" --test "${sel#test:}" --all-features --no-fail-fast -- --list > "$inventory" 2>&1; then
+                    cat "$inventory"
+                    echo "gate: ${label} ${names[*]} (${crate} ${sel}) native test inventory failed — none ran" >&2
+                    rc=1
+                    continue
+                fi
+                cat "$inventory"
+                exact=()
+                missing=""
+                for module in "${modules[@]}"; do
+                    found=0
+                    while IFS= read -r line; do
+                        case "$line" in *': test') test_name=${line%: test} ;; *) continue ;; esac
+                        case "$test_name" in "$module"*) exact+=("$test_name"); found=1 ;; esac
+                    done < "$inventory"
+                    if [ "$found" -eq 0 ]; then missing+=" ${module}"; fi
+                done
+                if [ -n "$missing" ]; then
+                    echo "gate: ${label} ${names[*]} (${crate} ${sel}) native inventory has no tests for:${missing} — none ran" >&2
+                    rc=1
+                    continue
+                fi
+                at=$((at + 1))
+                printf '%s\0' test -p "$crate" --test "${sel#test:}" --all-features -- --exact "${exact[@]}" > "$dir/$at.argv"
+                filters[at]="${exact[*]}"
+            else
+                at=$((at + 1))
+                printf '%s\0' test -p "$crate" --test "${sel#test:}" --all-features > "$dir/$at.argv"
+                filters[at]=""
+            fi
             labels[at]="${names[*]} (${crate} ${sel})"
-            filters[at]=""
         done
     done
     if [ "$at" -gt 0 ]; then
@@ -2802,7 +3264,7 @@ fi
 GATE_ANNOTATE=0
 [ "${GITHUB_ACTIONS:-}" = "true" ] && GATE_ANNOTATE=1
 GATE_ANNOTATION_CAP=5
-GATE_FAIL_MARKER='^test [^ ]+ \.\.\. FAILED|panicked at|^[[:space:]]*(error(\[E[0-9]+\])?|Error|ERROR)[: ]|^[[:space:]]*✘[[:space:]]|(^|[^[:alnum:]_])FAIL(ED)?([^[:alnum:]_]|$)'
+GATE_FAIL_MARKER='^test [^ ]+ \.\.\. FAILED|panicked at|^[[:space:]]*([0-9]+[[:space:]]+)?(error(\[E[0-9]+\])?|Error|ERROR)[: ]|^[[:space:]]*✘[[:space:]]|(^|[^[:alnum:]_])FAIL(ED)?([^[:alnum:]_]|$)'
 ANNOTATED=()
 ANNOTATED_REST=0
 
@@ -4459,6 +4921,37 @@ fi
 # this script in — every case fails for want of a crate, not for a stale
 # map. It says so rather than skipping in silence; the repo always has
 # one, so here the check always runs.
+# apps/web's unit suite for `--lint`, the gate's own `web unit` command,
+# after the gate's own `web install`, verbatim (backlog cc02d175). The
+# first form refused a tree with no node_modules and named wt-web, and a
+# fresh build worker has none, so every builder's FIRST pre-flight failed
+# at its last check and was run again whole: ~36 minutes a builder, run
+# 7a5fd426. The install answers for the lockfile this tree carries, as
+# the gate's does, and costs ~128 ms warm (wt-web's own measurement). It
+# is not wt-web: under dev isolation that door execs into the controller,
+# and it proves Playwright, which the unit suite does not need. A failed
+# install is still a failed check, named by its cause — lockfile drift
+# reds the gate too — and no unit test runs over it.
+#
+# THE COMMAND IS READ OFF THE GATE'S OWN `web install` LINE, never spelled
+# here a second time (CLAUDE.md §9a). A second spelling broke
+# the_gate_builds_the_web_app_once (backlog efd7f75c: the install runs
+# once, as a timed check) on this car's first pre-flight, and would drift
+# from the gate's the next time either changed.
+preflight_web_unit() {
+    local install
+    install=$(sed -n "s/^check \"web install\" bash -c '\(.*\)'\$/\1/p" "${BASH_SOURCE[0]}")
+    if [ -z "$install" ]; then
+        echo "pre-flight: cannot read the gate's own web install command off its check line in ${BASH_SOURCE[0]}, so the web unit tests did not run" >&2
+        return 1
+    fi
+    bash -c "$install" || {
+        echo "pre-flight: the gate's frozen web install failed in apps/web (output above), so the web unit tests did not run" >&2
+        return 1
+    }
+    (cd apps/web && bun run test:unit)
+}
+
 if [ "$LINT" -eq 1 ]; then
     if [ -f Cargo.toml ]; then
         scope_self_test
@@ -4537,7 +5030,7 @@ if [ "$LINT" -eq 1 ]; then
         cp_crates=$LINT_CRATES
     fi
     # shellcheck disable=SC2086 # crate names are words by construction
-    cp_records=$(crate_pins $cp_crates)
+    cp_records=$(crate_pins $cp_crates) || { echo "gate: cannot resolve crate pin membership" >&2; exit 1; }
     while read -r cp_crate cp_sel cp_test; do
         [ -n "$cp_crate" ] && CRATE_PINS+=("${cp_crate} ${cp_sel} ${cp_test}")
     done <<< "$cp_records"
@@ -4550,6 +5043,67 @@ if [ "$LINT" -eq 1 ]; then
     elif [ -n "$LINT_CRATES" ]; then
         echo ""
         echo "pre-flight: no crate pin declared in ${lint_scope} — every test of those crates is still the gate's"
+    fi
+    # THE TESTS THAT READ A CHANGED FILE (backlog 136d6b5b; see
+    # `reader_tests`). A pin above is run because it declared itself; a
+    # reader is run because the literal naming the changed file sits in
+    # it. Neither is the crate's whole suite. A reader already run above
+    # as a pin is not run twice, and one that opens a test database, or
+    # that the map cannot place, is NAMED as still the gate's — a read
+    # left out in silence is how all three reds of 2026-11-20 got by.
+    READERS=()
+    rd_rows=$(reader_tests) || { echo "gate: cannot derive the tests that read the changed files" >&2; exit 1; }
+    rd_held=""
+    rd_unplaced=""
+    rd_unread=""
+    while read -r rd_kind rd_a rd_b rd_c rd_d; do
+        case "$rd_kind" in
+            run)
+                rd_rec="${rd_a} ${rd_b} ${rd_c}"
+                case $'\n'"$(printf '%s\n' ${TREE_WIDE[@]+"${TREE_WIDE[@]}"} ${CRATE_PINS[@]+"${CRATE_PINS[@]}"})"$'\n' in
+                    *$'\n'"${rd_rec}"$'\n'*) ;;
+                    *) READERS+=("$rd_rec") ;;
+                esac
+                ;;
+            db) rd_held+="${rd_held:+, }${rd_c} (${rd_a} ${rd_b}, ${rd_d})" ;;
+            unplaced) rd_unplaced+="${rd_unplaced:+, }${rd_a}" ;;
+            unread) rd_unread+="${rd_unread:+, }${rd_a} (${rd_b} declares ${rd_c})" ;;
+        esac
+    done <<< "$rd_rows"
+    if [ "${#READERS[@]}" -gt 0 ]; then
+        rd_names=$(printf '%s\n' "${READERS[@]}" | cut -d' ' -f3 | tr '\n' ' ')
+        echo ""
+        echo "pre-flight: ${#READERS[@]} reader test(s) of the changed files: ${rd_names% }"
+        check "reader tests" run_reader_tests
+    fi
+    if [ -n "$rd_held" ]; then
+        echo ""
+        echo "pre-flight: reader test(s) of the changed files NOT run here, because each opens a test database in its code and on this pod 127.0.0.1 may be production — still the gate's: ${rd_held}"
+    fi
+    if [ -n "$rd_unread" ]; then
+        echo ""
+        echo "pre-flight: reader test(s) whose module tree this map cannot read — NOT run here, because a module it did not read may open a test database — still the gate's: ${rd_unread}"
+    fi
+    if [ -n "$rd_unplaced" ]; then
+        echo ""
+        echo "pre-flight: changed files are also read outside any test this map can place — still the gate's: ${rd_unplaced}"
+    fi
+    # THE WEB UNIT TESTS, ON EVERY TREE (backlog 136d6b5b). The gate runs
+    # `web unit` whatever the car changes, because apps/web's unit files
+    # read ci.yml, Rust handlers, workflow rows and seeds, so no path
+    # list can say when to skip them (a244c6e7, at the check below); the
+    # pre-flight therefore does not try either. Gate b9239f53 went red on
+    # estate.test.ts reading a workflow row's terminals after `--lint`
+    # passed; 3328 tests ran in 26 s on the dev pod. It installs first,
+    # as the gate does, so a fresh worker with no node_modules runs the
+    # suite rather than failing its first pre-flight (backlog cc02d175);
+    # a failed install fails the check, never passing one it did not run.
+    if [ -f apps/web/package.json ]; then
+        echo ""
+        check "web unit" preflight_web_unit
+    else
+        echo ""
+        echo "pre-flight: no apps/web/package.json here — no web unit suite in this tree to run"
     fi
     echo ""
     note_uncommitted_modifications

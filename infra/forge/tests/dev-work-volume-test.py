@@ -279,6 +279,128 @@ class Planning(unittest.TestCase):
                 with self.subTest(component=component, image=value), self.assertRaises(ValueError):
                     self.plan(data)
 
+    def unrelated_csi_pod(self, name='terminating-controller', node='w-1', plugin=False):
+        # f18474d4: the original native list contained terminating CSI
+        # controllers on the attached node, not the selected plugin.
+        row = obj('Pod', name, 'longhorn-system',
+                  spec={'nodeName': node, 'containers': [
+                      {'name': 'longhorn-csi-plugin' if plugin else 'csi-attacher'}]},
+                  status={'phase': 'Pending', 'containerStatuses': []})
+        row['metadata']['deletionTimestamp'] = '2026-11-22T15:13:00Z'
+        return row
+
+    def test_unrelated_deleting_csi_pods_are_recorded_without_changing_signed_facts(self):
+        expected = self.plan()
+        data = inputs()
+        controller = self.unrelated_csi_pod()
+        other_plugin = self.unrelated_csi_pod('other-node-plugin', node='w-2', plugin=True)
+        data['csi_pods']['items'] = [controller, other_plugin] + data['csi_pods']['items']
+        original = copy.deepcopy(data)
+        proposal, live = MODULE.planned(data, '96Gi')
+        self.assertEqual(proposal, expected)
+        self.assertEqual(MODULE.digest(proposal), MODULE.digest(expected))
+        self.assertEqual(data, original, 'qualification must not remove native deletion evidence')
+        excluded = live['csi_selection']['excluded_deleting']
+        self.assertEqual(excluded, [
+            dict(kind='Pod', apiVersion='v1', namespace='longhorn-system',
+                 name='other-node-plugin', uid='uid-other-node-plugin', node='w-2',
+                 deletionTimestamp='2026-11-22T15:13:00Z', excluded_because='other-node'),
+            dict(kind='Pod', apiVersion='v1', namespace='longhorn-system',
+                 name='terminating-controller', uid='uid-terminating-controller', node='w-1',
+                 deletionTimestamp='2026-11-22T15:13:00Z', excluded_because='not-csi-plugin'),
+        ])
+        data['csi_pods']['items'].reverse()
+        reordered, reordered_live = MODULE.planned(data, '96Gi')
+        self.assertEqual(reordered, expected)
+        self.assertEqual(reordered_live['csi_selection'], live['csi_selection'])
+
+    def test_selected_csi_plugin_deletion_and_runtime_guards_still_refuse(self):
+        changes = [
+            (['metadata', 'deletionTimestamp'], '2026-11-22T15:13:00Z'),
+            (['status', 'phase'], 'Pending'),
+            (['status', 'containerStatuses', 0, 'ready'], False),
+            (['status', 'containerStatuses', 0, 'containerID'], ''),
+            (['status', 'containerStatuses', 0, 'state'], {}),
+            (['status', 'containerStatuses', 0, 'imageID'], 'unqualified'),
+            (['spec', 'containers', 0, 'image'], 'longhornio/longhorn-manager:v1.11.4'),
+        ]
+        for path, value in changes:
+            data = inputs()
+            row = data['csi_pods']['items'][0]
+            for key in path[:-1]:
+                row = row[key]
+            row[path[-1]] = value
+            data['csi_pods']['items'].insert(0, self.unrelated_csi_pod())
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self.plan(data)
+
+    def test_missing_ambiguous_or_unknown_node_csi_plugin_is_not_excluded(self):
+        for variant in ('missing', 'ambiguous', 'unknown-node'):
+            data = inputs()
+            selected = data['csi_pods']['items'][0]
+            if variant == 'missing':
+                data['csi_pods']['items'].clear()
+            elif variant == 'ambiguous':
+                second = copy.deepcopy(selected)
+                second['metadata'].update(name='second-plugin', uid='uid-second-plugin')
+                second['metadata']['deletionTimestamp'] = '2026-11-22T15:13:00Z'
+                data['csi_pods']['items'].append(second)
+            else:
+                del selected['spec']['nodeName']
+            data['csi_pods']['items'].insert(0, self.unrelated_csi_pod())
+            with self.subTest(variant=variant), self.assertRaises(ValueError):
+                self.plan(data)
+
+    def test_excluded_csi_rows_keep_complete_typed_and_duplicate_checks(self):
+        changes = [
+            (['kind'], 'Node'), (['apiVersion'], 'v9'),
+            (['metadata', 'uid'], ''), (['metadata', 'namespace'], 'other'),
+            (['metadata', 'deletionTimestamp'], False),
+            (['metadata', 'deletionTimestamp'], 'not-a-timestamp'),
+            (['spec'], None), (['spec', 'nodeName'], False),
+            (['spec', 'containers'], None), (['spec', 'containers'], []),
+            (['spec', 'containers', 0], {}),
+        ]
+        for path, value in changes:
+            data = inputs()
+            other = self.unrelated_csi_pod()
+            row = other
+            for key in path[:-1]:
+                row = row[key]
+            row[path[-1]] = value
+            data['csi_pods']['items'].insert(0, other)
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self.plan(data)
+        for variant in ('name', 'uid', 'partial', 'remaining'):
+            data = inputs()
+            first = self.unrelated_csi_pod('first')
+            second = self.unrelated_csi_pod('second')
+            if variant in ('name', 'uid'):
+                second['metadata'][variant] = first['metadata'][variant]
+            else:
+                data['csi_pods']['metadata'][
+                    'continue' if variant == 'partial' else 'remainingItemCount'
+                ] = 'next' if variant == 'partial' else 1
+            data['csi_pods']['items'] = [first, second] + data['csi_pods']['items']
+            with self.subTest(variant=variant), self.assertRaises(ValueError):
+                self.plan(data)
+
+    def test_csi_deletion_diagnostic_is_bounded_and_generic_identity_stays_strict(self):
+        row = self.unrelated_csi_pod()
+        with self.assertRaisesRegex(ValueError, 'deleting'):
+            MODULE.identity(row, 'Pod', namespace='longhorn-system')
+        with self.assertRaisesRegex(ValueError, 'deleting'):
+            MODULE.whole({'kind': 'List', 'metadata': {}, 'items': [row]}, 'Pod', 'longhorn-system')
+        data = inputs()
+        data['csi_pods']['items'] += [self.unrelated_csi_pod('excluded-%d' % n) for n in range(65)]
+        with self.assertRaisesRegex(ValueError, 'CSI deletion diagnostic exceeds'):
+            self.plan(data)
+        data = inputs()
+        row['metadata']['uid'] = 'x' * 32768
+        data['csi_pods']['items'].append(row)
+        with self.assertRaisesRegex(ValueError, 'CSI deletion diagnostic exceeds'):
+            self.plan(data)
+
     def test_a_valid_plan_is_executable_on_its_resource_plan_alone(self):
         # decided_2026-10-17_emp-david: the volume is Longhorn on our own
         # hardware, so there is no bill to evidence. The cost gate and every

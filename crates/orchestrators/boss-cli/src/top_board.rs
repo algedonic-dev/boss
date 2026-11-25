@@ -150,10 +150,80 @@ pub(crate) fn with_run(inside: &str, row: &Value) -> String {
     }
 }
 
-/// The packets an open car already carries, keyed by item id, each with
-/// the clause the car says — `orient::carried_items`, read once off the
-/// cars orient fetches and handed to every section that prints a claim.
-pub(crate) type Carried = std::collections::BTreeMap<String, String>;
+/// The open-car reading shared by every section that prints a claim.
+/// `whole` maps an item to its carrying car's clause; `partial` maps an
+/// item to component clauses keyed by car id. `unread` means the car
+/// relation could not be read, not that no car carries the item.
+#[derive(Debug, Default)]
+pub(crate) struct Carried {
+    pub(crate) whole: std::collections::BTreeMap<String, String>,
+    pub(crate) partial:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    pub(crate) unread: bool,
+}
+
+impl Carried {
+    #[cfg(test)]
+    fn new() -> Self {
+        Self::default()
+    }
+    pub(crate) fn has_partial(&self, packet: &str) -> bool {
+        self.partial
+            .get(packet)
+            .is_some_and(|parts| !parts.is_empty())
+    }
+
+    pub(crate) fn partial_note(&self, packet: &str) -> String {
+        let Some(parts) = self.partial.get(packet).filter(|parts| !parts.is_empty()) else {
+            return String::new();
+        };
+        let states = parts
+            .iter()
+            .map(|(id, state)| format!("{}: {state}", id8(id)))
+            .collect::<Vec<_>>()
+            .join("; ");
+        format!(" — PARTIAL components ({}): {states}", parts.len())
+    }
+
+    pub(crate) fn remaining_tally(n: usize) -> String {
+        match n {
+            0 => String::new(),
+            n => format!(
+                " — {n} remaining parent claim(s) with no working run beside open partial components"
+            ),
+        }
+    }
+
+    fn unknown_tally(&self, n: usize) -> String {
+        if self.unread && n > 0 {
+            format!(" — {n} claim(s) with no working run: car relation UNKNOWN")
+        } else {
+            String::new()
+        }
+    }
+
+    /// A partial car names one component, never the disposition or
+    /// staffing of the remaining parent step (477f9d1f).
+    pub(crate) fn step_reading(&self, packet: &str, inside: &str, row: &Value) -> String {
+        self.with_relation(packet, &with_run(inside, row))
+    }
+
+    /// Annotate the complete step reading, including its dispatch
+    /// judgment where the board supplies one (review b9d5de35).
+    pub(crate) fn with_relation(&self, packet: &str, reading: &str) -> String {
+        if self.unread {
+            return format!("car relation UNKNOWN: cars unread; step reading: {reading}");
+        }
+        if self.has_partial(packet) {
+            format!(
+                "remaining parent work: {reading}{}",
+                self.partial_note(packet)
+            )
+        } else {
+            reading.to_string()
+        }
+    }
+}
 
 /// What a car says for this packet, where one carries it.
 ///
@@ -167,7 +237,7 @@ pub(crate) type Carried = std::collections::BTreeMap<String, String>;
 /// is the same answer read in OUTRANKS and NEEDS YOU, so a claim reads
 /// carried in every section or in none.
 fn car_for<'a>(carried: &'a Carried, packet: &str) -> Option<&'a str> {
-    carried.get(packet).map(String::as_str)
+    carried.whole.get(packet).map(String::as_str)
 }
 
 /// A header's count of the rows a car carries, beside its STALLED count,
@@ -207,9 +277,23 @@ pub(crate) fn outranks_lines(map: &Value, carried: &Carried) -> Vec<String> {
     // A claim a car carries is the car's, not stalled (backlog e7f3ed8c).
     let stalled = rows
         .iter()
-        .filter(|r| car(r).is_none() && r.get("at").is_some_and(stalled))
+        .filter(|r| {
+            !carried.unread
+                && !carried.has_partial(s(r, "id"))
+                && car(r).is_none()
+                && r.get("at").is_some_and(stalled)
+        })
         .count();
     let carried_n = rows.iter().filter(|r| car(r).is_some()).count();
+    let remaining = rows
+        .iter()
+        .filter(|r| {
+            !carried.unread
+                && car(r).is_none()
+                && carried.has_partial(s(r, "id"))
+                && r.get("at").is_some_and(self::stalled)
+        })
+        .count();
     let undispatchable = rows
         .iter()
         .filter(|r| {
@@ -219,7 +303,7 @@ pub(crate) fn outranks_lines(map: &Value, carried: &Carried) -> Vec<String> {
         })
         .count();
     let mut out = vec![format!(
-        "  OUTRANKS REGULAR ORDER — {} ({}), oldest first{}{}{}",
+        "  OUTRANKS REGULAR ORDER — {} ({}), oldest first{}{}{}{}{}",
         rows.len(),
         tally.join(", "),
         match stalled {
@@ -231,6 +315,12 @@ pub(crate) fn outranks_lines(map: &Value, carried: &Carried) -> Vec<String> {
             n => format!(" — {n} UNDISPATCHABLE: ready, nothing can dispatch it"),
         },
         carried_tally(carried_n),
+        Carried::remaining_tally(remaining),
+        carried.unknown_tally(
+            rows.iter()
+                .filter(|r| car(r).is_none() && r.get("at").is_some_and(self::stalled))
+                .count()
+        ),
     )];
     for r in rows {
         let age = r
@@ -257,22 +347,28 @@ pub(crate) fn outranks_lines(map: &Value, carried: &Carried) -> Vec<String> {
                 let dispatch = a.get("dispatch").filter(|d| d.is_object());
                 // WHETHER A CAR CARRIES IT (backlog e7f3ed8c): the car's
                 // clause, MY WORK's words, wins over the run reading.
-                match (car(r), row_run(a)) {
-                    (Some(state), _) => format!("at {slug} ({status}, {who}) {state}"),
-                    (None, None) => match dispatch {
-                        None => format!("at {slug} ({status}, {who})"),
-                        Some(d) if s(d, "state") == "undispatchable" => format!(
-                            "at {slug} ({status}, {who}) UNDISPATCHABLE: {} v{} declares no \
+                match car(r) {
+                    Some(state) => format!(
+                        "at {slug} ({status}, {who}) {state}{}",
+                        carried.partial_note(s(r, "id"))
+                    ),
+                    None => {
+                        let reading = match row_run(a) {
+                            Some(_) => with_run(&format!("{status}, {who}"), a),
+                            None => match dispatch {
+                                None => format!("({status}, {who})"),
+                                Some(d) if s(d, "state") == "undispatchable" => format!(
+                                    "({status}, {who}) UNDISPATCHABLE: {} v{} declares no \
                              agent block on {slug} and no person holds it",
-                            s(d, "kind"),
-                            d.get("version")
-                                .and_then(Value::as_i64)
-                                .map_or_else(|| "?".to_string(), |v| v.to_string()),
-                        ),
-                        Some(_) => format!("at {slug} ({status}, {who}, dispatch unread)"),
-                    },
-                    (None, Some(_)) => {
-                        format!("at {slug} {}", with_run(&format!("{status}, {who}"), a))
+                                    s(d, "kind"),
+                                    d.get("version")
+                                        .and_then(Value::as_i64)
+                                        .map_or_else(|| "?".to_string(), |v| v.to_string()),
+                                ),
+                                Some(_) => format!("({status}, {who}, dispatch unread)"),
+                            },
+                        };
+                        format!("at {slug} {}", carried.with_relation(s(r, "id"), &reading))
                     }
                 }
             }
@@ -319,10 +415,17 @@ pub(crate) fn needs_you_lines(read: &Result<Value, String>, carried: &Carried) -
     // work the queue says is in hand and nobody is doing.
     sorted.sort_by_key(|r| (rank(r), !stalled_here(r)));
     let urgent = rows.iter().filter(|r| rank(r) < 2).count();
-    let stalled_n = rows.iter().filter(|r| stalled_here(r)).count();
+    let stalled_n = rows
+        .iter()
+        .filter(|r| !carried.unread && !carried.has_partial(s(r, "job_id")) && stalled_here(r))
+        .count();
     let carried_n = rows.iter().filter(|r| car(r).is_some()).count();
+    let remaining = rows
+        .iter()
+        .filter(|r| !carried.unread && carried.has_partial(s(r, "job_id")) && stalled_here(r))
+        .count();
     let mut out = vec![format!(
-        "  NEEDS YOU — {} ready/active step(s) for {who}{}{}{}",
+        "  NEEDS YOU — {} ready/active step(s) for {who}{}{}{}{}{}",
         rows.len(),
         match urgent {
             0 => String::new(),
@@ -333,6 +436,8 @@ pub(crate) fn needs_you_lines(read: &Result<Value, String>, carried: &Carried) -
             n => format!(" — {n} STALLED: claimed, nobody on it"),
         },
         carried_tally(carried_n),
+        Carried::remaining_tally(remaining),
+        carried.unknown_tally(rows.iter().filter(|r| stalled_here(r)).count()),
     )];
     // A cut queue says so beside its count (backlog 09074ada): the
     // count above is the rows read, not the queue.
@@ -355,8 +460,8 @@ pub(crate) fn needs_you_lines(read: &Result<Value, String>, carried: &Carried) -
             id8(s(r, "job_id")),
             clip(s(r, "job_title")),
             match car(r) {
-                Some(state) => format!("(since {}) {state}", s(r, "opened_on")),
-                None => with_run(&format!("since {}", s(r, "opened_on")), r),
+                Some(state) => format!("(since {}) {state}{}", s(r, "opened_on"), carried.partial_note(s(r, "job_id"))),
+                None => carried.step_reading(s(r, "job_id"), &format!("since {}", s(r, "opened_on")), r),
             },
         ));
     }
@@ -418,6 +523,16 @@ pub(crate) fn for_me_path() -> String {
     format!("/api/jobs/assignments?for=me&limit={FOR_ME_LIMIT}")
 }
 
+/// The value of `held=` that drops the role half of `for=me`, and the
+/// one the answer echoes in its `for` block (backlog fa402f71).
+pub(crate) const HELD_OWN: &str = "own";
+
+/// The `for=me` read of the caller's OWN rows — its ids and aliases,
+/// no role — at [`FOR_ME_LIMIT`].
+pub(crate) fn own_path() -> String {
+    format!("/api/jobs/assignments?for=me&held={HELD_OWN}&limit={FOR_ME_LIMIT}")
+}
+
 /// Why a `for=me` answer is NOT the caller's whole queue, or `None`
 /// when it is (backlog 09074ada). The server says so in `truncated` and
 /// counts `total` before its cut; a server older than that counted
@@ -462,17 +577,50 @@ pub(crate) fn for_me_answer(read: anyhow::Result<Option<Value>>) -> Result<Value
     }
 }
 
-/// Complete caller assignments, not the first page presented as an inbox.
-/// Old servers remain usable for whole answers; a cut requires explicit
-/// paging metadata. Bind all pages to one visible-queue snapshot, read
-/// again from the start when it drifts (up to [`FOR_ME_ATTEMPTS`] reads),
-/// and fail on repeats, unsupported paging or an exhausted read budget.
-pub(crate) async fn read_for_me<F, Fut>(get: F) -> Result<Value, String>
+/// The caller's OWN rows, read whole by [`read_queue`] (backlog
+/// fa402f71). The urgent-first door counts only
+/// rows assigned to the caller, yet it paged the whole role queue — 1452
+/// rows for agent-claude-b on 2026-11-21 — and a write to any of them
+/// between two pages refused every dispatch. Every answer must echo
+/// `held: "own"`: a server older than the selector ignores it and answers
+/// the whole queue, which would read as the own one.
+pub(crate) async fn read_own<F, Fut>(get: F) -> Result<Value, String>
 where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<Option<Value>>>,
 {
-    let first = for_me_answer(get(for_me_path()).await)?;
+    read_queue(get, own_path(), Some(HELD_OWN)).await
+}
+
+/// One `for=me` queue at `path`, whole — complete caller assignments,
+/// not the first page presented as an inbox — every answer of it
+/// echoing `held` in its `for` block when one is asked for. Old servers
+/// remain usable for whole answers; a cut requires explicit paging
+/// metadata. Bind all pages to one visible-queue snapshot, read again
+/// from the start when it drifts (up to [`FOR_ME_ATTEMPTS`] reads), and
+/// fail on repeats, unsupported paging or an exhausted read budget.
+pub(crate) async fn read_queue<F, Fut>(
+    get: F,
+    path: String,
+    held: Option<&str>,
+) -> Result<Value, String>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Option<Value>>>,
+{
+    let answer = |read| {
+        let body = for_me_answer(read)?;
+        match held {
+            Some(want) if body.pointer("/for/held").and_then(Value::as_str) != Some(want) => {
+                Err(format!(
+                    "GET {path} answered without echoing held={want} in its `for` block — a \
+                     server older than backlog fa402f71, whose answer is the whole queue"
+                ))
+            }
+            _ => Ok(body),
+        }
+    };
+    let first = answer(get(path.clone()).await)?;
     let Some(cut) = for_me_cut(&first) else {
         return Ok(first);
     };
@@ -488,7 +636,7 @@ where
         let mut identity: Option<(Value, u64, String)> = None;
         for _ in 0..128 {
             let offset = rows.len() as u64;
-            let page = for_me_answer(get(format!("{}&offset={offset}", for_me_path())).await)?;
+            let page = answer(get(format!("{path}&offset={offset}")).await)?;
             if page.get("offset").and_then(Value::as_u64) != Some(offset) {
                 return Err(refused(
                     "did not echo the requested offset — unsupported or ignored",
@@ -555,7 +703,7 @@ where
     )))
 }
 
-/// How many times [`read_for_me`] reads a queue whole before a write
+/// How many times [`read_queue`] reads a queue whole before a write
 /// between its pages is a refusal (backlog 9e8934db).
 const FOR_ME_ATTEMPTS: usize = 3;
 
@@ -650,16 +798,20 @@ mod tests {
                 }
                 _ => {}
             }
-            let result = super::read_for_me(|path: String| {
-                let answer = if case == "ignored" || !path.contains("offset=") {
-                    cut.clone()
-                } else if path.ends_with("offset=0") {
-                    first.clone()
-                } else {
-                    last.clone()
-                };
-                std::future::ready(Ok(Some(answer)))
-            })
+            let result = super::read_queue(
+                |path: String| {
+                    let answer = if case == "ignored" || !path.contains("offset=") {
+                        cut.clone()
+                    } else if path.ends_with("offset=0") {
+                        first.clone()
+                    } else {
+                        last.clone()
+                    };
+                    std::future::ready(Ok(Some(answer)))
+                },
+                super::for_me_path(),
+                None,
+            )
             .await;
             assert!(
                 result.as_ref().is_err_and(|e| e.contains(expected)),
@@ -684,22 +836,26 @@ mod tests {
             };
             let version = std::cell::Cell::new(0u32);
             let firsts = std::cell::Cell::new(0usize);
-            let result = super::read_for_me(|path: String| {
-                let answer = if !path.contains("offset=") {
-                    cut.clone()
-                } else if path.ends_with("offset=0") {
-                    firsts.set(firsts.get() + 1);
-                    let answer = page(version.get(), 0);
-                    // A write lands between this page and the next.
-                    if firsts.get() <= writes {
-                        version.set(version.get() + 1);
-                    }
-                    answer
-                } else {
-                    page(version.get(), 1)
-                };
-                std::future::ready(Ok(Some(answer)))
-            })
+            let result = super::read_queue(
+                |path: String| {
+                    let answer = if !path.contains("offset=") {
+                        cut.clone()
+                    } else if path.ends_with("offset=0") {
+                        firsts.set(firsts.get() + 1);
+                        let answer = page(version.get(), 0);
+                        // A write lands between this page and the next.
+                        if firsts.get() <= writes {
+                            version.set(version.get() + 1);
+                        }
+                        answer
+                    } else {
+                        page(version.get(), 1)
+                    };
+                    std::future::ready(Ok(Some(answer)))
+                },
+                super::for_me_path(),
+                None,
+            )
             .await;
             if whole {
                 let body = result.expect("a queue that settles is read whole");
@@ -1024,12 +1180,15 @@ mod tests {
     fn a_claim_a_car_carries_names_the_car_not_stalled() {
         let held = "1e50e66b-aaaa";
         let gone = "33333333-cccc";
-        let carried: Carried = [(
-            held.to_string(),
-            "HELD at the dock (car fix/held): awaiting review".to_string(),
-        )]
-        .into_iter()
-        .collect();
+        let carried = Carried {
+            whole: [(
+                held.to_string(),
+                "HELD at the dock (car fix/held): awaiting review".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
         let board_row = |id: &str| {
             json!({"id": id, "kind": "backlog-item", "title": "An item", "priority": "urgent",
                    "age_minutes": 60,
@@ -1086,6 +1245,111 @@ mod tests {
                  (car fix/held): awaiting review"
                     .to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn partial_and_unknown_relations_keep_the_dispatch_and_run_readings() {
+        let parent = "11111111-parent";
+        let component = json!({"id":"22222222-car","status":"open","metadata":{"partial_item":parent,"branch":"fix/component"},"steps":[]});
+        for carried in [
+            crate::orient::carried_items(&[component]),
+            Carried {
+                unread: true,
+                ..Default::default()
+            },
+        ] {
+            for (dispatch, run, expected) in [
+                (
+                    json!({"state":"undispatchable","kind":"backlog-item","version":3}),
+                    Value::Null,
+                    "UNDISPATCHABLE: backlog-item v3 declares no agent block on build and no person holds it",
+                ),
+                (json!({"state":"unread"}), Value::Null, "dispatch unread"),
+                (
+                    Value::Null,
+                    json!({"state":"building","run":"33333333-live"}),
+                    "run 33333333",
+                ),
+                (
+                    Value::Null,
+                    json!({"state":"no-run"}),
+                    "STALLED: claimed, no open run",
+                ),
+            ] {
+                let map = json!({"outranks":[{"id":parent,"kind":"backlog-item","title":"remaining","priority":"urgent","age_minutes":1,
+                    "at":{"slug":"build","status":"ready","dispatch":dispatch,"run":run}}]});
+                let lines = outranks_lines(&map, &carried);
+                assert!(lines[1].contains(expected), "{lines:#?}");
+                assert!(
+                    lines[1].contains(if carried.unread {
+                        "car relation UNKNOWN"
+                    } else {
+                        "PARTIAL components (1)"
+                    }),
+                    "{lines:#?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_car_relations_count_and_prioritize_the_known_unstaffed_claims() {
+        let unknown = Carried {
+            unread: true,
+            ..Default::default()
+        };
+        let mut worked = step_row("urgent", "backlog-item", "build", "worked", "2026-11-01");
+        worked["run"] = json!({"state":"building","run":"33333333-live"});
+        let mut unstaffed = step_row("urgent", "backlog-item", "build", "unstaffed", "2026-11-02");
+        unstaffed["run"] = json!({"state":"no-run"});
+        let lines = needs_you_lines(&Ok(for_me(json!([worked, unstaffed]))), &unknown);
+        assert!(
+            lines[0].contains("1 claim(s) with no working run: car relation UNKNOWN"),
+            "{lines:#?}"
+        );
+        assert!(lines[1].contains("unstaffed"), "{lines:#?}");
+        let map = json!({"outranks":[{"id":"parent","priority":"urgent","at":{"slug":"build","status":"active","run":{"state":"no-run"}}}]});
+        let lines = outranks_lines(&map, &unknown);
+        assert!(
+            lines[0].contains("1 claim(s) with no working run: car relation UNKNOWN"),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn an_unread_car_approach_keeps_the_run_reading_and_marks_the_relation_unknown() {
+        let row = json!({"job_id":"11111111","workflow":"backlog-item","job_title":"remaining","opened_on":"2026-11-01","priority":"urgent","step":{"spec_slug":"build","status":"active"},"run":{"state":"no-run"}});
+        let unknown = Carried {
+            unread: true,
+            ..Default::default()
+        };
+        let output = needs_you_lines(&Ok(for_me(json!([row]))), &unknown).join("\n");
+        assert!(
+            output.contains("car relation UNKNOWN: cars unread"),
+            "{output}"
+        );
+        assert!(
+            output.contains("step reading: ") && output.contains("no open run"),
+            "{output}"
+        );
+        assert!(
+            !output.lines().next().unwrap().contains("STALLED"),
+            "{output}"
+        );
+        let board = json!({"outranks":[{"id":"11111111","kind":"backlog-item","title":"remaining","priority":"urgent","age_minutes":1,"at":{"slug":"build","status":"active","run":{"state":"no-run"}}}]});
+        let output = outranks_lines(&board, &unknown).join("\n");
+        assert!(
+            output.contains("car relation UNKNOWN: cars unread"),
+            "{output}"
+        );
+        assert!(
+            output.contains("step reading: ") && output.contains("no open run"),
+            "{output}"
+        );
+        assert!(
+            !output.lines().next().unwrap().contains("STALLED"),
+            "{output}"
         );
     }
 

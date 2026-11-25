@@ -300,8 +300,9 @@ pub(crate) struct GatePod {
     pub maintenance: Option<Ended>,
     /// The newest pod's resolved image per container (`imageID`, the
     /// kubelet's, init containers included), for `recorded_by`. The
-    /// manifest names a tag pulled `Always`; this is which build ran
-    /// (design cdf626ac Q1). Empty where the cluster states none.
+    /// manifest pins boss-ci by digest (backlog dafb35b4) but postgres
+    /// by tag; this is which build ran (design cdf626ac Q1). Empty where
+    /// the cluster states none.
     pub image_ids: std::collections::BTreeMap<String, String>,
 }
 

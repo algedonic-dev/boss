@@ -86,6 +86,11 @@ const allText = (root: FakeNode) =>
   walk(root)
     .map((n) => n.textContent)
     .join(' ');
+// A valid signed timestamp can contain HTTP-status digits. Keep the
+// collision deterministic without changing decision/authentication clocks.
+const timestampWithStatusDigits = '2026-11-23T20:30:48.422Z';
+const errorText = (root: FakeNode) =>
+  byClass(root, 'step-signoff-error').map((node) => allText(node).trim());
 const buttonNamed = (root: FakeNode, label: string) =>
   walk(root).find(
     (n) =>
@@ -784,6 +789,7 @@ describe('sign-off — a presence step completes on its stamps, with no ticket',
   // second passkey tap; the stamp is the approval, so it takes none.
   test('after a reload with the stamp already recorded: no tap at all, and it completes', async () => {
     const step = presenceStep();
+    step.metadata.context_md += ` Observed at ${timestampWithStatusDigits}.`;
     const server = stampedServer(step);
     server.srv.stampAs('platform-admin');
     (step as { sign_offs: Stamp[] }).sign_offs = server.srv.stamps.slice();
@@ -799,7 +805,7 @@ describe('sign-off — a presence step completes on its stamps, with no ticket',
     expect(server.completionTickets).toEqual([undefined]);
     expect(server.srv.puts).toEqual([200]);
     expect(allText(c)).toContain('Completed');
-    expect(allText(c)).not.toContain('422');
+    expect(errorText(c)).toEqual(['']);
   });
 
   // No ticket outlives the request it was run for: a completion refused
@@ -975,6 +981,7 @@ describe('sign-off — a completion refused for presence gets one tap and one re
 
   test('a presence step with no sign-off role: the completion alone asks for the tap', async () => {
     const step = noRoleStep();
+    step.metadata.context_md += ` Observed at ${timestampWithStatusDigits}.`;
     const server = presenceServer(step);
     const { mount } = loadBundle(server.routes);
     withPasskey();
@@ -992,7 +999,7 @@ describe('sign-off — a completion refused for presence gets one tap and one re
       { job_id: 'job-1', step_id: 'step-1', shown: { title: step.title, metadata: step.metadata } },
     ]);
     expect(allText(c)).toContain('Completed');
-    expect(allText(c)).not.toContain('422');
+    expect(errorText(c)).toEqual(['']);
   });
 
   test('refused again after the fresh tap: no second ceremony, no third write, and the refusal says so', async () => {
@@ -1011,6 +1018,9 @@ describe('sign-off — a completion refused for presence gets one tap and one re
     expect(server.ceremonies()).toBe(1);
     expect(server.completionTickets).toEqual([undefined, 'ticket-1']);
     expect(allText(c)).toContain('refused again after a fresh passkey tap');
+    expect(errorText(c)).toEqual([
+      expect.stringContaining('refused again after a fresh passkey tap — 422:'),
+    ]);
     expect(allText(c)).not.toContain('Completed');
   });
 

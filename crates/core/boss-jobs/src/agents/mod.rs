@@ -71,7 +71,7 @@ pub mod seed;
 pub mod types;
 
 pub use automations::{
-    AUTOMATION_DECLARED, AutomationActor, AutomationsSeedOutcome, RecordedTier,
+    AUTOMATION_DECLARED, AUTOMATION_PLACED, AutomationActor, AutomationsSeedOutcome, RecordedTier,
     reresolve_recorded_reader, resolve_recorded_reader,
 };
 pub use door::{

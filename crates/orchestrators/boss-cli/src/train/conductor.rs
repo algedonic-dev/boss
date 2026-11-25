@@ -5277,6 +5277,13 @@ impl Conductor {
                 "branch sweep failed (housekeeping, run stands): {e}"
             ));
         }
+        // A retired car's branch, the half no arrival visits (652ae864):
+        // best-effort for the same reason.
+        if let Err(e) = self.release_retired_branches().await {
+            log(format!(
+                "retirement sweep failed (housekeeping, run stands): {e}"
+            ));
+        }
         // The dock's merge preview rides the same tick (12a25f3e):
         // best-effort like the sweep — a failed preview journals and
         // the reconcile stands, because a projection that sometimes
@@ -7076,6 +7083,147 @@ impl Conductor {
         Ok(())
     }
 
+    /// Reconcile's retirement sweep: release the branch of a car `boss
+    /// car retire --carried-by` closed `landed-twin`, which no train
+    /// carried and so no arrival sweep visits (backlog 652ae864, design
+    /// 777016f1 car 2). The proof and the refusals are
+    /// `retired_release`'s; the guard, the delete and its read-back are
+    /// the arrival sweep's own (`sweep_guard`, `sweep_delete_verdict`),
+    /// so a release is judged exactly as a landing is.
+    ///
+    /// Cost: one paged read of closed landed-twin cars (a `metadata`
+    /// containment filter, so tens of rows, not every car), and — only
+    /// when one is undecided — one paged read of each open kind that can
+    /// claim a branch, plus a `branch_head` and at most one delete per
+    /// candidate. A decided car carries `branch_release` and costs
+    /// nothing again.
+    async fn release_retired_branches(&self) -> Result<()> {
+        let filter = json!({ "outcome": "landed-twin" }).to_string();
+        let q = percent_encoding::utf8_percent_encode(&filter, crate::job::QUERY_VALUE).to_string();
+        let twins = list_all_pages(|offset| {
+            let q = q.clone();
+            async move {
+                self.api(
+                    Method::GET,
+                    &format!(
+                        "/api/jobs?kind=ship-a-change&status=closed&limit={PAGE_LIMIT}\
+                         &offset={offset}&metadata={q}"
+                    ),
+                    None,
+                )
+                .await
+            }
+        })
+        .await?;
+        let candidates = release_candidates(&twins);
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        // The claim census, read AFTER the candidates and just before
+        // the deletes, so a claim made meanwhile is seen. Every kind is
+        // read `full=true` — a slim read drops each step's metadata, and
+        // a branch a step names claims as surely as one on the job — and
+        // whole or not at all: `read_claim_census` refuses a read short
+        // of its own total (review 78505d75).
+        let census = |what: &'static str, filter: &'static str| {
+            read_claim_census(what, move |offset| async move {
+                self.api(
+                    Method::GET,
+                    &format!("/api/jobs?{filter}&full=true&limit={PAGE_LIMIT}&offset={offset}"),
+                    None,
+                )
+                .await
+            })
+        };
+        let open_cars = census("open ship-a-change", "kind=ship-a-change&status=open").await?;
+        let mut open_others = census("open gate-run", "kind=gate-run&status=open").await?;
+        // A HELD green is a CLOSED gate-run carrying `hold` — held off the
+        // dock before its car is filed — so `status=open` cannot see it.
+        // Read by the key, whatever its status or value, as orient's
+        // HELD GREENS line reads it (`held_gate_runs_query`).
+        open_others.extend(census("held gate-run", "kind=gate-run&metadata_has=hold").await?);
+        open_others.extend(census("open pr-train", "kind=pr-train&status=open").await?);
+        open_others.extend(census("open agent-run", "kind=agent-run&status=open").await?);
+        let claims = release_claims(&open_cars, &open_others)
+            .map_err(|e| anyhow!("retirement sweep refused: {e}"))?;
+        for b in candidates {
+            let outcome: Result<()> = async {
+                if claims.contains(&b.branch) {
+                    log(format!(
+                        "retirement sweep: branch {} kept — an open packet names it (car {} \
+                         retired landed-twin); revisited next pass",
+                        b.branch,
+                        id8(&b.car)
+                    ));
+                    return Ok(());
+                }
+                let current = self.forge.branch_head(&b.branch).await?;
+                let recorded = match sweep_guard(b.head.as_deref(), current.as_deref()) {
+                    SweepGuard::Gone => "gone before this pass".to_string(),
+                    SweepGuard::NoRecord => bail!("no retired head on record"),
+                    SweepGuard::Moved { recorded, current } => {
+                        log(format!(
+                            "retirement sweep: branch {} moved since the retirement ({} -> {}) \
+                             — not deleting (car {})",
+                            b.branch,
+                            id8(&recorded),
+                            id8(&current),
+                            id8(&b.car)
+                        ));
+                        format!(
+                            "kept: moved since the retirement ({} -> {})",
+                            id8(&recorded),
+                            id8(&current)
+                        )
+                    }
+                    SweepGuard::Delete => {
+                        if self.cfg.dry {
+                            log(format!(
+                                "DRY: would delete branch {} (car {} retired landed-twin)",
+                                b.branch,
+                                id8(&b.car)
+                            ));
+                            return Ok(());
+                        }
+                        // Observed, never assumed: the read-back is the fact.
+                        let claimed = self.forge.delete_branch(&b.branch).await?;
+                        let after = self.forge.branch_head(&b.branch).await?;
+                        match sweep_delete_verdict(claimed, after.as_deref()) {
+                            SweepDelete::Deleted => {
+                                log(format!(
+                                    "deleted branch {} (car {} retired landed-twin)",
+                                    b.branch,
+                                    id8(&b.car)
+                                ));
+                                "deleted".to_string()
+                            }
+                            SweepDelete::AlreadyGone => "already gone".to_string(),
+                            // Loud, unstamped, and revisited next pass:
+                            // the forge answered and the branch stayed.
+                            SweepDelete::StillPresent { forge_said } => bail!(
+                                "branch {} STILL ON THE FORGE at {} after DELETE answered \
+                                 \"{forge_said}\" — not released (car {} retired landed-twin)",
+                                b.branch,
+                                id8(after.as_deref().unwrap_or_default()),
+                                id8(&b.car)
+                            ),
+                        }
+                    }
+                };
+                self.merge_job_metadata(
+                    &b.car,
+                    vec![(BRANCH_RELEASE, release_record(&b, &recorded))],
+                )
+                .await
+            }
+            .await;
+            if let Err(e) = outcome {
+                log(sweep_branch_failed_line(&b.branch, &b.car, &e));
+            }
+        }
+        Ok(())
+    }
+
     /// File the arrival report — the landing's final structured entry
     /// — on an arrived train's `arrived` step, once. The sweep is the
     /// conductor's visit to every arrived train, so the report is
@@ -7314,6 +7462,11 @@ impl Conductor {
     /// dock between departures for the re-gates it launches and nothing
     /// else.
     async fn candidates(&self) -> Result<DockPass> {
+        self.candidates_until(None).await
+    }
+
+    async fn candidates_until(&self, deadline: Option<tokio::time::Instant>) -> Result<DockPass> {
+        refresh_turn_remaining(deadline)?;
         let mut out = Vec::new();
         let mut left_behind = Vec::new();
         let mut held = Vec::new();
@@ -7343,12 +7496,14 @@ impl Conductor {
         // `opened_on DESC`, which re-gated the newest car first.
         let mut dock = Vec::with_capacity(listed.len());
         for j0 in &listed {
+            refresh_turn_remaining(deadline)?;
             let jid = job_id(j0)?.to_string();
             let j = self.get_job(&jid).await?;
             dock.push((jid, j));
         }
         let ranks = self.item_ranks(&dock).await;
         for (jid, j) in launch_order(dock, &ranks) {
+            refresh_turn_remaining(deadline)?;
             if !parked_ready(&j) {
                 continue;
             }
@@ -7378,15 +7533,34 @@ impl Conductor {
             // work below. A car with no edge costs nothing: no read is
             // made at all, which is what keeps the regression surface of
             // this change to the cars that opt in.
-            if let Some(hold) = self.edge_hold(&j, &jid).await {
+            if let Some(hold) = self.edge_hold(&j).await {
                 log(format!("{}: {} — leaving behind", id8(&jid), hold.reason));
                 let mut entry = left_behind_entry(&jid, &hold.reason);
                 entry[EDGE_HOLD] = json!(hold.kind);
-                left_behind.push(entry);
                 let kv = vec![("skip_reason", json!(hold.reason))];
                 if !self.cfg.dry && !metadata_already(&j, &kv) {
-                    self.merge_job_metadata(&jid, kv).await?;
+                    if hold.kind == EDGE_HOLD_UNREAD {
+                        // This diagnostic is separate from the boarding judgment.
+                        // Keep the hold and the write outcome in the departure
+                        // record even if the car cannot carry the diagnostic.
+                        let (method, path, body) = job_metadata_patch(&jid, kv);
+                        if let Err(failure) = self.api_once(method, &path, Some(body), None).await {
+                            let outcome = match failure.kind {
+                                Failure::Http(400..=499) => "refused",
+                                _ => "unknown",
+                            };
+                            let cause = short_cause(&failure.cause, self.policy.blip_cause_budget);
+                            log(format!(
+                                "{}: unread edge diagnostic write {outcome}: {cause}",
+                                id8(&jid)
+                            ));
+                            entry["diagnostic_write"] = json!({"outcome": outcome, "cause": cause});
+                        }
+                    } else {
+                        self.merge_job_metadata(&jid, kv).await?;
+                    }
                 }
+                left_behind.push(entry);
                 // A RED THE RECEIPT HAS ANSWERED COMES OFF HERE TOO (backlog
                 // 7919fdcc, item 9). The clear below sits past this
                 // `continue`, so an edge-held car whose builder repaired
@@ -7637,6 +7811,7 @@ impl Conductor {
         // for no bay either. A claim it still carries is withdrawn here,
         // because nothing else would: a claim counts for as long as the
         // refresh fires, not until it ages (design 38f3a488).
+        refresh_turn_remaining(deadline)?;
         self.withdraw_claims(&listed, &settled).await?;
         Ok(DockPass {
             boardable: out,
@@ -7945,8 +8120,7 @@ impl Conductor {
     }
 
     /// Does this car's DECLARED ORDERING EDGE hold it back?
-    /// `None` = board it (no edge, a satisfied edge, or an edge this pass
-    /// could not judge).
+    /// `None` = board it (no edge, or a predecessor landed on main).
     ///
     /// INFALLIBLE BY SIGNATURE, deliberately, and that is the whole of
     /// the safety argument. This runs inside the loop that boards every
@@ -7954,15 +8128,19 @@ impl Conductor {
     /// entire window, and the gate never runs the conductor, so nothing
     /// before production would have caught it (CLAUDE.md: a fallible
     /// write in reconcile froze ALL landings). So every failure becomes
-    /// `Predecessor::Unreadable`, which boards the car and journals WHY
-    /// — loud, per CLAUDE.md §Diagnosis, because a swallowed read is the
-    /// next diagnosis paid for in advance.
+    /// `Predecessor::Unreadable`, which HOLDS THIS CAR ALONE (backlog
+    /// c303aa90, design 87c7a624 D1): it goes on `left_behind` with the
+    /// read's full cause, journaled by the caller, and every other car
+    /// boards as usual. Until 2026-11 it boarded the car "anyway", so a
+    /// declared prerequisite held only while the system of record
+    /// answered; no evidence is not a pass, and a blip costs one car one
+    /// board tick, because the next pass asks again.
     ///
     /// The 404 is separated from the blips on purpose: "there is no such
     /// Job" is an ANSWER and a hold a person must fix, while "I could not
-    /// ask" is neither. `api` has already exhausted its retry budget by
+    /// ask" clears itself. `api` has already exhausted its retry budget by
     /// the time either reaches here.
-    async fn edge_hold(&self, car: &Value, jid: &str) -> Option<EdgeHold> {
+    async fn edge_hold(&self, car: &Value) -> Option<EdgeHold> {
         let declared = declared_predecessor(car)?;
         let pred = match self
             .api(Method::GET, &format!("/api/jobs/{declared}"), None)
@@ -7977,10 +8155,6 @@ impl Conductor {
         };
         match boards_after_outcome(&declared, &pred) {
             EdgeOutcome::Board => None,
-            EdgeOutcome::BoardUnjudged(note) => {
-                log(format!("{}: {note}", id8(jid)));
-                None
-            }
             EdgeOutcome::Hold(h) => Some(h),
         }
     }
@@ -8700,14 +8874,43 @@ impl Conductor {
                 }),
             Err(_) => Vec::new(),
         };
+        // A car gate that has waited past the policy's bound goes before
+        // the dock (backlog 7c2ad89b): counted only when a bay is free
+        // for the dock at all, and a read that fails counts none, said.
+        let starved = match &slot {
+            Ok((live, max))
+                if crate::gate::admits(*live, trains.len(), *max, crate::gate::Requester::Car) =>
+            {
+                crate::gate::places_past_the_bound_now(
+                    &self.http,
+                    ns,
+                    Utc::now(),
+                    self.policy.car_gate_age_bound_mins,
+                )
+                .await
+                .unwrap_or_else(|why| {
+                    log(format!(
+                        "{}: {why} — counting none ahead of the dock",
+                        id8(jid)
+                    ));
+                    0
+                })
+            }
+            _ => 0,
+        };
         match slot {
             Ok((live, max))
-                if crate::gate::admits(live, trains.len(), max, crate::gate::Requester::Car) => {}
+                if crate::gate::admits(
+                    live,
+                    trains.len() + starved,
+                    max,
+                    crate::gate::Requester::Car,
+                ) => {}
             // No bay: claim the next one, ahead of every builder place
             // (design 42279fb2 D3), behind a waiting train (design
             // 1e787fc2). The refresh re-asks within two minutes.
             Ok((live, max)) => {
-                let why = if trains.is_empty() {
+                let mut why = if trains.is_empty() {
                     format!("{live} gate(s) running of {max}")
                 } else {
                     format!(
@@ -8715,6 +8918,13 @@ impl Conductor {
                         trains.join(", ")
                     )
                 };
+                if starved > 0 {
+                    why.push_str(&format!(
+                        ", and {starved} car gate(s) waiting past the {}-minute bound go before \
+                         the dock",
+                        self.policy.car_gate_age_bound_mins
+                    ));
+                }
                 return Some(DockHold {
                     waiting: Some(reading.main.clone()),
                     ..DockHold::plain(dock_regate::busy_reason(&why, reading, touched))
@@ -8894,6 +9104,7 @@ impl Conductor {
     /// next clear pass writes the claims again on the new
     /// main: at most one delete and one set per waiting car per departure.
     pub(super) async fn refresh(&self) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + REFRESH_LOCK_WAIT;
         if let Some(occupant) = self.track_occupant().await? {
             // Evidence-only recovery owes nothing to a clear track. Keep the
             // ordinary diagnostic drain (and its native launch admission)
@@ -8928,8 +9139,9 @@ impl Conductor {
             return Ok(());
         }
         self.ensure_clone()?;
-        let pass = self.candidates().await?;
+        let pass = self.candidates_until(Some(deadline)).await?;
         log(refresh_line(&pass));
+        refresh_turn_remaining(Some(deadline))?;
         if let Err(error) = super::diagnostic_adapter::drain(self).await {
             log(format!(
                 "diagnostic station UNKNOWN (ordinary dock refresh completed): {error:#}; request remains pending, no diagnostic pass recorded"
@@ -10666,6 +10878,50 @@ mod tests {
             queries.iter().any(|q| q.contains("diagnostic_executor")),
             "the proper actor never reads its registered diagnostic station: {queries:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_expired_refresh_turn_starts_no_dock_read_but_boarding_still_reads() {
+        use axum::{Json, Router, routing::get};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let (_guard, clone) = clone_fixture("refresh-yields-before-work");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app = Router::new().route(
+            "/api/jobs",
+            get(move || {
+                let seen = seen.clone();
+                async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"data":[],"total":0}))
+                }
+            }),
+        );
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", socket.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let mut conductor = dock_conductor(&clone);
+        conductor.cfg.jobs = base;
+        let result = conductor
+            .candidates_until(Some(tokio::time::Instant::now()))
+            .await;
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("REFRESH YIELDED")
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(conductor.candidates().await.unwrap().boardable.is_empty());
+        assert!(
+            calls.load(Ordering::SeqCst) > 0,
+            "boarding still executes the ordinary collector"
+        );
+        server.abort();
     }
 
     #[tokio::test]
@@ -18663,6 +18919,248 @@ mod tests {
         }
     }
 
+    /// The retirement sweep against a jobs API and a forge, both faked:
+    /// `twins` answer the closed landed-twin read, `open` the open read
+    /// of each kind. Returns the pass's result, the branches deleted and
+    /// the metadata merges written, by job.
+    async fn run_retirement_sweep(
+        twins: Vec<Value>,
+        open: Vec<Value>,
+    ) -> (Result<()>, Vec<String>, Vec<(String, Value)>) {
+        run_retirement_sweep_against(twins, open, 0).await
+    }
+
+    /// [`run_retirement_sweep`] against a fake that answers as the
+    /// server does (review 78505d75): it pages on `offset`, and a read
+    /// without `full=true` drops each step's `metadata` and marks the
+    /// step slim (`listed_steps`, boss-jobs http/jobs.rs). `phantom` rows
+    /// are counted in every open read's `total` and never served — a
+    /// later page that comes back empty while the total says more.
+    async fn run_retirement_sweep_against(
+        twins: Vec<Value>,
+        open: Vec<Value>,
+        phantom: usize,
+    ) -> (Result<()>, Vec<String>, Vec<(String, Value)>) {
+        use axum::extract::{Path, RawQuery};
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use std::sync::{Arc, Mutex};
+
+        let (twins, open) = (Arc::new(twins), Arc::new(open));
+        let patched: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route(
+                "/api/jobs",
+                get(move |RawQuery(q): RawQuery| {
+                    let (twins, open) = (twins.clone(), open.clone());
+                    async move {
+                        let q = q.unwrap_or_default();
+                        let offset: usize = q
+                            .split('&')
+                            .find_map(|kv| kv.strip_prefix("offset="))
+                            .and_then(|n| n.parse().ok())
+                            .unwrap_or(0);
+                        let (rows, extra): (Vec<Value>, usize) = if q.contains("status=closed") {
+                            (twins.to_vec(), 0)
+                        } else {
+                            // Each read answers with the rows its own
+                            // filter selects, as the server would.
+                            let held = q.contains("metadata_has=hold");
+                            let rows = open
+                                .iter()
+                                .filter(|j| {
+                                    q.contains(&format!("kind={}&", j["kind"].as_str().unwrap()))
+                                })
+                                .filter(|j| {
+                                    if held {
+                                        j["metadata"].get("hold").is_some()
+                                    } else {
+                                        j["status"] == "open"
+                                    }
+                                })
+                                .cloned()
+                                .collect();
+                            (rows, phantom)
+                        };
+                        let full = q.split('&').any(|kv| kv == "full=true");
+                        let total = rows.len() + extra;
+                        let page: Vec<Value> = rows
+                            .into_iter()
+                            .skip(offset)
+                            .map(|mut j| {
+                                if !full && let Some(steps) = j["steps"].as_array_mut() {
+                                    for s in steps.iter_mut().filter_map(Value::as_object_mut) {
+                                        s.remove("metadata");
+                                        s.insert("slim".into(), json!(true));
+                                    }
+                                }
+                                j
+                            })
+                            .collect();
+                        Json(json!({ "data": page, "total": total }))
+                    }
+                }),
+            )
+            .route(
+                "/api/jobs/{id}/metadata",
+                axum::routing::patch({
+                    let patched = patched.clone();
+                    move |Path(id): Path<String>, Json(b): Json<Value>| async move {
+                        patched.lock().unwrap().push((id, b));
+                        Json(json!({}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let mut c = cleanup_conductor(
+            "github",
+            Box::new(SweepForge {
+                deleted: deleted.clone(),
+                head: RETIRED.to_string(),
+                performs_deletes: true,
+            }),
+        );
+        c.cfg.jobs = format!("http://{addr}");
+        let result = c.release_retired_branches().await;
+        let deleted = deleted.lock().unwrap().clone();
+        let patched = patched.lock().unwrap().clone();
+        (result, deleted, patched)
+    }
+
+    const RETIRED: &str = "dddddddddddddddddddddddddddddddddddddddd";
+
+    fn retired_twin(id: &str, branch: &str) -> Value {
+        json!({
+            "id": id, "kind": "ship-a-change", "status": "closed",
+            "metadata": {"branch": branch, "outcome": "landed-twin",
+                         "carried_by": "fix/the-carrier", "retired_head": RETIRED}
+        })
+    }
+
+    /// THE TRUST BOUNDARY, end to end (backlog 652ae864): of five
+    /// retired twins, only the one NO open packet names is deleted. An
+    /// open car's branch, an open car's rerail original, an open or held
+    /// gate-run's branch and an open agent-run's building branch each keep
+    /// theirs, unstamped, so the pass reconsiders them once the claim
+    /// lifts. The deleted one is stamped on its car with what the forge
+    /// was observed to do.
+    #[tokio::test]
+    async fn a_retired_cars_branch_is_released_only_when_no_open_packet_names_it() {
+        let twins = vec![
+            retired_twin("car-free", "fix/free"),
+            retired_twin("car-car", "fix/open-car"),
+            retired_twin("car-orig", "fix/open-car-original"),
+            retired_twin("car-gate", "fix/gating"),
+            retired_twin("car-held", "fix/held-gate"),
+            retired_twin("car-run", "fix/building"),
+        ];
+        let open = vec![
+            json!({"id": "c1", "kind": "ship-a-change", "status": "open", "metadata": {
+                "branch": "fix/open-car",
+                "rerail_origins": [{"branch": "fix/open-car-original", "head": RETIRED}]}}),
+            json!({"id": "g1", "kind": "gate-run", "status": "open",
+                   "metadata": {"branch": "fix/gating"}}),
+            // A held green: CLOSED, carrying the hold, no car filed yet.
+            json!({"id": "g2", "kind": "gate-run", "status": "closed",
+                   "metadata": {"branch": "fix/held-gate", "hold": "held for review"}}),
+            json!({"id": "r1", "kind": "agent-run", "status": "open", "metadata": {},
+                   "steps": [{"spec_slug": "building",
+                              "metadata": {"car": {"branch": "fix/building"}}}]}),
+        ];
+        let (result, deleted, patched) = run_retirement_sweep(twins, open).await;
+        result.unwrap();
+        assert_eq!(
+            deleted,
+            vec!["fix/free".to_string()],
+            "only the unclaimed branch goes"
+        );
+        assert_eq!(
+            patched,
+            vec![(
+                "car-free".to_string(),
+                json!({"branch_release":
+                    {"branch": "fix/free", "head": RETIRED, "outcome": "deleted"}})
+            )],
+            "the delete is recorded on the car that owned the branch, and only there"
+        );
+    }
+
+    /// REVIEW 78505d75, FINDING 1. The open read says `total` is one
+    /// more than it serves: page one holds the unrelated open car, and
+    /// the page at offset 1 comes back empty while the total still says
+    /// a row is there. The unread row may be the packet that claims
+    /// `fix/free`, so a census short of its own total refuses the pass —
+    /// absence is unclaimed only when every row the total counts was
+    /// read.
+    #[tokio::test]
+    async fn a_census_short_of_its_total_releases_nothing() {
+        let open = vec![
+            json!({"id": "c1", "kind": "ship-a-change", "status": "open",
+                               "metadata": {"branch": "fix/unrelated"}}),
+        ];
+        let (result, deleted, patched) =
+            run_retirement_sweep_against(vec![retired_twin("car-free", "fix/free")], open, 1).await;
+        assert!(
+            result.is_err(),
+            "a census that read fewer rows than its total must refuse"
+        );
+        assert!(
+            deleted.is_empty() && patched.is_empty(),
+            "{deleted:?} {patched:?}"
+        );
+    }
+
+    /// REVIEW 78505d75, FINDING 2. A branch recorded only in a STEP of an
+    /// open car, gate-run or train claims it, exactly as one in the job's
+    /// metadata does — and the server drops step metadata from a list
+    /// read that does not ask `full=true`. The fake strips it the same
+    /// way, so this fails if any claim read goes slim.
+    #[tokio::test]
+    async fn a_branch_named_only_in_a_step_is_claimed_for_every_kind() {
+        let step = |branch: &str| json!([{"spec_slug": "gate", "metadata": {"branch": branch}}]);
+        let twins = vec![
+            retired_twin("car-free", "fix/free"),
+            retired_twin("car-car", "fix/car-step"),
+            retired_twin("car-gate", "fix/gating"),
+            retired_twin("car-held", "fix/held-step"),
+            retired_twin("car-train", "fix/train-step"),
+        ];
+        let open = vec![
+            json!({"id": "c1", "kind": "ship-a-change", "status": "open",
+                   "metadata": {"branch": "fix/unrelated"}, "steps": step("fix/car-step")}),
+            json!({"id": "g1", "kind": "gate-run", "status": "open", "metadata": {},
+                   "steps": step("fix/gating")}),
+            json!({"id": "g2", "kind": "gate-run", "status": "closed",
+                   "metadata": {"hold": "held for review"}, "steps": step("fix/held-step")}),
+            json!({"id": "t1", "kind": "pr-train", "status": "open", "metadata": {},
+                   "steps": step("fix/train-step")}),
+        ];
+        let (result, deleted, _) = run_retirement_sweep(twins, open).await;
+        result.unwrap();
+        assert_eq!(
+            deleted,
+            vec!["fix/free".to_string()],
+            "a branch a step of an open packet names is claimed"
+        );
+    }
+
+    /// A denied read answers `total: 0`: no open car seen refuses the
+    /// pass, and nothing is deleted.
+    #[tokio::test]
+    async fn an_empty_open_car_read_releases_nothing() {
+        let (result, deleted, patched) =
+            run_retirement_sweep(vec![retired_twin("car-free", "fix/free")], vec![]).await;
+        assert!(result.is_err(), "an empty claim census must refuse");
+        assert!(
+            deleted.is_empty() && patched.is_empty(),
+            "{deleted:?} {patched:?}"
+        );
+    }
+
     /// THE FLEET-LEVEL ISOLATION, end to end. Two arrived trains are
     /// pending a sweep; train A's arrival-report write (a PATCH to the
     /// jobs API) returns 500 every pass — the exact shape of a boarded
@@ -22009,11 +22507,17 @@ mod tests {
         /// A job whose metadata merge this API answers 409 — a refusal
         /// the blip guard does not retry (backlog bcaeae82).
         refuse_merge: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+        refuse_merge_status: std::sync::Arc<std::sync::Mutex<Option<u16>>>,
+        merge_attempts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         /// A status the pinned-protocol read answers instead of its row,
         /// and one the immutable-record read answers instead of a 404 —
         /// a system of record that failed to decide (backlog af803768).
         protocol_status: std::sync::Arc<std::sync::Mutex<Option<u16>>>,
         records_status: std::sync::Arc<std::sync::Mutex<Option<u16>>>,
+        /// A job whose read by id this API answers 503 — every attempt,
+        /// so the blip guard's retries are spent and the read FAILS, the
+        /// way a predecessor reads during an outage (backlog c303aa90).
+        unreadable: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     }
 
     impl Sor {
@@ -22131,7 +22635,12 @@ mod tests {
                         let s = one.clone();
                         async move {
                             let j = s.get(&id);
-                            if j.is_null() {
+                            if s.unreadable.lock().unwrap().as_deref() == Some(id.as_str()) {
+                                (
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    Json(json!({"error": "the store is not answering"})),
+                                )
+                            } else if j.is_null() {
                                 (
                                     StatusCode::NOT_FOUND,
                                     Json(json!({"error": "job not found"})),
@@ -22147,8 +22656,12 @@ mod tests {
                     axum::routing::patch(move |Path(id): Path<String>, Json(b): Json<Value>| {
                         let s = merge.clone();
                         async move {
+                            s.merge_attempts.lock().unwrap().push(id.clone());
                             if s.refuse_merge.lock().unwrap().as_deref() == Some(id.as_str()) {
-                                return StatusCode::CONFLICT;
+                                return StatusCode::from_u16(
+                                    s.refuse_merge_status.lock().unwrap().unwrap_or(409),
+                                )
+                                .unwrap();
                             }
                             let mut jobs = s.jobs.lock().unwrap();
                             if let Some(j) = jobs.get_mut(&id)
@@ -22214,6 +22727,169 @@ mod tests {
         json!({"id": id, "kind": "ship-a-change", "workflow_version":7, "status": "open", "metadata": metadata,
                "steps": [{"id": format!("{id}-rev"), "spec_slug": "review",
                           "title": "Open for review", "status": "ready", "metadata": {}}]})
+    }
+
+    /// One walk of a dock holding car A, which declares `boards_after`
+    /// car "pred", and car B, which declares nothing — both green, both
+    /// on the fork, both otherwise boardable. `pred` is what the system
+    /// of record holds for the predecessor (`None`: nothing), and
+    /// `unreadable` makes every read of it fail. Returns the ids that
+    /// boarded and car A's left-behind entry, if it was left behind.
+    async fn walk_an_edge_beside_an_unrelated_car(
+        fixture: &str,
+        pred: Option<Value>,
+        unreadable: bool,
+    ) -> (Vec<String>, Option<Value>) {
+        let (_g, clone) = clone_fixture(fixture);
+        park_car(&clone, "feat/after-pred", "docs/after-pred.md");
+        park_car(&clone, "feat/unrelated", "docs/unrelated.md");
+        let sor = Sor::default();
+        sor.put(parked_at_review(
+            "car-a",
+            "feat/after-pred",
+            json!({boss_jobs::car::BOARDS_AFTER: "pred"}),
+        ));
+        sor.put(parked_at_review("car-b", "feat/unrelated", json!({})));
+        if let Some(p) = pred {
+            sor.put(p);
+        }
+        if unreadable {
+            *sor.unreadable.lock().unwrap() = Some("pred".into());
+        }
+        let mut c = dock_conductor(&clone);
+        c.cfg.jobs = sor.serve().await;
+        c.cfg.dry = true;
+        let pass = c.candidates().await.expect("the walk reads the dock");
+        let boards = pass
+            .boardable
+            .iter()
+            .map(|(j, _)| j["id"].as_str().unwrap_or_default().to_string())
+            .collect();
+        let a = pass
+            .left_behind
+            .iter()
+            .find(|e| e["car_id"] == json!("car-a"))
+            .cloned();
+        (boards, a)
+    }
+
+    /// A diagnostic write is not the boarding decision (a3037b4a).
+    /// Exercise the real non-dry path: A's predecessor is unreadable and
+    /// A's PATCH refuses, while B must still be returned for boarding.
+    #[tokio::test]
+    async fn an_unread_hold_diagnostic_failure_does_not_abort_unrelated_boarding() {
+        for (status, outcome) in [(409, "refused"), (503, "unknown")] {
+            let (_g, clone) = clone_fixture(&format!("edge-diagnostic-{status}"));
+            park_car(&clone, "feat/after-pred", "docs/after-pred.md");
+            park_car(&clone, "feat/unrelated", "docs/unrelated.md");
+            let sor = Sor::default();
+            sor.put(parked_at_review(
+                "car-a",
+                "feat/after-pred",
+                json!({boss_jobs::car::BOARDS_AFTER: "pred"}),
+            ));
+            sor.put(parked_at_review("car-b", "feat/unrelated", json!({})));
+            *sor.unreadable.lock().unwrap() = Some("pred".into());
+            *sor.refuse_merge.lock().unwrap() = Some("car-a".into());
+            *sor.refuse_merge_status.lock().unwrap() = Some(status);
+            let mut c = dock_conductor(&clone);
+            c.cfg.jobs = sor.serve().await;
+            assert!(!c.cfg.dry, "the diagnostic PATCH must actually run");
+            let pass = c
+                .candidates()
+                .await
+                .expect("one diagnostic cannot abort the pass");
+            let boarded: Vec<_> = pass
+                .boardable
+                .iter()
+                .map(|(j, _)| j["id"].clone())
+                .collect();
+            assert_eq!(boarded, vec![json!("car-b")]);
+            let a = pass
+                .left_behind
+                .iter()
+                .find(|e| e["car_id"] == "car-a")
+                .unwrap();
+            assert_eq!(a[EDGE_HOLD], "unread");
+            assert_eq!(a["diagnostic_write"]["outcome"], outcome);
+            assert!(
+                a["diagnostic_write"]["cause"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("HTTP {status}"))
+            );
+            assert!(a["reason"].as_str().unwrap().contains("could not be read"));
+            assert_eq!(
+                sor.merge_attempts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|id| *id == "car-a")
+                    .count(),
+                1,
+                "do not replay a refused or outcome-unknown diagnostic write"
+            );
+            assert!(sor.get("car-a")["metadata"]["skip_reason"].is_null());
+        }
+    }
+
+    /// THE ACCEPTANCE, THROUGH ACTUAL BOARDING (backlog c303aa90, design
+    /// 87c7a624 D1). A predecessor that cannot be read — the store
+    /// answers 503 on every attempt, so the retry budget is spent — HOLDS
+    /// the car that declared it, and ONLY that car: the unrelated car
+    /// beside it boards on the same walk. Until this car the edge was
+    /// judged "unreadable, boarding anyway", so a declared prerequisite
+    /// held only while the system of record answered (recovery
+    /// scheduling 170440d8 had to follow bounded-journal car 9199a030,
+    /// and the edge could not have kept it off a train during an outage).
+    /// The hold carries its own kind and the read's full cause.
+    #[tokio::test]
+    async fn an_unread_predecessor_holds_only_its_own_car_and_the_unrelated_car_boards() {
+        let (boards, a) =
+            walk_an_edge_beside_an_unrelated_car("dock-edge-unread", None, true).await;
+        assert_eq!(boards, vec!["car-b".to_string()], "{a:?}");
+        let a = a.expect("car A is left behind, with its reason");
+        assert_eq!(a[EDGE_HOLD], json!(boss_jobs::car::EDGE_HOLD_UNREAD), "{a}");
+        let reason = a["reason"].as_str().unwrap_or_default();
+        // The cause as the conductor names every blip: the call and its
+        // status, bounded by `blip_cause_budget` (design 87c7a624 D5).
+        for want in [
+            "could not be read",
+            "GET /api/jobs/pred",
+            "HTTP 503 Service Unavailable",
+        ] {
+            assert!(reason.contains(want), "{want} in: {reason}");
+        }
+        assert!(!reason.contains("anyway"), "{reason}");
+    }
+
+    /// The other evidence classes on the same two-car dock (design
+    /// 87c7a624 D4): ONLY a landed predecessor boards car A; one the
+    /// store does not hold, and one abandoned, hold it for a person. Car
+    /// B boards every time — no edge, no read, no change.
+    #[tokio::test]
+    async fn only_a_landed_predecessor_boards_its_car_and_the_unrelated_car_always_boards() {
+        let spent = |outcome: &str| {
+            json!({"id": "pred", "kind": "ship-a-change", "status": "closed",
+                   "metadata": {"branch": "feat/pred", "outcome": outcome}, "steps": []})
+        };
+        let (boards, a) =
+            walk_an_edge_beside_an_unrelated_car("dock-edge-landed", Some(spent("merged")), false)
+                .await;
+        let mut sorted = boards.clone();
+        sorted.sort();
+        assert_eq!(sorted, vec!["car-a", "car-b"], "{a:?}");
+        assert_eq!(a, None, "a landed predecessor satisfies the edge");
+
+        for (fixture, pred) in [
+            ("dock-edge-absent", None),
+            ("dock-edge-abandoned", Some(spent("abandoned"))),
+        ] {
+            let (boards, a) = walk_an_edge_beside_an_unrelated_car(fixture, pred, false).await;
+            assert_eq!(boards, vec!["car-b".to_string()], "{fixture}: {a:?}");
+            let a = a.unwrap_or_else(|| panic!("{fixture}: car A is held"));
+            assert_eq!(a[EDGE_HOLD], json!(EDGE_HOLD_NEEDS_HUMAN), "{fixture}: {a}");
+        }
     }
 
     #[tokio::test]

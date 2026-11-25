@@ -3,11 +3,14 @@
 // something they read, and what they read is DERIVED from their own
 // files — so this pins the derivation, on the real tree and on small
 // trees made to break each of its rules.
-import { afterAll, describe, expect, test } from 'bun:test';
+import { afterAll, describe, expect, spyOn, test } from 'bun:test';
+import * as fs from 'node:fs';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
+import mockedConfig from '../playwright.mocked.config';
+import { PLAYWRIGHT_OUTPUT_DIR } from './playwright-output';
 import { touched, webSuiteReads } from './web-suite-reads';
 
 // The repository root — this file is apps/web/scripts/.
@@ -97,6 +100,62 @@ describe('the rules, each on a tree made to break it', () => {
     const { reads, unresolved } = webSuiteReads(tree({}));
     expect(unresolved).toEqual([]);
     expect(reads).toEqual(['apps/web/', 'bun.lock', 'libs/kit/', 'package.json', 'patches/x@1.patch']);
+  });
+
+  test('a generated Playwright directory can disappear after enumeration without becoming source', () => {
+    expect(mockedConfig.outputDir).toBe(PLAYWRIGHT_OUTPUT_DIR);
+    const root = tree({ [`apps/web/${PLAYWRIGHT_OUTPUT_DIR}/report.js`]: 'export default 1;' });
+    const app = join(root, 'apps/web');
+    const original = fs.readdirSync;
+    let removed = false;
+    const listing = spyOn(fs, 'readdirSync').mockImplementation(((...args: Parameters<typeof original>) => {
+      const entries = Reflect.apply(original, fs, args);
+      if (String(args[0]) === app) {
+        rmSync(join(app, PLAYWRIGHT_OUTPUT_DIR), { recursive: true });
+        removed = true;
+      }
+      return entries;
+    }) as typeof original);
+    try {
+      expect(webSuiteReads(root).unresolved).toEqual([]);
+      expect(removed).toBe(true);
+    } finally {
+      listing.mockRestore();
+    }
+  });
+
+  test('a disappearing source directory still refuses rather than answering an empty scan', () => {
+    const root = tree({ 'apps/web/src/vanishing/source.ts': 'export default 1;' });
+    const source = join(root, 'apps/web/src');
+    const original = fs.readdirSync;
+    const listing = spyOn(fs, 'readdirSync').mockImplementation(((...args: Parameters<typeof original>) => {
+      const entries = Reflect.apply(original, fs, args);
+      if (String(args[0]) === source) rmSync(join(source, 'vanishing'), { recursive: true });
+      return entries;
+    }) as typeof original);
+    try {
+      expect(() => webSuiteReads(root)).toThrow('ENOENT');
+    } finally {
+      listing.mockRestore();
+    }
+  });
+
+  test('a source directory sharing the output basename is still read', () => {
+    const derived = webSuiteReads(tree({
+      'apps/web/src/test-results/code.ts': "export const p = '../../../docs/source.txt';",
+    }));
+    expect(derived.reads).toContain('apps/docs/source.txt');
+  });
+
+  test('generated output is not parsed as input, while real source remains conservative', () => {
+    const derived = webSuiteReads(tree({
+      [`apps/web/${PLAYWRIGHT_OUTPUT_DIR}/report.js`]: 'const generated = process.cwd();',
+      'apps/web/src/hidden.ts': 'const source = process.cwd();',
+      [`libs/kit/${PLAYWRIGHT_OUTPUT_DIR}/source.ts`]: 'const source = process.cwd();',
+    }));
+    expect(derived.unresolved).toHaveLength(2);
+    expect(derived.unresolved.some((line) => line.startsWith('apps/web/src/hidden.ts:'))).toBe(true);
+    expect(derived.unresolved.some((line) => line.startsWith(`libs/kit/${PLAYWRIGHT_OUTPUT_DIR}/source.ts:`))).toBe(true);
   });
 
   test('a relative literal that leaves the trees is a read; a template is read up to its first hole', () => {

@@ -114,6 +114,9 @@ pub(crate) use reservation::bay::NoGateBay;
 /// The one reading of "the cluster ended this gate Job" (backlog db6bdb4f):
 /// the bay frees on it and the conductor's recorder reads a Job finished on it.
 pub(crate) use reservation::bay::{job_live, terminal_condition};
+/// A car gate's age bound (backlog 7c2ad89b), read by orient's marker and
+/// the dock's re-gate count; it lives with the line's order it decides.
+pub(crate) use reservation::line_order::{past_the_bound, places_past_the_bound_now};
 
 /// PURE: whether a launch error is the bay reservation's refusal — the
 /// bound reached at the moment of the create, a place in the line rather
@@ -858,16 +861,6 @@ pub(crate) fn crowd_refusal(
     ))
 }
 
-/// How many gate-runs may hold a place in line at once.
-///
-/// Four waves at the measured median: the last place in a full line is
-/// about 90 minutes out. Past that the queue would be promising a slot
-/// the node will not reach before the builder's session ends, and a
-/// refusal that says "come back" is kinder than a place that quietly
-/// expires. A full queue REFUSES and files nothing, the same discipline
-/// as every other refusal here.
-const QUEUE_CAP: usize = 12;
-
 /// How long a place in line survives without a heartbeat, in seconds.
 ///
 /// THE POINT OF THE WHOLE MECHANISM. A place is held by a LIVE process:
@@ -878,15 +871,6 @@ const QUEUE_CAP: usize = 12;
 /// instead of waiting on a ghost. Ten poll intervals of slack, which
 /// comfortably absorbs an SoR roll.
 pub(crate) const QUEUE_PLACE_TTL_SECS: i64 = 300;
-
-/// How often a waiting gate re-reads the line and the cluster.
-const QUEUE_POLL: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// The median gate, in whole minutes — measured 2026-09-08 across the
-/// day's 30 completed runs (median 18.2, p90 24.5, max 27.1). Used for
-/// exactly one thing: telling a waiting builder what a place costs, so
-/// the choice to wait or come back is made on a number.
-const MEDIAN_GATE_MINUTES: u64 = 18;
 
 /// The instant a place in line was taken — the queue's ordering key.
 ///
@@ -924,32 +908,56 @@ fn parse_instant(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 /// this one, and the distinction is the whole reason no packet is filed
 /// here: a refusal decided before any Job exists is not an outcome of a
 /// run, it is the absence of one, and a packet recording it would be a
-/// gate-run that never ran a gate. So: no packet until there is a Job
-/// to attach it to, or a place in line for a live process to hold.
+/// gate-run that never ran a gate. So: no packet until there is a
+/// request the resident supervisor can launch.
 #[derive(Debug)]
 pub(crate) enum Admission {
-    /// A slot is free: file the packet and create the Job.
+    /// A slot is free: file the packet and submit it.
     Launch,
-    /// At the bound, with a live process to hold the place: file the
-    /// packet, mark it queued, launch when the line reaches it.
+    /// At the bound: file the packet and submit it; the resident
+    /// supervisor launches it when a bay frees, in acceptance order.
+    /// Until 7d9fdff2 this was a place a live `--wait` process held, and
+    /// a caller without one was refused here; every gate is durable now,
+    /// so there is no process to require.
     Queue,
     /// NOTHING IS FILED. The reason is the operator's whole answer.
     Refuse(String),
+}
+
+/// The gate-queue ownership policy row, admitted only when it names the
+/// resident owner (backlog 7d9fdff2). The legacy owner selected the
+/// process-held waiter, which is retired; a row naming it is REFUSED
+/// before anything is filed, because a submission stamped with a policy
+/// that names an owner no code is would be a record contradicting the
+/// thing it records.
+pub(crate) fn resident_policy(row: Value) -> Result<Value> {
+    match row.get("gate_queue_owner").and_then(Value::as_str) {
+        Some("resident") => Ok(row),
+        owner => bail!(
+            "boss gate: REFUSED — delivery policy {} v{} names gate_queue_owner {}, and the \
+             legacy queued waiter that owner selected was retired (backlog 7d9fdff2): every \
+             gate is a durable submission the resident supervisor launches.\n  Publish a \
+             policy version naming resident. Nothing was filed.",
+            row.get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("(unnamed)"),
+            row.get("version")
+                .and_then(Value::as_i64)
+                .unwrap_or_default(),
+            owner.unwrap_or("(absent)"),
+        ),
+    }
 }
 
 /// Launch, queue, or refuse — decided before a packet exists.
 /// `dock_waiting` counts the dock's claims ahead of every builder
 /// ([`dock_waiting`]); `trains` the waiting trains ahead of those
 /// ([`trains_waiting`]).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn admission(
     live: &[String],
     max: usize,
     pvc_workspace: bool,
     manifest: &str,
-    wait: bool,
-    queue_depth: usize,
-    queue_cap: usize,
     dock_waiting: usize,
     trains: &[String],
 ) -> Admission {
@@ -972,38 +980,10 @@ pub(crate) fn admission(
             names = live.join(", "),
         ));
     }
-    let Some(crowd) = crowd_refusal(live, trains, dock_waiting, max) else {
+    if crowd_refusal(live, trains, dock_waiting, max).is_none() {
         return Admission::Launch;
-    };
-    // WITHOUT `--wait` THERE IS NO LAUNCHER. A queued packet is started
-    // by the process holding its place; a caller that exits leaves one
-    // nothing would ever start — the orphan in different clothes. So the
-    // bound still refuses here, and names the flag that queues.
-    if !wait {
-        return Admission::Refuse(format!(
-            "{crowd}\n  Or hold a place in line: `--wait` QUEUES at the bound \
-             ({queue_depth} waiting now) and launches when a slot frees, oldest first — \
-             one call, no retry loop. Without it there is no process to start a queued \
-             run, so this refuses rather than filing a packet nothing would ever launch."
-        ));
-    }
-    if queue_depth >= queue_cap {
-        return Admission::Refuse(queue_full_refusal(queue_depth, queue_cap, max));
     }
     Admission::Queue
-}
-
-/// The refusal when the line is at its cap. Files nothing, and says how
-/// far out the back of the line already is.
-pub(crate) fn queue_full_refusal(depth: usize, cap: usize, max: usize) -> String {
-    format!(
-        "the gate queue is full: {depth} run(s) waiting for a slot, cap {cap}.\n  \
-         The back of a full line is about {mins} min out at the measured median gate \
-         ({MEDIAN_GATE_MINUTES} min, 2026-09-08) — longer than this refusal costs to \
-         repeat.\n  Nothing was filed. Come back when the line is shorter, or raise \
-         BOSS_GATE_MAX_CONCURRENT if the node has grown.",
-        mins = estimated_wait_minutes(depth, max),
-    )
 }
 
 /// The line, oldest place first, dead places dropped.
@@ -1023,8 +1003,10 @@ pub(crate) fn queue_order(
         .collect()
 }
 
-/// [`queue_order`] with the instant each place was taken — the legacy
-/// half of the one line both owners share ([`mixed_line`]).
+/// [`queue_order`] with the instant each place was taken. Legacy
+/// places only: no process has written one since the waiter that held
+/// them was retired (7d9fdff2), so this reads residue for
+/// [`abandoned_places`].
 pub(crate) fn queue_places(
     open: &[Value],
     now: chrono::DateTime<chrono::Utc>,
@@ -1060,62 +1042,6 @@ pub(crate) fn queue_places(
     // order the same way for every reader.
     places.sort();
     places
-}
-
-/// THE ONE LINE ACROSS BOTH OWNERS (backlog b56bfc29): legacy places at
-/// the `queued_at` their waiter took ([`queue_places`]), resident places
-/// at their original acceptance (`reservation::resident_places`), merged
-/// oldest first, id breaking a tie. Until this, each owner read only its
-/// own half: a legacy waiter filtered every resident place out and took
-/// a freed bay ahead of it, and the resident supervisor counted every
-/// legacy place ahead of every resident one — so resident dec70bf9,
-/// accepted 05:42:37Z on 2026-10-19, waited while gates queued after it
-/// launched. Both sides read this order: the waiter's position in it,
-/// and the supervisor's [`places_taken_before`] a resident acceptance.
-pub(crate) fn mixed_line(
-    legacy: &[(chrono::DateTime<chrono::Utc>, String)],
-    resident: &[(chrono::DateTime<chrono::Utc>, String)],
-) -> Vec<String> {
-    let mut line: Vec<_> = legacy.iter().chain(resident).cloned().collect();
-    line.sort();
-    line.into_iter().map(|(_, id)| id).collect()
-}
-
-/// How many of `places` stand before the place `(at, id)` in
-/// [`mixed_line`]'s order — the same comparison, so the supervisor and a
-/// legacy waiter can never each count the other ahead.
-pub(crate) fn places_taken_before(
-    places: &[(chrono::DateTime<chrono::Utc>, String)],
-    at: chrono::DateTime<chrono::Utc>,
-    id: &str,
-) -> usize {
-    places
-        .iter()
-        .filter(|(taken, other)| (taken, other.as_str()) < (&at, id))
-        .count()
-}
-
-/// How many places are ahead of this caller, given the line and the
-/// packet it would reuse.
-///
-/// A PACKET ALREADY IN THE LINE IS NOT AHEAD OF ITSELF. A builder whose
-/// session died and who runs the verb again reuses the packet still
-/// holding their place; counting it would refuse them at the cap over
-/// their own place, which is a cap that cannot tell a newcomer from a
-/// returner.
-pub(crate) fn places_ahead(order: &[String], reuse: Option<&str>) -> usize {
-    order.iter().filter(|id| Some(id.as_str()) != reuse).count()
-}
-
-/// May the place at 0-based `position` take a slot now?
-///
-/// Oldest first, and only into a slot that is actually free: second in
-/// line waits for the second slot, so two waiters released by one
-/// finishing gate do not both launch onto a node with room for one. And
-/// `claims` — the waiting trains ([`trains_waiting`]) and the dock's
-/// re-gates ([`dock_waiting`]) — stand ahead of the whole line.
-pub(crate) const fn may_launch(live: usize, claims: usize, max: usize, position: usize) -> bool {
-    admits(live, claims + position, max, Requester::Car)
 }
 
 /// THE DOCK'S PLACE AHEAD OF THE LINE (design 42279fb2 D3, backlog
@@ -1334,91 +1260,6 @@ fn dock_count_or_say(read: std::result::Result<usize, String>) -> usize {
     })
 }
 
-/// Roughly what a place costs, a gate at a time. Arithmetic on the
-/// measured median — a number to decide on, not a promise.
-pub(crate) const fn estimated_wait_minutes(position: usize, max: usize) -> u64 {
-    let per_wave = if max == 0 { 1 } else { max };
-    (position / per_wave + 1) as u64 * MEDIAN_GATE_MINUTES
-}
-
-/// The line a waiting builder reads. It NAMES ITS PACKET, for the same
-/// reason [`verdict_line`] does: gates run in parallel, waiters share a
-/// console, and a line whose owner has to be guessed is no line.
-pub(crate) fn queued_line(
-    packet: &str,
-    branch: &str,
-    position: usize,
-    depth: usize,
-    max: usize,
-) -> String {
-    format!(
-        "boss gate: QUEUED {} of {depth}  (packet {}, {branch}) — ~{} min at the measured \
-         median; this process holds the place, nothing else has to poll",
-        position + 1,
-        &packet[..8.min(packet.len())],
-        estimated_wait_minutes(position, max),
-    )
-}
-
-/// `now` carried forward by the monotonic time elapsed since it was
-/// minted. `now` is minted once at the CLI boundary (the no-wallclock
-/// lint's rule), so a verb that runs for an hour dates everything it
-/// writes or judges late in that hour from here — handed the bare `now`,
-/// a claim taken after the verb started reads as younger than zero and
-/// never ages out (backlog fc788e84).
-pub(crate) fn carried_forward(
-    now: chrono::DateTime<chrono::Utc>,
-    elapsed: std::time::Duration,
-) -> chrono::DateTime<chrono::Utc> {
-    now + chrono::Duration::from_std(elapsed).unwrap_or_else(|_| chrono::Duration::zero())
-}
-
-/// Take (or retake) a place: the ordering key and the first heartbeat
-/// written together, so a place is never ordered without being held.
-/// Two instants, because a waiter that returns to the line after losing
-/// a bay keeps the place it joined at (`place`) but is holding it NOW
-/// (`beat`) — a beat dated from its first stamp read as abandoned to
-/// every other reader of the line (backlog fc788e84).
-pub(crate) fn queue_place_patch(
-    place: chrono::DateTime<chrono::Utc>,
-    beat: chrono::DateTime<chrono::Utc>,
-) -> Value {
-    json!({ QUEUED_AT: stamp(place), QUEUE_HEARTBEAT_AT: stamp(beat) })
-}
-
-/// Release the place. `null` DELETES the key on a metadata PATCH, and
-/// that matters: a blank string reads as a queued run, which would hide
-/// a genuinely running gate from the yard's bays.
-///
-/// THE LAST BEAT STAYS (backlog 137c176d). Only the marker goes: the
-/// heartbeat is left as the last instant this process said it held the
-/// run, because the conductor settles a gate-run `lost` once nothing has
-/// said so for a window and no gate Job carries it
-/// (`train::orphaned_gate_run`). Deleted, a run leaving an hour-long
-/// wait to launch would be dated from its filing — an hour idle, with its
-/// Job a second from existing. The line and the abandoned list both read
-/// `queued_at` first, so a beat with no marker is in neither.
-pub(crate) fn queue_clear_patch() -> Value {
-    json!({ QUEUED_AT: Value::Null })
-}
-
-/// The release a launch writes before its Job is created, if it owes one.
-///
-/// A QUEUED launch releases the place it held. A REUSED one releases too,
-/// even when this process never queued (backlog 33e49b7d): the packet was
-/// filed by an earlier run, and if that run's waiter died in line its
-/// marker is still on the packet. Measured 2026-10-09: three packets
-/// reused at 01:25Z into a free bay launched with their dead waiters'
-/// `queued_at` intact, and `boss orient` listed three RUNNING gates as
-/// abandoned, with a re-gate line that would have raced a second Job onto
-/// each. Unconditional on a reused packet rather than read off the
-/// snapshot this verb took at its start, because a live waiter can retake
-/// a place on the same packet after that read. A packet this verb just
-/// filed and did not queue carries no marker, so it pays no round-trip.
-pub(crate) fn launch_queue_release(queued: bool, reused: bool) -> Option<Value> {
-    (queued || reused).then(queue_clear_patch)
-}
-
 /// The instant this process began launching a REUSED gate-run — a sign
 /// of life the conductor's orphan judgement reads beside `opened_at` and
 /// the queue stamps (`train::orphaned_gate_run`; review of car 2ca8c7e9,
@@ -1500,8 +1341,8 @@ pub(crate) fn launch_target_refusal(packet: &str, job: &Value) -> Option<String>
 /// 22:41–22:51Z: a `boss gate --wait` was killed for memory while its
 /// run was queued at the bound. The place expired on schedule and the
 /// line behind it moved — that half works — but the PACKET stayed open,
-/// and since [`wait_for_slot`] is the only thing that launches a queued
-/// run, nothing was left to start it. Ten minutes, and it would have
+/// and since the waiter was the only thing that launched a queued
+/// run (retired with it, 7d9fdff2), nothing was left to start it. Ten minutes, and it would have
 /// been indefinite. Every surface rendered it as a run patiently waiting
 /// its turn, which is CLAUDE.md §Diagnosis inverted: a troubled packet
 /// must look troubled. So the report carries what an operator needs to
@@ -1549,7 +1390,7 @@ pub(crate) struct AbandonedPlace {
 /// READS THE SYSTEM OF RECORD ONLY — no cluster access needed, which is
 /// what lets `boss orient` (and anything else that can read the jobs
 /// API) report it. A run that LAUNCHES has its queue keys cleared before
-/// its Job is created ([`launch_queue_release`] — on a reused packet too,
+/// its Job is created (the retired waiter's release, 7d9fdff2 — on a reused packet too,
 /// whose marker may be a dead waiter's: until 33e49b7d that path kept it
 /// and three running gates read as abandoned here), so "still marked
 /// queued" is already "has no Job",
@@ -2364,6 +2205,31 @@ impl ParkIntent {
             Some(why) => anyhow::bail!("{why}"),
             None => Ok(()),
         }
+    }
+
+    /// Confirm a new explicit early build's answer before spending a
+    /// gate. Legacy cars keep their existing park reconciliation.
+    pub(crate) fn require_build_answer(&self, cars: &[Value], branch: &str) -> Result<()> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        for car in cars.iter().filter(|car| {
+            car.pointer("/metadata/branch").and_then(Value::as_str) == Some(branch)
+                && !boss_jobs::car::is_landed(car)
+        }) {
+            crate::car::require_build_answer(
+                car,
+                &crate::car::ItemAnswer {
+                    backlog_item: self.backlog_item.clone(),
+                    partial_item: self.partial_item.clone(),
+                    no_item: self
+                        .no_item
+                        .as_ref()
+                        .map(|reason| reason.trim().to_string()),
+                },
+            )?;
+        }
+        Ok(())
     }
 
     /// WHICH ITEM DOES THIS CAR FIX — refuse park intent that does not
@@ -3468,23 +3334,6 @@ pub fn hold_guard(hold: Option<&str>, _park: &ParkIntent) -> Result<Option<Strin
     Ok(Some(reason.to_string()))
 }
 
-/// Whether a post-creation failure in `run` must close the gate-run it
-/// just filed. True exactly when WE created the packet this run
-/// (`!reused`) AND it is not a dry run (`!dry`): a reused packet has its
-/// own life to close elsewhere, and a dry run never filed anything.
-///
-/// ONLY SoR ROUND-TRIPS REACH THIS NOW. The three guards that used to
-/// share it (`running_gates`, the PVC guard, `crowd_refusal`) moved
-/// ahead of the packet into [`admission`], because a bounded refusal
-/// recorded as `lost` is a lie about what happened (fd217c65). What is
-/// left is the park-intent / queue-place PATCH, whose unguarded `?` used
-/// to abort `run` on a transient blip and leave a packet open with no
-/// runner Job — and for THAT, `lost` ("environment died") is the honest
-/// verdict, because the environment is exactly what failed.
-pub(crate) fn should_close_on_park_failure(reused: bool, dry: bool) -> bool {
-    !reused && !dry
-}
-
 /// What is already known about a branch's landing, gathered BEFORE a
 /// gate-run is filed or reused: the git verdict (`boss merged`'s rules,
 /// called as a library — never re-derived here, see 26b3d203) and the
@@ -4419,32 +4268,6 @@ async fn write_verdict(
     Ok(())
 }
 
-async fn close_refused(http: &crate::machine_http::MachineClient, packet: &str, reason: &str) {
-    // A LAUNCH REFUSED IS A REFUSAL, not silence: something
-    // declined out loud, with a reason, and no check ever ran. It
-    // was filed as `lost` only because the verdict enum had no
-    // other word until ff5b9634; `lost` means the environment died
-    // before saying anything, which is a different fact and reads
-    // as a dead runner to everyone downstream.
-    let receipt = json!({
-        "verdict": "refused",
-        "head": "",
-        "mode": "",
-        "fails": [],
-        "refused_because": format!("launch refused before any Job was created: {reason}"),
-    });
-    match write_verdict(http, packet, &receipt).await {
-        Ok(()) => println!(
-            "boss gate: refused launch closed its own packet ({} refused)",
-            &packet[..8.min(packet.len())]
-        ),
-        Err(e) => eprintln!(
-            "boss gate: could not close the refused packet {packet}: {e:#}\n  \
-             close it by hand or the overdue alarm will find it."
-        ),
-    }
-}
-
 /// Normalise `--mode` into what `gate.sh` actually accepts, or refuse.
 ///
 /// THE HELP TEXT NAMED A VALUE THE RUNNER REJECTS. It said `e.g.
@@ -5369,15 +5192,17 @@ pub async fn run(
         .as_ref()
         .zip(despite_hold.as_deref())
         .map(|(h, why)| crate::gate_hold::despite_patch(h, why));
+    // EVERY GATE IS A DURABLE SUBMISSION (backlog 7d9fdff2). The policy
+    // row is still read, whole and pinned, because the submission records
+    // it; a row naming the retired legacy owner refuses before anything
+    // is filed rather than being read as resident in silence.
     let ownership_policy = if dry {
         None
     } else {
-        Some(reservation::ownership_policy(&http).await?)
+        Some(resident_policy(
+            reservation::ownership_policy(&http).await?,
+        )?)
     };
-    let durable = submit
-        || ownership_policy.as_ref().is_some_and(|row| {
-            row.get("gate_queue_owner").and_then(Value::as_str) == Some("resident")
-        });
     // The trust marks on the items the park intent names, once read
     // (never on a dry run, which reads no packet).
     let mut trust_marks: Option<Vec<(&'static str, String, crate::trust_boundary::Mark)>> = None;
@@ -5535,10 +5360,11 @@ pub async fn run(
 
     // NOR IS A HEAD THAT IS ALREADY GREEN AND ALREADY CARRIED. One step
     // earlier than the landed guard, and the same shape: read the SoR,
-    // refuse before a packet or a gate slot is spent. An unreadable list
-    // is not a refusal — an unobservable signal proceeds, the way
-    // `observe_landing` does. See `gated_car_guard`.
-    let open_cars = all_open_cars(&http).await.unwrap_or_default();
+    // refuse before a packet or a gate slot is spent. This read also
+    // confirms explicit early item answers: an unreadable list cannot
+    // establish that no such declaration exists, so propagate its error.
+    let open_cars = all_open_cars(&http).await?;
+    park.require_build_answer(&open_cars, branch)?;
     match gated_car_guard(branch, &sha, &open_cars, force_regate.as_deref()) {
         GatedGuard::Proceed => {}
         GatedGuard::Forced(note) => println!("{note}"),
@@ -5841,8 +5667,9 @@ pub async fn run(
     };
 
     // EVERY REFUSAL IS DECIDED HERE, BEFORE A PACKET EXISTS (fd217c65).
-    // The bound, the queue cap, the legacy-workspace law and an
-    // unfillable manifest all used to fire AFTER the packet was filed
+    // The legacy-workspace law and an unfillable manifest (and, until
+    // 7d9fdff2 retired the waiter, the bound and the queue cap of the
+    // process-held line) all used to fire AFTER the packet was filed
     // and had to close what they had just opened — as `lost`, the only
     // terminal the gate-run protocol offers a run with no verdict, whose
     // label is "environment died". On 2026-09-08 that recorded 21
@@ -5855,23 +5682,11 @@ pub async fn run(
     // the gate either.
     check_placeholders(&manifest_text)?;
     let live = running_gates(namespace)?;
-    // How many places are ahead of us. A packet we would REUSE that is
-    // already in the line is not ahead of itself — counting it would
-    // refuse a builder whose own place is what filled the last slot,
-    // which is the failure mode of a cap that cannot tell a newcomer
-    // from a returner.
-    let ahead = places_ahead(
-        &queue_order(&open, now, QUEUE_PLACE_TTL_SECS),
-        reuse.as_deref(),
-    );
     let queued = match admission(
         &live,
         max,
         pvc_backed_workspace(&job_document(&manifest_text)?),
         &manifest_path.display().to_string(),
-        wait || durable,
-        ahead,
-        QUEUE_CAP,
         dock_count_or_say(dock_waiting_now(&http, &live, now).await),
         &trains_or_say(trains_waiting_now(&http, now).await),
     ) {
@@ -5888,14 +5703,12 @@ pub async fn run(
         );
     }
 
-    let mut reused = false;
     let packet = match reuse {
         Some(id) => {
             println!(
                 "boss gate: reusing open gate-run packet {}",
                 &id[..8.min(id.len())]
             );
-            reused = true;
             id
         }
         None => {
@@ -5956,441 +5769,107 @@ pub async fn run(
         }
     };
 
-    if durable && !dry {
-        reservation::capability(&http).await?;
-        reservation::renew(&http, &packet, now).await?;
-        let mut patch = ParkIntent::clear_patch()
-            .as_object()
-            .cloned()
-            .unwrap_or_default();
-        patch.extend(
-            park.metadata_patch()
-                .as_object()
-                .cloned()
-                .unwrap_or_default(),
-        );
-        patch.extend(
-            crate::freshness::base_metadata(&base_obs, stale_base_anyway.as_deref())
-                .as_object()
-                .cloned()
-                .unwrap_or_default(),
-        );
-        if let Some(fields) = agent_run.as_ref().and_then(Value::as_object) {
-            patch.extend(fields.clone());
-        }
-        if let Some((_, stamp)) =
-            crate::mutating_verb::hold_stamp(hold.as_deref(), hold_bound, false)
-        {
-            patch.extend(stamp.as_object().cloned().unwrap_or_default());
-        } else {
-            patch.insert("hold".into(), Value::Null);
-            patch.insert(boss_jobs::car::HOLD_UNBOUND.into(), Value::Null);
-        }
-        patch.insert("mode".into(), json!(reservation::execution_mode(&mode)?.0));
-        patch.insert(
-            "gate_queue_policy".into(),
-            ownership_policy
-                .clone()
-                .context("durable request lacks resolved ownership policy")?,
-        );
-        patch.insert(
-            "gate_queue_selection".into(),
-            json!(if submit {
-                "explicit-submit"
-            } else {
-                "resident-default"
-            }),
-        );
-        if let Some(reason) = &force_regate {
-            patch.insert("force_regate_reason".into(), json!(reason));
-        }
-        // A request gated through the hold says so on the packet the
-        // resident line reads: it is the one request that line launches
-        // while the gates are held.
-        if let Some(stamp) = despite_stamp.as_ref().and_then(Value::as_object) {
-            patch.extend(stamp.clone());
-        }
-        if let Some(prior) = prior_red {
-            patch.extend(
-                boss_jobs::flake::regate_patch(prior, &sha)
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default(),
+    // A DRY RUN STOPS AT THE SUBMISSION: it renders the Job, so an
+    // unfillable manifest still refuses, and files nothing. Until the
+    // waiter was retired (7d9fdff2) it said it would create a Job
+    // itself; the resident supervisor is what launches one.
+    if dry {
+        render_job(&manifest_text, branch, &packet, &mode)?;
+        if queued {
+            println!(
+                "boss gate: DRY the node is at the bound — the resident supervisor would \
+                 launch this when a bay frees"
             );
         }
-        let job = render_job(&manifest_text, branch, &packet, &mode)?;
-        let job = hand_edit_level(&job, edit_level_answer(&http).await.as_ref());
-        let (intent, _bytes) =
-            reservation::prepare(&http, &packet, namespace, &sha, &mode, &job).await?;
-        let receipt = reservation::submit(&http, &intent, &Value::Object(patch)).await?;
-        // THE HAND-OFF (backlogs a99dd722 and 0c55e31d): the run's slot
-        // and its worker are given up here, at the accepted submission,
-        // in one call.
-        hand_to_gate(
-            &crate::dispatch_worker::Published,
-            &http,
-            &jobs_base()?,
-            agent_run.as_ref(),
-            &receipt,
-            identity::sign(&reqwest::Method::PATCH, "/api/jobs"),
-        )
-        .await;
-        car_into_gate(branch, &packet, &sha, &park, agent_run.as_ref(), now).await;
-        println!(
-            "boss gate: durable submission {packet} accepted {} by {}; resident supervisor owns progress",
-            receipt.applied_at, receipt.actor
-        );
-        return if wait {
-            reservation::observe(&http, &packet).await
-        } else {
-            Ok(())
-        };
+        println!("boss gate: DRY would submit a durable request for {branch} (packet {packet})");
+        return Ok(());
     }
-
-    // THE BASE THIS GREEN WILL VOUCH FOR. A receipt that does not say
-    // which main it was taken against cannot be read later at all: the
-    // reader has the branch's head and nothing to compare it to, and
-    // "absent" is indistinguishable from "nobody checked". Stamped
-    // whether the base was current, behind-but-forced, or unreadable —
-    // `base_standing` is the one field that tells those three apart.
-    //
-    // A PATCH, for the same reasons the park intent uses one: it merges,
-    // and it works on a packet that was just filed or one that is being
-    // reused. BEST EFFORT, unlike the park intent: this is a record, not
-    // an instruction — nothing downstream acts on it — and the refusal
-    // above is the half that does the enforcing. Losing the record to a
-    // rolling SoR must not cost the gate.
-    if !dry
-        && let Err(e) = api(
-            &http,
-            reqwest::Method::PATCH,
-            &format!("/api/jobs/{packet}/metadata"),
-            Some(crate::freshness::base_metadata(
-                &base_obs,
-                stale_base_anyway.as_deref(),
-            )),
-        )
-        .await
-    {
-        eprintln!(
-            "boss gate: could not stamp the base onto the gate-run ({e:#}) — the gate \
-             runs anyway, but this receipt will not say which main it was taken against."
-        );
+    reservation::capability(&http).await?;
+    reservation::renew(&http, &packet, now).await?;
+    let mut patch = ParkIntent::clear_patch()
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    patch.extend(
+        park.metadata_patch()
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
+    );
+    patch.extend(
+        crate::freshness::base_metadata(&base_obs, stale_base_anyway.as_deref())
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
+    );
+    if let Some(fields) = agent_run.as_ref().and_then(Value::as_object) {
+        patch.extend(fields.clone());
     }
-    // A gate launched through the gates hold says so on its own packet,
-    // the same best-effort record as the base: the refusal above is the
-    // half that enforces (backlog 95401d82).
-    if let Some(stamp) = despite_stamp.filter(|_| !dry)
-        && let Err(e) = api(
-            &http,
-            reqwest::Method::PATCH,
-            &format!("/api/jobs/{packet}/metadata"),
-            Some(stamp),
-        )
-        .await
-    {
-        eprintln!(
-            "boss gate: could not record --despite-hold on the gate-run ({e:#}) — the gate runs \
-             anyway; the line above is the only record that it ran inside the hold."
-        );
-    }
-    // THE RE-GATE'S RELATIONSHIP, the same way as the base: a merging
-    // PATCH, best effort, a record and not an instruction. What acts on
-    // it is the green verdict — `jobs.auto-park` reads `regate_of` off
-    // the gate-run and stamps `flake_of` (backlog 36cc4913).
-    if let Some(p) = prior_red.filter(|_| !dry)
-        && let Err(e) = api(
-            &http,
-            reqwest::Method::PATCH,
-            &format!("/api/jobs/{packet}/metadata"),
-            Some(boss_jobs::flake::regate_patch(p, &sha)),
-        )
-        .await
-    {
-        eprintln!(
-            "boss gate: could not stamp regate_of onto the gate-run ({e:#}) — the gate runs \
-             anyway, but a green here will not be recorded as a flake of {}",
-            &p.id[..8.min(p.id.len())]
-        );
-    }
-
-    // THE RUN THAT LAUNCHED THIS GATE (design c87fb59b car 2, backlog
-    // 39d0b528). A builder dispatched by `boss dispatch` exports its
-    // run's id as BOSS_AGENT_RUN; stamped here as `agent_run`, it is the
-    // declared edge `agent-run-lands-on-gate-green` follows on green
-    // (jobs.complete_linked_step, the same handler a car's
-    // `backlog_item` rides). A merging PATCH like the base and the
-    // re-gate relationship, and BEST EFFORT for the same reason: this
-    // is a record — the run is completed by hand if it is lost — and
-    // losing it to a rolling SoR must not cost the gate. On a packet this
-    // call created it restates the create body (`born_with_run`); on a
-    // REUSED packet it is the only binding, and since aaf5cafa that lands
-    // the run on green but does not count as the run's progress against
-    // the silence clock — only a birth does.
-    if let Some(patch) = agent_run.clone().filter(|_| !dry) {
-        match api(
-            &http,
-            reqwest::Method::PATCH,
-            &format!("/api/jobs/{packet}/metadata"),
-            Some(patch),
-        )
-        .await
-        {
-            Ok(_) => {
-                println!("boss gate: agent run stamped — a green here lands the run by itself")
-            }
-            Err(e) => eprintln!(
-                "boss gate: could not stamp the agent run onto the gate-run ({e:#}) — the \
-                 gate runs anyway, but the run will not land on this green by itself."
-            ),
-        }
-    }
-    // Stamp the park intent onto the gate-run so the auto-park handler
-    // can file the car verbatim on green. A PATCH so it works whether the
-    // packet was just created or reused, and merges rather than replaces.
-    if !park.is_empty() && !dry {
-        // This PATCH is a SECOND round-trip AFTER the packet was filed,
-        // and the SoR rolls for tens of seconds on every train deploy
-        // (the very thing `wait_for_verdict` defends against). An
-        // unguarded `?` here used to abort `run` on a transient blip and
-        // leave the packet we just opened sitting open with no runner
-        // Job — an orphan. So close what we created before bailing
-        // (ed7f1355); an SoR that went away IS an environment failure,
-        // which is what `lost` truthfully means.
-        if let Err(e) = api(
-            &http,
-            reqwest::Method::PATCH,
-            &format!("/api/jobs/{packet}/metadata"),
-            Some(park.metadata_patch()),
-        )
-        .await
-        .context("stamping park intent onto the gate-run")
-        {
-            if should_close_on_park_failure(reused, dry) {
-                close_refused(&http, &packet, &format!("{e:#}")).await;
-            }
-            return Err(e);
-        }
-        println!("boss gate: park intent stamped — this branch auto-parks on green");
-    }
-    // Stamp the hold the same way, for the same reasons: a PATCH that
-    // merges onto a created or reused packet, closing what we created
-    // if the round-trip fails. What is stamped is the hold's own code
-    // (`mutating_verb::hold_stamp`, review 754a492b N1).
-    if let Some((reason, hold_stamp)) =
-        crate::mutating_verb::hold_stamp(hold.as_deref(), hold_bound, dry)
-    {
-        if let Err(e) = api(
-            &http,
-            reqwest::Method::PATCH,
-            &format!("/api/jobs/{packet}/metadata"),
-            Some(hold_stamp),
-        )
-        .await
-        .context("stamping the hold onto the gate-run")
-        {
-            if should_close_on_park_failure(reused, dry) {
-                close_refused(&http, &packet, &format!("{e:#}")).await;
-            }
-            return Err(e);
-        }
-        println!("boss gate: hold stamped — a green here reads HELD ({reason}), not stranded");
-    }
-    // STALE INTENT DOES NOT SURVIVE A LANDING. A reused packet carries
-    // whatever `park_*` keys its first launch stamped; on a forced
-    // re-gate of a landed branch those keys are the twin's trigger
-    // (610537b2), so they are removed before the runner starts. Best
-    // effort: the handler refuses a landed twin on its own too.
-    if reused && landed.is_some() && !dry {
-        match api(
-            &http,
-            reqwest::Method::PATCH,
-            &format!("/api/jobs/{packet}/metadata"),
-            Some(ParkIntent::clear_patch()),
-        )
-        .await
-        {
-            Ok(_) => println!(
-                "boss gate: park intent cleared from the reused packet — a landed branch \
-                 does not auto-park"
-            ),
-            Err(e) => eprintln!("boss gate: could not clear stale park intent: {e:#}"),
-        }
-    }
-
-    // THE PLACE IN LINE. At the bound the packet is filed as a QUEUED
-    // gate-run — an honest open packet for work that has been requested
-    // and is waiting — and this process holds its place by heartbeat
-    // until the line reaches it. That is the one implementation of the
-    // retry loop five builders wrote by hand on 2026-09-08, with the
-    // order kept by the system of record rather than by whoever polled
-    // first, and with no way to outlive the session that made it.
-    //
-    // A LOOP, because the bay is taken only at the create (backlog
-    // ac8d3157): admission read a free bay, and another launcher may take
-    // it in the seconds before this one's Job exists. A `--wait` gate that
-    // loses that race takes its place in the line again — the oldest in
-    // it, by its first stamp — rather than failing the builder; a gate
-    // without `--wait` is refused, as it is at the bound.
-    //
-    // ONE CLOCK FOR THE WAIT AND THE CLAIM (backlog fc788e84). Every pass
-    // dates what it writes and judges from `now` carried forward by this
-    // verb's own monotonic time, never the bare `now`: a waiter handed its
-    // start time read a claim another launcher took after it began as
-    // younger than zero, so a claim that never got its gate Job held the
-    // bay for as long as the waiter lived, and a second pass's heartbeat
-    // was stamped as old as the first. The place keeps its first stamp —
-    // `now` — so the line still orders it by when it joined.
-    let mut queued = queued;
-    let created = loop {
-        if queued && !dry {
-            let waited_from = carried_forward(now, verb_started.elapsed());
-            if let Err(e) = api(
-                &http,
-                reqwest::Method::PATCH,
-                &format!("/api/jobs/{packet}/metadata"),
-                Some(queue_place_patch(now, waited_from)),
-            )
-            .await
-            .context("taking a place in the gate queue")
-            {
-                if should_close_on_park_failure(reused, dry) {
-                    close_refused(&http, &packet, &format!("{e:#}")).await;
-                }
-                return Err(e);
-            }
-            println!("{}", queued_line(&packet, branch, ahead, ahead + 1, max));
-            if let Slot::Gating(name) =
-                wait_for_slot(&http, &packet, branch, namespace, max, waited_from).await?
-            {
-                println!("boss gate: packet {packet} was launched as {name} while it waited");
-                return wait_for_verdict(&http, &packet, namespace, &name, now).await;
-            }
-        }
-        // The place is spent the moment a Job exists, and a run still
-        // marked queued would be missing from the yard's gate bays and
-        // listed by orient as abandoned. Cleared BEFORE the Job is created:
-        // a failure here costs nothing (the place is still held, the packet
-        // still reusable), where a failure after it would hide a running
-        // gate. Owed by a reused packet too, whoever queued it (33e49b7d).
-        if let Some(release) = launch_queue_release(queued, reused).filter(|_| !dry) {
-            api(
-                &http,
-                reqwest::Method::PATCH,
-                &format!("/api/jobs/{packet}/metadata"),
-                Some(release),
-            )
-            .await
-            .context("releasing the queue place before launching")?;
-        }
-
-        let job = render_job(&manifest_text, branch, &packet, &mode)?;
-
-        if dry {
-            if queued {
-                println!(
-                    "boss gate: DRY the node is at the bound — this would QUEUE at place {} of {}",
-                    ahead + 1,
-                    ahead + 1
-                );
-            }
-            println!("boss gate: DRY would create a Job for {branch} (packet {packet})");
-            return Ok(());
-        }
-
-        // THE PACKET IS STILL OURS TO LAUNCH ONTO — re-read, not assumed
-        // (b24e29cb item 1). The `launching_at` stamp above narrows the
-        // conductor's orphan settle but cannot close it: a reconcile that
-        // judged this packet before the stamp landed still writes `lost`, and
-        // nothing makes that write and this create one act (76d41004). Read
-        // here, as late as the create allows, that write has already landed,
-        // so it is seen rather than raced. FAILS CLOSED: a packet this verb
-        // cannot read is not launched onto blind — the one it just filed is
-        // closed as refused, a reused one stays for the next invocation.
-        let target = api(
-            &http,
-            reqwest::Method::GET,
-            &format!("/api/jobs/{packet}"),
-            None,
-        )
-        .await
-        .and_then(|v| v.context("the jobs api returned no body for the gate-run packet"))
-        .context("re-reading the gate-run packet before creating its Job");
-        let refusal = match &target {
-            Ok(job) => launch_target_refusal(&packet, job),
-            Err(e) => Some(format!("{e:#}")),
-        };
-        if let Some(why) = refusal {
-            if target.is_err() && should_close_on_park_failure(reused, dry) {
-                close_refused(&http, &packet, &why).await;
-            }
-            bail!("{why}");
-        }
-
-        // The instance's edit level, read here by the holder of the token
-        // and handed to the Job, so the pod that runs the branch makes no
-        // request for it (backlog 934ccad1).
-        let job = hand_edit_level(&job, edit_level_answer(&http).await.as_ref());
-
-        let claimed_at = carried_forward(now, verb_started.elapsed());
-        match reservation::launch(&http, &packet, namespace, &sha, &mode, &job, claimed_at).await {
-            Ok(created) => break created,
-            Err(e) if wait && no_gate_bay(&e) => {
-                println!("boss gate: {e:#} — back to the line, holding the place it had");
-                queued = true;
-            }
-            Err(e) => {
-                if no_gate_bay(&e) && should_close_on_park_failure(reused, dry) {
-                    close_refused(&http, &packet, &format!("{e:#}")).await;
-                }
-                return Err(e);
-            }
-        }
-    };
-    println!("boss gate: {created}");
-    println!("boss gate: packet {packet}  branch {branch}@{sha}");
-    if !dry {
-        car_into_gate(branch, &packet, &sha, &park, agent_run.as_ref(), now).await;
-    }
-    // THE RUN BEGINS NOW, and the packet says so (backlog 4d088a7e): the
-    // yard, orient and the packet page read queued-for as this less
-    // `opened_at` and running-for from here. NEVER FATAL — the Job is
-    // already running and its verdict does not depend on this stamp; a
-    // run that misses it reads as running since it was filed, which is
-    // every surface's reading before the stamp existed. Dated like
-    // `launching_at`: `now` carried forward by monotonic time.
-    let launched = now
-        + chrono::Duration::from_std(verb_started.elapsed())
-            .unwrap_or_else(|_| chrono::Duration::zero());
-    if let Err(e) = api(
-        &http,
-        reqwest::Method::PATCH,
-        &format!("/api/jobs/{packet}/metadata"),
-        Some(launched_patch(launched)),
-    )
-    .await
-    {
-        eprintln!(
-            "boss gate: could not stamp {LAUNCHED_AT} on {packet} ({e:#}) — the run is \
-             going; surfaces will date it from its filing"
-        );
-    }
-
-    if wait {
-        // `job.batch/gate-xxxxx created` -> `job.batch/gate-xxxxx`
-        let job_name = created
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .to_string();
-        wait_for_verdict(&http, &packet, namespace, &job_name, now).await?;
+    if let Some((_, stamp)) = crate::mutating_verb::hold_stamp(hold.as_deref(), hold_bound, false) {
+        patch.extend(stamp.as_object().cloned().unwrap_or_default());
     } else {
-        println!(
-            "boss gate: not waiting — `boss gate {branch} --wait` ATTACHES to this Job, \
-             or read the packet."
+        patch.insert("hold".into(), Value::Null);
+        patch.insert(boss_jobs::car::HOLD_UNBOUND.into(), Value::Null);
+    }
+    patch.insert("mode".into(), json!(reservation::execution_mode(&mode)?.0));
+    patch.insert(
+        "gate_queue_policy".into(),
+        ownership_policy
+            .clone()
+            .context("durable request lacks resolved ownership policy")?,
+    );
+    patch.insert(
+        "gate_queue_selection".into(),
+        json!(if submit {
+            "explicit-submit"
+        } else {
+            "resident-default"
+        }),
+    );
+    if let Some(reason) = &force_regate {
+        patch.insert("force_regate_reason".into(), json!(reason));
+    }
+    // A request gated through the hold says so on the packet the
+    // resident line reads: it is the one request that line launches
+    // while the gates are held.
+    if let Some(stamp) = despite_stamp.as_ref().and_then(Value::as_object) {
+        patch.extend(stamp.clone());
+    }
+    if let Some(prior) = prior_red {
+        patch.extend(
+            boss_jobs::flake::regate_patch(prior, &sha)
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
         );
     }
-    Ok(())
+    let job = render_job(&manifest_text, branch, &packet, &mode)?;
+    let job = hand_edit_level(&job, edit_level_answer(&http).await.as_ref());
+    let (intent, _bytes) =
+        reservation::prepare(&http, &packet, namespace, &sha, &mode, &job).await?;
+    let receipt = reservation::submit(&http, &intent, &Value::Object(patch)).await?;
+    // THE HAND-OFF (backlogs a99dd722 and 0c55e31d): the run's slot
+    // and its worker are given up here, at the accepted submission,
+    // in one call.
+    hand_to_gate(
+        &crate::dispatch_worker::Published,
+        &http,
+        &jobs_base()?,
+        agent_run.as_ref(),
+        &receipt,
+        identity::sign(&reqwest::Method::PATCH, "/api/jobs"),
+    )
+    .await;
+    car_into_gate(branch, &packet, &sha, &park, agent_run.as_ref(), now).await;
+    println!(
+        "boss gate: durable submission {packet} accepted {} by {}; resident supervisor owns progress",
+        receipt.applied_at, receipt.actor
+    );
+    if wait {
+        reservation::observe(&http, &packet).await
+    } else {
+        Ok(())
+    }
 }
 
 /// What a silent packet means, given what the Job is doing.
@@ -7185,283 +6664,6 @@ async fn record_refusal(http: &crate::machine_http::MachineClient, packet: &str,
     }
 }
 
-/// What ended a wait in the gate queue.
-enum Slot {
-    /// The line reached this place and a slot is free: launch.
-    Free,
-    /// Another actor reused this packet and launched it while we waited.
-    /// Attaching is right; a second Job would race it.
-    Gating(String),
-}
-
-// A transport failure cannot be silently promoted to evidence of a
-// live queue place. Keep the original API error beside recovery guidance.
-fn queue_heartbeat_result(result: Result<Option<Value>>, packet: &str, branch: &str) -> Result<()> {
-    result.with_context(|| {
-        format!(
-            "queue heartbeat failed for gate-run {packet}; this waiter cannot confirm it \
-         still holds a place. The last recorded heartbeat expires after \
-         {QUEUE_PLACE_TTL_SECS}s; re-run `boss gate {branch} --wait` to reuse the packet"
-        )
-    })?;
-    Ok(())
-}
-
-#[cfg(test)]
-mod queue_heartbeat_tests {
-    use super::*;
-
-    #[test]
-    fn a_refused_heartbeat_cannot_claim_a_live_place() {
-        let why = queue_heartbeat_result(
-            Err(anyhow::anyhow!(
-                "PATCH /api/jobs/packet/metadata: 403 Forbidden: policy denied"
-            )),
-            "packet",
-            "fix/queued-heartbeat",
-        )
-        .expect_err("a failed write cannot keep a place alive");
-        let why = format!("{why:#}");
-        for expected in [
-            "heartbeat",
-            "packet",
-            "fix/queued-heartbeat",
-            "403 Forbidden",
-            "policy denied",
-        ] {
-            assert!(why.contains(expected), "{why}");
-        }
-        assert!(queue_heartbeat_result(Ok(None), "packet", "fix/queued-heartbeat").is_ok());
-    }
-}
-
-/// Hold a place in the gate queue until the line reaches it.
-///
-/// THIS IS THE LAUNCHER, and it lives here — not in the conductor's
-/// cadence loop and not in a dispatcher rule — for three reasons, in
-/// order of how hard they are to work around:
-///
-///  1. **Only this verb can create a gate Job.** It needs the Kubernetes
-///     credential and the runner manifest. The conductor holds neither
-///     on purpose (`infra/cluster/manifests/boss-conductor.yaml`: "RBAC:
-///     NONE. The conductor holds no Kubernetes credential"), and the
-///     dispatcher is no better placed. Either would mean granting a
-///     resident service the right to create Jobs so it could do what the
-///     process already standing here can do.
-///  2. **"A slot is free" is a CLUSTER fact that no BOSS event
-///     announces.** A gate Job that dies without reporting emits
-///     nothing, so an event-driven rule would stall the line
-///     permanently on exactly the failure the queue exists to survive. A
-///     poll re-derives the truth from the cluster every time and is
-///     self-healing by construction.
-///  3. **A place held by a live process cannot outlive its session.**
-///     That is the second half of fd217c65 as a structural property
-///     rather than a promise: on 2026-09-08 a builder's session ended
-///     and its detached retry loop kept gating, re-gating an
-///     already-green branch into a twin car. Here the loop IS the
-///     caller; when the caller dies the heartbeat stops, the place
-///     expires after [`QUEUE_PLACE_TTL_SECS`], and the line behind it
-///     moves.
-///
-/// The order is read from the system of record on every pass, so five
-/// waiters agree on who is next without any of them coordinating — the
-/// thing five hand-rolled retry loops could not do.
-async fn wait_for_slot(
-    http: &crate::machine_http::MachineClient,
-    packet: &str,
-    branch: &str,
-    namespace: &str,
-    max: usize,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<Slot> {
-    let started = std::time::Instant::now();
-    let mut absent_since: Option<std::time::Instant> = None;
-    let mut reported: Option<usize> = None;
-    let mut dock_reported = 0;
-    let mut dock_uncounted = false;
-    let mut trains_reported: Vec<String> = Vec::new();
-    let mut trains_uncounted = false;
-    loop {
-        tokio::time::sleep(QUEUE_POLL).await;
-        // `now` is minted once at the CLI boundary (the no-wallclock
-        // lint's rule); elapsed monotonic time carries it forward.
-        let at = now
-            + chrono::Duration::from_std(started.elapsed())
-                .unwrap_or_else(|_| chrono::Duration::zero());
-        // The heartbeat is what keeps the place. The shared HTTP door
-        // retries a rollout; after that, silence cannot prove this
-        // waiter still owns a place (backlog eef905e5).
-        queue_heartbeat_result(
-            api(
-                http,
-                reqwest::Method::PATCH,
-                &format!("/api/jobs/{packet}/metadata"),
-                Some(json!({ QUEUE_HEARTBEAT_AT: stamp(at) })),
-            )
-            .await,
-            packet,
-            branch,
-        )?;
-        // A MOMENTARY ABSENCE IS NOT A FAILURE — same tolerance as
-        // `wait_for_verdict`, and for the same reason: every train
-        // deploy rolls the SoR for tens of seconds, and a waiter that
-        // died there would send its builder back to a retry loop.
-        let open = match api(
-            http,
-            reqwest::Method::GET,
-            "/api/jobs?kind=gate-run&status=open&limit=100",
-            None,
-        )
-        .await
-        {
-            Ok(v) => {
-                absent_since = None;
-                // A 200 that is not a list is not a roll — a roll is a
-                // refused connect or a 5xx, both `Err` above — so it
-                // stops the wait rather than reading as an empty queue,
-                // which would have put this place at the front
-                // (7b7e0529).
-                rows(v)?
-            }
-            Err(e) if is_transient(&format!("{e:#}")) => {
-                let since = *absent_since.get_or_insert_with(std::time::Instant::now);
-                if since.elapsed() > ABSENCE_TOLERANCE {
-                    bail!(
-                        "the system of record has been unreachable for over {}s, which is \
-                         longer than a deploy takes — giving up on the QUEUE, not on the \
-                         place.\n  Gate-run {packet} still holds it until the heartbeat \
-                         ages out ({QUEUE_PLACE_TTL_SECS}s); re-running `boss gate {branch} \
-                         --wait` reuses that packet rather than filing a second.\n  Last \
-                         error: {e:#}",
-                        ABSENCE_TOLERANCE.as_secs()
-                    );
-                }
-                eprintln!(
-                    "boss gate: {} ({}s) — a deploy rolls it briefly; still holding the place",
-                    absence_named(&format!("{e:#}")),
-                    since.elapsed().as_secs()
-                );
-                continue;
-            }
-            Err(e) => return Err(e),
-        };
-        // Did another actor reuse this packet and launch it meanwhile?
-        if let Some(name) = existing_gate_for_packet(namespace, packet)? {
-            return Ok(Slot::Gating(name));
-        }
-        // ONE LINE, BOTH OWNERS (backlog b56bfc29): a resident place
-        // accepted before this one is ahead of it, at the instant the
-        // resident supervisor orders by.
-        let residents = reservation::resident_places(http, &open, namespace).await?;
-        let order = mixed_line(&queue_places(&open, at, QUEUE_PLACE_TTL_SECS), &residents);
-        let live = running_gates(namespace)?;
-        // The dock's claims go before the whole line (design 42279fb2
-        // D3). Said once each time the count changes, so a place that
-        // does not move says why — and a count that could not be taken
-        // (design 38f3a488) is said when it starts, not every poll.
-        let read = dock_waiting_now(http, &live, at).await;
-        let dock = match read {
-            Ok(n) => {
-                dock_uncounted = false;
-                n
-            }
-            Err(why) => {
-                if !dock_uncounted {
-                    eprintln!("boss gate: {why} — counting no dock re-gates ahead of this place");
-                }
-                dock_uncounted = true;
-                0
-            }
-        };
-        if dock != dock_reported {
-            if dock > 0 {
-                println!(
-                    "boss gate: {dock} parked car(s) are waiting for a bay to re-gate on current \
-                     main — the dock goes first (design 42279fb2)"
-                );
-            }
-            dock_reported = dock;
-        }
-        // A waiting train goes before the dock and the whole line
-        // (design 1e787fc2), said and counted the same way.
-        let trains = match trains_waiting_now(http, at).await {
-            Ok(t) => {
-                trains_uncounted = false;
-                t
-            }
-            Err(why) => {
-                if !trains_uncounted {
-                    eprintln!("boss gate: {why}");
-                }
-                trains_uncounted = true;
-                Vec::new()
-            }
-        };
-        if trains != trains_reported {
-            if !trains.is_empty() {
-                println!(
-                    "boss gate: {} waiting for the next bay — a train goes first (design 1e787fc2)",
-                    trains.join(", ")
-                );
-            }
-            trains_reported = trains.clone();
-        }
-        match order.iter().position(|id| id == packet) {
-            Some(pos) if may_launch(live.len(), trains.len() + dock, max, pos) => {
-                println!(
-                    "boss gate: a slot freed after {}m — launching {branch} (packet {})",
-                    started.elapsed().as_secs() / 60,
-                    &packet[..8.min(packet.len())]
-                );
-                return Ok(Slot::Free);
-            }
-            Some(pos) => {
-                // Only when the place MOVES, so an hour in line is a
-                // handful of lines rather than a hundred.
-                if reported != Some(pos) {
-                    println!("{}", queued_line(packet, branch, pos, order.len(), max));
-                    reported = Some(pos);
-                }
-            }
-            None => {
-                // A place is also gone when its PACKET closed — withdrawn
-                // by `boss gate --withdraw`, or settled by the conductor
-                // (backlog 8d7d0a2b). Retaking the place of a closed
-                // packet would hold a line for a run nothing may launch,
-                // forever; the same re-read the launch makes decides it.
-                let job = api(
-                    http,
-                    reqwest::Method::GET,
-                    &format!("/api/jobs/{packet}"),
-                    None,
-                )
-                .await?
-                .ok_or_else(|| anyhow!("gate-run {packet} vanished while queued"))?;
-                if let Some(why) = launch_target_refusal(packet, &job) {
-                    bail!("{why}");
-                }
-                // Our place is gone: the marker was cleared, or the
-                // record was unreachable past the TTL. Retake it at the
-                // BACK rather than launch out of turn — jumping the line
-                // is how the hand-rolled loops collided.
-                eprintln!(
-                    "boss gate: this packet's place in line is gone (marker cleared, or the \
-                     record was unreachable past {QUEUE_PLACE_TTL_SECS}s) — retaking it at \
-                     the back rather than launching out of turn"
-                );
-                api(
-                    http,
-                    reqwest::Method::PATCH,
-                    &format!("/api/jobs/{packet}/metadata"),
-                    Some(queue_place_patch(at, at)),
-                )
-                .await?;
-                reported = None;
-            }
-        }
-    }
-}
-
 /// Once the runner has reported, make the packet tell the runner's
 /// truth (410bf724).
 ///
@@ -8148,110 +7350,6 @@ mod tests {
             assert!(why.contains("re-run"), "{why}");
             assert!(why.contains("pkt-91594262"), "{why}");
         }
-    }
-
-    /// The ORDER is the fix: the stamp is written before the create, and
-    /// the re-read sits between them — the re-read is what a reconcile
-    /// that judged the packet before the stamp landed is caught by. Read
-    /// off `run` itself, because the order lives nowhere else.
-    #[test]
-    fn the_launch_stamps_then_rereads_then_creates() {
-        let src = include_str!("gate.rs");
-        let start = src.find("pub async fn run(").expect("fn run");
-        let end = start
-            + src[start..]
-                .find("\nasync fn wait_for_verdict(")
-                .expect("the fn after run");
-        let body = &src[start..end];
-        let at = |needle: &str| {
-            body.find(needle)
-                .unwrap_or_else(|| panic!("{needle:?} is not in fn run"))
-        };
-        let stamp = at("Some(launching_patch(at))");
-        let reread = at("launch_target_refusal(&packet,");
-        let create = at("reservation::launch(&http, &packet,");
-        assert!(stamp < reread, "the stamp precedes the re-read");
-        assert!(reread < create, "the re-read precedes kubectl create");
-    }
-
-    /// THE RUN IS DATED FROM ITS JOB (backlog 4d088a7e). Gate-run
-    /// 6d5d85fb waited 46 minutes and ran 14, and nothing on it said
-    /// which was which, so every surface read "open 60 min". The launch
-    /// stamp is written AFTER `kubectl create` succeeds — before it, a
-    /// refused create would leave a run claiming a Job that never
-    /// existed — and it is the key the yard reads (§9a).
-    #[test]
-    fn the_launch_is_stamped_once_the_job_exists() {
-        let at = chrono::DateTime::parse_from_rfc3339("2026-09-28T02:30:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
-        assert_eq!(
-            launched_patch(at),
-            json!({ boss_jobs::yard::LAUNCHED_AT: "2026-09-28T02:30:00Z" })
-        );
-        let src = include_str!("gate.rs");
-        let start = src.find("pub async fn run(").expect("fn run");
-        let end = start
-            + src[start..]
-                .find("\nasync fn wait_for_verdict(")
-                .expect("the fn after run");
-        let body = &src[start..end];
-        let at = |needle: &str| {
-            body.find(needle)
-                .unwrap_or_else(|| panic!("{needle:?} is not in fn run"))
-        };
-        let refused = at("reservation::launch(&http, &packet,");
-        // Only a created Job leaves the launch loop; every refusal returns
-        // or, for a lost bay under --wait, goes back to the line (ac8d3157).
-        assert!(
-            body[refused..].starts_with(
-                "reservation::launch(&http, &packet, namespace, &sha, &mode, &job, claimed_at).await {\n            Ok(created) => break created,"
-            ),
-            "a failed protected sender must return before the launched stamp"
-        );
-        let stamped = at("Some(launched_patch(");
-        let waited = at("wait_for_verdict(&http, &packet, namespace, &job_name, now)");
-        assert!(refused < stamped, "only a created Job is stamped launched");
-        assert!(stamped < waited, "and it is stamped before the wait");
-    }
-
-    /// ONE CLOCK FOR THE WAIT AND THE CLAIM (backlog fc788e84). The launch
-    /// loop handed `reservation::launch` and every `wait_for_slot` the
-    /// verb's ORIGINAL `now`, so a claim another launcher took after this
-    /// waiter started read as negative age and never crossed its grace,
-    /// and a second wait's heartbeat was stamped as old as the first.
-    /// Every clock the loop hands on is `now` carried forward by the
-    /// verb's own monotonic time — read off the loop itself, because the
-    /// call sites are where the frozen clock lived. The claim it frees is
-    /// pinned in `bay`'s tests.
-    #[test]
-    fn the_launch_loop_waits_and_claims_on_the_clock_it_has_reached() {
-        let src = include_str!("gate.rs");
-        let start = src
-            .find("    let created = loop {")
-            .expect("the launch loop");
-        let end = start + src[start..].find("\n    };\n").expect("its end");
-        let body = &src[start..end];
-        for call in [
-            "let waited_from = carried_forward(now, verb_started.elapsed());",
-            "Some(queue_place_patch(now, waited_from)),",
-            "wait_for_slot(&http, &packet, branch, namespace, max, waited_from).await?",
-            "let claimed_at = carried_forward(now, verb_started.elapsed());\n        match reservation::launch(&http, &packet, namespace, &sha, &mode, &job, claimed_at).await {",
-        ] {
-            assert!(
-                body.contains(call),
-                "the loop does not carry its clock: {call:?}"
-            );
-        }
-        assert!(
-            !body.contains("&job, now)") && !body.contains("max, now)"),
-            "a frozen clock is still handed on in the launch loop"
-        );
-        let base = at("2026-10-19T01:00:00Z");
-        assert_eq!(
-            carried_forward(base, std::time::Duration::from_secs(661)),
-            at("2026-10-19T01:11:01Z")
-        );
     }
 
     /// A PARK-INTENT GATE ON A TRUST-BOUNDARY ITEM CARRIES --hold (backlog
@@ -11098,26 +10196,6 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         );
     }
 
-    /// A TRANSIENT SoR BLIP ON THE PARK-INTENT PATCH MUST NOT ORPHAN
-    /// THE PACKET. The park intent is a SECOND round-trip after the
-    /// gate-run packet was already filed, and the SoR rolls for tens of
-    /// seconds on every train deploy. If that PATCH blips, the packet we
-    /// just created has no runner Job and would sit open forever — so
-    /// `run` must close it, exactly as the three post-creation guards
-    /// (`running_gates`, the PVC guard, `crowd_refusal`) do. That
-    /// close-or-keep decision is `!reused && !dry`: close only a packet
-    /// WE created this run, and never a dry run (which filed nothing).
-    #[test]
-    fn a_park_blip_closes_the_packet_we_created_but_not_a_reused_or_dry_one() {
-        // We created the packet this run, real run → close the orphan.
-        assert!(should_close_on_park_failure(false, false));
-        // Reused packet: it has a life of its own; don't close it.
-        assert!(!should_close_on_park_failure(true, false));
-        // Dry run: nothing was ever filed to close.
-        assert!(!should_close_on_park_failure(false, true));
-        assert!(!should_close_on_park_failure(true, true));
-    }
-
     /// THE RACE THIS CLOSES. `boss gate` printed "`boss gate --wait`
     /// follows it", and following that advice created a SECOND Job
     /// against the same reused packet. Two Jobs then raced to report
@@ -11223,9 +10301,6 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
                 3,
                 false,
                 "infra/gate-runner/gate-runner.yaml",
-                true,
-                0,
-                QUEUE_CAP,
                 0,
                 &[]
             ),
@@ -11240,72 +10315,11 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         let live = vec!["gate-a".to_string(), "gate-b".into(), "gate-c".into()];
         assert!(
             matches!(
-                admission(&live, 3, false, "m.yaml", true, 0, QUEUE_CAP, 0, &[]),
+                admission(&live, 3, false, "m.yaml", 0, &[]),
                 Admission::Queue
             ),
             "at the bound with --wait the gate takes a place in line"
         );
-    }
-
-    /// WITHOUT `--wait` NOTHING WOULD EVER LAUNCH THE QUEUED RUN, so
-    /// queueing it would file a packet that sits open forever — the
-    /// orphan in different clothes. It refuses, files nothing, and names
-    /// the flag that queues.
-    #[test]
-    fn the_bound_refuses_a_caller_that_cannot_hold_its_place() {
-        let live = vec!["gate-a".to_string(), "gate-b".into(), "gate-c".into()];
-        let Admission::Refuse(why) =
-            admission(&live, 3, false, "m.yaml", false, 0, QUEUE_CAP, 0, &[])
-        else {
-            panic!("without --wait there is no process to launch the queued run")
-        };
-        assert!(
-            why.contains("--wait"),
-            "the refusal must name the flag that queues: {why}"
-        );
-        assert!(why.contains("gate-a"), "and still name the gates: {why}");
-    }
-
-    /// THE CAP. A queue that grows without bound is a promise the node
-    /// cannot keep: at the cap the last place waits four gates, past an
-    /// hour. Full refuses — files nothing — and says how long the line
-    /// already is.
-    #[test]
-    fn a_full_queue_refuses_rather_than_growing_without_bound() {
-        let live = vec!["gate-a".to_string(), "gate-b".into(), "gate-c".into()];
-        let Admission::Refuse(why) = admission(
-            &live,
-            3,
-            false,
-            "m.yaml",
-            true,
-            QUEUE_CAP,
-            QUEUE_CAP,
-            0,
-            &[],
-        ) else {
-            panic!("a full queue refuses")
-        };
-        assert!(why.contains(&QUEUE_CAP.to_string()), "name the cap: {why}");
-        assert!(
-            why.contains("min"),
-            "a full queue must say how long the wait already is: {why}"
-        );
-        // One below the cap still queues.
-        assert!(matches!(
-            admission(
-                &live,
-                3,
-                false,
-                "m.yaml",
-                true,
-                QUEUE_CAP - 1,
-                QUEUE_CAP,
-                0,
-                &[]
-            ),
-            Admission::Queue
-        ));
     }
 
     /// THE LEGACY SHARED WORKSPACE NEVER QUEUES. Queueing it would only
@@ -11313,24 +10327,16 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
     /// comes due; the old law is absolute, so it refuses outright.
     #[test]
     fn a_shared_workspace_refuses_and_is_never_queued() {
-        let Admission::Refuse(why) = admission(
-            &["gate-a".to_string()],
-            3,
-            true,
-            "old-runner.yaml",
-            true,
-            0,
-            QUEUE_CAP,
-            0,
-            &[],
-        ) else {
+        let Admission::Refuse(why) =
+            admission(&["gate-a".to_string()], 3, true, "old-runner.yaml", 0, &[])
+        else {
             panic!("a shared workspace beside a live gate refuses")
         };
         assert!(why.contains("old-runner.yaml"), "{why}");
         assert!(why.contains("2026-08-24"), "{why}");
         // Alone, the legacy shape still gates.
         assert!(matches!(
-            admission(&[], 3, true, "old-runner.yaml", true, 0, QUEUE_CAP, 0, &[]),
+            admission(&[], 3, true, "old-runner.yaml", 0, &[]),
             Admission::Launch
         ));
     }
@@ -11384,87 +10390,6 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         assert!(job_names("\n  \n").is_empty());
     }
 
-    /// RELEASING A PLACE KEEPS ITS LAST BEAT (backlog 137c176d). The
-    /// conductor settles a gate-run `lost` once nothing has said it is
-    /// alive for a window AND no gate Job carries it, dating "alive" from
-    /// the latest stamp on the packet. A run that queued for an hour and
-    /// is now launching has only its `opened_at` if the release deletes
-    /// the beat — an hour old, with the Job a second from existing — so
-    /// the release drops the MARKER and leaves the beat. Nothing reads
-    /// the beat without the marker: the line and the abandoned list both
-    /// key on `queued_at` first.
-    #[test]
-    fn releasing_a_place_drops_the_marker_and_keeps_the_last_beat() {
-        let clear = queue_clear_patch();
-        assert_eq!(clear.get(QUEUED_AT), Some(&Value::Null));
-        assert_eq!(
-            clear.get(QUEUE_HEARTBEAT_AT),
-            None,
-            "the last beat is kept, not deleted: {clear}"
-        );
-        let now = at("2026-09-08T20:00:00Z");
-        let released = json!({ "id": "launching",
-            "metadata": { "branch": "feat/x", QUEUE_HEARTBEAT_AT: "2026-09-08T19:59:40Z" } });
-        assert!(queue_order(std::slice::from_ref(&released), now, QUEUE_PLACE_TTL_SECS).is_empty());
-        assert!(abandoned_places(&[released], now, QUEUE_PLACE_TTL_SECS).is_empty());
-    }
-
-    /// A REUSED PACKET LAUNCHED AT ONCE RELEASES THE DEAD WAITER'S PLACE
-    /// (backlog 33e49b7d). Measured 2026-10-09 01:54Z: gate-run 32b92f9b
-    /// was queued by a waiter whose session ended ~01:20Z; at 01:25Z a
-    /// drain session re-ran the same `boss gate`, reused the packet,
-    /// found a free bay and launched it. The release was written only on
-    /// the path where THIS process queued, so the dead waiter's marker
-    /// survived the launch, and orient listed a RUNNING gate under
-    /// ABANDONED with a re-gate line that would have raced a second Job
-    /// onto it. The fixture is that packet's shape, stamps verbatim.
-    #[test]
-    fn a_reused_packet_launched_at_once_releases_the_dead_waiters_place() {
-        let mut packet = json!({ "id": "32b92f9b",
-            "metadata": {
-                "branch": "fix/an-actor-role-excuse-is-bound-to-the-launch-roster-that-made-it",
-                "sha": "0448698f",
-                QUEUED_AT: "2026-10-09T01:09:42Z",
-                QUEUE_HEARTBEAT_AT: "2026-10-09T01:20:30Z",
-                LAUNCHING_AT: "2026-10-09T01:25:09Z",
-            } });
-        let now = at("2026-10-09T01:54:00Z");
-        // The defect's shape, as orient read it: abandoned, while running.
-        assert_eq!(
-            abandoned_places(std::slice::from_ref(&packet), now, QUEUE_PLACE_TTL_SECS).len(),
-            1,
-            "the fixture must be the shape orient misread"
-        );
-        // This process did not queue — the bay was free — but the packet
-        // was reused, so it may carry a marker it did not write.
-        let release = launch_queue_release(false, true)
-            .expect("a reused packet's launch releases any place it carries");
-        assert_eq!(release, queue_clear_patch());
-        // Merge it the way the metadata PATCH does: null deletes a key.
-        let md = packet["metadata"]
-            .as_object_mut()
-            .expect("fixture metadata");
-        for (k, v) in release.as_object().expect("a patch is an object") {
-            if v.is_null() {
-                md.remove(k);
-            } else {
-                md.insert(k.clone(), v.clone());
-            }
-        }
-        md.insert(LAUNCHED_AT.to_string(), json!("2026-10-09T01:25:13Z"));
-        assert!(
-            abandoned_places(std::slice::from_ref(&packet), now, QUEUE_PLACE_TTL_SECS).is_empty(),
-            "a launched run is not an abandoned place: {packet}"
-        );
-        assert!(queue_order(std::slice::from_ref(&packet), now, QUEUE_PLACE_TTL_SECS).is_empty());
-        // The paths that already held: a queued launch releases its own
-        // place, and a fresh packet launched at once carries none to
-        // release, so it pays no extra round-trip.
-        assert_eq!(launch_queue_release(true, false), Some(queue_clear_patch()));
-        assert_eq!(launch_queue_release(true, true), Some(queue_clear_patch()));
-        assert_eq!(launch_queue_release(false, false), None);
-    }
-
     /// A PLACE HELD BY A DEAD SESSION EXPIRES. This is the orphan the
     /// detached retry loops made: a builder's model ran out of credits
     /// and its loop kept gating. A place in line is held by a LIVE
@@ -11502,38 +10427,6 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
             queue_order(&open, now, QUEUE_PLACE_TTL_SECS),
             vec!["patient".to_string()]
         );
-    }
-
-    /// Backlog b56bfc29. One line across both owners: a legacy place
-    /// and a resident place stand in the order they were taken, and the
-    /// supervisor's count ([`places_taken_before`]) and the waiter's
-    /// position (in [`mixed_line`]) agree — so neither owner counts the
-    /// other ahead of itself while the other does the same, which would
-    /// hold a free bay between them.
-    #[test]
-    fn both_owners_read_one_line_ordered_by_when_each_place_was_taken() {
-        let resident = vec![(at("2026-10-19T05:42:37Z"), "dec70bf9".to_string())];
-        for (legacy_at, legacy_first) in [
-            ("2026-10-19T06:43:13Z", false),
-            ("2026-10-19T05:30:00Z", true),
-        ] {
-            let legacy = vec![(at(legacy_at), "53c9eda3".to_string())];
-            let line = mixed_line(&legacy, &resident);
-            let ahead_of_resident = places_taken_before(&legacy, resident[0].0, "dec70bf9");
-            let ahead_of_legacy = places_taken_before(&resident, legacy[0].0, "53c9eda3");
-            if legacy_first {
-                assert_eq!(line, vec!["53c9eda3", "dec70bf9"]);
-                assert_eq!((ahead_of_resident, ahead_of_legacy), (1, 0));
-            } else {
-                assert_eq!(line, vec!["dec70bf9", "53c9eda3"]);
-                assert_eq!((ahead_of_resident, ahead_of_legacy), (0, 1));
-            }
-        }
-        // The same instant: the id decides, the same way for both.
-        let tie = vec![(at("2026-10-19T05:42:37Z"), "00000000".to_string())];
-        assert_eq!(mixed_line(&tie, &resident), vec!["00000000", "dec70bf9"]);
-        assert_eq!(places_taken_before(&tie, resident[0].0, "dec70bf9"), 1);
-        assert_eq!(places_taken_before(&resident, tie[0].0, "00000000"), 0);
     }
 
     /// A stamp that does not parse is no stamp — the place is not
@@ -11614,7 +10507,7 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         );
     }
 
-    /// A PLACE JUST TAKEN IS HELD. `queue_place_patch` writes the
+    /// A PLACE JUST TAKEN IS HELD. The retired waiter wrote the
     /// ordering key and the first heartbeat together, but a packet whose
     /// heartbeat key is somehow absent is dated from the place itself —
     /// the same fallback `queue_order` makes, or the two predicates would
@@ -11713,36 +10606,6 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         );
     }
 
-    /// A RETURNING BUILDER IS NOT REFUSED BY THEIR OWN PLACE. The
-    /// packet a re-run would reuse is already in the line; counted
-    /// against the cap it could refuse the one caller whose place is
-    /// already held — the shape of the dead-session re-run this whole
-    /// mechanism exists to make safe.
-    #[test]
-    fn a_reused_place_is_not_counted_ahead_of_itself() {
-        let order = vec!["a".to_string(), "mine".to_string(), "b".to_string()];
-        assert_eq!(places_ahead(&order, Some("mine")), 2);
-        assert_eq!(
-            places_ahead(&order, None),
-            3,
-            "a newcomer is behind all three"
-        );
-        assert_eq!(places_ahead(&order, Some("gone")), 3);
-    }
-
-    /// OLDEST FIRST, AND ONLY INTO A SLOT THAT IS ACTUALLY FREE. Second
-    /// in line waits for the second free slot, so two waiters released
-    /// by one finishing gate do not both launch.
-    #[test]
-    fn the_head_of_the_queue_launches_into_the_first_free_slot() {
-        assert!(!may_launch(3, 0, 3, 0), "no slot free");
-        assert!(may_launch(2, 0, 3, 0), "head takes the one free slot");
-        assert!(!may_launch(2, 0, 3, 1), "second in line waits its turn");
-        assert!(may_launch(1, 0, 3, 1), "two free slots release two places");
-        assert!(may_launch(0, 0, 3, 2));
-        assert!(!may_launch(0, 0, 3, 3));
-    }
-
     /// D3 OF DESIGN 42279fb2 (backlog 4890165b): a parked car the dock is
     /// waiting to re-gate stands AHEAD of every builder place. Measured
     /// 2026-09-25 over ten trains: 42 of 58 left-behind rows read "waiting
@@ -11752,44 +10615,42 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
     #[test]
     fn a_dock_regate_waiting_for_a_slot_goes_before_the_head_of_the_line() {
         assert!(
-            !may_launch(2, 1, 3, 0),
+            !admits(2, 1, 3, Requester::Car),
             "the one free slot is the dock's, not the head of the line's"
         );
         assert!(
-            may_launch(1, 1, 3, 0),
+            admits(1, 1, 3, Requester::Car),
             "two free slots: the dock takes one, the head of the line the other"
         );
-        assert!(!may_launch(1, 1, 3, 1), "and second in line still waits");
         assert!(
-            may_launch(2, 0, 3, 0),
+            !admits(1, 2, 3, Requester::Car),
+            "and a second claim still waits"
+        );
+        assert!(
+            admits(2, 0, 3, Requester::Car),
             "no dock waiting is the line exactly as before"
         );
     }
 
     /// The same order at the door: a builder that arrives below the bound
     /// while the dock is waiting for that slot takes a place in line
-    /// rather than launching into it — and without `--wait`, is refused
-    /// with the dock named as the reason, not a crowd of running gates it
-    /// cannot see.
+    /// rather than launching into it, and the crowd it reads names the
+    /// dock as the reason, not running gates it cannot see.
     #[test]
     fn a_builder_arriving_below_the_bound_queues_behind_a_waiting_dock() {
         let live = vec!["gate-a".to_string(), "gate-b".into()];
         assert!(
             matches!(
-                admission(&live, 3, false, "m.yaml", true, 0, QUEUE_CAP, 1, &[]),
+                admission(&live, 3, false, "m.yaml", 1, &[]),
                 Admission::Queue
             ),
             "the free slot is the dock's: a waiting builder queues"
         );
-        let Admission::Refuse(why) =
-            admission(&live, 3, false, "m.yaml", false, 0, QUEUE_CAP, 1, &[])
-        else {
-            panic!("without --wait there is no process to hold the place")
-        };
-        assert!(why.contains("dock"), "the refusal names the dock: {why}");
+        let why = crowd_refusal(&live, &[], 1, 3).expect("the dock is a crowd");
+        assert!(why.contains("dock"), "the crowd names the dock: {why}");
         assert!(
             matches!(
-                admission(&live, 3, false, "m.yaml", true, 0, QUEUE_CAP, 0, &[]),
+                admission(&live, 3, false, "m.yaml", 0, &[]),
                 Admission::Launch
             ),
             "no dock waiting launches exactly as before"
@@ -11799,7 +10660,7 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         let train = vec!["PR train 2026-10-10 07:09".to_string()];
         assert!(
             matches!(
-                admission(&live, 3, false, "m.yaml", true, 0, QUEUE_CAP, 0, &train),
+                admission(&live, 3, false, "m.yaml", 0, &train),
                 Admission::Queue
             ),
             "the free slot is the waiting train's: a waiting builder queues"
@@ -11933,21 +10794,11 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         let during =
             dock_waiting(&cars, &trains, &[], Some(&fresh), now, QUEUE_PLACE_TTL_SECS).unwrap();
         assert!(
-            may_launch(1, during, 2, 0),
+            admits(1, during, 2, Requester::Car),
             "a train uses one bay; the queued car takes the spare"
         );
         assert!(matches!(
-            admission(
-                &["train-gate".into()],
-                2,
-                false,
-                "m.yaml",
-                true,
-                0,
-                QUEUE_CAP,
-                during,
-                &[]
-            ),
+            admission(&["train-gate".into()], 2, false, "m.yaml", during, &[]),
             Admission::Launch
         ));
         trains[0]["steps"][0]["status"] = json!("completed");
@@ -11959,7 +10810,7 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
                 "the old claim immediately regains first place without another refresh"
             );
             assert!(
-                !may_launch(1, clear, 2, 0),
+                !admits(1, clear, 2, Requester::Car),
                 "a newer builder cannot consume the dock's first free bay"
             );
             assert_eq!(
@@ -12012,7 +10863,7 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         let after = count(std::slice::from_ref(&ran), std::slice::from_ref(&builder));
         assert_eq!(after, 1, "the track train has left its bay");
         assert!(
-            !may_launch(1, after, 2, 0),
+            !admits(1, after, 2, Requester::Car),
             "a newer builder must not take the bay the track train just freed"
         );
         for md in [
@@ -12030,36 +10881,6 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
                 "a train with no gate of its own on a bay frees none: {md}"
             );
         }
-    }
-
-    /// The estimate is arithmetic on the measured median (2026-09-08:
-    /// median 18.2 min over 30 runs), a gate at a time — a number the
-    /// waiting builder can decide on, not a promise.
-    #[test]
-    fn the_estimated_wait_grows_one_gate_per_wave() {
-        assert_eq!(estimated_wait_minutes(0, 3), MEDIAN_GATE_MINUTES);
-        assert_eq!(estimated_wait_minutes(2, 3), MEDIAN_GATE_MINUTES);
-        assert_eq!(estimated_wait_minutes(3, 3), 2 * MEDIAN_GATE_MINUTES);
-        assert_eq!(
-            estimated_wait_minutes(0, 0),
-            MEDIAN_GATE_MINUTES,
-            "no divide by zero"
-        );
-    }
-
-    /// THE LINE THE BUILDER READS NAMES THE PACKET IT IS WAITING ON —
-    /// the same discipline as `verdict_line`: two waiters share a
-    /// console, so a line whose owner has to be guessed is no line.
-    #[test]
-    fn the_queued_line_names_its_packet_its_branch_and_its_place() {
-        let l = queued_line("f451af16-0000-0000-0000-000000000000", "feat/x", 1, 4, 3);
-        assert!(l.contains("f451af16"), "{l}");
-        assert!(l.contains("feat/x"), "{l}");
-        assert!(
-            l.contains("2 of 4"),
-            "one-based place, of the whole line: {l}"
-        );
-        assert!(l.contains("min"), "and what the wait costs: {l}");
     }
 
     /// The workspace-shape guard runs BEFORE a packet exists, which
@@ -12158,8 +10979,8 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         );
         // The car-side readers of the bound are that predicate:
         // `crowd_refusal` refuses at the bound and when a waiting train
-        // claims the last free bay, naming the train; `may_launch` counts
-        // the claims ahead of a waiter's place against the same line.
+        // claims the last free bay, naming the train; the resident
+        // supervisor counts the claims ahead of a request the same way.
         let live: Vec<String> = vec!["a".into(), "b".into(), "c".into()];
         assert!(crowd_refusal(&live, &[], 0, 3).is_some());
         let two: Vec<String> = vec!["a".into(), "b".into()];
@@ -12170,9 +10991,12 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
             why.contains("PR train 2026-10-10 07:09") && why.contains("goes first"),
             "the refusal names the waiting train: {why}"
         );
-        assert!(!may_launch(3, 0, 3, 0));
-        assert!(may_launch(2, 0, 3, 0) && !may_launch(2, 0, 3, 1));
-        assert!(!may_launch(2, 1, 3, 0), "a waiting train is a claim ahead");
+        assert!(!admits(3, 0, 3, Requester::Car));
+        assert!(admits(2, 0, 3, Requester::Car) && !admits(2, 1, 3, Requester::Car));
+        assert!(
+            !admits(2, 1, 3, Requester::Car),
+            "a waiting train is a claim ahead"
+        );
     }
 
     /// The claim a waiting train holds is read off the system of record:
@@ -14575,7 +13399,7 @@ mod hand_to_gate_tests {
             .find("let receipt = reservation::submit(&http, &intent")
             .expect("the durable submission's acceptance");
         let block = &src[accepted..];
-        let block = &block[..block.find("return if wait").expect("its end")];
+        let block = &block[..block.find("car_into_gate(branch").expect("its end")];
         assert!(
             block.contains("hand_to_gate("),
             "the accepted durable submission must hand the run to the gate: {block}"
@@ -14600,5 +13424,65 @@ mod hand_to_gate_tests {
                  worker's retirement, so the slot and the worker are given up at one point"
             );
         }
+    }
+}
+
+/// THE QUEUED WAITER IS RETIRED (backlog 7d9fdff2). Since policy v10
+/// (e1943ef0, 2026-10-19) every `boss gate` is a durable submission the
+/// resident supervisor launches; the process-held place in line — the
+/// waiter's heartbeat, its own Job create, the line it merged with the
+/// resident one — ran only for a policy row naming the legacy owner,
+/// and none has since. Measured 2026-11-15: train-conductor v12 names
+/// resident and both open gate-runs were durable.
+#[cfg(test)]
+mod retired_waiter_tests {
+    /// The waiter's code is gone from the tree, not merely unreached:
+    /// what wrote a place (its patch and heartbeat loop) and what merged
+    /// one into the resident line — including the tiered line's count of
+    /// legacy places ahead (`legacy_ahead`, 64d960e7). The READERS of old
+    /// places (the abandoned list `boss orient` prints) stay while residue
+    /// can exist, and so does `resident_places`: the waiter was its first
+    /// reader, and the dock's count of places past the age bound
+    /// (`line_order::places_past_the_bound_now`, 7c2ad89b) is its second.
+    /// Each name is spelled in halves so this test's own text is not the
+    /// match.
+    #[test]
+    fn the_legacy_queued_waiter_is_not_compiled() {
+        let src = [
+            include_str!("gate.rs"),
+            include_str!("gate/reservation.rs"),
+            include_str!("gate/reservation/line_order.rs"),
+        ]
+        .concat();
+        for gone in [
+            ["async fn wait_", "for_slot("].concat(),
+            ["fn queue_place", "_patch("].concat(),
+            ["fn mixed", "_line("].concat(),
+            ["fn places_taken", "_before("].concat(),
+            ["fn legacy", "_ahead("].concat(),
+            ["const QUEUE", "_CAP"].concat(),
+        ] {
+            assert!(
+                !src.contains(&gone),
+                "{gone:?} is still compiled: the legacy queued waiter was retired (7d9fdff2)"
+            );
+        }
+    }
+
+    /// A row naming the retired owner is refused, naming the policy
+    /// version it read and this item; a resident row passes unchanged.
+    #[test]
+    fn a_policy_naming_the_legacy_owner_is_refused() {
+        let row = |owner: &str| serde_json::json!({"name": "train-conductor", "version": 9, "gate_queue_owner": owner});
+        assert_eq!(
+            super::resident_policy(row("resident")).unwrap(),
+            row("resident")
+        );
+        let why = format!("{:#}", super::resident_policy(row("legacy")).unwrap_err());
+        assert!(
+            why.contains("7d9fdff2") && why.contains("legacy") && why.contains("v9"),
+            "{why}"
+        );
+        assert!(why.contains("Nothing was filed"), "{why}");
     }
 }

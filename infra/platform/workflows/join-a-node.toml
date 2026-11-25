@@ -21,6 +21,7 @@ label = "Join a node"
 category = "platform"
 subject_kinds = ["custom"]
 owning_team = "platform"
+# department stays until boss_jobs::department reads the station owner.
 metadata = { owner = "9660c60f-eb47-4405-ae08-fcbb30c71e5f", department = "it" }
 description = "Admitting a machine to the cluster, as a protocol rather than a runbook. Every step demands the evidence that a node which reports Ready can still be broken: twice in one week a node joined, passed every Kubernetes health check, and could not pull an image or had never finished booting. The runbook said to check; nothing made anyone check. Each step here refuses to complete without the measurement."
 
@@ -29,37 +30,51 @@ title = "opened"
 kind = "trigger"
 ready_when = "true"
 title_template = "Join a node: {metadata.node}"
-authority_role = "platform-admin"
+audience = { role = "platform-admin" }
+
+[[workflow.step]]
+title = "authorize-netboot"
+kind = "sign-off"
+ready_when = "steps.opened.done"
+title_template = "Authorize network boot for {metadata.node}"
+audience = { role = "platform-admin" }
+# A verified browser signer, never a machine-header asserted actor,
+# authorizes the physical machine BEFORE maintenance-mode measurements.
+sign_offs_required = ["platform-admin"]
+fields = [{ name = "hardware_addr", field_type = "string", required = true, writer = "signer" }]
+metadata_defaults = { procedure = "The human platform administrator reads hardware_addr from the physical machine's firmware or PXE banner and enters it in this signed-in browser before network boot. Approve the authorization through the existing sign-off door. This key's signer writer refuses machine-header or asserted-actor writes. The forge reads only completed protected authorizations on open joins, normalizes uppercase and dash-separated MACs, and refreshes every minute. An old packet without this authorization step permits no PXE answer: use the explicit protocol conversion door, never patch its fields. A refused source read answers nobody and records its named reason on the netboot maintenance packet. No add-MAC or remove-MAC car is needed.", context_md = "Authorize only the firmware MAC read from the physical machine being admitted. This allows it to boot the estate-declared Talos image into maintenance mode; it does not apply cluster configuration." }
 
 [[workflow.step]]
 title = "measure"
 kind = "task"
-ready_when = "steps.opened.done"
+ready_when = 'steps.authorize-netboot.done AND steps.authorize-netboot.metadata.decision = "approved"'
 title_template = "Measure {metadata.node} in maintenance mode"
-authority_role = "platform-admin"
+audience = { role = "platform-admin" }
 fields = [
-  { name = "hardware_addr", field_type = "string", required = true },
   { name = "install_disk", field_type = "string", required = true },
   { name = "schematic", field_type = "string", required = true },
 ]
+metadata_defaults = { procedure = "After the completed network-boot authorization is reflected by the forge, boot the physical machine into maintenance mode and record the actual install_disk and schematic. The MAC belongs to authorize-netboot, not this measurement. Claiming apply makes the next refresh retire the MAC; apply must observe the served script's retirement before configuration rather than guess a timer has fired." }
 
 [[workflow.step]]
 title = "apply"
 kind = "task"
 ready_when = "steps.measure.done"
 title_template = "Apply config to {metadata.node}"
-authority_role = "platform-admin"
+audience = { role = "platform-admin" }
 fields = [
   { name = "applied_at", field_type = "string", required = true },
   { name = "install_disk_confirmed", field_type = "string", required = true },
+  { name = "netboot_retired", field_type = "non-empty-string", required = true },
 ]
+metadata_defaults = { procedure = "Claim this step FIRST: that makes the next forge allowlist refresh exclude this join. Read the actual served boot.ipxe from the forge's estate-declared netboot address and wait until the normalized hardware_addr no longer appears in its iseq MAC guards, before applying configuration or allowing the node to reboot. The response must be the BOSS iPXE script for the declared Talos pair, with the default exit before the boot label; an unavailable, empty or malformed response is not retirement. Retain the source URL, read time and complete response original or attachment id in netboot_retired. Never substitute a remembered elapsed minute, the packet's status, a rendered source file or a hand-edited allowlist for that served read. Only after that evidence, apply the measured configuration through the supported maintenance-mode apply door or the person's recorded operator act, and record applied_at and install_disk_confirmed. This receipt requirement records the actor's observed precondition; it does not claim an automatic apply implementation or a new passkey bypass." }
 
 [[workflow.step]]
 title = "verify-boot"
 kind = "task"
 ready_when = "steps.apply.done"
 title_template = "Boot verified on {metadata.node}"
-authority_role = "platform-admin"
+audience = { role = "platform-admin" }
 fields = [
   { name = "stage", field_type = "string", required = true },
   { name = "uptime_minutes", field_type = "string", required = true },
@@ -71,7 +86,7 @@ title = "verify-registry"
 kind = "task"
 ready_when = "steps.verify-boot.done"
 title_template = "Registry verified on {metadata.node}"
-authority_role = "platform-admin"
+audience = { role = "platform-admin" }
 fields = [{ name = "image_pulled", field_type = "string", required = true }]
 # The three procedures below name the forge's doors for these steps
 # (backlog 01927489): w-2's join (829f75a8) closed them with kubectl run
@@ -83,7 +98,7 @@ title = "verify-role"
 kind = "task"
 ready_when = "steps.verify-registry.done"
 title_template = "Role verified on {metadata.node}"
-authority_role = "platform-admin"
+audience = { role = "platform-admin" }
 fields = [
   { name = "labels", field_type = "string", required = true },
   { name = "declared_in", field_type = "string", required = true },
@@ -95,7 +110,7 @@ title = "prove"
 kind = "task"
 ready_when = "steps.verify-role.done"
 title_template = "Real work proven on {metadata.node}"
-authority_role = "platform-admin"
+audience = { role = "platform-admin" }
 fields = [
   { name = "workload", field_type = "string", required = true },
   { name = "evidence", field_type = "string", required = true },
@@ -107,16 +122,16 @@ title = "joined"
 kind = "outcome"
 ready_when = "steps.prove.done"
 title_template = "Joined: {metadata.node}"
-authority_role = "platform-admin"
+audience = { role = "platform-admin" }
 metadata_defaults = { outcome_kind = "completed" }
 terminal = { outcome = "joined" }
 
 [[workflow.step]]
 title = "abandoned"
 kind = "outcome"
-ready_when = "steps.measure.done"
+ready_when = 'steps.measure.done OR (steps.authorize-netboot.done AND steps.authorize-netboot.metadata.decision != "approved")'
 title_template = "Not joined: {metadata.node}"
-authority_role = "platform-admin"
+audience = { role = "platform-admin" }
 metadata_defaults = { outcome_kind = "withdrawn" }
 terminal = { outcome = "abandoned" }
 fields = [{ name = "reason", field_type = "string", required = true }]

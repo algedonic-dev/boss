@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 import importlib.util
+from datetime import datetime
 
 GIB = 1073741824
 TARGET = ('boss-dev', 'boss-dev-work')
@@ -80,6 +81,56 @@ def whole(value, kind, namespace):
         names.add(ident['name'])
         uids.add(ident['uid'])
     return rows
+
+
+def current_csi_plugin(value, node):
+    """Validate the complete census, then qualify only the selected plugin.
+
+    Deletion of an unrelated pod is diagnostic, not evidence against the
+    current implementation. Keep original rows intact for qualification.
+    """
+    need(type(value) is dict and type(value.get('items')) is list, 'typed complete CSI list missing')
+    projected = []
+    for row in value['items']:
+        need(type(row) is dict and type(row.get('metadata')) is dict, 'CSI pod metadata missing')
+        meta = row['metadata']
+        deletion = meta.get('deletionTimestamp')
+        if deletion is not None:
+            need(type(deletion) is str and re.fullmatch(
+                r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})',
+                deletion) is not None, 'CSI deletion timestamp malformed')
+            datetime.fromisoformat(deletion.replace('Z', '+00:00'))
+        projected.append(dict(row, metadata={k: v for k, v in meta.items() if k != 'deletionTimestamp'}))
+    # This projection removes only deletion state, retaining every identity
+    # and the full list envelope for the ordinary completeness/duplicate checks.
+    whole(dict(value, items=projected), 'Pod', 'longhorn-system')
+    selected, excluded = [], []
+    for row in value['items']:
+        spec = row.get('spec')
+        need(type(spec) is dict, 'CSI pod relation unavailable')
+        containers = spec.get('containers')
+        need(type(containers) is list and containers and all(
+            type(c) is dict and type(c.get('name')) is str and c['name'] for c in containers),
+            'CSI pod container relation unavailable')
+        names = [c['name'] for c in containers]
+        need(len(set(names)) == len(names), 'CSI pod container identity duplicated')
+        assigned = spec.get('nodeName')
+        need(assigned is None or type(assigned) is str and assigned, 'CSI pod node relation malformed')
+        is_plugin = 'longhorn-csi-plugin' in names
+        need(not is_plugin or assigned is not None, 'CSI plugin node relation unavailable')
+        if is_plugin and assigned == node:
+            selected.append(row)
+        elif row['metadata'].get('deletionTimestamp') is not None:
+            meta = row['metadata']
+            excluded.append(dict(kind=row['kind'], apiVersion=row['apiVersion'], namespace=meta['namespace'],
+                                 name=meta['name'], uid=meta['uid'], node=assigned,
+                                 deletionTimestamp=meta['deletionTimestamp'],
+                                 excluded_because='other-node' if is_plugin else 'not-csi-plugin'))
+            need(len(excluded) <= 64 and len(json.dumps(excluded).encode()) <= 32768,
+                 'CSI deletion diagnostic exceeds bounded evidence budget')
+    need(len(selected) == 1, 'current CSI plugin identity unavailable or ambiguous')
+    identity(selected[0], 'Pod', namespace='longhorn-system')
+    return selected[0], {'node': node, 'excluded_deleting': sorted(excluded, key=lambda p: (p['name'], p['uid']))}
 
 
 def qualified_longhorn_image(value, component):
@@ -269,10 +320,7 @@ def _plan(r, requested):
     # StorageClass flag. Actual mounted expansion is a separate postcondition.
     # https://longhorn.io/docs/1.11.3/nodes-and-volumes/volumes/expansion/
     need(qualified_longhorn_image(status['currentImage'], 'engine'), 'unqualified engine version')
-    plugins = [p for p in whole(r['csi_pods'], 'Pod', 'longhorn-system') if p['spec'].get('nodeName') == pod_id['node']
-               and any(c['name'] == 'longhorn-csi-plugin' for c in p['spec']['containers'])]
-    need(len(plugins) == 1, 'current CSI plugin identity unavailable or ambiguous')
-    plugin = plugins[0]
+    plugin, csi_selection = current_csi_plugin(r['csi_pods'], pod_id['node'])
     implementation = [c for c in plugin['spec']['containers'] if c['name'] == 'longhorn-csi-plugin']
     runtime = [c for c in plugin['status']['containerStatuses'] if c['name'] == 'longhorn-csi-plugin']
     need(len(implementation) == len(runtime) == 1 and plugin['status']['phase'] == 'Running'
@@ -299,7 +347,7 @@ def _plan(r, requested):
     # tmux client between render and approval voided 06873bac (4f60b5b2).
     binding = {k: mount[k] for k in ('filesystem', 'source', 'mountpoint', 'device', 'boot_id')}
     live = {'basis': 'live figures admission was judged on; printed and recorded, never signed (4f60b5b2)',
-            'disks': ledger_rows,
+            'disks': ledger_rows, 'csi_selection': csi_selection,
             'mount': {'available_bytes': mount['available_bytes'], 'processes': processes}}
     proposal = {'purpose': 'dev-work-volume', 'claim': dict(claim, namespace=TARGET[0]), 'pv': pv_id,
             'summary': f'Grow boss-dev/boss-dev-work from {before//GIB}Gi to {wanted//GIB}Gi; '

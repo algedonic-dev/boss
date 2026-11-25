@@ -232,8 +232,21 @@ fn the_proof_runs_as_the_gate_runs() {
         json!(["ALL"])
     );
     // The gate's own image: resident on the build node, GNU cp with
-    // --reflink, and it moves when the gate's does (CLAUDE.md §9a).
-    assert_eq!(proof["image"], gate["image"]);
+    // --reflink, and it moves when the gate's does (CLAUDE.md §9a). It is
+    // NOT written here a second time: the verb fills $GATE_PROOF_IMAGE
+    // from the gate container's line at apply, so the digest lives once
+    // (backlog dafb35b4 moved that line from a tag to a digest, and the
+    // copy that stood here was left behind — gate-run a3ecb22d, red).
+    // prove_gate_volume_applies_the_tree_s_job_… holds what the verb
+    // sends to the gate's image as this file's YAML parse reads it.
+    assert_eq!(
+        proof["image"], "$GATE_PROOF_IMAGE",
+        "the proof's image is the gate's, substituted at apply — never a copy"
+    );
+    assert!(
+        gate["image"].as_str().is_some_and(|i| !i.is_empty()),
+        "{RUNNER}: the gate container names an image: {gate}"
+    );
     assert_eq!(pod["imagePullSecrets"], gate_pod["imagePullSecrets"]);
 }
 
@@ -270,7 +283,14 @@ fn the_proof_is_pinned_to_the_node_the_verb_names_and_never_a_control_plane() {
             .filter(|l| l.contains("$GATE_PROOF_NODE"))
             .count(),
         1,
-        "the node placeholder is the one substitution"
+        "the node placeholder is the verb's one substitution from a caller"
+    );
+    assert_eq!(
+        code.iter()
+            .filter(|l| l.contains("$GATE_PROOF_IMAGE"))
+            .count(),
+        1,
+        "the image placeholder is the other, filled from the gate's line"
     );
 }
 
@@ -608,13 +628,18 @@ impl Cluster {
     }
 
     fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+        self.run_script(&repo_root().join(SCRIPT), args, env)
+    }
+
+    /// The verb from another checkout (a copy whose files a test changes).
+    fn run_script(&self, script: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
         let path = format!(
             "{}:{}",
             self.dir.join("bin").display(),
             std::env::var("PATH").unwrap_or_default()
         );
         let mut c = Command::new("bash");
-        c.arg(repo_root().join(SCRIPT))
+        c.arg(script)
             .args(args)
             .env("PATH", path)
             .env_remove("HOME")
@@ -712,14 +737,24 @@ fn prove_gate_volume_applies_the_tree_s_job_and_prints_its_log_and_the_effect() 
     let o = c.run(&["w-1"], &[]);
     let out = text(&o);
     assert!(o.status.success(), "{out}");
-    // What the create was handed is the tree's manifest, the node filled in.
+    // What the create was handed is the tree's manifest, the node filled
+    // in and the image the gate container's — as gate-runner.yaml's YAML
+    // parse reads it, not as the script's own read does, so the two reads
+    // are held equal here (CLAUDE.md §9a).
+    let (_, gate) = the_gate();
+    let image = gate["image"].as_str().expect("the gate names an image");
     let sent = c.read("sent.yaml");
     let want = std::fs::read_to_string(repo_root().join(MANIFEST))
         .expect("manifest")
-        .replace("$GATE_PROOF_NODE", "w-1");
+        .replace("$GATE_PROOF_NODE", "w-1")
+        .replace("$GATE_PROOF_IMAGE", image);
     assert_eq!(
         sent, want,
-        "the tree's manifest, with only the node substituted"
+        "the tree's manifest, with only the node and the gate's image substituted"
+    );
+    assert!(
+        out.contains(&format!("runs in the gate's image {image}")),
+        "the run names the image it applied:\n{out}"
     );
     // The whole log, every line.
     for line in [
@@ -916,6 +951,106 @@ fn a_previous_proof_that_will_not_go_stops_the_run_before_any_create() {
         assert!(!c.created(), "{mode}: {:?}", c.calls());
         assert!(effect_lines(&out).is_empty(), "{mode}: {out}");
     }
+}
+
+/// A copy of the verb's checkout under `dir` — the script, the libraries it
+/// sources, and the gate-runner directory with `runner` as gate-runner.yaml
+/// — and the path of the copied script.
+fn checkout_with_runner(dir: &Path, runner: &str) -> PathBuf {
+    let tree = dir.join("tree");
+    for sub in [
+        "infra/forge",
+        "infra/gate-runner",
+        "infra/lib",
+        "infra/estate",
+    ] {
+        std::fs::create_dir_all(tree.join(sub)).expect("tree");
+    }
+    // The two libraries the script sources (sor.sh and ops-credentials.sh
+    // with what they source), whole, so the copy cannot miss one.
+    for sub in ["infra/lib", "infra/estate"] {
+        let ok = Command::new("cp")
+            .arg("-R")
+            .arg(repo_root().join(sub).join("."))
+            .arg(tree.join(sub))
+            .status()
+            .expect("cp runs");
+        assert!(ok.success(), "copy {sub}");
+    }
+    for file in [SCRIPT, "infra/forge/cluster-node-lib.sh", MANIFEST] {
+        std::fs::copy(repo_root().join(file), tree.join(file)).expect("copy");
+    }
+    write_file(&tree.join(RUNNER), runner);
+    tree.join(SCRIPT)
+}
+
+#[test]
+fn a_gate_line_the_verb_cannot_read_as_one_image_is_refused_before_any_door() {
+    // The proof runs in the gate's image, read off the gate container's
+    // line at apply (backlog dafb35b4). A checkout whose line the verb
+    // cannot read as exactly ONE image reference is refused, nothing
+    // opened — never a proof in some other image, never a sed fed a
+    // string it was not built for.
+    let runner = std::fs::read_to_string(repo_root().join(RUNNER)).expect("gate-runner");
+    let name = runner
+        .lines()
+        .find(|l| l.trim() == "- name: gate")
+        .expect("the gate container");
+    let indent = &name[..name.len() - name.trim_start().len()];
+    let image = runner
+        .lines()
+        .skip_while(|l| *l != name)
+        .nth(1)
+        .expect("the line after the gate's name")
+        .to_string();
+    assert!(
+        image.starts_with(&format!("{indent}  image: ")),
+        "{RUNNER}: the gate's image is the line right after its name, which is where the verb \
+         and infra/agent/image-witness.py both read it: {image:?}"
+    );
+    let cases = [
+        (
+            "an image that is not next to the name",
+            runner.replacen(
+                &format!("{name}\n"),
+                &format!("{name}\n{indent}  # a comment\n"),
+                1,
+            ),
+        ),
+        (
+            "two gate containers",
+            format!("{runner}---\n{name}\n{image}\n"),
+        ),
+        (
+            "a reference that is not one",
+            runner.replacen(
+                &image,
+                &format!("{indent}  image: reg.test/ci@sha256:abc|x"),
+                1,
+            ),
+        ),
+    ];
+    for (case, doctored) in cases {
+        let c = Cluster::new("prove-gate-line");
+        let script = checkout_with_runner(&c.dir, &doctored);
+        let o = c.run_script(&script, &["w-1"], &[]);
+        let out = text(&o);
+        assert_eq!(o.status.code(), Some(78), "{case}: {out}");
+        assert!(
+            out.contains("gate-runner.yaml"),
+            "{case}: names the file: {out}"
+        );
+        assert!(
+            c.calls().is_empty(),
+            "{case}: no door opened: {:?}",
+            c.calls()
+        );
+    }
+    // The control: the same copy with the tree's own gate-runner.yaml runs.
+    let c = Cluster::new("prove-gate-line-control");
+    let script = checkout_with_runner(&c.dir, &runner);
+    let o = c.run_script(&script, &["w-1"], &[]);
+    assert!(o.status.success(), "the copied checkout runs: {}", text(&o));
 }
 
 #[test]

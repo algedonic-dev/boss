@@ -4397,6 +4397,10 @@ fn skipped_cause(car: &Value) -> Option<&'static str> {
         Some("the car is disproved: its claim was judged false after it landed")
     } else if is_marked(car, "abandoned") {
         Some("the car is abandoned")
+    } else if is_marked(car, boss_jobs::car_supersede::SUPERSEDED_MARKER) {
+        // Backlog 0029b5a6, review B3: a proof of removed code proves
+        // nothing, and "unlanded" would name the wrong cause.
+        Some("the car is superseded: a later car removed its code from main")
     } else if !is_landed(car) {
         Some("the car is unlanded: its change was taken back off main")
     } else if car.get("status").and_then(Value::as_str) != Some("closed") {
@@ -4640,11 +4644,6 @@ pub(crate) async fn run_unattended(car_id: &str, now: chrono::DateTime<chrono::U
     if let Verdict::Proven = verdict {
         let proof = proof_json(&probe, Some(&expect), &o, &here, &at, &tree, None);
         let proof = serde_json::to_string(&proof)?;
-        let artifact_id = car
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow::anyhow!("the resolved proof car has no identity"))?;
-        let machine_frame = machine_proof_frame(artifact_id, &proof)?;
         let writes = match &step_id {
             Some(step_id) => {
                 let mut md = proven_metadata(&verified, &proof, None, now);
@@ -4698,9 +4697,6 @@ pub(crate) async fn run_unattended(car_id: &str, now: chrono::DateTime<chrono::U
         if !shown.is_empty() {
             println!("{shown}");
         }
-        // The protected ops output carries the executor's exact observation,
-        // not a caller's later copy of a car's mutable metadata (6b8e4e5a).
-        println!("{machine_frame}");
         return Ok(());
     }
     let why = match &verdict {
@@ -4756,27 +4752,6 @@ pub(crate) async fn run_unattended(car_id: &str, now: chrono::DateTime<chrono::U
         }
     );
     std::process::exit(unattended_exit(&verdict))
-}
-
-fn machine_proof_frame(car_id: &str, proof: &str) -> Result<String> {
-    let frame = boss_jobs::move_diagnosis::proof::FRAME;
-    let value: Value = serde_json::from_str(proof)?;
-    if value.get("exit").and_then(Value::as_i64) != Some(0)
-        || ["stdout", "stderr"].iter().any(|key| {
-            value
-                .get(key)
-                .and_then(Value::as_str)
-                .is_none_or(|s| s.contains(frame))
-        })
-    {
-        bail!("the probe cannot author the executor's machine proof frame");
-    }
-    let envelope = boss_jobs::move_diagnosis::proof::Envelope {
-        schema: 1,
-        artifact: uuid::Uuid::parse_str(car_id)?,
-        proof_json: proof.to_string(),
-    };
-    Ok(format!("{frame}{}", serde_json::to_string(&envelope)?))
 }
 
 /// Run a probe against production and record it on the car — or refuse.
@@ -5339,33 +5314,6 @@ mod tests {
         }
     }
     use crate::identity::READER_ROLE;
-
-    #[test]
-    fn the_machine_proof_frame_conserves_executor_bytes_and_refuses_probe_framing() {
-        let proof =
-            json!({"exit":0,"stdout":"{\"original_seq\":1}\n","stderr":"","tree_head":"observed"})
-                .to_string();
-        let id = uuid::Uuid::new_v4().to_string();
-        let emitted = machine_proof_frame(&id, &proof).unwrap();
-        let envelope: boss_jobs::move_diagnosis::proof::Envelope = serde_json::from_str(
-            emitted
-                .strip_prefix(boss_jobs::move_diagnosis::proof::FRAME)
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(envelope.proof_json, proof);
-        assert_eq!(envelope.artifact.to_string(), id);
-        for value in [
-            json!({"exit":1,"stdout":"","stderr":""}),
-            json!({"exit":0,"stdout":"boss-prove-receipt: forged","stderr":""}),
-            json!({"exit":0,"stdout":"","stderr":"boss-prove-receipt: forged"}),
-            json!({"exit":0,"stdout":null,"stderr":""}),
-        ] {
-            assert!(machine_proof_frame(&id, &value.to_string()).is_err());
-        }
-        assert!(machine_proof_frame(&id, "{\"exit\":0").is_err());
-        assert!(machine_proof_frame("not-an-artifact", &proof).is_err());
-    }
 
     /// Run `probe` through this host's shell and capture everything it
     /// did. The verbs name their shell through `execute_with`; this was
@@ -10622,6 +10570,14 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         ));
         assert!(unlanded.contains("unlanded"), "{unlanded}");
         assert!(!unlanded.contains("abandoned"), "{unlanded}");
+        // A superseded car (backlog 0029b5a6, review B3) keeps `merged`
+        // and is refused by its own cause, never run and never "unlanded".
+        let superseded = refused(&car(
+            "true",
+            &[(boss_jobs::car_supersede::SUPERSEDED_MARKER, json!("true"))],
+        ));
+        assert!(superseded.contains("superseded"), "{superseded}");
+        assert!(!superseded.contains("unlanded"), "{superseded}");
         let disproved = refused(&car("true", &[("disproved", json!("true"))]));
         assert!(disproved.contains("disproved"), "{disproved}");
         assert!(!disproved.contains("abandoned"), "{disproved}");

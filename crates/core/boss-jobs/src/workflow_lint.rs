@@ -38,7 +38,11 @@
 //!   beside a disagreeing legacy `authority_role` is two answers to
 //!   "who is this for"; an audience shape nothing derives a selector
 //!   from yet (`department`, until f5ebd2e1 car 2) would publish a step
-//!   no queue holds. Both refused, naming the step.
+//!   no queue holds. Both refused, naming the step. And at a door that
+//!   holds the station roster ([`gate_active_at`]), a `station` audience
+//!   naming no active station, and an `owner` that is no active standing
+//!   station, are refused too — the same orphan by another spelling
+//!   (backlog e9bb77b3).
 //! - **Phase 8 — an agent block is runnable, and an agent-workable
 //!   step has one.** `agent = { … }` names a model the rate card
 //!   prices (else a run of it could not be costed) and a positive
@@ -70,6 +74,7 @@
 //! name the problem the whole time, and publish never asked it.
 
 use crate::registry::{StepSpec, WorkflowSpec, predicate_refs_job_metadata, predicate_step_refs};
+use crate::stations::StationSpec;
 use crate::step_registry::{StepRegistry, field_type_problem, validate_field_type};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -99,8 +104,26 @@ impl std::fmt::Display for WorkflowLintError {
 
 /// Validate a single WorkflowSpec. Returns every violation found; an
 /// empty Vec means the Workflow is viable.
+///
+/// STATION-BLIND: with no roster in hand, whether a named station exists
+/// is not judged here — the seed loader and the boot quarantine read a
+/// spec before any station row is seeded. Every publish door judges it,
+/// through [`gate_active_at`].
 pub fn validate_workflow(spec: &WorkflowSpec, registry: &StepRegistry) -> Vec<WorkflowLintError> {
+    validate_workflow_against(spec, registry, None)
+}
+
+fn validate_workflow_against(
+    spec: &WorkflowSpec,
+    registry: &StepRegistry,
+    stations: Option<&[StationSpec]>,
+) -> Vec<WorkflowLintError> {
     let mut errs = Vec::new();
+    // The same inert reader serves authoring and every publication door.
+    // A declaration supplies structure, never permission to execute it.
+    if let Err(why) = crate::packet_translation::declaration::read(spec, registry) {
+        errs.push(err(spec, "", why));
+    }
     // Phase 0 — metadata default value shapes.
     for step in &spec.steps {
         check_field_types_are_known(spec, step, &mut errs);
@@ -130,9 +153,13 @@ pub fn validate_workflow(spec: &WorkflowSpec, registry: &StepRegistry) -> Vec<Wo
     check_decisions_leave_a_record(spec, registry, &mut errs);
     // Phase 6 — a job-metadata-gated terminal must hold on create.
     check_terminals_hold_on_create(spec, &mut errs);
-    // Phase 7 — a step declares its audience once.
+    // Phase 7 — a step declares its audience once, and a station the
+    // row names is one that exists.
     for step in &spec.steps {
-        check_audience_is_declared_once(spec, step, &mut errs);
+        check_audience_is_declared_once(spec, step, stations, &mut errs);
+    }
+    if let Some(stations) = stations {
+        check_owner_is_a_standing_station(spec, stations, &mut errs);
     }
     // Phase 8 — an agent block is runnable.
     for step in &spec.steps {
@@ -238,14 +265,44 @@ fn check_agent_block_is_runnable(
 ///   the station registry. Admitting it would publish a step no queue
 ///   will ever hold — precisely the orphan this design exists to make
 ///   impossible — so it is refused, naming the car that lifts it.
+/// - **Declared at a station that does not exist** — judged only when
+///   the caller holds the active station rows (`stations` is `Some`;
+///   [`gate_active_at`]). `selectors_for` maps ANY station name to a
+///   selector, so the shape test above never fires for one; but a tree
+///   queue holds the step only where that name is inside its subtree
+///   (`station_queue::addressed_here`), and a name no row carries is
+///   inside none, the root's included. Found by tenant run ad88fe8f
+///   (2026-11-13): four steps declaring `{ station = "marketing" }`
+///   passed `boss tenant check` with no marketing station anywhere, and
+///   would have published steps no queue holds and `boss dispatch
+///   --next` never reaches (backlog e9bb77b3). A station matches by
+///   `name` or by tree `id`, the two spellings `addressed_here` reads.
 fn check_audience_is_declared_once(
     spec: &WorkflowSpec,
     step: &StepSpec,
+    stations: Option<&[StationSpec]>,
     errs: &mut Vec<WorkflowLintError>,
 ) {
     let Some(audience) = &step.audience else {
         return;
     };
+    if let (crate::audience::Audience::Station(name), Some(stations)) = (audience, stations)
+        && !stations.iter().any(|s| {
+            s.status == crate::registry::WorkflowStatus::Active
+                && (s.name == *name || s.id.as_deref() == Some(name.as_str()))
+        })
+    {
+        errs.push(err(
+            spec,
+            &step.title,
+            format!(
+                "declares `audience = {{ station = \"{name}\" }}` and no active station is \
+                 named `{name}` — published, the step would sit in no queue: no station's \
+                 subtree holds it and it has no assignee. Declare the station first, or name \
+                 one that exists."
+            ),
+        ));
+    }
     let derived = crate::audience::selectors_for(audience);
     if derived.is_empty() {
         errs.push(WorkflowLintError {
@@ -280,6 +337,44 @@ fn check_audience_is_declared_once(
             ),
         });
     }
+}
+
+/// Phase 7, the protocol's half: an `owner` the row names is an active
+/// standing station of the tree. The judgement is
+/// [`crate::station_tree::validate_protocol_owners`]' — one definition,
+/// which until backlog e9bb77b3 only a test over the platform bundle
+/// called, so no door asked it.
+///
+/// Only a row that NAMES an owner is judged. The same function refuses
+/// a row naming none, and that half is the platform bundle's pin
+/// (`every_platform_protocol_names_a_standing_owner_station`), not a
+/// door's: every tenant row and every fixture written before T6 names
+/// no owner, and a step with no placement and no owner is the case the
+/// role and individual audiences already route.
+fn check_owner_is_a_standing_station(
+    spec: &WorkflowSpec,
+    stations: &[StationSpec],
+    errs: &mut Vec<WorkflowLintError>,
+) {
+    if crate::station_tree::protocol_owner(spec).is_none() {
+        return;
+    }
+    for why in crate::station_tree::validate_protocol_owners(std::slice::from_ref(spec), stations) {
+        errs.push(err(spec, "", why));
+    }
+}
+
+/// Whether `spec` names a station anywhere this lint judges — a
+/// `station` audience on a step, or an `owner`. A door with no station
+/// roster refuses exactly these (no evidence is not a pass) and judges
+/// every other spec as it always has: one that names no station makes
+/// no claim a roster could refute.
+pub fn names_a_station(spec: &WorkflowSpec) -> bool {
+    crate::station_tree::protocol_owner(spec).is_some()
+        || spec
+            .steps
+            .iter()
+            .any(|s| matches!(s.audience, Some(crate::audience::Audience::Station(_))))
 }
 
 /// Phase 5: a decision must leave a record.
@@ -483,6 +578,20 @@ pub fn validate_all(specs: &[WorkflowSpec], registry: &StepRegistry) -> Vec<Work
 /// work in progress and may be saved in any state.
 pub fn gate_active(spec: &WorkflowSpec) -> Result<(), Vec<WorkflowLintError>> {
     gate_active_with(spec, &StepRegistry::v1())
+}
+
+/// [`gate_active`] judged against the ACTIVE station rows as well: a
+/// `station` audience must name one, and an `owner` must be an active
+/// standing one (backlog e9bb77b3). What every publish door and the
+/// editor's dry run call when they hold the station registry, and what
+/// `boss tenant check` calls over the platform station bundle. `stations`
+/// may carry retired rows; only active ones answer.
+pub fn gate_active_at(
+    spec: &WorkflowSpec,
+    stations: &[StationSpec],
+) -> Result<(), Vec<WorkflowLintError>> {
+    let errs = validate_workflow_against(spec, &StepRegistry::v1(), Some(stations));
+    if errs.is_empty() { Ok(()) } else { Err(errs) }
 }
 
 /// [`gate_active`] against a caller-supplied registry — for the
@@ -1242,6 +1351,13 @@ fn check_writers_are_resolvable(
     resolvable: &[&str],
     errs: &mut Vec<WorkflowLintError>,
 ) {
+    if let Err(reason) = crate::qualified_slice::validate_declaration(&step.metadata_defaults) {
+        errs.push(WorkflowLintError {
+            workflow: spec.kind.clone(),
+            step: step.title.clone(),
+            reason,
+        });
+    }
     if step
         .metadata_defaults
         .get(crate::credential_executor::KEY)
@@ -1722,6 +1838,40 @@ mod tests {
         assert_eq!(errs[0].step, "finish");
     }
 
+    /// Backlog e9bb77b3: with the roster in hand, a station audience must
+    /// name an ACTIVE station, by name or by tree id — the two spellings
+    /// `station_queue::addressed_here` reads. Station-blind
+    /// `validate_workflow` above admits all three; the door does not.
+    #[test]
+    fn at_a_door_holding_the_roster_a_station_audience_names_an_active_station() {
+        use crate::audience::Audience;
+        let rows = crate::seed_loader::load_stations(crate::station_seed::platform_stations_path())
+            .expect("the platform station bundle parses");
+        let review = rows
+            .iter()
+            .find(|s| s.name == "design-review")
+            .expect("the bundle declares design-review")
+            .clone();
+        let by_name = with_audience(Audience::Station("design-review".into()), None);
+        assert_eq!(gate_active_at(&by_name, &rows), Ok(()));
+        if let Some(id) = review.id.clone() {
+            let by_id = with_audience(Audience::Station(id), None);
+            assert_eq!(gate_active_at(&by_id, &rows), Ok(()));
+        }
+
+        let missing = with_audience(Audience::Station("marketing".into()), None);
+        assert!(validate_workflow(&missing, &StepRegistry::v1()).is_empty());
+        let errs = gate_active_at(&missing, &rows).expect_err("no marketing station");
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert_eq!(errs[0].step, "finish");
+        assert!(errs[0].reason.contains("`marketing`"), "{}", errs[0].reason);
+
+        // A retired row is history, not a station a queue is drawn from.
+        let mut retired = review;
+        retired.status = crate::registry::WorkflowStatus::Retired;
+        assert!(gate_active_at(&by_name, &[retired]).is_err());
+    }
+
     #[test]
     fn an_audience_no_reader_derives_from_yet_is_refused() {
         use crate::audience::Audience;
@@ -2080,6 +2230,29 @@ mod tests {
                 .any(|e| e.reason.contains("never a metadata default")),
             "{errs:?}"
         );
+    }
+
+    #[test]
+    fn a_slice_contract_is_strictly_opt_in_and_cannot_default_a_qualification() {
+        let mut spec = viable_spec("slice-contract");
+        let reg = StepRegistry::v1();
+        assert!(validate_workflow(&spec, &reg).is_empty());
+        spec.steps[1].metadata_defaults =
+            serde_json::json!({"claim_contract":"qualified-slice-v1"});
+        assert!(validate_workflow(&spec, &reg).is_empty());
+        for defaults in [
+            serde_json::json!({"claim_contract":null}),
+            serde_json::json!({"claim_contract":"other"}),
+            serde_json::json!({"slice_qualification":{"generation":1}}),
+        ] {
+            spec.steps[1].metadata_defaults = defaults;
+            assert!(
+                validate_workflow(&spec, &reg)
+                    .iter()
+                    .any(|e| e.reason.contains("claim_contract")
+                        || e.reason.contains("slice_qualification"))
+            );
+        }
     }
 
     /// Factory taxonomy M3 (item 0a78f8f8): `executor` also names an

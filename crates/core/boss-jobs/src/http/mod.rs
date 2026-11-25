@@ -36,8 +36,6 @@ mod flights;
 mod jobs;
 mod kinds;
 mod lease_sweep;
-mod move_admission;
-mod move_corrections;
 mod moves;
 mod plugins;
 mod pools;
@@ -123,9 +121,12 @@ pub struct JobsApiState<R: JobsRepository, B: EventBus> {
     /// deployment that runs no dispatcher, where no rule admits anything,
     /// so only a row's own presence steps and `on_complete_create` count.
     pub publish_rules: Option<Arc<dyn crate::department::rules::DispatcherRules>>,
-    /// Native identity aliases for reserved releases. Missing refuses aliases;
-    /// an exact named releaser remains independent of this registry.
-    pub release_actors: Option<Arc<dyn crate::agents::AgentsRegistry>>,
+    /// The agents registry, read by two doors: the release door's native
+    /// identity aliases (missing refuses aliases; an exact named releaser
+    /// remains independent of this registry), and the tree read's
+    /// machines, the automation rows that name each station (missing is
+    /// the read's named gap `machines_unavailable`, backlog 096a4354).
+    pub agents: Option<Arc<dyn crate::agents::AgentsRegistry>>,
     /// Step UX plugin registry — authored via /api/jobs/step-plugins.
     /// Same optionality semantics as `kind_registry`.
     pub plugin_registry: Option<Arc<dyn StepPluginRegistry>>,
@@ -303,7 +304,7 @@ impl<R: JobsRepository, B: EventBus> JobsApiState<R, B> {
             clock,
             kind_registry: None,
             publish_rules: None,
-            release_actors: None,
+            agents: None,
             plugin_registry: None,
             job_edges: None,
             stations: None,
@@ -367,6 +368,10 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
         axum::middleware::from_fn_with_state(shared.clone(), record_step_write_refusals::<R, B>);
     Router::new()
         .route("/api/claims", get(claims_console::read::<R, B>))
+        .route(
+            "/api/claims/capacity",
+            get(claims_console::capacity::<R, B>),
+        )
         .route("/api/claims/waiting", get(claims_console::waiting::<R, B>))
         .route(
             "/api/claims/{acquisition}/return",
@@ -440,26 +445,6 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
         // as a page after a seq and as a stream that resumes from one.
         .route("/api/yard/moves", get(yard_moves::<R, B>))
         .route("/api/yard/moves/stream", get(yard_moves_stream::<R, B>))
-        .route(
-            "/api/yard/moves/{seq}/diagnoses",
-            post(move_corrections::diagnosis::<R, B>),
-        )
-        .route(
-            "/api/yard/moves/{seq}/diagnoses/{diagnosis}/admission-observations",
-            post(move_admission::observe::<R, B>),
-        )
-        .route(
-            "/api/yard/moves/{seq}/diagnoses/{diagnosis}/admission-observations/{request}",
-            get(move_admission::get::<R, B>),
-        )
-        .route(
-            "/api/yard/moves/{seq}/corrections",
-            post(move_corrections::correction::<R, B>),
-        )
-        .route(
-            "/api/yard/moves/{seq}/withdrawals",
-            post(move_corrections::withdrawal::<R, B>),
-        )
         // THE ROUTES (design e765b3fc §2b, car R2): every line the map
         // may draw, derived from the protocols, the declared hand-offs
         // and the moves record — each with the sources that support it.

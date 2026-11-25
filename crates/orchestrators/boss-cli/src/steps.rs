@@ -91,7 +91,8 @@ pub enum Cmd {
         /// `boss gate` refuses a park without `--hold` on (backlog
         /// 486dde37). A `build` or `design` route without it names the
         /// areas. The list is read from the worktree the verb runs in,
-        /// else the checkout `BOSS_TREE` names (the pod's shim sets it),
+        /// else the tree `BOSS_TREE` names (the published door sets it
+        /// to its own generation; without isolation, the pod's shim),
         /// else the one this binary was built from; with none of them it
         /// refuses before writing, naming each (backlog a693cf9d).
         #[arg(long, value_name = "AREA", requires = "trust_reason")]
@@ -1098,6 +1099,7 @@ pub(crate) struct Wire {
     http: crate::machine_http::MachineClient,
     base: String,
     caller: Option<identity::Caller>,
+    hold_now: fn() -> Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl Wire {
@@ -1165,6 +1167,7 @@ impl Wire {
             http: crate::sor_client::machine_client()?,
             base,
             caller,
+            hold_now: || Some(boss_clock_client::wall_now()),
         })
     }
 
@@ -1420,6 +1423,8 @@ impl Wire {
         step: &Value,
         writes: &Map<String, Value>,
     ) -> Result<()> {
+        let packet = self.packet(job_id).await?;
+        recovery_hold_check(&packet, writes, (self.hold_now)())?;
         let step_id = step_id(step)?;
         if !writes.is_empty() {
             self.patch_step_metadata(job_id, step_id, Value::Object(writes.clone()))
@@ -1427,6 +1432,45 @@ impl Wire {
         }
         let body = boss_jobs::flow_resources::exiting(step, completed_status());
         self.put_step(job_id, step_id, body).await
+    }
+}
+
+/// Ordinary routes to real work may end a hold through its machine's
+/// recorded lifecycle. A stale/closing completion cannot use recovery
+/// itself as proof that the declared relapse window elapsed (85940e9c).
+fn recovery_hold_check(
+    packet: &Value,
+    writes: &Map<String, Value>,
+    now: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<()> {
+    if boss_jobs::recovery_hold::real_work_disposition(writes.get("disposition")) {
+        return Ok(());
+    }
+    let metadata = packet.get("metadata").context(
+        "recovery hold cannot be judged: the packet metadata field was not observed; \
+         no completion evidence or status was written. An unread window is not expiry.",
+    )?;
+    let retained_mark = if metadata
+        .get(crate::trust_boundary::KEY)
+        .is_some_and(|value| !value.is_null())
+    {
+        " The observed packet still carried trust_boundary; this refusal did not clear it."
+    } else {
+        ""
+    };
+    match boss_jobs::recovery_hold::state(metadata, now) {
+        boss_jobs::recovery_hold::State::NotHeld | boss_jobs::recovery_hold::State::Elapsed => {
+            Ok(())
+        }
+        boss_jobs::recovery_hold::State::Waiting { until } => bail!(
+            "recovery hold is still running until {}: recovery is not expiry; no completion \
+             evidence or status was written. Leave the machine-owned recovery watch open.{retained_mark}",
+            until.to_rfc3339()
+        ),
+        boss_jobs::recovery_hold::State::Unknown(why) => bail!(
+            "recovery hold cannot be judged: {why}; no completion evidence or status was \
+             written. An unread window is not expiry.{retained_mark}"
+        ),
     }
 }
 
@@ -1574,6 +1618,7 @@ pub(crate) async fn triage_with(
     }
     let writes = triage_writes(step, disposition, evidence, original_id)
         .map_err(|e| anyhow!("{}: {e}", short(&packet)))?;
+    recovery_hold_check(&packet, &writes, (wire.hold_now)())?;
     let jid = crate::envelope::job_id(&packet).context("the packet has no id")?;
     let sid = step_id(step)?;
     // THE OFFER'S LIST BEFORE THE ROUTE (backlog a693cf9d): a route that
@@ -4294,6 +4339,12 @@ mod tests {
                         }
                     }
                 }
+                if protocol.definition.get("recovery_after_mark") == Some(&json!(true))
+                    && sent.get(crate::trust_boundary::KEY).is_some()
+                {
+                    p["metadata"]["recovered_at"] = json!("2026-11-22T03:30:00Z");
+                    p["metadata"]["held_days"] = json!(7);
+                }
                 ("200 OK", p.to_string())
             }
             _ => ("404 Not Found", "unrouted".into()),
@@ -4503,6 +4554,234 @@ mod tests {
             triaged["metadata"]["authority_role"],
             json!("platform-admin"),
             "the stored key survives, as read back"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unexpired_recovery_hold_refuses_stale_before_any_write() {
+        let mut held = packet(
+            "backlog-item",
+            vec![step("filed", "completed"), backlog_triage("ready")],
+        );
+        held["metadata"] = json!({
+            "recovered_at": "2026-11-22T03:30:00.881332489Z",
+            "held_days": 7,
+            "recovery": "RECOVERED; the declared recovery window has not elapsed"
+        });
+        let s = stub(vec![held]).await;
+        let mut wire = Wire::at(s.base.clone(), named()).unwrap();
+        wire.hold_now = || {
+            Some(
+                chrono::DateTime::parse_from_rfc3339("2026-11-23T00:00:00Z")
+                    .unwrap()
+                    .into(),
+            )
+        };
+        let before = s.packets.lock().unwrap().clone();
+        let result = triage(
+            &wire,
+            "0d2e1655",
+            "stale",
+            "actor is moving again",
+            None,
+            None,
+        )
+        .await;
+        assert!(result.is_err(), "recovery is not hold expiry: {result:?}");
+        assert!(
+            s.puts.lock().unwrap().is_empty(),
+            "a refusal writes no evidence or status"
+        );
+        assert_eq!(*s.packets.lock().unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn a_recovery_hold_blocks_generic_measure_on_unknown_or_unexpired_time() {
+        for unavailable in [false, true] {
+            let mut measure = backlog_triage("active");
+            measure["spec_slug"] = json!("measure");
+            let mut held = packet("backlog-item", vec![measure]);
+            held["metadata"] = json!({"recovered_at":"2026-11-22T03:30:00Z","held_days":7});
+            let s = stub(vec![held]).await;
+            let mut wire = Wire::at(s.base.clone(), named()).unwrap();
+            wire.hold_now = if unavailable {
+                || None
+            } else {
+                || {
+                    Some(
+                        chrono::DateTime::parse_from_rfc3339("2026-11-23T00:00:00Z")
+                            .unwrap()
+                            .into(),
+                    )
+                }
+            };
+            let before = s.packets.lock().unwrap().clone();
+            let result = complete(
+                &wire,
+                "0d2e1655",
+                "measure",
+                &given(&[("disposition", "stale"), ("evidence", "it is clear")]),
+            )
+            .await;
+            assert!(result.is_err(), "unknown={unavailable}: {result:?}");
+            assert!(s.puts.lock().unwrap().is_empty());
+            assert_eq!(*s.packets.lock().unwrap(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recovery_hold_refusal_precedes_even_a_trust_boundary_mark() {
+        let mut held = packet("backlog-item", vec![backlog_triage("ready")]);
+        held["metadata"] = json!({"recovered_at":"unread","held_days":7});
+        let s = stub(vec![held]).await;
+        let wire = Wire::at(s.base.clone(), named()).unwrap();
+        let mark = crate::trust_boundary::Mark {
+            area: Some("mutating-verb".into()),
+            reason: Some("a mark must not land".into()),
+        };
+        let before = s.packets.lock().unwrap().clone();
+        assert!(
+            triage_with(
+                &wire,
+                "0d2e1655",
+                "stale",
+                "clear",
+                None,
+                Some(&mark),
+                || Ok(vec![])
+            )
+            .await
+            .is_err()
+        );
+        assert!(s.puts.lock().unwrap().is_empty());
+        assert_eq!(*s.packets.lock().unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn a_recovery_hold_expiry_legacy_notes_and_relapse_allow_the_ordinary_stale_route() {
+        for metadata in [
+            Value::Null,
+            json!({"recovered_at":"2026-11-22T03:30:00.881332489Z","held_days":7}),
+            json!({"recovered_at":"historical note","held_days":null}),
+            json!({"recovered_at":null,"held_days":null}),
+            json!({"recovered_at":"2026-11-22T03:30:00Z","held_days":null,"hold_ended":"build is active"}),
+        ] {
+            let mut held = packet("backlog-item", vec![backlog_triage("ready")]);
+            held["metadata"] = metadata.clone();
+            let s = stub(vec![held]).await;
+            let mut wire = Wire::at(s.base.clone(), named()).unwrap();
+            wire.hold_now = || {
+                Some(
+                    chrono::DateTime::parse_from_rfc3339("2026-11-29T03:30:00.881332489Z")
+                        .unwrap()
+                        .into(),
+                )
+            };
+            triage(
+                &wire,
+                "0d2e1655",
+                "stale",
+                "the relevant condition no longer holds",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(s.puts.lock().unwrap().len(), 2, "{metadata}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unread_packet_metadata_refuses_stale_before_any_write() {
+        for metadata in [None, Some(json!("unread metadata")), Some(json!([]))] {
+            let mut unread = packet("backlog-item", vec![backlog_triage("ready")]);
+            unread.as_object_mut().unwrap().remove("metadata");
+            if let Some(metadata) = metadata {
+                unread["metadata"] = metadata;
+            }
+            let s = stub(vec![unread]).await;
+            let wire = Wire::at(s.base.clone(), named()).unwrap();
+            let before = s.packets.lock().unwrap().clone();
+            let error = triage(&wire, "0d2e1655", "stale", "clear", None, None)
+                .await
+                .expect_err("unread metadata is not observed absence");
+            assert!(format!("{error:#}").contains("recovery hold"));
+            assert!(s.puts.lock().unwrap().is_empty());
+            assert_eq!(*s.packets.lock().unwrap(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recovery_hold_does_not_prevent_an_explicit_route_to_real_work() {
+        let mut held = packet("backlog-item", vec![backlog_triage("ready")]);
+        held["metadata"] = json!({"recovered_at":"2026-11-22T03:30:00Z","held_days":7});
+        let s = stub(vec![held]).await;
+        let mut wire = Wire::at(s.base.clone(), named()).unwrap();
+        wire.hold_now = || {
+            Some(
+                chrono::DateTime::parse_from_rfc3339("2026-11-23T00:00:00Z")
+                    .unwrap()
+                    .into(),
+            )
+        };
+        triage_with(
+            &wire,
+            "0d2e1655",
+            "build",
+            "real work remains",
+            None,
+            None,
+            || Ok(vec![]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(s.puts.lock().unwrap().len(), 2);
+        assert_eq!(
+            s.packets.lock().unwrap()[0]["metadata"]["held_days"],
+            7,
+            "only the native lifecycle ends the hold"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recovery_hold_arriving_after_a_mark_names_the_partial_write() {
+        let s = stub_with_protocol(
+            vec![packet("backlog-item", vec![backlog_triage("ready")])],
+            json!({"recovery_after_mark":true}),
+        )
+        .await;
+        let mut wire = Wire::at(s.base.clone(), named()).unwrap();
+        wire.hold_now = || {
+            Some(
+                chrono::DateTime::parse_from_rfc3339("2026-11-23T00:00:00Z")
+                    .unwrap()
+                    .into(),
+            )
+        };
+        let mark = crate::trust_boundary::Mark {
+            area: Some("mutating-verb".into()),
+            reason: Some("a retained mark".into()),
+        };
+        let error = triage_with(
+            &wire,
+            "0d2e1655",
+            "stale",
+            "clear",
+            None,
+            Some(&mark),
+            || Ok(vec![]),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            s.puts.lock().unwrap().len(),
+            1,
+            "only the earlier mark landed"
+        );
+        assert_eq!(s.packets.lock().unwrap()[0]["steps"][0]["status"], "ready");
+        assert!(
+            format!("{error:#}").contains("observed packet still carried trust_boundary"),
+            "the refusal must name the retained mark: {error:#}"
         );
     }
 

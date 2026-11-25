@@ -24,6 +24,24 @@ use uuid::Uuid;
 // Types
 // ---------------------------------------------------------------------------
 
+/// The ordinary completion rule, shared by adapters and HTTP settling.
+/// Keep it in the domain rather than making another domain reader depend
+/// on the in-memory storage adapter. The old public adapter path re-exports it.
+pub fn compute_job_status(steps: &[Step]) -> boss_core::job::JobStatus {
+    use boss_core::job::JobStatus;
+    let all_terminal = steps
+        .iter()
+        .all(|s| matches!(s.status, StepStatus::Completed | StepStatus::Skipped));
+    // An outstanding sign-off keeps the packet open. Completion validation
+    // normally prevents this; the status reader remains defensive.
+    let signed = steps.iter().all(|s| s.sign_offs_satisfied());
+    if !steps.is_empty() && all_terminal && signed {
+        JobStatus::Closed
+    } else {
+        JobStatus::Open
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WorkflowStatus {
@@ -1832,6 +1850,11 @@ pub(crate) fn merge_metadata(defaults: &serde_json::Value, step: &StepSpec) -> s
 pub enum WorkflowError {
     #[error("workflow holder coverage unavailable: {0}")]
     CoverageUnavailable(String),
+    /// The spec names a station (a `station` audience or an `owner`) and
+    /// the door holds no station roster to judge it against — 503, never
+    /// a pass (backlog e9bb77b3).
+    #[error("station registry unavailable: {0}")]
+    StationsUnavailable(String),
     #[error("job kind not found: {0}")]
     NotFound(String),
     #[error("conflict: {0}")]
@@ -2299,6 +2322,45 @@ impl PublicationCoverage {
             Self::Fixture | Self::TrustedBootstrap => Ok(None),
         }
     }
+
+    /// Whether a publish under this mode must judge a spec's station
+    /// references against a roster it actually read (backlog e9bb77b3).
+    /// The trusted seed and an explicit fixture need not: the platform
+    /// seed publishes its workflows BEFORE it seeds its stations, and its
+    /// bundle's owners are pinned against its own station bundle by
+    /// tests/station_tree.rs. Every other mode is a runtime door.
+    fn requires_stations(&self) -> bool {
+        !matches!(self, Self::Fixture | Self::TrustedBootstrap)
+    }
+}
+
+/// What a publish door judges a spec's station references against
+/// (backlog e9bb77b3): the station rows it read, nothing (a trusted seed
+/// or a fixture with no roster wired), or why it could not read them.
+pub(crate) enum StationRoster {
+    Unjudged,
+    Rows(Vec<crate::stations::StationSpec>),
+    Unavailable(String),
+}
+
+impl StationRoster {
+    /// The publish gate under this roster. An unreadable roster refuses
+    /// only a spec that names a station: no evidence is not a pass, and
+    /// a spec naming none makes no claim the roster could refute.
+    pub(crate) fn gate(&self, spec: &WorkflowSpec) -> Result<(), WorkflowError> {
+        let judged = match self {
+            Self::Rows(rows) => crate::workflow_lint::gate_active_at(spec, rows),
+            Self::Unavailable(why) if crate::workflow_lint::names_a_station(spec) => {
+                return Err(WorkflowError::StationsUnavailable(format!(
+                    "`{}` names a station, and the station roster could not be read to judge \
+                     it: {why}",
+                    spec.kind
+                )));
+            }
+            Self::Unjudged | Self::Unavailable(_) => crate::workflow_lint::gate_active(spec),
+        };
+        judged.map_err(WorkflowError::Unviable)
+    }
 }
 
 fn workflow_facts(spec: &WorkflowSpec) -> boss_policy_client::coverage::WorkflowFacts {
@@ -2371,6 +2433,11 @@ pub struct InMemoryWorkflows {
     /// count and spend happen under that store's lock, which is what
     /// orders them against an admission (backlog ce8b7d66, part 4).
     packets: Option<Arc<crate::in_memory::InMemoryJobs>>,
+    /// The station registry a publish judges a spec's station references
+    /// against — the double's stand-in for the `stations` table the Pg
+    /// adapter reads (backlog e9bb77b3; see
+    /// [`InMemoryWorkflows::with_stations`]).
+    stations: Option<Arc<dyn crate::stations::StationRegistry>>,
     /// How many times each kind's `get_version` was read, failed reads
     /// included, for [`InMemoryWorkflows::version_reads`].
     version_reads: Arc<Mutex<HashMap<String, usize>>>,
@@ -2407,6 +2474,7 @@ impl InMemoryWorkflows {
             recorded: Arc::new(Mutex::new(Vec::new())),
             discarded_high_water: Arc::new(Mutex::new(HashMap::new())),
             packets: None,
+            stations: None,
             publication_coverage: PublicationCoverage::Unconfigured,
             version_reads: Arc::new(Mutex::new(HashMap::new())),
             version_reads_left: Arc::new(Mutex::new(HashMap::new())),
@@ -2483,6 +2551,29 @@ impl InMemoryWorkflows {
     pub fn with_packets(mut self, jobs: Arc<crate::in_memory::InMemoryJobs>) -> Self {
         self.packets = Some(jobs);
         self
+    }
+
+    /// Judge every publish's station references — a `station` audience,
+    /// an `owner` — against `stations`' active rows, as the Pg adapter
+    /// judges them against its own `stations` table (backlog e9bb77b3).
+    /// Unwired, a runtime registry refuses a spec that names a station
+    /// (`StationsUnavailable`) and a fixture leaves it unjudged.
+    pub fn with_stations(mut self, stations: Arc<dyn crate::stations::StationRegistry>) -> Self {
+        self.stations = Some(stations);
+        self
+    }
+
+    async fn station_roster(&self) -> StationRoster {
+        match &self.stations {
+            Some(registry) => match registry.list_active().await {
+                Ok(rows) => StationRoster::Rows(rows),
+                Err(e) => StationRoster::Unavailable(e.to_string()),
+            },
+            None if self.publication_coverage.requires_stations() => StationRoster::Unavailable(
+                "no station registry is wired to this workflow registry".into(),
+            ),
+            None => StationRoster::Unjudged,
+        }
     }
 
     /// Every event a write method recorded, in write order — the
@@ -2595,7 +2686,7 @@ impl WorkflowRegistry for InMemoryWorkflows {
         actor: &boss_core::actor::ActorId,
         now: DateTime<Utc>,
     ) -> Result<WorkflowSpec, WorkflowError> {
-        crate::workflow_lint::gate_active(&spec).map_err(WorkflowError::Unviable)?;
+        self.station_roster().await.gate(&spec)?;
         // An equal durable first record is a read, not a new publication.
         // Its original provenance survives a dark external holder source.
         {
@@ -2757,6 +2848,9 @@ impl WorkflowRegistry for InMemoryWorkflows {
         _now: DateTime<Utc>,
     ) -> Result<WorkflowSpec, WorkflowError> {
         let snapshot = self.publication_coverage.read().await?;
+        // Read before the row lock: the roster read is async, and the
+        // lock below is a std mutex held across no await.
+        let stations = self.station_roster().await;
         let _publishing = self.publishing.lock().await;
         let latest = |rows: &HashMap<(String, i32), WorkflowSpec>| {
             rows.values()
@@ -2773,7 +2867,7 @@ impl WorkflowRegistry for InMemoryWorkflows {
             })?;
 
             // The publish gate — refuse before any row flips.
-            crate::workflow_lint::gate_active(&latest_draft).map_err(WorkflowError::Unviable)?;
+            stations.gate(&latest_draft)?;
 
             let active = rows
                 .values()
@@ -2996,7 +3090,7 @@ impl WorkflowRegistry for InMemoryWorkflows {
         let snapshot = self.publication_coverage.read().await?;
         // Same gate as `publish` — this path writes an active row
         // with no draft ever existing, so it needs its own check.
-        crate::workflow_lint::gate_active(&spec).map_err(WorkflowError::Unviable)?;
+        self.station_roster().await.gate(&spec)?;
 
         let _publishing = self.publishing.lock().await;
         let judged = {
@@ -3272,6 +3366,26 @@ mod pg {
                 publication_coverage: PublicationCoverage::Runtime(source),
             }
         }
+
+        /// The roster `spec`'s station references are judged against: the
+        /// active rows of the `stations` table in this registry's own
+        /// database, read through `exec` (backlog e9bb77b3). Read only when
+        /// the spec names a station and the mode judges one, so every
+        /// other publish costs no query.
+        async fn station_roster<'e, E>(&self, exec: E, spec: &WorkflowSpec) -> StationRoster
+        where
+            E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+        {
+            if !self.publication_coverage.requires_stations()
+                || !crate::workflow_lint::names_a_station(spec)
+            {
+                return StationRoster::Unjudged;
+            }
+            match crate::stations::active_station_rows_in(exec).await {
+                Ok(rows) => StationRoster::Rows(rows),
+                Err(e) => StationRoster::Unavailable(e.to_string()),
+            }
+        }
     }
 
     async fn publication_fence(
@@ -3450,7 +3564,7 @@ mod pg {
             actor: &boss_core::actor::ActorId,
             now: DateTime<Utc>,
         ) -> Result<WorkflowSpec, WorkflowError> {
-            crate::workflow_lint::gate_active(&spec).map_err(WorkflowError::Unviable)?;
+            self.station_roster(&self.pool, &spec).await.gate(&spec)?;
             // An equal durable first record is a read, not a new publication.
             // Its original provenance survives a dark external holder source.
             let mut replay = self
@@ -3766,7 +3880,9 @@ mod pg {
             // The publish gate, inside the transaction and against
             // the row we are about to promote — not against whatever
             // a caller happened to hand us.
-            crate::workflow_lint::gate_active(&promoted).map_err(WorkflowError::Unviable)?;
+            self.station_roster(&mut *tx, &promoted)
+                .await
+                .gate(&promoted)?;
 
             // The guard reads the same rows, under the same table lock
             // (`publication_fence`), so no publish can move the live row
@@ -4119,7 +4235,7 @@ mod pg {
             // Same gate as `publish` — refuse before opening the
             // transaction, since nothing here can rescue an unviable
             // spec.
-            crate::workflow_lint::gate_active(&spec).map_err(WorkflowError::Unviable)?;
+            self.station_roster(&self.pool, &spec).await.gate(&spec)?;
 
             let mut tx = self
                 .pool

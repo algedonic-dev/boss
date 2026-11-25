@@ -41,7 +41,7 @@ function roleRow(
 }
 
 /// Sign in as one rostered employee holding `role`, with `row` as that
-/// role's Class row, and open Home (My Day at `/`).
+/// role's Class row, and open Home (My Day at /me).
 async function homeAs(page: Page, role: string, row: Record<string, unknown>): Promise<void> {
   await installSmokeMocks(page);
   const emp = {
@@ -54,7 +54,7 @@ async function homeAs(page: Page, role: string, row: Record<string, unknown>): P
   await page.route(/\/api\/session$/, (r) =>
     json(r, { username: 'reader', employee_id: emp.id, role }));
   await page.route(/\/api\/classes(\?|$)/, (r) => json(r, [row, ...DEPARTMENT_CLASSES]));
-  await mountPage(page, '/');
+  await mountPage(page, '/me');
   // The sidebar paints its groups once the session resolves a role; wait
   // for a row every role gets (Inbox is ungated) before counting.
   await expect(page.locator('.shell-sidebar a[href="/me/inbox"]')).toHaveCount(1);

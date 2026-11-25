@@ -562,7 +562,8 @@ struct StationToml {
     edges: Vec<String>,
     /// The station tree (T2 of design 4b27a65a, backlog 3f58c823): the
     /// row's stable id, the id of the station it stands in, its mode,
-    /// seats, machines and what it holds from its parent. The seed judges
+    /// seats and what it holds from its parent (its machines are the automation
+    /// rows that name it, backlog 096a4354). The seed judges
     /// the tree they make across the bundle before any publish
     /// ([`crate::station_tree::validate_station_tree`]).
     #[serde(default)]
@@ -573,8 +574,6 @@ struct StationToml {
     mode: Option<crate::stations::StationMode>,
     #[serde(default)]
     capacity: Option<i32>,
-    #[serde(default)]
-    machines: Vec<String>,
     #[serde(default)]
     allocation: std::collections::BTreeMap<String, crate::resources::Quantity>,
     /// The most it borrows of each pool from its parent (backlog 30c1efe8),
@@ -745,7 +744,6 @@ fn station_toml_to_spec(toml: StationToml, source: &str) -> Result<StationSpec, 
         parent: toml.parent,
         mode: toml.mode,
         capacity: toml.capacity,
-        machines: toml.machines,
         allocation: toml.allocation,
         borrow_limit: toml.borrow_limit,
         line: toml.line,
@@ -1047,6 +1045,8 @@ struct DeliveryPolicyToml {
     gate_queue_owner: String,
     #[serde(default)]
     channels: serde_json::Value,
+    #[serde(default = "crate::delivery::default_car_gate_age_bound_mins")]
+    car_gate_age_bound_mins: i32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1144,6 +1144,7 @@ fn delivery_policy_toml_to_spec(
             ci_host_floor_gb: toml.ci_host_floor_gb,
             gate_queue_owner: toml.gate_queue_owner,
             channels: toml.channels,
+            car_gate_age_bound_mins: toml.car_gate_age_bound_mins,
         },
         // Not a declaration — see `station_toml_to_spec`.
         created_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,

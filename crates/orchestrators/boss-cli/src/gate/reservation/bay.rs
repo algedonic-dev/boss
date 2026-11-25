@@ -872,7 +872,7 @@ mod tests {
             claims: vec![abandoned.clone(), claim(1, "a", "2026-10-19T00:59:00Z")],
             ..Census::default()
         };
-        let reached = crate::gate::carried_forward(started, std::time::Duration::from_secs(690));
+        let reached = started + chrono::Duration::seconds(690);
         assert_eq!(claim_state(&abandoned, &census, reached), ClaimState::Free);
         assert_eq!(
             plan(&census, 2, reached),

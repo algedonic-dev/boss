@@ -719,7 +719,9 @@ pub(super) struct StationListQuery {
 /// `pools_unavailable`, a host pool no estate row answers is
 /// `host_unavailable` on that pool, an estate the caller may not read is
 /// `hosts_unavailable`, and a live node no host pool declares is listed
-/// in `hosts_without_pool`. `outside_tree` names the active rows (authored
+/// in `hosts_without_pool`. Each node carries its `machines`, the
+/// automation rows that name it, and an automation registry this read
+/// cannot reach is `machines_unavailable`. `outside_tree` names the active rows (authored
 /// or projected) that declare no `id`. 404 when no tree row is `under`.
 async fn station_tree_read<R: JobsRepository + 'static, B: EventBus + 'static>(
     state: &Arc<JobsApiState<R, B>>,
@@ -727,7 +729,23 @@ async fn station_tree_read<R: JobsRepository + 'static, B: EventBus + 'static>(
     rows: &[StationSpec],
     under: &str,
 ) -> Response {
-    let nodes = match crate::station_tree::subtree(rows, under) {
+    // A station's machines are the automation rows that name it (backlog
+    // 096a4354). A registry this read cannot reach is a named gap, and
+    // every node's list is then empty rather than guessed.
+    let (automations, machines_unavailable) = match state.agents.as_ref() {
+        None => (
+            Vec::new(),
+            Some("the automation registry is not configured on this server".to_string()),
+        ),
+        Some(agents) => match agents.list_automations().await {
+            Ok(rows) => (rows, None),
+            Err(e) => (
+                Vec::new(),
+                Some(format!("the automation registry could not be read: {e}")),
+            ),
+        },
+    };
+    let nodes = match crate::station_tree::subtree(rows, &automations, under) {
         Ok(nodes) => nodes,
         Err(why) => return (StatusCode::NOT_FOUND, why).into_response(),
     };
@@ -807,6 +825,7 @@ async fn station_tree_read<R: JobsRepository + 'static, B: EventBus + 'static>(
         "pools": pool_rows,
         "pools_unavailable": pools_unavailable,
         "hosts_unavailable": hosts_unavailable,
+        "machines_unavailable": machines_unavailable,
         "hosts_without_pool": hosts_without_pool,
         "outside_tree": outside_tree,
     }))
@@ -1133,6 +1152,19 @@ pub(super) async fn stations_flow<R: JobsRepository + 'static, B: EventBus + 'st
 /// the caller. A failed read is that failure on every station, never a
 /// zero; a per-actor station this caller cannot bind (no identified
 /// actor) says so rather than counting the unbound row.
+///
+/// A GROUP — a tree station with stations standing in it — is counted
+/// over its subtree (backlog 42fed52a): the distinct steps any node's
+/// bound predicate admits, or whose declared address is inside the
+/// subtree ([`crate::station_queue::step_addressed_in`], the half of
+/// [`at_station`] the queue read adds to the predicate). Until then a
+/// group was its own predicate alone, and on 2026-11-21 engineering
+/// (`tags_any: [station:engineering]`) read 0 arrived while gates inside
+/// it read 179, so the live floor dashed every admission route. A LEAF
+/// is counted as it always was, by its predicate alone. A per-actor node
+/// this caller cannot bind contributes nothing — it has no queue for
+/// them — and the address reads the kind's ACTIVE row, the same row the
+/// steps are resolved against here, not the packet's pinned version.
 async fn step_window_flow<R: JobsRepository + 'static, B: EventBus + 'static>(
     state: &Arc<JobsApiState<R, B>>,
     user: &boss_policy_client::User,
@@ -1142,7 +1174,26 @@ async fn step_window_flow<R: JobsRepository + 'static, B: EventBus + 'static>(
 ) -> Json<serde_json::Value> {
     let as_of = boss_clock_client::now_from(&state.clock).await;
     let since = as_of - chrono::Duration::hours(window_hours);
-    let active = active_rows(state).await;
+    // ONE read of the protocol set. A leaf keeps its old reading of a
+    // failed read (steps resolved against no row); a group is refused,
+    // because its address half would answer "nothing addressed here".
+    let (active, protocols_unread) = match &state.kind_registry {
+        Some(reg) => match reg.list_active(None).await {
+            Ok(rows) => (
+                rows.into_iter()
+                    .map(|row| (row.kind.clone(), row))
+                    .collect::<BTreeMap<_, _>>(),
+                None,
+            ),
+            Err(e) => (
+                BTreeMap::new(),
+                Some(format!(
+                    "a group is counted over its subtree's addresses, and the protocol set is unreadable: {e}"
+                )),
+            ),
+        },
+        None => (BTreeMap::new(), None),
+    };
     let packets = state
         .jobs
         .station_window_packets(since, &scope)
@@ -1168,8 +1219,44 @@ async fn step_window_flow<R: JobsRepository + 'static, B: EventBus + 'static>(
                     "a per-actor station, and this caller is not an identified actor, so it has no queue here",
                 );
             };
-            let flow =
-                crate::station_window::station_window_flow(&bound.predicate, packets, in_window);
+            let group = spec.id.is_some()
+                && stations
+                    .iter()
+                    .any(|c| c.parent.is_some() && c.parent == spec.id && c.name != spec.name);
+            let flow = if !group {
+                crate::station_window::station_window_flow(&bound.predicate, packets, in_window)
+            } else {
+                if let Some(why) = &protocols_unread {
+                    return unavailable(spec, why);
+                }
+                // Membership and predicates only: no node's machines are
+                // read here, so no automation rows (backlog 096a4354).
+                let nodes = match crate::station_tree::subtree(stations, &[], &spec.name) {
+                    Ok(nodes) => nodes,
+                    Err(why) => return unavailable(spec, &why),
+                };
+                let inside: std::collections::BTreeSet<String> = nodes
+                    .iter()
+                    .flat_map(|n| n.station.id.iter().chain(std::iter::once(&n.station.name)))
+                    .cloned()
+                    .collect();
+                let predicates: Vec<_> = nodes
+                    .iter()
+                    .filter_map(|n| n.station.predicate.bind_self(self_id(user)))
+                    .collect();
+                crate::station_window::subtree_window_flow(
+                    &predicates,
+                    |packet, step| {
+                        crate::station_queue::step_addressed_in(
+                            &inside,
+                            active.get(&packet.job.kind),
+                            step,
+                        )
+                    },
+                    packets,
+                    in_window,
+                )
+            };
             serde_json::json!({
                 "station": spec.name,
                 "kind": spec.kind,
@@ -1214,7 +1301,9 @@ pub(super) async fn tree_addresses(
         return Ok(None);
     }
     let rows = reg.list_active().await.map_err(station_err_response)?;
-    let nodes = crate::station_tree::subtree(&rows, &spec.name)
+    // Membership only: the automation rows fill each node's machines,
+    // which an address set never reads, so it hands none (backlog 096a4354).
+    let nodes = crate::station_tree::subtree(&rows, &[], &spec.name)
         .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e).into_response())?;
     Ok(Some(TreeAddresses {
         members: nodes

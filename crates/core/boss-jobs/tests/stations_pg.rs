@@ -125,7 +125,6 @@ async fn the_tree_fields_survive_pg_and_an_old_builds_row_reads_outside_the_tree
         w: 230,
         h: 170,
     });
-    declared.machines = vec!["automation:gate-runner".into()];
     declared.allocation.insert(
         "host:w-1".into(),
         boss_jobs::resources::Quantity::from(8_u64),
@@ -147,7 +146,6 @@ async fn the_tree_fields_survive_pg_and_an_old_builds_row_reads_outside_the_tree
             read.parent,
             read.mode,
             read.capacity,
-            read.machines,
             read.allocation
         ),
         (
@@ -155,7 +153,6 @@ async fn the_tree_fields_survive_pg_and_an_old_builds_row_reads_outside_the_tree
             declared.parent.clone(),
             declared.mode,
             declared.capacity,
-            declared.machines.clone(),
             declared.allocation.clone()
         )
     );
@@ -188,7 +185,7 @@ async fn the_tree_fields_survive_pg_and_an_old_builds_row_reads_outside_the_tree
         old.id.is_none() && old.parent.is_none() && old.mode.is_none() && old.capacity.is_none(),
         "{old:?}"
     );
-    assert!(old.machines.is_empty() && old.allocation.is_empty());
+    assert!(old.allocation.is_empty());
     assert_eq!(old.placement, None, "a NULL placement reads as absent");
     let jsonb: serde_json::Value =
         sqlx::query_scalar("SELECT to_jsonb(s) FROM stations s WHERE name = 'tree-old-build'")

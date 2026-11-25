@@ -35,6 +35,12 @@
 //! the draft is read back before it is promoted, and the active row is
 //! read back after. A publish that reports success without confirming
 //! what went live is how a regression stays invisible for four minutes.
+//!
+//! And a failed promote CLEARS ITS OWN DRAFT (backlog 9392ed15). Until
+//! 2026-11-18 a promote that failed after the draft was created (a 503
+//! from the policy coverage snapshot, 2026-11-03) left that draft armed
+//! in the registry, which the guard above then refused on the retry,
+//! and which any other publish would have promoted.
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -185,33 +191,114 @@ pub(crate) fn titles(spec: &Value) -> Vec<String> {
 /// version list back — a 204 is a claim; the read-back is the fact.
 pub async fn discard(kind: &str, version: i32) -> Result<()> {
     let http = crate::sor_client::machine_client()?;
+    discard_confirmed(&http, kind, version).await?;
+    println!("boss workflow: {kind} v{version} draft discarded — confirmed gone");
+    Ok(())
+}
+
+/// The DELETE and its read-back, shared by the `discard` verb and by
+/// `publish` clearing its own draft after a failed promote. The server
+/// refuses to discard anything but a draft, so this cannot remove a row
+/// that went live.
+async fn discard_confirmed(
+    http: &crate::machine_http::MachineClient,
+    kind: &str,
+    version: i32,
+) -> std::result::Result<(), DiscardFailure> {
     crate::sor_client::api(
-        &http,
+        http,
         reqwest::Method::DELETE,
         &format!("/api/workflows/{kind}/versions/{version}"),
         None,
     )
-    .await?;
-    let versions = crate::train::rows(
+    .await
+    .map_err(DiscardFailure::Delete)?;
+    let versions = versions_of(http, kind)
+        .await
+        .map_err(DiscardFailure::Confirm)?;
+    match status_of(&versions, version) {
+        Some(status) => Err(DiscardFailure::StillListed(status.to_string())),
+        None => Ok(()),
+    }
+}
+
+/// Why a discard could not be confirmed, split by what was ESTABLISHED
+/// (review of car baa758b0, 2026-11-18). Only `StillListed` is a read of
+/// the row after the DELETE; a failed DELETE or a failed confirmation
+/// read says nothing about whether the row is still there — the DELETE
+/// may have landed behind a lost reply, or a racing publish may have
+/// moved the row before the DELETE was refused — so neither may be
+/// reported as the draft still being armed.
+#[derive(Debug)]
+pub(crate) enum DiscardFailure {
+    /// The DELETE itself errored: whether it landed is unknown.
+    Delete(anyhow::Error),
+    /// The DELETE answered, and the read-back that confirms it failed.
+    Confirm(anyhow::Error),
+    /// The read-back after the DELETE lists the version, in this status.
+    StillListed(String),
+}
+
+impl std::fmt::Display for DiscardFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Delete(e) => write!(f, "the DELETE failed: {e:#}"),
+            Self::Confirm(e) => write!(
+                f,
+                "the DELETE answered, but the version-list read that confirms it failed: {e:#}"
+            ),
+            Self::StillListed(status) => write!(
+                f,
+                "the DELETE answered, but the version list read after it still lists the \
+                 version as `{status}` — refusing to call that discarded"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DiscardFailure {}
+
+async fn versions_of(http: &crate::machine_http::MachineClient, kind: &str) -> Result<Vec<Value>> {
+    crate::train::rows(
         crate::sor_client::api(
-            &http,
+            http,
             reqwest::Method::GET,
             &format!("/api/workflows/{kind}/versions"),
             None,
         )
         .await?,
-    )?;
-    let still_there = versions
-        .iter()
-        .any(|v| v.get("version").and_then(serde_json::Value::as_i64) == Some(i64::from(version)));
-    if still_there {
-        anyhow::bail!(
-            "the DELETE answered but {kind} v{version} is still in the version list — \
-             refusing to call that discarded"
-        );
+    )
+}
+
+/// What a failed promote left behind, read off the version list after
+/// it (backlog 9392ed15). The promote takes no body and promotes
+/// whatever draft exists, so a draft this run created and could not
+/// promote is ARMED: left in place, the next publish by any road puts
+/// it live instead of the row meant — the v16 shape again, and a
+/// publish-to-github v16 draft sat stranded so from 2026-11-16.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AfterFailedPublish {
+    /// Our draft is still a draft: discard it, so the failure leaves
+    /// the registry as it found it.
+    Discard,
+    /// Our draft is active — the write committed and only the reply was
+    /// lost. Go on to the read-back that confirms it; touch nothing.
+    WentLive,
+    /// Anything else (the list unreadable, our version absent, retired
+    /// or rejected): not guessed at, said.
+    Unknown(String),
+}
+
+pub(crate) fn after_failed_publish(versions: Option<&[Value]>, ours: i32) -> AfterFailedPublish {
+    let Some(versions) = versions else {
+        return AfterFailedPublish::Unknown("the version list could not be read".into());
+    };
+    match status_of(versions, ours) {
+        Some("draft") => AfterFailedPublish::Discard,
+        Some("active") => AfterFailedPublish::WentLive,
+        Some(other) => AfterFailedPublish::Unknown(format!("it reads `{other}`")),
+        None => AfterFailedPublish::Unknown("it is not in the version list".into()),
     }
-    println!("boss workflow: {kind} v{version} draft discarded — confirmed gone");
-    Ok(())
 }
 
 /// The status `version` holds in a version list, if it is there.
@@ -663,13 +750,72 @@ pub async fn publish(
         as i32;
     println!("boss workflow: draft v{draft_version} created — verified, not assumed");
 
-    crate::sor_client::api(
+    // A failed promote must not leave this run's draft armed (backlog
+    // 9392ed15): read what it left, and discard our own draft if it is
+    // still one. The guard above still refuses every draft this run did
+    // not create; this only clears the one it did.
+    let promoted = crate::sor_client::api(
         &http,
         reqwest::Method::POST,
         &format!("/api/workflows/{kind}/publish"),
         publish_body,
     )
-    .await?;
+    .await;
+    if let Err(failed) = promoted {
+        let left = versions_of(&http, kind).await.ok();
+        match after_failed_publish(left.as_deref(), draft_version) {
+            AfterFailedPublish::WentLive => println!(
+                "boss workflow: the publish answered an error, but v{draft_version} reads \
+                 active — confirming it by reading the active row back"
+            ),
+            AfterFailedPublish::Discard => {
+                match discard_confirmed(&http, kind, draft_version).await {
+                    Ok(()) => {
+                        return Err(failed.context(format!(
+                            "the publish of {kind} failed, so this run discarded its own draft \
+                         v{draft_version} — confirmed gone — and the registry is as it found \
+                         it: nothing went live and no draft is left armed. Re-running the same \
+                         command is safe once the cause below clears."
+                        )));
+                    }
+                    // Read after the DELETE, and still a draft: the one
+                    // failure in which the verb KNOWS the draft is armed.
+                    Err(DiscardFailure::StillListed(status)) if status == "draft" => {
+                        return Err(failed.context(format!(
+                            "the publish of {kind} failed, and discarding this run's own draft \
+                         v{draft_version} failed too: the DELETE answered, but the version list \
+                         read after it still lists v{draft_version} as a draft. v{draft_version} \
+                         is STILL ARMED: \
+                         the next publish promotes it. The next `boss workflow publish` refuses \
+                         it by name; clear it with `boss workflow discard {kind} {draft_version}`."
+                        )));
+                    }
+                    // Anything else established nothing about the row
+                    // (review of car baa758b0): say so, keep the cause,
+                    // and send the operator to the read, not the discard.
+                    Err(e) => {
+                        return Err(failed.context(format!(
+                            "the publish of {kind} failed, and clearing this run's own draft \
+                         v{draft_version} could not be confirmed ({e}). Whether v{draft_version} \
+                         is still in the registry is NOT KNOWN. Read `GET \
+                         /api/workflows/{kind}/versions` before another discard: a \
+                         v{draft_version} still a draft is armed — the next publish promotes \
+                         it — and goes through `boss workflow discard {kind} {draft_version}`; \
+                         a v{draft_version} absent was cleared."
+                        )));
+                    }
+                }
+            }
+            AfterFailedPublish::Unknown(state) => {
+                return Err(failed.context(format!(
+                    "the publish of {kind} failed, and this run's draft v{draft_version} was \
+                     neither discarded nor confirmed live: {state}. Read `GET \
+                     /api/workflows/{kind}/versions`; a v{draft_version} still a draft is armed \
+                     and goes through `boss workflow discard {kind} {draft_version}`."
+                )));
+            }
+        }
+    }
 
     // Read back what actually went live.
     let now_active = crate::sor_client::api(
@@ -891,6 +1037,39 @@ mod tests {
             json!({"version": 31, "status": "draft"}),
         ];
         assert_eq!(blocking_draft(&versions, Some(31)), None);
+    }
+
+    /// Backlog 9392ed15. After a failed promote, only OUR draft still a
+    /// draft is discarded; a draft that went live is confirmed, and
+    /// anything the list does not settle is said, never guessed.
+    #[test]
+    fn a_failed_promote_discards_only_our_own_draft_still_a_draft() {
+        let left = |ours: &str| {
+            vec![
+                json!({"version": 30, "status": "retired"}),
+                json!({"version": 31, "status": ours}),
+            ]
+        };
+        assert_eq!(
+            after_failed_publish(Some(&left("draft")), 31),
+            AfterFailedPublish::Discard
+        );
+        assert_eq!(
+            after_failed_publish(Some(&left("active")), 31),
+            AfterFailedPublish::WentLive
+        );
+        assert!(matches!(
+            after_failed_publish(Some(&left("rejected")), 31),
+            AfterFailedPublish::Unknown(_)
+        ));
+        assert!(matches!(
+            after_failed_publish(Some(&left("draft")), 32),
+            AfterFailedPublish::Unknown(_)
+        ));
+        assert!(matches!(
+            after_failed_publish(None, 31),
+            AfterFailedPublish::Unknown(_)
+        ));
     }
 
     #[test]

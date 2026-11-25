@@ -58,7 +58,7 @@ import { isPageWrite } from './_smokeMocks';
 
 import { expect, test, type Page, type Request, type Route } from './_test';
 import { mountPage, settledReads } from './_helpers';
-import { installSmokeMocks } from './_smokeMocks';
+import { installSmokeMocks, signInWithPolicy } from './_smokeMocks';
 import { FAILURE_MARKER } from './_routes';
 import { parseRoute as parseRouteAt } from '../../src/router';
 import { ADDRESSES } from '../fixtures/station-tree';
@@ -246,6 +246,8 @@ test.describe('/engineering/registry/rules — the rows', () => {
 
   test('header, guidance line, and one row per rule sorted by name with seven columns', async ({ page }) => {
     await install(page);
+    // The sidebar draws rows for a signed-in role (AppShell `visible`).
+    await signInWithPolicy(page);
     await mountPage(page, PAGE, { titleMatch: new RegExp(TITLE) });
 
     const header = page.locator('.catalog header.exec-header');
@@ -309,11 +311,13 @@ test.describe('/engineering/registry/rules — the rows', () => {
     // A healthy authored registry says nothing above the table.
     await expect(page.locator('.catalog .registry-unread')).toHaveCount(0);
 
-    // GAP 6 (backlog 0a98d93f), fixed: the page carries the registry
-    // tab bar its siblings carry, with a Rules tab of its own lit — it
-    // was rendered bare, and 0 of 784 surface-opens reached it.
-    await expect(page.locator('nav.it-tabs')).toHaveCount(1);
-    await expect(page.locator('nav.it-tabs[aria-label="IT registry"] a[aria-current="page"]')).toHaveText('Rules');
+    // GAP 6 (backlog 0a98d93f), fixed: the page is reached the way its
+    // siblings are — a row of its own in the Engineering sidebar since
+    // backlog 92bfcb04 (a Rules tab before) — and it lights the
+    // cascade's row, as the editor does. It was rendered bare, and 0 of
+    // 784 surface-opens reached it.
+    await expect(page.locator('.shell-sidebar a.shell-nav-item', { hasText: 'Rule authoring' })).toHaveAttribute('href', PAGE);
+    await expect(page.locator('.shell-sidebar a.shell-nav-item-active')).toHaveText('Dispatcher rules');
   });
 
   test('one rule says rule in the singular', async ({ page }) => {
@@ -431,19 +435,22 @@ test.describe('/engineering/registry/rules — the controls', () => {
     expect(writes.map((w) => `${w.method()} ${w.url()}`)).toEqual([]);
   });
 
-  test('the registry tabs, Rules among them, land on catalogued routes, and back returns here', async ({ page }) => {
-    // GAP 6 (backlog 0a98d93f): the tab strip is the way in. Before it
-    // the only in-app entries were the cascade's "Edit rules →" link and
-    // this page's own breadcrumb.
+  test('the registry rows, Rule authoring among them, land on catalogued routes, and back returns here', async ({ page }) => {
+    // GAP 6 (backlog 0a98d93f): the Engineering sidebar is the way in (a
+    // tab strip until backlog 92bfcb04). Before it the only in-app
+    // entries were the cascade's "Edit rules →" link and this page's own
+    // breadcrumb.
     const writes = watchWrites(page);
     await install(page);
+    // The sidebar draws rows for a signed-in role (AppShell `visible`).
+    await signInWithPolicy(page);
     await mountPage(page, PAGE, { titleMatch: new RegExp(TITLE) });
 
-    const tabs = page.locator('nav.it-tabs[aria-label="IT registry"] a');
-    await expect(tabs).toHaveText(['Workflows', 'Dispatcher', 'Rules', 'Step plugins', 'Subjects', 'Drift', 'Agents', 'Credentials']);
-    await expect(tabs.nth(2)).toHaveAttribute('aria-current', 'page');
-    await expect(tabs.nth(2)).toHaveAttribute('href', PAGE);
-    await expect(page.locator('nav.it-tabs button')).toHaveCount(0);
+    const tabs = page.locator('.shell-sidebar a.shell-nav-item[href^="/engineering/registry"]');
+    await expect(tabs).toHaveText(['Registry', 'Step plugins', 'Dispatcher rules', 'Subjects & Classes', 'Protocol drift', 'Agents', 'Rule authoring']);
+    await expect(tabs.nth(6)).toHaveAttribute('href', PAGE);
+    await expect(page.locator('.shell-sidebar a.shell-nav-item-active')).toHaveText('Dispatcher rules');
+    await expect(page.locator('.shell-sidebar .shell-nav button')).toHaveCount(0);
     const hrefs = await tabs.evaluateAll((as) => as.map((a) => a.getAttribute('href') ?? ''));
     for (const h of hrefs) {
       expect(catalogPaths().has(h), `${h} is a ROUTE_CATALOG path`).toBe(true);

@@ -12,6 +12,8 @@ import { cpus } from 'node:os';
 
 import { defineConfig } from '@playwright/test';
 
+import { PLAYWRIGHT_OUTPUT_DIR } from './scripts/playwright-output';
+
 import { TIMINGS_ENV, scaled } from './src/dev-load';
 import { MOCKED_FLAG } from './src/dev-mocked';
 import { DEFAULT_PORT } from './src/dev-tree';
@@ -61,6 +63,7 @@ const TEST_DIR = process.env['BOSS_MOCKED_TEST_DIR'] ?? './tests/mocked';
 
 export default defineConfig({
   testDir: TEST_DIR,
+  outputDir: PLAYWRIGHT_OUTPUT_DIR,
   // THIS SUITE'S LOAD BUDGET, STATED IN ONE PLACE (backlog e6bc776b).
   //
   // Every wait below used to be a framework default: Playwright gives an

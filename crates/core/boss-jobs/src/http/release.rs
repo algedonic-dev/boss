@@ -48,7 +48,7 @@ impl<R: JobsRepository + 'static, B: EventBus + 'static> ExecutorRecordReader
     for StoreReader<'_, R, B>
 {
     async fn release_actor_rows(&self) -> anyhow::Result<Vec<serde_json::Value>> {
-        let registry = self.state.release_actors.as_ref().ok_or_else(|| {
+        let registry = self.state.agents.as_ref().ok_or_else(|| {
             anyhow::anyhow!("the agents registry is not configured for release aliases")
         })?;
         registry

@@ -31,6 +31,7 @@ fn row(id: &str, kind: &str) -> CredentialRow {
         rotation_policy: "on-demand".into(),
         rotated_at: None,
         notes: String::new(),
+        retired_at: None,
     }
 }
 

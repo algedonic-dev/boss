@@ -23,7 +23,8 @@ use super::automations::{
     AutomationActor, AutomationsSeedOutcome, RecordedTier, classify, validate_all,
 };
 use super::port::{
-    AgentsError, AgentsRegistry, automation_declared_event, declared_event, updated_event,
+    AgentsError, AgentsRegistry, automation_declared_event, automation_placed_event,
+    declared_event, updated_event,
 };
 use super::types::{AgentInput, AgentRow, AgentsBatchOutcome, KeptRow, SeatOutcome, UpdatedRow};
 
@@ -441,6 +442,38 @@ impl AgentsRegistry for PgAgents {
                 outcome.inserted.push(d.id.clone());
             } else {
                 outcome.present.push(d.id.clone());
+            }
+        }
+        // PLACEMENT, the one field the seed brings into agreement on a
+        // held row (backlog 096a4354; `placement_differs` says why). The
+        // UPDATE is guarded on the row still standing elsewhere, so a
+        // racing seed places it once, and only the run whose UPDATE
+        // landed records the fact; `from` is read in the statement, not
+        // from the classify above.
+        let placing = std::mem::take(&mut outcome.placed);
+        for d in declared.iter().filter(|d| placing.contains(&d.id)) {
+            let Some(station) = d.station.as_deref() else {
+                continue;
+            };
+            let moved: Option<(Option<String>,)> = sqlx::query_as(
+                "UPDATE automation_actors AS a SET station = $2 \
+                 FROM (SELECT id, station FROM automation_actors WHERE id = $1 FOR UPDATE) AS before \
+                 WHERE a.id = before.id AND a.station IS DISTINCT FROM $2 \
+                 RETURNING before.station",
+            )
+            .bind(&d.id)
+            .bind(station)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage)?;
+            if let Some((from,)) = moved {
+                boss_events::outbox::record_event_in_tx(
+                    &mut tx,
+                    &automation_placed_event(stamp, &d.id, from.as_deref(), station),
+                )
+                .await
+                .map_err(AgentsError::Storage)?;
+                outcome.placed.push(d.id.clone());
             }
         }
         tx.commit().await.map_err(storage)?;

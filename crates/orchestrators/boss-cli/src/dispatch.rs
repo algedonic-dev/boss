@@ -1797,21 +1797,32 @@ pub(crate) fn landed_work_refusal(item_id: &str, cars: &[Value]) -> Option<Strin
         .unwrap_or("?");
     let full = landed.get("id").and_then(Value::as_str).unwrap_or("?");
     let car = &full[..full.len().min(8)];
-    let at = landed
+    let merge_ref = landed
         .pointer("/metadata/merge_ref")
         .and_then(Value::as_str)
-        .unwrap_or("main");
+        .filter(|r| !r.is_empty());
+    let at = merge_ref.unwrap_or("main");
+    // `boss car unland` REQUIRES --merge-ref (review 7fb6193c): the
+    // repair is printed whole, filled from the car's own merge_ref, and
+    // a car that recorded none names the placeholder rather than "main",
+    // which is no merge sha.
+    let unland_ref = merge_ref.unwrap_or("<merge sha>");
     let item = &item_id[..item_id.len().min(8)];
     Some(format!(
         "this packet's fix is ALREADY ON MAIN: car {car} ({branch}) merged at {at}.\n  \
          Dispatching it spends an agent run re-deriving landed work — measured twice on \
          2026-09-19 (a7837d81), 21 h and 19 h after the merge.\n  \
          That car is still open because its proof has not completed, which is the only \
-         reason its item did not close by itself. Two repairs, in order:\n    \
+         reason its item did not close by itself. Three repairs, in order:\n    \
          boss prove {branch}\n      \
          runs the car's recorded probe; a pass closes the car AND this packet\n    \
          boss dispatch {item} --force\n      \
-         if the packet asks for MORE than that car carried, say so and build the rest"
+         if the packet asks for MORE than that car carried, say so and build the rest\n    \
+         boss car unland {car} --merge-ref {unland_ref} --reverted-by <revert car|sha> \
+         --superseded-by <car>\n      \
+         if main has since REVERTED that car: this reads the merge, not the tree \
+         (5314fb42), so a reverted car reads as landed until it is closed through \
+         `unlanded`, after which this refusal stops"
     ))
 }
 
@@ -1875,11 +1886,11 @@ fn open_partial_cars_query(item_id: &str) -> String {
 ///
 /// ONLY A REVIEW'S OR THE DOCK'S RETURN (review 2170bf0a N1). An
 /// UNFINISHED partial car reads as owed a `build` or `returned-gate`
-/// repair, but `--started` cannot adopt it: `boss_jobs::car::run_car_for`
-/// judges "the same change" off `backlog_item` alone, so a repair run
-/// briefed to "adopt its branch" was never stamped as that car's build.
-/// Such a car is no repair here — the dispatch goes on as it did before
-/// 390f9e55, and `prior_work` prints the open piece. An UNREAD read is
+/// repair. `build_packet` now lets `--started` retain partial provenance,
+/// but that does not make every unfinished piece the item's next build.
+/// This dispatch boundary remains conservative: only a review or dock
+/// return selects the partial repair, while `prior_work` prints the other
+/// open pieces. An UNREAD read is
 /// still kept, whatever the car's stage: the read that failed is the one
 /// that would have said the stage.
 ///
@@ -3586,7 +3597,12 @@ async fn dispatch_filing(
             // chosen above, never re-derived as the packet's first open
             // step — a car at `proven` and `landed-review` claimed the
             // review and briefed the proof.
-            let legacy = crate::brief::render_with(
+            let identity =
+                crate::brief::review_identity_section(Some(&claimed), &settings.profile, |path| {
+                    api_at(Method::GET, path, None)
+                })
+                .await;
+            let mut legacy = crate::brief::render_with(
                 repo,
                 Some(&claimed),
                 Some(&slug),
@@ -3596,6 +3612,7 @@ async fn dispatch_filing(
                 prior.as_ref(),
                 repair.as_ref(),
             )?;
+            legacy.push_str(&identity);
             // WHICH CONTRACT (design e72dc7c9): the one the packet's PINNED
             // Workflow version declares. Declaring none is the legacy
             // whole START, exactly as before; a malformed declaration is a
@@ -3609,7 +3626,7 @@ async fn dispatch_filing(
                 None => legacy,
                 Some((declared, version)) => {
                     let eval = boss_jobs::execution_inputs::evaluate(&claimed, &declared);
-                    let head = crate::brief::render_for(
+                    let mut head = crate::brief::render_for(
                         repo,
                         Some(&claimed),
                         Some(&slug),
@@ -3620,6 +3637,7 @@ async fn dispatch_filing(
                         repair.as_ref(),
                         Some(&crate::start_inputs::listed(&eval)),
                     )?;
+                    head.push_str(&identity);
                     bounded = Some(BoundedInputs {
                         snapshot: String::from_utf8(raw).with_context(|| {
                             format!("the packet snapshot is not UTF-8 — {}", needs_releasing())
@@ -3666,12 +3684,21 @@ async fn dispatch_filing(
         body["metadata"][TENANT_REPO_KEY] = json!(t.repo);
         body["metadata"][TENANT_REF_KEY] = json!(t.reference);
     }
-    if let BriefSource::Handed {
-        session: Some(session),
-        ..
-    } = source
-    {
-        body["metadata"]["session"] = json!(session);
+    // THE RUN RECORDS THE SESSION THAT DISPATCHED IT (backlog 02654d45):
+    // the hook's when it handed the prompt, else the dispatching shell's
+    // own — never only what a prompt's wording let the hook find. Which
+    // of the two supplied it rides beside it (review 08686447).
+    let handed = match source {
+        BriefSource::Handed { session, .. } => session,
+        BriefSource::Rendered => None,
+    };
+    let supplied = crate::dispatch_session::supplied();
+    let linked = crate::dispatch_session::for_the_run(handed, supplied.as_deref(), |path| {
+        api_at(Method::GET, path, None)
+    })
+    .await;
+    if let Some(linked) = linked {
+        linked.record(&mut body["metadata"]);
     }
     let content = match content_base {
         Some(base) => base.to_string(),
@@ -3782,7 +3809,9 @@ async fn dispatch_filing(
     // only on success. A
     // printed prompt names this run, so a refusal after it keeps the run
     // to be finished (e381689d, deba68e8); a handed prompt is already an
-    // agent's, whose hook goes on whatever this verb answers.
+    // agent's, whose hook goes on whatever this verb answers. A kept run
+    // nobody finishes is no longer forever: the briefed clock ends it
+    // on `died` past the silence bound (backlog 130ecb26).
     let mut printed = false;
     let handed = hand_over(
         &api_at,
@@ -3986,6 +4015,7 @@ where
                 prompt.push_str(&format!(
                     "\nWorker receipt: after reading this ENTIRE START — and, {RECEIPT_AFTER_CHECKOUT} — run `BOSS_AGENT_RUN={run_id} boss dispatch {run_id} --started{worker_root}`. With --local-root, activated isolation first binds or adopts one worker for this run. When your own run's building step is READY and assigned to your running actor, the command then takes it through the claim door, which makes it ACTIVE; it then records the own-run receipt through the audited metadata merge door. A worker refusal claims nothing, and a claim refused after the worker was admitted retires that worker. The hand-off to the gate retires the worker (a red restarts as a fresh run), and --report retires one no gate took. A refused allocation is a stop, never a local fallback. Source reviewers use the same --local-root door from their own worktree before running candidate checks. It carries no timestamp and claims neither physical execution nor delivery. A coordinator claim, host or session cannot substitute; if the command refuses because the step is assigned to another actor or to nobody, report that blocker to the coordinator and claim nothing. Only this newly admitted declaration opts in; never repin an older run to add it.\n"
                 ));
+                prompt.push_str(crate::start_inputs::EARLY_CAR_GUIDANCE);
             }
             prompt
         }
@@ -4518,6 +4548,13 @@ impl Unhanded<'_> {
 /// That rule's own header names the hand this is: "`refused` is written
 /// by a hand, and the hand that writes it is present and can release the
 /// step in the same breath." The verb is that hand.
+///
+/// Since backlog 130ecb26 a clock does reach the run this verb KEEPS to
+/// finish — a printed prompt whose `briefed` was refused: `agent-run-
+/// dies-when-briefed-never-finishes` ends it on `died` four hours on and
+/// its reclaim frees the step two hours after. That is the backstop for
+/// a printed run nobody finishes; a run no executor holds is still ended
+/// here, at once, because six hours of a held claim buys nothing.
 ///
 /// Two acts, each read back, and each tried whatever the other answered,
 /// because either alone is less wrong than neither: the reason onto the
@@ -5649,13 +5686,48 @@ pub(crate) const BUILDING_SLUG: &str = boss_jobs::car_release::BUILDING_SLUG;
 /// `None` is "the run has reached no terminal yet", which is not an
 /// outcome: the report can arrive before the green, and the row is
 /// insert-once, so a guess made here would be the permanent record.
+///
+/// THE TERMINAL IS READ FIRST (design da8b2b9d, backlog c1d9eacf,
+/// 2026-11-25). A run ended at dispatch — `end_run_refused`, before
+/// any executor held its prompt — completes its `refused` terminal,
+/// and that aborted outcome SKIPS `building`, so `building` carries no
+/// `result` and this read `None` of a run already closed (live run
+/// 1d4a6d9f, 2026-11-24). A skipped step is not reopened to carry a
+/// field: the terminal is the record, so `landed` and `unreported`
+/// are success, `refused` is cancelled and `died` is failed, and
+/// `building`'s `result` is read only on a run with no terminal yet —
+/// the window between a report and its green. Such a run spent
+/// nothing and still gets no `agent_runs` row: nothing posts one at
+/// dispatch, and a report on it is the only writer.
+/// `every_value_the_protocol_admits_is_an_outcome_this_records` holds
+/// every declared terminal to this match (CLAUDE.md 9a).
 pub(crate) fn run_outcome(run: &Value) -> Option<&'static str> {
+    if let Some(terminal) = run_terminal(run) {
+        return match terminal {
+            "landed" | "unreported" => Some("success"),
+            "refused" => Some("cancelled"),
+            "died" => Some("failed"),
+            _ => None,
+        };
+    }
     match building_result(run)? {
         "gated" | "delivered" => Some("success"),
         "refused" => Some("cancelled"),
         "died" => Some("failed"),
         _ => None,
     }
+}
+
+/// The terminal a run reached: the slug of its completed `outcome`
+/// step, or `None` while it has reached none (design da8b2b9d). Read
+/// off the step's own kind, so a task step never passes for one.
+pub(crate) fn run_terminal(run: &Value) -> Option<&str> {
+    crate::envelope::steps(run).into_iter().find_map(|s| {
+        let field = |k: &str| s.get(k).and_then(Value::as_str);
+        (field("kind") == Some("outcome") && field("status") == Some("completed"))
+            .then(|| field("spec_slug"))
+            .flatten()
+    })
 }
 
 /// What `--report` tells a run that has reached no terminal — and the
@@ -8034,7 +8106,49 @@ mod tests {
             None
         );
         // …and a narrowed page that DOES hold the packet still refuses.
-        assert!(landed_work_refusal(item, &[other, landed]).is_some());
+        assert!(landed_work_refusal(item, &[other, landed.clone()]).is_some());
+
+        // A SUPERSEDED car (backlog 0029b5a6, review B3) keeps `merged`
+        // but main no longer carries its code: its item's fix is not
+        // "already on main", so this door does not refuse it.
+        let mut superseded = landed;
+        superseded["status"] = json!("closed");
+        superseded["metadata"]["outcome"] = json!("superseded");
+        superseded["metadata"]["superseded"] = json!("true");
+        assert_eq!(landed_work_refusal(item, &[superseded]), None);
+    }
+
+    /// A MERGE MAIN TOOK BACK (backlog 5314fb42). The refusal reads the
+    /// merge alone, so a car a later train reverted still reads as landed
+    /// until someone runs `boss car unland`; `boss prove` would probe the
+    /// reverted content. The refusal names the door that closes such a
+    /// car through `unlanded`, which `is_landed` honours.
+    #[test]
+    fn the_landed_refusal_names_the_unland_door_for_a_reverted_car() {
+        let item = "5314fb42-497d-4f8f-b258-41c96fd56548";
+        let landed = json!({
+            "id": "526974b0-0000-0000-0000-000000000000",
+            "status": "open",
+            "metadata": { "backlog_item": item,
+                          "branch": "fix/postgres-runs-on-the-data-node",
+                          "merged": "true", "merge_ref": "d6c3a70378e8" },
+        });
+        let why = landed_work_refusal(item, std::slice::from_ref(&landed)).expect("refused");
+        // The whole command, --merge-ref included, is parsed by the real
+        // clap tree in main.rs's the_landed_refusals_unland_repair_parses_as_printed.
+        assert!(
+            why.contains(
+                "boss car unland 526974b0 --merge-ref d6c3a70378e8 \
+                 --reverted-by <revert car|sha> --superseded-by <car>"
+            ),
+            "{why}"
+        );
+        // A merged car that recorded no merge_ref names the placeholder,
+        // never `main`, which is no sha the verb can read.
+        let mut unrefd = landed.clone();
+        unrefd["metadata"]["merge_ref"] = Value::Null;
+        let why = landed_work_refusal(item, std::slice::from_ref(&unrefd)).expect("refused");
+        assert!(why.contains("--merge-ref <merge sha> "), "{why}");
     }
 
     /// A LANDED PIECE IS NOT THE LANDED FIX (backlog 390f9e55's triage
@@ -9327,6 +9441,79 @@ mod tests {
                 );
             }
         }
+        // EVERY TERMINAL IS AN OUTCOME TOO (design da8b2b9d, backlog
+        // c1d9eacf): the terminal is read FIRST, so a terminal the
+        // protocol declares and this match does not name would read as
+        // "no terminal reached" on a run whose `building` was skipped —
+        // the run ended at dispatch, which carries no `result` at all.
+        let terminals: Vec<&str> = run
+            .steps
+            .iter()
+            .filter(|s| s.terminal.is_some())
+            .map(|s| s.title.as_str())
+            .collect();
+        assert!(terminals.len() >= 4, "the protocol declares its terminals");
+        for terminal in terminals {
+            let packet = json!({
+                "id": "5b1d2c3e-0000-4000-8000-000000000002",
+                "kind": RUN_KIND,
+                "steps": [
+                    { "spec_slug": BUILDING_SLUG, "kind": "task", "status": "skipped",
+                      "metadata": {} },
+                    { "spec_slug": terminal, "kind": "outcome", "status": "completed",
+                      "metadata": {} },
+                ],
+            });
+            assert!(
+                run_outcome(&packet).is_some(),
+                "the protocol declares the terminal `{terminal}` and this match does not"
+            );
+        }
+    }
+
+    /// A RUN ENDED AT DISPATCH READS ITS TERMINAL (backlog c1d9eacf,
+    /// design da8b2b9d). `end_run_refused` completes the `refused`
+    /// terminal of a run no executor ever held, and that aborted outcome
+    /// SKIPS `building`, so `building` carries no `result`. Read off
+    /// `building` alone such a run was unjudged — `None`, "no terminal
+    /// yet" — on a run already closed (live run 1d4a6d9f, 2026-11-24:
+    /// building skipped, refused completed, no result). The step shapes
+    /// below are that run's, as the jobs API returned them.
+    #[test]
+    fn a_run_ended_refused_at_dispatch_reads_cancelled_off_its_terminal() {
+        let packet = |building: &str, refused: &str| {
+            let outcome = |slug: &str, status: &str| {
+                json!({ "spec_slug": slug, "kind": "outcome", "status": status,
+                        "metadata": { "outcome_kind": "aborted" } })
+            };
+            json!({
+                "id": "1d4a6d9f-6a52-432b-bee3-4d8b21812b34",
+                "kind": RUN_KIND,
+                "steps": [
+                    { "spec_slug": "briefed", "kind": "task", "status": "completed",
+                      "metadata": { "prompt_bytes": "71229" } },
+                    { "spec_slug": BUILDING_SLUG, "kind": "task", "status": building,
+                      "metadata": {} },
+                    { "spec_slug": "verdict", "kind": "task", "status": "skipped", "metadata": {} },
+                    { "spec_slug": REPORTED_SLUG, "kind": "task", "status": "skipped",
+                      "metadata": {} },
+                    outcome("landed", "skipped"),
+                    outcome("unreported", "skipped"),
+                    outcome("refused", refused),
+                    outcome("died", "skipped"),
+                ],
+            })
+        };
+        let ended = packet("skipped", "completed");
+        assert_eq!(run_outcome(&ended), Some("cancelled"));
+        // The release guard reads the same ending: such a run has
+        // departed, not "still building".
+        assert_eq!(crate::worktree_release::departed(&ended), Some("refused"));
+        // A run still building has reached no terminal, and that is not
+        // an outcome — the fallback to `building` reads nothing there.
+        let open = packet("active", "pending");
+        assert_eq!(run_outcome(&open), None);
+        assert_eq!(crate::worktree_release::departed(&open), None);
     }
 
     /// A RUN HANDED TO ITS GATE ENDS ON ITS VERDICT (backlog 87d1ae40).
@@ -9679,9 +9866,11 @@ pub(crate) mod wire_tests {
     pub(crate) const RUN: &str = "5b1d2c3e-0000-4000-8000-000000000001";
 
     /// These fixtures have no urgent work unless they explicitly supply
-    /// a queue. An unstubbed read is no longer admission evidence.
+    /// a queue. An unstubbed read is no longer admission evidence. The
+    /// door reads the caller's own rows, `held=own`, and requires its
+    /// echo (backlog fa402f71).
     fn no_urgent_work() -> Answer {
-        ("200 OK", json!({"for": {"ids": ["agent-claude", "claude@algedonic.dev"], "roles": ["platform-admin"]}, "data": [], "total": 0, "truncated": false}).to_string())
+        ("200 OK", json!({"for": {"ids": ["agent-claude", "claude@algedonic.dev"], "roles": [], "held": "own"}, "data": [], "total": 0, "truncated": false}).to_string())
     }
 
     #[derive(Clone)]
@@ -11244,6 +11433,130 @@ pub(crate) mod wire_tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_native_pull_with_estate_sized_selection_evidence_admits_one_bounded_run() {
+        use sha2::Digest;
+        let (base, log, packet, run) = half_open_stub(row_with_block(), |method, path, _| {
+            if method == "GET" && path == "/api/agents" {
+                Some(("200 OK",json!({"total":1,"data":[{"id":"fixture-agent","display_name":"Fixture",
+                    "default_model":"fixture-model","role":null,"aliases":[boss_testing::test_values::example_email()]}]}).to_string()))
+            } else { None }
+        }).await;
+        let actor = boss_testing::test_values::example_email();
+        let claimed = {
+            let mut packet = packet.lock().unwrap();
+            let step = step_mut(&mut packet, "s-build").unwrap();
+            step["job_id"] = json!(PACKET);
+            step["status"] = json!("active");
+            step["assignee_id"] = json!(actor);
+            step.clone()
+        };
+        let observed = json!({"version":1,"definitions":{"workflows":(0..77).map(|i|
+            json!({"kind":format!("fixture-{i}"),"description":"complete observed protocol é\r\n".repeat(1_000)})
+        ).collect::<Vec<_>>()},"pinned_protocols":[],"prepared_inputs":{}});
+        let original = serde_json::to_string_pretty(&json!({
+            "version":2,"actor":actor,"request_id":uuid::Uuid::new_v4(),
+            "selected":{"job_id":PACKET,"step_id":"s-build"},"claimed_step":claimed,
+            "owner_consumption_hash":hex::encode(sha2::Sha256::digest(boss_core::job::canonical_json_bytes(&observed))),
+            "owner_consumption":observed
+        })).unwrap();
+        assert!(
+            original.len() > crate::attach::largest_file() as usize,
+            "this admission regression must exceed the existing single-file transport"
+        );
+        let pulled = Pulled {
+            walk: json!({"station":"fixture","method":"native claim-next","receipt_json":original}),
+            registered: None,
+        };
+        let http = crate::sor_client::machine_client().unwrap();
+        let content = crate::attach::tests::store().await;
+        let result = dispatch_to_with_content(
+            &http,
+            &base,
+            &repo(),
+            PACKET,
+            Some("build"),
+            Some(&pulled),
+            &Overrides::default(),
+            false,
+            None,
+            &actor,
+            "fixture-owner",
+            "fixture-host",
+            BriefSource::Rendered,
+            None,
+            Some(&content),
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "the native producer admits complete nonbrief evidence: {result:?}"
+        );
+        let filed = run.lock().unwrap().clone().unwrap();
+        let calls = log.calls.lock().unwrap().clone();
+        let creates: Vec<_> = calls
+            .iter()
+            .filter(|(m, p, _)| m == "POST" && p == "/api/jobs")
+            .collect();
+        assert_eq!(creates.len(), 1);
+        let body = &creates[0].2;
+        let mut inline = body.clone();
+        inline["metadata"]["selected_by"]["next"]["receipt_json"] = json!(original);
+        assert!(
+            serde_json::to_vec(&inline).unwrap().len()
+                > boss_events::outbox::MAX_STAGED_EVENT_BYTES / 2
+        );
+        eprintln!(
+            "native producer: original_body={} create_body={} admitted_row={} original={} brief={} selection={}",
+            serde_json::to_vec(&inline).unwrap().len(),
+            serde_json::to_vec(body).unwrap().len(),
+            serde_json::to_vec(&filed).unwrap().len(),
+            original.len(),
+            serde_json::to_vec(&body["metadata"]["brief"])
+                .unwrap()
+                .len(),
+            serde_json::to_vec(&body["metadata"]["selected_by"])
+                .unwrap()
+                .len()
+        );
+        assert!(
+            serde_json::to_vec(body).unwrap().len()
+                <= boss_events::outbox::MAX_STAGED_EVENT_BYTES / 2
+        );
+        assert!(
+            serde_json::to_vec(&filed).unwrap().len() < boss_events::outbox::MAX_STAGED_EVENT_BYTES
+        );
+        let stamp = boss_core::publisher::EventStamp::new(
+            "jobs",
+            boss_core::actor::ActorId::human("fixture-agent"),
+        );
+        let event = stamp.event("jobs.job.created", filed.clone());
+        eprintln!(
+            "native producer: stamped_event_bytes={}",
+            serde_json::to_vec(&event).unwrap().len()
+        );
+        assert!(
+            serde_json::to_vec(&event).unwrap().len() < boss_events::outbox::MAX_STAGED_EVENT_BYTES
+        );
+        assert_eq!(filed["metadata"]["claim_receipt"], claimed);
+        assert!(
+            !calls
+                .iter()
+                .any(|(m, p, _)| m == "POST" && p.ends_with("/claim"))
+        );
+        let (read, _) = crate::start_inputs::original_at(
+            &http,
+            &base,
+            &content,
+            &actor,
+            RUN,
+            &crate::start_inputs::Which::parse("selection").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read.as_bytes(), original.as_bytes());
+    }
+
     fn native_empty_pull_routes(
         method: &str,
         path: &str,
@@ -11823,21 +12136,29 @@ pub(crate) mod wire_tests {
 
     #[tokio::test]
     async fn an_incomplete_urgent_queue_refuses_before_claim_or_filing() {
-        let (base, log, _, run) = half_open_stub(row_with_block(), |m, p, _| {
-            (m == "GET" && p == "/api/jobs/assignments").then(|| ("200 OK", json!({"for": {"ids": ["agent-claude"], "roles": ["platform-admin"]}, "data": [], "total": 1007, "truncated": true}).to_string()))
-        }).await;
-        let err = dispatch_rendered(&base)
-            .await
-            .expect_err("incomplete judgment refuses");
-        assert!(format!("{err:#}").contains("urgent-first"));
-        assert!(
-            !log.calls
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|(m, p, _)| m == "POST" && p.ends_with("/claim"))
-        );
-        assert!(run.lock().unwrap().is_none());
+        // A cut own queue, and a whole one from a server that does not
+        // echo held=own (older than backlog fa402f71): both refuse.
+        let cut: Fault = |m, p, _| {
+            (m == "GET" && p == "/api/jobs/assignments").then(|| ("200 OK", json!({"for": {"ids": ["agent-claude"], "roles": [], "held": "own"}, "data": [], "total": 1007, "truncated": true}).to_string()))
+        };
+        let old: Fault = |m, p, _| {
+            (m == "GET" && p == "/api/jobs/assignments").then(|| ("200 OK", json!({"for": {"ids": ["agent-claude"], "roles": ["platform-admin"]}, "data": [], "total": 0, "truncated": false}).to_string()))
+        };
+        for fault in [cut, old] {
+            let (base, log, _, run) = half_open_stub(row_with_block(), fault).await;
+            let err = dispatch_rendered(&base)
+                .await
+                .expect_err("incomplete judgment refuses");
+            assert!(format!("{err:#}").contains("urgent-first"), "{err:#}");
+            assert!(
+                !log.calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(m, p, _)| m == "POST" && p.ends_with("/claim"))
+            );
+            assert!(run.lock().unwrap().is_none());
+        }
     }
 
     pub(crate) fn row_with_block() -> Value {
@@ -12390,13 +12711,14 @@ pub(crate) mod wire_tests {
         })
     }
 
-    /// The caller's queue as `assignments?for=me` answers it: rows, and
-    /// the ids and roles it was read for.
+    /// The caller's own queue as `assignments?for=me&held=own` answers
+    /// it: rows, the ids it was read for, no role, and the echo the
+    /// urgent-first door requires (backlog fa402f71).
     fn queue_of(rows: Vec<Value>) -> Value {
         let n = rows.len();
         json!({
             "data": rows, "total": n,
-            "for": { "ids": ["claude@algedonic.dev", "agent-claude"], "roles": ["platform-admin"] },
+            "for": { "ids": ["claude@algedonic.dev", "agent-claude"], "roles": [], "held": "own" },
         })
     }
 
@@ -15195,11 +15517,11 @@ pub(crate) mod wire_tests {
     /// (review 2170bf0a N1). An UNFINISHED partial car — one `boss car
     /// open --partial-item` opened, whose building run has closed — reads
     /// as owed a `build` repair, and the in-flight door would tell the
-    /// next builder to adopt its branch; but `--started` cannot adopt it
-    /// (`boss_jobs::car::run_car_for` reads the same change off
-    /// `backlog_item` alone), so that run would build without ever being
-    /// stamped as the car's. It is no repair here: the dispatch goes on as
-    /// before this car, and `prior_work` prints the open piece.
+    /// next builder to adopt its branch. Although `build_packet` now lets
+    /// `--started` retain that partial provenance, selection stays limited
+    /// to a review or dock return: an unfinished piece alone is not an
+    /// instruction to choose it as the item's next build. `prior_work`
+    /// still prints the open piece.
     #[tokio::test]
     async fn an_unfinished_partial_car_is_not_briefed_as_a_repair() {
         let unfinished = json!({ "id": HELD_CAR, "status": "open",

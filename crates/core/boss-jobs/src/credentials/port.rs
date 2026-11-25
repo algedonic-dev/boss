@@ -14,7 +14,14 @@
 //! phase's `credential.*` event and, on the install phase, stamp
 //! `rotated_at` — the two facts landing in ONE transaction so the
 //! row and the log cannot disagree about whether a rotation was
-//! recorded. Nothing else on the row is writable through this port.
+//! recorded.
+//!
+//! The one other write is `retire` (backlog eb88a82a, 2026-11-21):
+//! `retired_at` and its `credential.retired` fact, in one transaction,
+//! because a retirement written as prose in `notes` by a migration
+//! (20260930234959) left the log nothing to rebuild and the tenant
+//! export nothing to filter on. Nothing else on the row is writable
+//! through this port.
 
 use async_trait::async_trait;
 
@@ -22,8 +29,41 @@ use boss_core::event::Event;
 use boss_core::publisher::EventStamp;
 
 use super::types::{
-    CREDENTIAL_DECLARED, CredentialInput, CredentialRow, CredentialsBatchOutcome, RotationPhase,
+    CREDENTIAL_DECLARED, CREDENTIAL_RETIRED, CredentialInput, CredentialRow,
+    CredentialsBatchOutcome, Retirement, RotationPhase,
 };
+
+/// Build the `credential.retired` event for one row the retire door
+/// moved to retired: `credential_id`, the caller's `reason`, and
+/// `retired_by` — the stamp's actor, the value `_actor` carries. The
+/// row's `retired_at` is `stamp.timestamp`, the instant this event
+/// carries, so the replay in `rebuild.rs` sets what the door set. One
+/// builder for both adapters, as [`declared_event`] is. No value: a
+/// retirement says THAT nothing reads the credential, never what it was.
+pub fn retired_event(stamp: &EventStamp, id: &str, reason: &str) -> Event {
+    stamp.event(
+        CREDENTIAL_RETIRED,
+        serde_json::json!({
+            "credential_id": id,
+            "reason": reason,
+            "retired_by": stamp.actor().to_string(),
+        }),
+    )
+}
+
+/// The id a `credential.retired` fact retires, read off its payload —
+/// the one parse both adapters' replays share.
+pub fn retired_id(event: &Event) -> Result<&str, CredentialsError> {
+    if event.kind != CREDENTIAL_RETIRED {
+        return Err(CredentialsError::ObservationConflict);
+    }
+    event
+        .payload
+        .get("credential_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or(CredentialsError::ObservationConflict)
+}
 
 /// Build the `credential.declared` event for one inserted row: the
 /// declaration as inserted plus `declared_by` — the actor the request
@@ -98,6 +138,32 @@ pub trait CredentialsRegistry: Send + Sync {
             "phase restoration is unavailable".into(),
         ))
     }
+    /// Replay one `credential.retired` fact onto a row: set `retired_at`
+    /// to the fact's own timestamp unless the row is already retired,
+    /// emitting nothing. The in-memory double's half of the rebuild —
+    /// Postgres replays from `audit_log` in `rebuild::rebuild_credentials`
+    /// and, like `restore_rotation`, takes no caller-supplied event.
+    async fn restore_retirement(&self, _event: &Event) -> Result<(), CredentialsError> {
+        Err(CredentialsError::Storage(
+            "retirement restoration is unavailable".into(),
+        ))
+    }
+
+    /// Retire one credential (backlog eb88a82a): stamp `retired_at`
+    /// with `stamp.timestamp` and record ONE `credential.retired` fact
+    /// ([`retired_event`]) in the same transaction. Nothing else on the
+    /// row changes — the row stays, as a revoked credential's always
+    /// has. A row already retired is answered as it stands with
+    /// `recorded: false` and no second fact (idempotence); an unknown
+    /// id is [`CredentialsError::UnknownCredential`]. `reason` is the
+    /// caller's, validated at the door.
+    async fn retire(
+        &self,
+        id: &str,
+        reason: &str,
+        stamp: &EventStamp,
+    ) -> Result<Retirement, CredentialsError>;
+
     /// Every credential the registry knows, ordered by id so the
     /// rendered list is stable run to run.
     async fn list(&self) -> Result<Vec<CredentialRow>, CredentialsError>;

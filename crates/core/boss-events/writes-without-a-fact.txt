@@ -117,6 +117,7 @@ not-a-fact fn crates/core/boss-ml/src/postgres.rs::PgMlRepo::upsert_model -- boo
 # ---------------------------------------------------------------------
 # not-a-fact: sessions and ceremonies.
 # ---------------------------------------------------------------------
+not-a-fact fn crates/core/boss-gateway/src/native_auth/store.rs::PgCodes::take -- session bookkeeping: atomically spends a one-use native code before verifier and expiry judgment, including refused attempts; issuance and successful redemption retain their separate facts (design a6811b70)
 not-a-fact fn crates/modules/boss-people/src/webauthn.rs::mint_challenge -- session: a single-use WebAuthn challenge, minted for one ceremony and expired
 not-a-fact fn crates/modules/boss-people/src/webauthn.rs::consume_challenge -- session: spends a single-use WebAuthn challenge
 not-a-fact fn crates/modules/boss-people/src/webauthn.rs::record_credential_use -- session bookkeeping: a passkey's signature counter and last-used stamp after an assertion

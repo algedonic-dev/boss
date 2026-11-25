@@ -207,11 +207,12 @@ fn garage_stuck(inputs: &RegionInputs<'_>) -> StuckPart {
 /// THE DOCK: parked cars held on a declared ordering edge, judged by the
 /// conductor's own function ([`dock_edges`]). Its two hold kinds ARE the
 /// split: an edge that can never clear waits for a person here (stuck); a
-/// predecessor still in flight clears itself (waiting). An edge nobody
-/// could judge is unknown — the conductor boards it anyway, and the dock
-/// says so.
+/// predecessor still in flight clears itself (waiting). A car held because
+/// its predecessor could not be read is NEITHER (backlog c303aa90, design
+/// 87c7a624 D2): it is unknown, on a line of its own, so an outage never
+/// reads as ordinary queueing.
 fn dock_stuck(inputs: &RegionInputs<'_>) -> StuckPart {
-    use crate::car::{EDGE_HOLD_NEEDS_HUMAN, EdgeOutcome};
+    use crate::car::{EDGE_HOLD_NEEDS_HUMAN, EDGE_HOLD_UNREAD, EdgeOutcome};
     if inputs.dock_reading == Reading::Unread {
         return StuckPart::unread(
             "dock",
@@ -219,21 +220,26 @@ fn dock_stuck(inputs: &RegionInputs<'_>) -> StuckPart {
         );
     }
     let mut part = StuckPart::new("dock");
-    let mut unjudged = 0usize;
+    let mut unread = 0usize;
     for (car, outcome) in dock_edges(inputs) {
         match outcome {
             EdgeOutcome::Hold(h) if h.kind == EDGE_HOLD_NEEDS_HUMAN => part
                 .stuck
                 .push((car.id.clone(), hours_since(&car.parked_since, inputs.now))),
+            EdgeOutcome::Hold(h) if h.kind == EDGE_HOLD_UNREAD => unread += 1,
             EdgeOutcome::Hold(_) => part.waiting.push(car.id.clone()),
-            EdgeOutcome::BoardUnjudged(_) => unjudged += 1,
             EdgeOutcome::Board => {}
         }
     }
-    if unjudged > 0 {
+    if unread > 0 {
         part.unknown.push(format!(
-            "dock: {} could not be read",
-            plural(unjudged, "ordering edge", "ordering edges")
+            "dock: {} held: {} could not be read this pass",
+            plural(unread, "car", "cars"),
+            if unread == 1 {
+                "its predecessor"
+            } else {
+                "their predecessors"
+            }
         ));
     }
     part
@@ -619,6 +625,34 @@ mod tests {
         // Per third, never across: nothing here leaks into the others.
         assert_eq!(third(&out, "queue-management").stuck, 0);
         assert_eq!(third(&out, "actors-building").stuck, 0);
+    }
+
+    /// AN UNREAD HOLD IS ITS OWN LINE (backlog c303aa90, design 87c7a624
+    /// D2). A car held because its predecessor could not be read is not
+    /// waiting — nothing says the predecessor is in flight — and not
+    /// stuck on a person, so it is counted in neither: the third names it
+    /// as unknown, worded as the read failure it is, and an outage never
+    /// reads as ordinary queueing.
+    #[test]
+    fn delivery_names_an_unread_hold_as_unknown_never_as_waiting() {
+        let pred_id = "dddddddd-1111-2222-3333-444444444444".to_string();
+        let held = parked("fix/after-a-blip", json!({ "boards_after": pred_id }));
+        let cars = vec![held];
+        let status = dock_at_depth(&cars);
+        let preds = vec![(
+            pred_id,
+            crate::car::Predecessor::Unreadable("HTTP 503".into()),
+        )];
+        let mut i = inputs(&status, &[], &[], &cars, &[], Some(&[]), Some(&[]));
+        i.predecessors = &preds;
+        let out = regions(&i);
+        let d = third(&out, "delivery");
+        assert_eq!((d.stuck, d.waiting), (0, 0), "{d:?}");
+        assert_eq!(
+            d.unknown,
+            vec!["dock: 1 car held: its predecessor could not be read this pass".to_string()],
+            "{d:?}"
+        );
     }
 
     /// QUEUE MANAGEMENT: intake past the three-day triage band, and the

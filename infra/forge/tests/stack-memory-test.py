@@ -89,7 +89,7 @@ class StackMemory(unittest.TestCase):
         recorder = reader.bounded.Recorder(execute=execute)
         first = reader.collect(recorder, ['kubectl'], 'boss', 'cp-3')
         first_bytes = json.dumps(first, sort_keys=True)
-        second = reader.collect(recorder, ['kubectl'], 'boss-playground', 'w-1')
+        second = reader.collect(recorder, ['kubectl'], 'boss-playground', 'w-3')
         self.assertEqual(json.dumps(first, sort_keys=True), first_bytes,
                          'later instance must not mutate earlier evidence')
         self.assertEqual(len(first['readings']), 1)
@@ -195,14 +195,14 @@ class StackMemory(unittest.TestCase):
             self.assertTrue(original)
             self.assertNotIn('exec', row['argv'])
             self.assertNotIn('patch', row['argv'])
-        namespace, stack_node = 'boss-playground', 'w-1'
+        namespace, stack_node = 'boss-playground', 'w-3'
         calls.clear()
         recorder = reader.bounded.Recorder(execute=execute,
             wall=lambda: '2026-10-30T20:00:05+00:00')
         playground = reader.collect(recorder, ['kubectl'], namespace, stack_node)
         self.assertEqual(playground['state'], 'observed', playground)
         self.assertEqual(playground['samples'][0]['stack']['working_set_bytes'], 400)
-        self.assertEqual(playground['identity_before']['node'], 'w-1')
+        self.assertEqual(playground['identity_before']['node'], 'w-3')
         namespace, stack_node = 'boss', 'cp-1'
         for mode in ('replacement', 'continued', 'owner', 'partial', 'malformed',
                      'zero:workingSetBytes', 'zero:usageBytes', 'zero:rssBytes'):
@@ -323,7 +323,7 @@ class StackMemory(unittest.TestCase):
                  contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(reader.main(recorder_factory), 1)
                 self.assertEqual([call.args[2:] for call in collected.call_args_list],
-                                 [('boss', 'cp-3'), ('boss-playground', 'w-1')],
+                                 [('boss', 'cp-3'), ('boss-playground', 'w-3')],
                                  'the fixed public door must observe BOTH instance lifetimes')
         self.assertEqual(attached[0]['instances']['boss']['readings'], originals['readings'])
         self.assertEqual(attached[0]['instances']['boss-playground']['readings'], originals['readings'])

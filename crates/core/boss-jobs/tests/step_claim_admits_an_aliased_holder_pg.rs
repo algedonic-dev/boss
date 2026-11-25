@@ -22,11 +22,174 @@ use boss_testing::TestDb;
 use chrono::NaiveDate;
 use uuid::Uuid;
 
+#[path = "support/qualified_slice_writers.rs"]
+mod slice_writer_controls;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slice_qualification_has_no_ordinary_postgres_runtime_writer() {
+    let db = TestDb::new().await;
+    let repo = boss_jobs::PgJobs::new(db.pool.clone());
+    slice_writer_controls::exercise(&repo, || async {
+        sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT COALESCE(jsonb_agg(to_jsonb(e) ORDER BY id), '[]'::jsonb) FROM event_outbox e",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    })
+    .await;
+}
+
 /// The one live pair, seeded by the migration that opened the alias
 /// table — the same rows `an_agent_login_resolves_to_its_registered_identity`
 /// reads.
 const ALIAS: &str = "claude@algedonic.dev";
 const AGENT: &str = "agent-claude";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slice_unknown_at_the_authoritative_pg_claim_has_no_writes() {
+    let db = TestDb::new().await;
+    let repo = boss_jobs::PgJobs::new(db.pool.clone());
+    let id = seeded_step(&repo, AGENT).await;
+    let mut bound = repo.get_step(&id).await.unwrap().unwrap();
+    bound.metadata = serde_json::json!({"claim_contract":"qualified-slice-v1", "slice_qualification":{"generation":1}});
+    repo.update_step_at(&bound, chrono::Utc::now(), &[])
+        .await
+        .unwrap();
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM event_outbox")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let result = repo
+        .claim_step_at(
+            &id,
+            AGENT,
+            &boss_core::publisher::EventStamp::new(
+                "jobs",
+                boss_core::actor::ActorId::automation("test"),
+            ),
+            &[],
+        )
+        .await;
+    assert!(
+        matches!(result, Err(JobsError::SelectionConflict(ref cause)) if cause.contains("slice readiness UNKNOWN")),
+        "{result:?}"
+    );
+    assert_eq!(repo.get_step(&id).await.unwrap().unwrap(), bound);
+    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM event_outbox")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(after, before);
+    let legacy = seeded_step(&repo, AGENT).await;
+    assert!(
+        repo.claim_step_at(
+            &legacy,
+            AGENT,
+            &boss_core::publisher::EventStamp::new(
+                "jobs",
+                boss_core::actor::ActorId::automation("test")
+            ),
+            &[]
+        )
+        .await
+        .is_ok()
+    );
+    let mut active = repo.get_step(&legacy).await.unwrap().unwrap();
+    active.metadata = bound.metadata.clone();
+    repo.update_step_at(&active, chrono::Utc::now(), &[])
+        .await
+        .unwrap();
+    let before_active: i64 = sqlx::query_scalar("SELECT count(*) FROM event_outbox")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let result = repo
+        .claim_step_at(
+            &legacy,
+            AGENT,
+            &boss_core::publisher::EventStamp::new(
+                "jobs",
+                boss_core::actor::ActorId::automation("test"),
+            ),
+            &[],
+        )
+        .await;
+    assert!(
+        matches!(result, Err(JobsError::SelectionConflict(ref cause)) if cause.contains("slice readiness UNKNOWN")),
+        "{result:?}"
+    );
+    assert_eq!(repo.get_step(&legacy).await.unwrap().unwrap(), active);
+    let after_active: i64 = sqlx::query_scalar("SELECT count(*) FROM event_outbox")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(after_active, before_active);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slice_binding_committed_after_the_client_read_is_judged_under_the_pg_claim_lock() {
+    let db = TestDb::new().await;
+    let repo = std::sync::Arc::new(boss_jobs::PgJobs::new(db.pool.clone()));
+    let id = seeded_step(&repo, AGENT).await;
+    let stale = repo.get_step(&id).await.unwrap().unwrap();
+    assert!(stale.metadata.get("slice_qualification").is_none());
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM event_outbox")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let mut writer = db.pool.begin().await.unwrap();
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *writer)
+        .await
+        .unwrap();
+    // Qualification writer is deliberately not enabled in this car. This
+    // isolated fixture plants its late state under the real PostgreSQL lock.
+    sqlx::query("UPDATE steps SET metadata=$2 WHERE id=$1")
+        .bind(*id.inner().as_uuid())
+        .bind(serde_json::json!({"claim_contract":"qualified-slice-v1", "slice_qualification":{"generation":1}}))
+        .execute(&mut *writer).await.unwrap();
+    let claimant = repo.clone();
+    let mut claim = tokio::spawn(async move {
+        claimant
+            .claim_step_at(
+                &id,
+                AGENT,
+                &boss_core::publisher::EventStamp::new(
+                    "jobs",
+                    boss_core::actor::ActorId::automation("test"),
+                ),
+                &[],
+            )
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            tokio::select! {
+                _ = &mut claim => panic!("claim finished before its actual writer lock was observed"),
+                waiting = sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)))").bind(writer_pid).fetch_one(&db.pool) => {
+                    if waiting.unwrap() { break; }
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("actual claim reaches the late writer's lock");
+    writer.commit().await.unwrap();
+    let result = claim.await.unwrap();
+    assert!(
+        matches!(result, Err(JobsError::SelectionConflict(ref cause)) if cause.contains("slice readiness UNKNOWN")),
+        "{result:?}"
+    );
+    let stored = repo.get_step(&id).await.unwrap().unwrap();
+    assert_eq!(stored.status, StepStatus::Ready);
+    assert_eq!(stored.assignee_id, stale.assignee_id);
+    assert!(stored.metadata.get("slice_qualification").is_some());
+    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM event_outbox")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(after, before, "the refused claimant wrote no outbox fact");
+}
 
 async fn seeded_step(repo: &boss_jobs::PgJobs, holder: &str) -> StepId {
     let job_id = JobId::from_uuid(Uuid::new_v4());

@@ -28,6 +28,19 @@ use serde::{Deserialize, Serialize};
 /// in with the outcome (`cadence::FiringOutcome::board_decision`).
 pub const FIRING_KEY: &str = "board_decision";
 
+/// The lock refusal's shared wire discriminator. The board writes it;
+/// the independent streak observer reads it (30590b0d).
+pub const CONDUCTOR_LOCK_HELD_PREFIX: &str = "BOARDING HELD — conductor lock:";
+
+/// The JSON read shared by the conductor and its independent alarm.
+/// Unknown merge evidence holds the track; only a completed merge clears it.
+pub fn train_holds_track(train: &serde_json::Value) -> bool {
+    crate::car::find_step(train, "merged", "Merged into main")
+        .and_then(|s| s.get("status"))
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(|s| s != "completed")
+}
+
 // ---------------------------------------------------------------------------
 // A BOARD THAT DEPARTS NO TRAIN OPENS NO PACKET (backlog 4860aff8) — the
 // reasons it gives instead. The history of each variant is on the
@@ -423,6 +436,13 @@ mod tests {
     /// and a held track clears itself, like an idle window.
     #[test]
     fn the_track_keeps_its_line_and_is_no_stall() {
+        assert!(train_holds_track(&json!({})));
+        assert!(train_holds_track(
+            &json!({"steps":[{"spec_slug":"merged","status":"pending"}]})
+        ));
+        assert!(!train_holds_track(
+            &json!({"steps":[{"spec_slug":"merged","status":"completed"}]})
+        ));
         let r = NoDeparture::TrackOccupied {
             occupant: "train/20260928-0240".into(),
         };

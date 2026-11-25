@@ -115,8 +115,11 @@ pub(crate) fn read_areas(repo: &Path) -> Result<Vec<Area>> {
 // invariants from the worktree a builder stands in, and want exactly it.
 
 /// The variable naming a checkout to read the list from when the verb
-/// is not run inside one. The pod's `boss` shim sets it to the checkout
-/// the shim belongs to (infra/dev/boss), unless the caller already did.
+/// is not run inside one. With dev isolation on, the published door
+/// (infra/dev/control-tools.py) sets it to its own generation, which
+/// ships the list, and never passes on the caller's (backlog 05e0bccd);
+/// without isolation, the pod's `boss` shim sets it to the checkout the
+/// shim belongs to (infra/dev/boss), unless the caller already did.
 pub(crate) const TREE_ENV: &str = "BOSS_TREE";
 
 /// The checkout this binary was compiled from — the last place looked.
@@ -189,7 +192,10 @@ pub(crate) fn locate(places: &[Place]) -> Result<PathBuf> {
     }
     anyhow::bail!(
         "REFUSED — no {REGISTRY} to read the trust areas from. Looked in, in order:\n{}\n  \
-         Run the verb from a checkout, or name one: {TREE_ENV}=<checkout> boss …",
+         Run the verb from a checkout. With dev isolation on, the published door sets \
+         ${TREE_ENV} to its own generation — never the caller's — so a miss there means that \
+         generation ships no {REGISTRY} (backlog 05e0bccd); without dev isolation, name one: \
+         {TREE_ENV}=<checkout> boss …",
         misses.join("\n")
     )
 }
@@ -587,6 +593,16 @@ mod tests {
         ] {
             assert!(err.contains(must), "the refusal must name {must}: {err}");
         }
+        // Its advice must be true where the verb is refused most: with
+        // dev isolation on, the published door hands the CLI its own
+        // generation as the tree and drops a caller's, so "name one"
+        // alone sent analysts to a fix that cannot work (05e0bccd).
+        assert!(
+            err.contains("the published door")
+                && err.contains("never the caller's")
+                && err.contains("without dev isolation"),
+            "the refusal must say where naming a tree works and where it does not: {err}"
+        );
         let err = locate(&places(&cwd, Some("".into()), &built))
             .expect_err("empty is unset")
             .to_string();

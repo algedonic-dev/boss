@@ -458,12 +458,40 @@ async fn main() -> Result<()> {
         std::sync::Arc::new(boss_clock_client::WallClockClient);
     let now = boss_clock_client::now_from(&clock).await;
 
-    if let Some((_, pool_specs)) = resource_pools {
+    // Every bundle is seeded, and a refusal is collected rather than
+    // returned (backlog 07ed1269). Until 2026-11-18 each registry below
+    // ended in `?`, so ONE correct refusal — a pool row edited without a
+    // version bump, say — returned before every later bundle, and the
+    // quickstart's init.sh, which warns and starts services anyway, came
+    // up with those bundles stale or missing behind a line naming only
+    // the first. Each seed is its own decision, so a refusal in one is no
+    // reason to skip a registry that does not depend on it; the run still
+    // exits nonzero at the end, naming EVERY bundle that did not seed,
+    // because a verdict must name what failed.
+    //
+    // The registries are NOT all independent (review f1fe4d25 B2). The
+    // workflows and the stations were judged above against the POOL
+    // bundle (`validate_step_declarations`, `validate_station_tree`), and
+    // pools.rs owes an order: "the pools' `models` go live before a bill
+    // that reads them". `seed_bundle` refuses a bundle whole, so one pool
+    // row edited without a version bump also withholds every NEW pool in
+    // it; publishing the workflows anyway would admit a step bill naming
+    // a pool that never went live, every claim on it refused, and a
+    // station holding such a pool would breach the station tree. So when
+    // the pools do not seed, those two bundles are WITHHELD and named as
+    // withheld; every other registry still carries on.
+    let mut not_seeded: Vec<String> = Vec::new();
+    let mut pools_not_seeded = false;
+
+    if let Some((dir, pool_specs)) = resource_pools {
         let registry = PgPools::new(pool.clone());
-        let report = seed_pools(&registry, &pool_specs, &actor, now, cli.dry_run)
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        println!("{report}");
+        match seed_pools(&registry, &pool_specs, &actor, now, cli.dry_run).await {
+            Ok(report) => println!("{report}"),
+            Err(e) => {
+                pools_not_seeded = true;
+                not_seeded.push(refusal("pools", &dir, e));
+            }
+        }
     }
 
     // Present means ANY version — the decision is `bundle_seed`'s, the
@@ -472,29 +500,37 @@ async fn main() -> Result<()> {
     // read "present" as "an active row exists", and re-published the
     // kind an operator had retired twenty-two minutes earlier.
     if !specs.is_empty() {
-        let report = seed_workflows(&registry, &specs, &actor, now, cli.dry_run)
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        println!("{report}");
+        if pools_not_seeded {
+            not_seeded.push(withheld("workflows", &cli.seed_path));
+        } else {
+            match seed_workflows(&registry, &specs, &actor, now, cli.dry_run).await {
+                Ok(report) => println!("{report}"),
+                Err(e) => not_seeded.push(refusal("workflows", &cli.seed_path, e)),
+            }
+        }
     }
 
     // A refusal is collected for every row before anything is written,
     // and it is the boot's to see: the row the tree declares and the
     // row the deployment runs disagree, and only a version bump in the
-    // tree resolves that. A refused registry stops the run here; the
-    // rows already published stand.
+    // tree resolves that. A REFUSED registry writes nothing of its own;
+    // a registry that FAILS on one row has published the rows before
+    // it, and its line names that row. Either way the registries not
+    // judged against it are still seeded (backlog 07ed1269).
     if let Some((dir, station_specs)) = stations {
         if station_specs.is_empty() {
             println!(
                 "platform-station-seed: bundle at {} is empty",
                 dir.display()
             );
+        } else if pools_not_seeded {
+            not_seeded.push(withheld("stations", &dir));
         } else {
             let registry = PgStations::new(pool.clone());
-            let report = seed_stations(&registry, &station_specs, &actor, now, cli.dry_run)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            println!("{report}");
+            match seed_stations(&registry, &station_specs, &actor, now, cli.dry_run).await {
+                Ok(report) => println!("{report}"),
+                Err(e) => not_seeded.push(refusal("stations", &dir, e)),
+            }
         }
     }
 
@@ -506,10 +542,10 @@ async fn main() -> Result<()> {
             );
         } else {
             let registry = PgStepPlugins::new(pool.clone());
-            let report = seed_step_plugins(&registry, &plugin_specs, &actor, now, cli.dry_run)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            println!("{report}");
+            match seed_step_plugins(&registry, &plugin_specs, &actor, now, cli.dry_run).await {
+                Ok(report) => println!("{report}"),
+                Err(e) => not_seeded.push(refusal("step-plugins", &dir, e)),
+            }
         }
     }
 
@@ -521,10 +557,10 @@ async fn main() -> Result<()> {
             );
         } else {
             let registry = PgCadence::new(pool.clone());
-            let report = seed_cadence_rules(&registry, &cadence_specs, &actor, now, cli.dry_run)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            println!("{report}");
+            match seed_cadence_rules(&registry, &cadence_specs, &actor, now, cli.dry_run).await {
+                Ok(report) => println!("{report}"),
+                Err(e) => not_seeded.push(refusal("cadence", &dir, e)),
+            }
         }
     }
 
@@ -536,10 +572,10 @@ async fn main() -> Result<()> {
             );
         } else {
             let registry = PgDeliveryPolicy::new(pool.clone());
-            let report = seed_delivery_policies(&registry, &policy_specs, &actor, now, cli.dry_run)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            println!("{report}");
+            match seed_delivery_policies(&registry, &policy_specs, &actor, now, cli.dry_run).await {
+                Ok(report) => println!("{report}"),
+                Err(e) => not_seeded.push(refusal("delivery-policy", &dir, e)),
+            }
         }
     }
 
@@ -555,20 +591,50 @@ async fn main() -> Result<()> {
         } else {
             let registry = PgAgents::new(pool);
             let outcome = if cli.dry_run {
-                let held = registry
+                registry
                     .list_automations()
                     .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                boss_jobs::agents::automations::classify(&held, &rows)
+                    .map(|held| boss_jobs::agents::automations::classify(&held, &rows))
             } else {
                 let stamp = boss_core::publisher::EventStamp::new("jobs", actor.clone());
-                registry
-                    .declare_automations(&rows, &stamp)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?
+                registry.declare_automations(&rows, &stamp).await
             };
-            println!("{outcome}");
+            match outcome {
+                Ok(outcome) => println!("{outcome}"),
+                Err(e) => not_seeded.push(refusal("automations", &dir, e)),
+            }
         }
     }
-    Ok(())
+    if not_seeded.is_empty() {
+        return Ok(());
+    }
+    // These opening words are quoted by infra/oss-quickstart/init.sh to
+    // tell this verdict from a whole-run refusal that wrote nothing
+    // (review f1fe4d25 B1); tests/resource_pools.rs holds the two equal.
+    // "Declared" because a sibling bundle a FILE `--seed-path` has no
+    // flag for is never loaded, and says so on stdout.
+    anyhow::bail!(
+        "platform seed: {} bundle(s) NOT SEEDED; every other declared bundle was seeded:\n{}",
+        not_seeded.len(),
+        not_seeded.join("\n")
+    )
+}
+
+/// One bundle that did not seed, named by registry and directory, with
+/// the registry's own words: a refusal (nothing of it written; which
+/// row, and what to bump) or a failure on one row (the rows before it
+/// published).
+fn refusal(registry: &str, dir: &Path, error: impl std::fmt::Display) -> String {
+    format!("  [{registry}] {}: {error}", dir.display())
+}
+
+/// A bundle judged against the pool bundle, withheld because the pools
+/// did not seed (review f1fe4d25 B2): nothing of it was written.
+fn withheld(registry: &str, dir: &Path) -> String {
+    format!(
+        "  [{registry}] {}: WITHHELD because [pools] did not seed — this bundle was \
+         judged against the pool bundle, and publishing it would admit rows naming a \
+         pool that never went live; nothing of it was written",
+        dir.display()
+    )
 }

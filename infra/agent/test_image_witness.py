@@ -586,6 +586,43 @@ class ImageWitness(unittest.TestCase):
         self.assertEqual(module.source_inputs(root), ('codex-cli 0.159.3', 'registry.invalid/david/boss-ci:approved'))
         (root/'infra/gate-runner/gate-runner.yaml').write_text('containers:\n  - name: gate\n    image: one\n  - name: gate\n    image: two\n')
         with self.assertRaises(ValueError): module.source_inputs(root)
+        # By digest (backlog dafb35b4): the gate's line is no longer a tag.
+        pinned = 'registry.invalid:3000/david/boss-ci@sha256:' + 'd'*64
+        (root/'infra/gate-runner/gate-runner.yaml').write_text('containers:\n  - name: gate\n    image: ' + pinned + '\n')
+        self.assertEqual(module.source_inputs(root), ('codex-cli 0.159.3', pinned))
+        for bad in ['registry.invalid/david/boss-ci@sha256:abc', 'registry.invalid/david/boss-ci@sha512:' + 'd'*64, 'registry.invalid/david/boss-ci:tag@sha256:' + 'd'*64]:
+            (root/'infra/gate-runner/gate-runner.yaml').write_text('containers:\n  - name: gate\n    image: ' + bad + '\n')
+            with self.subTest(bad=bad), self.assertRaises(ValueError): module.source_inputs(root)
+
+    def test_source_inputs_read_the_trees_own_gate_line(self):
+        # The fixture above is a shape; this is the file. The converge's
+        # publisher reads the gate's line from the tree it publishes, and a
+        # gate line it cannot read stops every agent image (the digest pin
+        # of backlog dafb35b4 did, until this read accepted a digest).
+        tree = Path(__file__).resolve().parents[2]
+        version, toolchain = module.source_inputs(tree)
+        self.assertRegex(toolchain, r'^[^\s@]+@sha256:[0-9a-f]{64}$')
+
+    def test_a_digest_pinned_toolchain_pulls_under_its_repository_scope(self):
+        repositories = ['registry.invalid:3000/owner/agent', 'toolchain.invalid:3000/owner/ci@sha256:' + 'e'*64]
+        for url in ['http://toolchain.invalid:3000/v2/token?service=container_registry&scope=repository:owner/ci:pull',
+                    'http://toolchain.invalid:3000/v2/owner/ci/manifests/sha256:' + 'e'*64]:
+            self.assertEqual(module.registry_url(url, 'http', repositories), url)
+        with self.assertRaises(ValueError):
+            module.registry_url('http://toolchain.invalid:3000/v2/token?service=container_registry&scope=repository:owner/ci@sha256:pull', 'http', repositories)
+
+    def test_the_publisher_fetches_a_digest_pinned_toolchain_by_its_digest(self):
+        source = Path(__file__).with_name('publish-image.sh').read_text()
+        start = source.index('case $TOOLCHAIN in')
+        split = source[start:source.index('\nesac\n', start) + len('\nesac\n')]
+        for toolchain, repo, ref in [('reg.invalid:3000/owner/ci@sha256:' + 'f'*64, 'reg.invalid:3000/owner/ci', 'sha256:' + 'f'*64),
+                                     ('reg.invalid:3000/owner/ci:rust1.96', 'reg.invalid:3000/owner/ci', 'rust1.96')]:
+            got = subprocess.run(['bash', '-c', 'set -euo pipefail\nTOOLCHAIN="$1"\n' + split + '\nprintf "%s\\n%s\\n" "$TOOLCHAIN_REPO" "$TOOLCHAIN_REF"', '-', toolchain],
+                                 capture_output=True, text=True)
+            with self.subTest(toolchain=toolchain):
+                self.assertEqual(got.returncode, 0, got.stderr)
+                self.assertEqual(got.stdout.splitlines(), [repo, ref])
+        self.assertIn('fetch_image "${TOOLCHAIN_REPO}" "${TOOLCHAIN_REF}" "$stage/toolchain"', source)
         root, generation = self.fixture(); (root/'version.stdout').unlink(); (root/'version.stdout').symlink_to(root/'help.stdout')
         with self.assertRaises(ValueError): self.build(root, generation)
 

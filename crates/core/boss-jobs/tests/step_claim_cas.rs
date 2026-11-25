@@ -11,6 +11,18 @@ use boss_jobs::port::JobsError;
 use chrono::{NaiveDate, Utc};
 use uuid::Uuid;
 
+#[path = "support/qualified_slice_writers.rs"]
+mod slice_writer_controls;
+
+#[tokio::test]
+async fn slice_qualification_has_no_ordinary_memory_runtime_writer() {
+    let jobs = InMemoryJobs::new();
+    slice_writer_controls::exercise(&jobs, || async {
+        serde_json::to_value(jobs.recorded_events()).unwrap()
+    })
+    .await;
+}
+
 async fn seeded_step(status: StepStatus, assignee: Option<&str>) -> (InMemoryJobs, StepId) {
     let jobs = InMemoryJobs::new();
     let job_id = JobId::from_uuid(Uuid::new_v4());
@@ -108,6 +120,330 @@ async fn reclaim_by_the_holder_is_idempotent() {
         .expect("re-claim by the same actor is a no-op success");
     assert_eq!(again.assignee_id.as_deref(), Some("emp-a"));
     assert_eq!(again.status, StepStatus::Active);
+}
+
+#[tokio::test]
+async fn an_unverified_slice_binding_cannot_claim_or_write_an_event() {
+    let (jobs, id) = seeded_step(StepStatus::Ready, None).await;
+    let before = jobs.get_step(&id).await.unwrap().unwrap();
+    let mut bound = before.clone();
+    bound.metadata = serde_json::json!({
+        "claim_contract": "qualified-slice-v1",
+        "slice_qualification": {"generation": 1}
+    });
+    jobs.update_step_at(&bound, Utc::now(), &[]).await.unwrap();
+    let events = jobs.recorded_events();
+    let result = jobs
+        .claim_step_at(
+            &id,
+            "emp-a",
+            &boss_core::publisher::EventStamp::new(
+                "jobs",
+                boss_core::actor::ActorId::automation("test"),
+            ),
+            &[],
+        )
+        .await;
+    assert!(
+        result.is_err(),
+        "unread pinned contract and malformed binding cannot authorize a claim: {result:?}"
+    );
+    assert_eq!(jobs.get_step(&id).await.unwrap().unwrap(), bound);
+    assert_eq!(
+        serde_json::to_value(jobs.recorded_events()).unwrap(),
+        serde_json::to_value(events).unwrap()
+    );
+
+    let (legacy, legacy_id) = seeded_step(StepStatus::Ready, None).await;
+    assert!(
+        legacy
+            .claim_step_at(
+                &legacy_id,
+                "emp-a",
+                &boss_core::publisher::EventStamp::new(
+                    "jobs",
+                    boss_core::actor::ActorId::automation("test")
+                ),
+                &[]
+            )
+            .await
+            .is_ok(),
+        "legacy work remains claimable"
+    );
+}
+
+#[tokio::test]
+async fn http_slice_unknown_refuses_before_any_claim_event_and_legacy_still_starts() {
+    use boss_core::publisher::DomainPublisher;
+    use boss_jobs::http::{JobsApiState, router};
+    use boss_policy_client::{Action, FakePolicyClient, Resource, Scope, User};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+    for (bound, active) in [(true, false), (true, true), (false, false), (false, true)] {
+        let (jobs, id) = seeded_step(StepStatus::Ready, None).await;
+        if active {
+            jobs.claim_step_at(
+                &id,
+                "emp-a",
+                &boss_core::publisher::EventStamp::new(
+                    "jobs",
+                    boss_core::actor::ActorId::automation("test"),
+                ),
+                &[],
+            )
+            .await
+            .unwrap();
+        }
+        let mut step = jobs.get_step(&id).await.unwrap().unwrap();
+        if bound {
+            step.metadata = serde_json::json!({"claim_contract":"qualified-slice-v1", "slice_qualification":{"generation":1}});
+            jobs.update_step_at(&step, Utc::now(), &[]).await.unwrap();
+        }
+        let jobs = Arc::new(jobs);
+        let bus = boss_testing::RecordingEventBus::new();
+        let policy = Arc::new(
+            FakePolicyClient::builder()
+                .allow("worker", Action::Read, Resource::job(), Scope::All)
+                .allow("worker", Action::Update, Resource::step(), Scope::All)
+                .build(),
+        );
+        let state = JobsApiState::minimal(
+            jobs.clone(),
+            bus.clone(),
+            DomainPublisher::new(bus.clone(), "jobs"),
+            policy,
+            Arc::new(boss_clock_client::WallClockClient),
+        );
+        let app = router(state);
+        let user = User {
+            id: "emp-a".into(),
+            role: "worker".into(),
+            access_tier: boss_policy_client::AccessTier::User,
+            territory_account_ids: vec![],
+            direct_report_ids: vec![],
+            department: None,
+        };
+        let before = serde_json::to_value(jobs.recorded_events()).unwrap();
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/jobs/{}/steps/{id}/claim", step.job_id))
+                    .header("x-boss-user", serde_json::to_string(&user).unwrap())
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            if bound {
+                axum::http::StatusCode::CONFLICT
+            } else {
+                axum::http::StatusCode::OK
+            }
+        );
+        if bound {
+            use http_body_util::BodyExt;
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert!(
+                std::str::from_utf8(&body)
+                    .unwrap()
+                    .contains("slice readiness UNKNOWN")
+            );
+            assert_eq!(jobs.get_step(&id).await.unwrap().unwrap(), step);
+            assert_eq!(
+                serde_json::to_value(jobs.recorded_events()).unwrap(),
+                before
+            );
+        } else {
+            assert_eq!(
+                jobs.get_step(&id).await.unwrap().unwrap().status,
+                StepStatus::Active
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn ordinary_step_writers_cannot_forge_slice_reservations() {
+    let (jobs, id) = seeded_step(StepStatus::Ready, None).await;
+    let stamp = boss_core::publisher::EventStamp::new(
+        "jobs",
+        boss_core::actor::ActorId::automation("test"),
+    );
+    for key in ["claim_contract", "slice_qualification"] {
+        let before = jobs.get_step(&id).await.unwrap().unwrap();
+        let events = serde_json::to_value(jobs.recorded_events()).unwrap();
+        let patch = serde_json::Map::from_iter([(key.into(), serde_json::json!("forged"))]);
+        assert!(
+            jobs.merge_step_metadata_at(&id, &patch, &stamp)
+                .await
+                .is_err()
+        );
+        assert!(
+            jobs.record_step_metadata_if_unchanged_at(
+                &id,
+                key,
+                &serde_json::json!("forged"),
+                None,
+                &stamp
+            )
+            .await
+            .is_err()
+        );
+        let (_, read) = jobs.get_step_versioned(&id).await.unwrap().unwrap();
+        let mut body = before.clone();
+        body.metadata[key] = serde_json::json!("forged");
+        assert!(
+            jobs.update_step_if_unchanged_at(&body, read, stamp.timestamp, &[])
+                .await
+                .is_err()
+        );
+        assert_eq!(jobs.get_step(&id).await.unwrap().unwrap(), before);
+        assert_eq!(
+            serde_json::to_value(jobs.recorded_events()).unwrap(),
+            events
+        );
+    }
+    let ordinary = serde_json::Map::from_iter([("note".into(), serde_json::json!("ordinary"))]);
+    assert!(
+        jobs.merge_step_metadata_at(&id, &ordinary, &stamp)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn a_valid_bound_slice_needs_a_trusted_observer_while_its_unbound_sibling_claims() {
+    use boss_jobs::registry::{StepSpec, Terminal, WorkflowSpec};
+    let workflows = std::sync::Arc::new(boss_jobs::InMemoryWorkflows::for_fixture());
+    let mut spec = WorkflowSpec::platform_seed(
+        "qualified-fixture",
+        "Qualified",
+        "test",
+        vec!["custom".into()],
+        vec![
+            StepSpec {
+                title: "start".into(),
+                kind: "trigger".into(),
+                ready_when: "true".into(),
+                ..Default::default()
+            },
+            StepSpec {
+                title: "first".into(),
+                kind: "task".into(),
+                ready_when: "steps.start.done".into(),
+                metadata_defaults: serde_json::json!({"claim_contract":"qualified-slice-v1"}),
+                ..Default::default()
+            },
+            StepSpec {
+                title: "second".into(),
+                kind: "task".into(),
+                ready_when: "steps.start.done".into(),
+                metadata_defaults: serde_json::json!({"claim_contract":"qualified-slice-v1"}),
+                ..Default::default()
+            },
+            StepSpec {
+                title: "done".into(),
+                kind: "outcome".into(),
+                ready_when: "steps.first.done AND steps.second.done".into(),
+                terminal: Some(Terminal {
+                    outcome: "done".into(),
+                }),
+                ..Default::default()
+            },
+        ],
+    );
+    let mut job = Job::new(
+        "qualified-fixture",
+        Subject::new("custom", "fixture"),
+        "Slices",
+        "owner",
+        Priority::Standard,
+        NaiveDate::from_ymd_opt(2026, 11, 23).unwrap(),
+    );
+    job.status = JobStatus::Open;
+    spec.version = job.workflow_version;
+    workflows.seed(spec).unwrap();
+    let jobs = InMemoryJobs::new().with_workflows(workflows);
+    jobs.create_job_at(&job, Utc::now(), &[]).await.unwrap();
+    let mut first = Step::new(job.id, "task", "First", 1);
+    first.spec_slug = Some("first".into());
+    first.status = StepStatus::Ready;
+    first.metadata = serde_json::json!({"claim_contract":"qualified-slice-v1", "slice_qualification":{
+        "schema":1,"job":job.id,"step":first.id,"car":Uuid::new_v4(),"head":"a".repeat(40),
+        "gate":Uuid::new_v4(),"generation":1,"command":Uuid::new_v4(),"event":Uuid::new_v4()
+    }});
+    let mut second = Step::new(job.id, "task", "Second", 2);
+    second.spec_slug = Some("second".into());
+    second.status = StepStatus::Ready;
+    second.metadata = serde_json::json!({"claim_contract":"qualified-slice-v1"});
+    let mut fixture_seed = first.clone();
+    fixture_seed
+        .metadata
+        .as_object_mut()
+        .unwrap()
+        .remove("slice_qualification");
+    jobs.add_step_at(&fixture_seed, Utc::now(), &[])
+        .await
+        .unwrap();
+    // Only the existing test-support whole-row fixture door plants the
+    // bound state; ordinary runtime creation is deliberately refused.
+    jobs.update_step_at(&first, Utc::now(), &[]).await.unwrap();
+    jobs.add_step_at(&second, Utc::now(), &[]).await.unwrap();
+    let before = serde_json::to_value(jobs.recorded_events()).unwrap();
+    let stamp = boss_core::publisher::EventStamp::new(
+        "jobs",
+        boss_core::actor::ActorId::automation("test"),
+    );
+    let result = jobs.claim_step_at(&first.id, "emp-a", &stamp, &[]).await;
+    assert!(
+        matches!(result,Err(JobsError::SelectionConflict(ref cause)) if cause.contains("trusted current source-binding observation unavailable")),
+        "{result:?}"
+    );
+    assert_eq!(jobs.get_step(&first.id).await.unwrap().unwrap(), first);
+    assert_eq!(
+        serde_json::to_value(jobs.recorded_events()).unwrap(),
+        before
+    );
+    assert!(
+        jobs.claim_step_at(&second.id, "emp-a", &stamp, &[])
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn an_active_holder_is_not_a_durable_replay_of_a_new_bound_dispatch() {
+    let (jobs, id) = seeded_step(StepStatus::Ready, None).await;
+    let stamp = boss_core::publisher::EventStamp::new(
+        "jobs",
+        boss_core::actor::ActorId::automation("test"),
+    );
+    let mut bound = jobs.claim_step_at(&id, "emp-a", &stamp, &[]).await.unwrap();
+    bound.metadata = serde_json::json!({"claim_contract":"qualified-slice-v1", "slice_qualification":{"generation":1}});
+    jobs.update_step_at(&bound, Utc::now(), &[]).await.unwrap();
+    let before = serde_json::to_value(jobs.recorded_events()).unwrap();
+    let result = jobs.claim_step_at(&id, "emp-a", &stamp, &[]).await;
+    assert!(
+        matches!(result, Err(JobsError::SelectionConflict(ref cause)) if cause.contains("slice readiness UNKNOWN")),
+        "{result:?}"
+    );
+    assert_eq!(jobs.get_step(&id).await.unwrap().unwrap(), bound);
+    assert_eq!(
+        serde_json::to_value(jobs.recorded_events()).unwrap(),
+        before
+    );
+    let (legacy, legacy_id) = seeded_step(StepStatus::Ready, None).await;
+    for _ in 0..2 {
+        assert!(
+            legacy
+                .claim_step_at(&legacy_id, "emp-a", &stamp, &[])
+                .await
+                .is_ok()
+        );
+    }
 }
 
 #[tokio::test]

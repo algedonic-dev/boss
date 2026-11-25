@@ -29,6 +29,13 @@ pub const BULLETIN_DISMISSED: &str = "content.bulletin.dismissed";
 pub const FILE_ATTACHED: &str = "content.file.attached";
 pub const FILE_DETACHED: &str = "content.file.detached";
 
+// `content.file.pinned` payload carries `{ file_id, sha256, packet,
+// key, pinned_by, pinned_at }`: a packet's metadata references these
+// bytes as evidence, so the row refuses its detach and the GC sweep
+// keeps the bytes (design 6ab85352 car 3, backlog 4f8783fb). The
+// rebuilder sets the row's pin from it, so a pin survives a rebuild.
+pub const FILE_PINNED: &str = "content.file.pinned";
+
 /// Resolve the outbox event stamp for a request. Content write
 /// handlers derive identity from the X-Boss-User header, not a
 /// CurrentUser extractor; the publisher's `default_actor` resolves

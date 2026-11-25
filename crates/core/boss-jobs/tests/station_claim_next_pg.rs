@@ -1875,7 +1875,7 @@ async fn claims_history_reads_the_actual_station_producer_group_and_replays_it()
         .await
         .unwrap()
     {}
-    let before = history.read(None, 24, chrono::Utc::now()).await.unwrap();
+    let before = history.read(24, chrono::Utc::now()).await.unwrap();
     let wire = serde_json::to_value(&before).unwrap();
     let claim = wire["claims"]
         .as_array()
@@ -1889,11 +1889,7 @@ async fn claims_history_reads_the_actual_station_producer_group_and_replays_it()
         .await
         .unwrap();
     assert_eq!(
-        history
-            .read(None, 24, chrono::Utc::now())
-            .await
-            .unwrap()
-            .claims,
+        history.read(24, chrono::Utc::now()).await.unwrap().claims,
         before.claims
     );
 }

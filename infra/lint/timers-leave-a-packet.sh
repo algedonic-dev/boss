@@ -92,6 +92,15 @@ if [ -f "$FORGE_INSTALL" ]; then
     rows="${rows}
 ${forge_rows}"
 fi
+# Netboot installs its own listeners and timer rather than a general
+# installer pair. Read its own roster too: a new scheduled writer must
+# not disappear behind the daemons' former visibility exception (0fafa280).
+netboot_units=$(bash infra/forge/netboot.sh units) || exit 1
+netboot_rows=$(printf '%s\n' "$netboot_units" | sed -n 's/\.timer$/:forge/p')
+forge_rows="${forge_rows}
+${netboot_rows}"
+rows="${rows}
+${netboot_rows}"
 count=$(printf '%s\n' "$rows" | grep -c . || true)
 if [ "$count" -lt 5 ]; then
     echo "timers-leave-a-packet: only parsed $count timer rows from $INSTALLER —" >&2

@@ -255,6 +255,33 @@ fn queued_for(run: &Value, now: chrono::DateTime<chrono::Utc>) -> String {
         .unwrap_or_default()
 }
 
+/// Whether a queued run has waited past the delivery policy's car-gate
+/// age bound, and so goes before the dock's re-gates (backlog 7c2ad89b).
+/// Empty under the bound, with no stamp, or when the policy was not read
+/// (`bound_mins` is `None`) — a mark this lane cannot vouch for is not
+/// printed.
+fn past_bound_for(
+    run: &Value,
+    now: chrono::DateTime<chrono::Utc>,
+    bound_mins: Option<i64>,
+) -> String {
+    let Some(bound) = bound_mins else {
+        return String::new();
+    };
+    // A train's gate goes first whatever its age; the bound is a car's.
+    if run
+        .get("metadata")
+        .is_some_and(boss_jobs::stranded::is_train_gate)
+    {
+        return String::new();
+    }
+    chrono::DateTime::parse_from_rfc3339(md_str(run, boss_jobs::yard::QUEUED_AT))
+        .ok()
+        .filter(|t| crate::gate::past_the_bound(t.with_timezone(&chrono::Utc), now, bound))
+        .map(|_| format!(" — PAST the {bound}-minute bound: goes before the dock's re-gates"))
+        .unwrap_or_default()
+}
+
 /// Why the resident supervisor keeps this run in line, as the supervisor
 /// wrote it on the packet (backlog 9f510bcf): on 2026-11-08 four gates
 /// waited 1.7-2.7 h behind a free bay while this lane printed only how
@@ -299,6 +326,7 @@ fn queued_lane(
     yard: Option<&[boss_jobs::yard::QueuedGate]>,
     trains: &[Value],
     now: chrono::DateTime<chrono::Utc>,
+    bound_mins: Option<i64>,
 ) -> Vec<String> {
     let id = |g: &Value| {
         g.get("id")
@@ -352,10 +380,11 @@ fn queued_lane(
             (false, _) => " — legacy place: its --wait process holds it until it launches",
         };
         out.push(format!(
-            "    {place}  {}  packet {}{}{owner}{}",
+            "    {place}  {}  packet {}{}{}{owner}{}",
             queued_lane_line(g, trains),
             id(g),
             queued_for(g, now),
+            past_bound_for(g, now, bound_mins),
             retained_for(g)
         ));
     }
@@ -1404,13 +1433,13 @@ fn actor_wait(md: &Value) -> Option<String> {
         .map(|o| format!("waiting on {}: {}", o.owner, clipped(&o.on)))
 }
 
-/// The backlog-items an OPEN car already carries, keyed by item id, each
-/// with the clause MY WORK prints in place of the item's age: LANDED
+/// The whole-item work and partial components OPEN cars carry, keyed
+/// separately by item id. A whole-item clause replaces the item's age: LANDED
 /// (at `Proven in prod` — merged, and what its proof waits on) or IN
 /// FLIGHT (the step the car stands at). A landed car wins over an
-/// in-flight one for the same item. Closed cars carry nothing: a merged
-/// car's close is what completes the item's step (the chain
-/// complete-feedback-branch-on-car-merged), so its row is gone anyway.
+/// in-flight one for the same item. A partial component only annotates
+/// the remaining parent's step and never discharges it. Closed partial
+/// cars are history, not evidence that remaining work has an executor.
 ///
 /// WHY (bc416f60). Measured 2026-09-22, working the queue oldest-first:
 /// six of the twelve oldest steps on the agent were build steps whose
@@ -1421,14 +1450,15 @@ fn actor_wait(md: &Value) -> Option<String> {
 /// line, and telling them apart cost a git-log grep per packet (nine
 /// of them from train #567, 2026-09-23). The car already holds the
 /// answer; this is that answer read at the queue, with no new write.
-pub(crate) fn carried_items(cars: &[Value]) -> std::collections::BTreeMap<String, String> {
-    let mut out = std::collections::BTreeMap::new();
+pub(crate) fn carried_items(cars: &[Value]) -> crate::top_board::Carried {
+    let mut out = crate::top_board::Carried::default();
     for c in cars
         .iter()
         .filter(|c| c.get("status").and_then(Value::as_str) == Some("open"))
     {
-        let item = md_str(c, "backlog_item");
-        if item.is_empty() {
+        let item = md_str(c, boss_jobs::car::BACKLOG_ITEM);
+        let partial = md_str(c, boss_jobs::car::PARTIAL_ITEM);
+        if item.is_empty() && partial.is_empty() {
             continue;
         }
         let branch = md_str(c, "branch");
@@ -1440,32 +1470,40 @@ pub(crate) fn carried_items(cars: &[Value]) -> std::collections::BTreeMap<String
             let id = c.get("id").and_then(Value::as_str).unwrap_or("?");
             landed_review_dispatch(&id[..id.len().min(8)])
         });
-        if step == "Proven in prod" {
+        let landed = step == "Proven in prod" || owed.is_some();
+        let state = if step == "Proven in prod" {
             let review = owed
                 .map(|d| format!(" — and its landed review ({d})"))
                 .unwrap_or_default();
-            out.insert(
-                item.to_string(),
-                format!(
-                    "LANDED (car {branch}), awaiting proof: {}{review}",
-                    shed_text(c)
-                ),
-            );
+            format!(
+                "LANDED (car {branch}), awaiting proof: {}{review}",
+                shed_text(c)
+            )
         } else if let Some(d) = owed {
-            out.insert(
-                item.to_string(),
-                format!("LANDED (car {branch}), proven, awaiting its landed review ({d})"),
-            );
+            format!("LANDED (car {branch}), proven, awaiting its landed review ({d})")
         } else {
             // A car held on the dock says so, with the reason: it cannot
             // board until an operator releases it, and "IN FLIGHT ... at
             // Open for review" read alike for that car and one about to
             // board (backlog e7f3ed8c).
-            out.entry(item.to_string())
-                .or_insert_with(|| match dock_hold(c) {
-                    Some(why) => format!("HELD at the dock (car {branch}): {}", clipped(&why)),
-                    None => format!("IN FLIGHT (car {branch} at {step})"),
-                });
+            match dock_hold(c) {
+                Some(why) => format!("HELD at the dock (car {branch}): {}", clipped(&why)),
+                None => format!("IN FLIGHT (car {branch} at {step})"),
+            }
+        };
+        if !partial.is_empty() {
+            let id = c.get("id").and_then(Value::as_str).unwrap_or(branch);
+            out.partial
+                .entry(partial.to_string())
+                .or_default()
+                .insert(id.to_string(), state.clone());
+        }
+        if !item.is_empty() {
+            if landed {
+                out.whole.insert(item.to_string(), state);
+            } else {
+                out.whole.entry(item.to_string()).or_insert(state);
+            }
         }
     }
     out
@@ -1657,6 +1695,28 @@ fn my_work_hint(workflow: &str, slug: &str) -> Option<String> {
     Some(format!("{slug} = {text}"))
 }
 
+/// Render the server's explanation, never infer a window from prose.
+fn recovery_observation_text(row: &Value) -> String {
+    let window = match row.get("recovery_window") {
+        None => return " — Recovery observation unavailable from this server".into(),
+        Some(Value::Null) => return String::new(),
+        Some(window) => window,
+    };
+    let until = window
+        .get("until")
+        .and_then(Value::as_str)
+        .filter(|until| until.parse::<chrono::DateTime<chrono::Utc>>().is_ok());
+    let text = match window.get("state").and_then(Value::as_str) {
+        Some("waiting") => {
+            until.map(|until| format!("Recovery observation until {until}; work-taking may end it"))
+        }
+        Some("elapsed") => until.map(|until| format!("Recovery observation elapsed at {until}")),
+        _ => None,
+    }
+    .unwrap_or_else(|| "Recovery observation unknown; work-taking may end it".into());
+    format!(" — {text}")
+}
+
 /// The MY WORK listing lines: rows deduplicated by step id (one step
 /// answers once however many identities it was read under), grouped
 /// by workflow, groups and rows both urgent first then oldest first
@@ -1670,13 +1730,13 @@ fn my_work_hint(workflow: &str, slug: &str) -> Option<String> {
 /// choosing work to START, and a carried item is not that (bc416f60).
 pub(crate) fn my_work_lines(
     rows: &[Value],
-    carried: &std::collections::BTreeMap<String, String>,
+    carried: &crate::top_board::Carried,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<String> {
     let carried_by = |r: &Value| {
         r.get("job_id")
             .and_then(Value::as_str)
-            .and_then(|j| carried.get(j))
+            .and_then(|j| carried.whole.get(j))
     };
     let mut seen = BTreeSet::new();
     let mut keyed: Vec<(Option<chrono::NaiveDate>, &Value)> = rows
@@ -1750,12 +1810,14 @@ pub(crate) fn my_work_lines(
                 .chars()
                 .take(MY_WORK_TITLE_CHARS)
                 .collect();
+            let observation = recovery_observation_text(r);
             // A carried row's hint is the carried one: "build = a change
             // to build" is exactly the misreading this line exists to stop.
             if let Some(state) = carried_by(r) {
                 out.push(format!(
-                    "      {id8} {kind} {slug} {} — {state}",
-                    title.trim_end()
+                    "      {id8} {kind} {slug} {} — {state}{}{observation}",
+                    title.trim_end(),
+                    carried.partial_note(job)
                 ));
                 continue;
             }
@@ -1774,8 +1836,9 @@ pub(crate) fn my_work_lines(
             if let Some(on) = owned_on {
                 owned += 1;
                 out.push(format!(
-                    "      {id8} {kind} {slug} {} — the act this car waits on is yours: {on} ({age})",
-                    title.trim_end()
+                    "      {id8} {kind} {slug} {} — the act this car waits on is yours: {on} ({age}){}{observation}",
+                    title.trim_end(),
+                    carried.partial_note(job)
                 ));
                 continue;
             }
@@ -1792,11 +1855,11 @@ pub(crate) fn my_work_lines(
                 ),
             };
             out.push(format!(
-                "      {id8} {kind} {slug} {priority}{} {}",
+                "      {id8} {kind} {slug} {priority}{} {}{observation}",
                 title.trim_end(),
                 // Whether anyone is on a claim, in OUTRANKS' words (backlog
                 // e2519eca item 2) — the server's one predicate, one formatter.
-                crate::top_board::with_run(&age, r)
+                carried.step_reading(job, &age, r)
             ));
         }
         let mut hints: Vec<String> = slugs.iter().filter_map(|s| my_work_hint(kind, s)).collect();
@@ -1934,7 +1997,7 @@ pub(crate) fn my_work_section(
         .filter(|r| {
             r.get("job_id")
                 .and_then(Value::as_str)
-                .is_some_and(|j| carried.contains_key(j))
+                .is_some_and(|j| carried.whole.contains_key(j))
         })
         .filter_map(|r| r.pointer("/step/id").and_then(Value::as_str))
         .collect::<BTreeSet<_>>()
@@ -1947,7 +2010,18 @@ pub(crate) fn my_work_section(
         .filter(|r| {
             !r.get("job_id")
                 .and_then(Value::as_str)
-                .is_some_and(|j| carried.contains_key(j))
+                .is_some_and(|j| carried.whole.contains_key(j) || carried.has_partial(j))
+        })
+        .filter_map(|r| r.pointer("/step/id").and_then(Value::as_str))
+        .collect::<BTreeSet<_>>()
+        .len();
+    let remaining = rows
+        .iter()
+        .filter(|r| crate::top_board::stalled(r))
+        .filter(|r| {
+            r.get("job_id")
+                .and_then(Value::as_str)
+                .is_some_and(|j| !carried.whole.contains_key(j) && carried.has_partial(j))
         })
         .filter_map(|r| r.pointer("/step/id").and_then(Value::as_str))
         .collect::<BTreeSet<_>>()
@@ -1965,7 +2039,8 @@ pub(crate) fn my_work_section(
     .map(|(n, what)| format!("; {n} {what}"))
     .collect::<String>();
     let mut out = vec![format!(
-        "  MY WORK — {count} ready/active step(s) for {who} — yours to move, grouped by kind, each urgent first, then oldest{tail}"
+        "  MY WORK — {count} ready/active step(s) for {who} — yours to move, grouped by kind, each urgent first, then oldest{tail}{}",
+        crate::top_board::Carried::remaining_tally(remaining)
     )];
     out.extend(overdue);
     out.extend(lines);
@@ -2705,7 +2780,10 @@ pub async fn run(all: bool) -> Result<()> {
             println!(
                 "\n  (cars unread: {e:#} — a STALLED claim on the board may be one a car carries)"
             );
-            BTreeMap::new()
+            crate::top_board::Carried {
+                unread: true,
+                ..Default::default()
+            }
         }
     };
     let board_now = boss_clock_client::wall_now();
@@ -2859,6 +2937,29 @@ pub async fn run(all: bool) -> Result<()> {
     let now = boss_clock_client::wall_now();
     let in_line = queue_order(&gating, now, crate::gate::QUEUE_PLACE_TTL_SECS);
     let abandoned = abandoned_places(&gating, now, crate::gate::QUEUE_PLACE_TTL_SECS);
+    // The car gates' age bound, off the policy the supervisor and the
+    // dock order by (backlog 7c2ad89b); read only when something waits,
+    // and an unread policy marks nothing rather than guessing a number.
+    let bound_mins = if waiting.is_empty() {
+        None
+    } else {
+        api(
+            &http,
+            reqwest::Method::GET,
+            "/api/delivery/policy/train-conductor",
+            None,
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| {
+            serde_json::from_value::<boss_jobs::delivery::DeliveryPolicyRow>(
+                v.get("data").unwrap_or(&v).clone(),
+            )
+            .ok()
+        })
+        .map(|row| i64::from(row.car_gate_age_bound_mins))
+    };
     // ONE lane of packets (backlog e1943ef0): see `queued_lane`.
     for line in queued_lane(
         &waiting,
@@ -2866,6 +2967,7 @@ pub async fn run(all: bool) -> Result<()> {
         bays.as_ref().ok().map(|b| b.queued.as_slice()),
         &trains,
         now,
+        bound_mins,
     ) {
         println!("{line}");
     }
@@ -3876,6 +3978,7 @@ mod tests {
             Some(&yard),
             &[],
             now,
+            None,
         );
         assert_eq!(
             lines,
@@ -3910,6 +4013,7 @@ mod tests {
             None,
             &[],
             now,
+            None,
         );
         assert_eq!(unread.len(), 3);
         assert!(
@@ -3919,7 +4023,7 @@ mod tests {
         assert!(unread[2].starts_with("    #?  fix/resident"), "{unread:?}");
         // Nothing in line: no lane at all (a dead legacy place is the
         // ABANDONED lane's).
-        assert!(super::queued_lane(&[&legacy_dead], &[], Some(&yard), &[], now).is_empty());
+        assert!(super::queued_lane(&[&legacy_dead], &[], Some(&yard), &[], now, None).is_empty());
     }
 
     /// Backlog 9f510bcf: a queued run the resident supervisor keeps in
@@ -3949,7 +4053,7 @@ mod tests {
             estimated_wait_seconds: None,
             train: None,
         }];
-        let lines = super::queued_lane(&[&run], &[], Some(&yard), &[], now);
+        let lines = super::queued_lane(&[&run], &[], Some(&yard), &[], now, None);
         assert_eq!(
             lines[1],
             format!(
@@ -3958,6 +4062,32 @@ mod tests {
                  step no longer links this source run"
             )
         );
+    }
+
+    /// Backlog 7c2ad89b: a car gate that has waited past the delivery
+    /// policy's bound says, beside its wait, that it now goes before the
+    /// dock's re-gates; one inside the bound, a train's gate, and any
+    /// run when the policy was not read say nothing extra.
+    #[test]
+    fn a_queued_car_gate_past_its_bound_says_it_goes_before_the_dock() {
+        use serde_json::json;
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-18T19:20:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let starved = json!({"id": "476673fa", "metadata": {
+            "branch": "fix/ui-step-1", "queued_at": "2026-11-18T17:07:00Z"}});
+        let fresh = json!({"id": "8df30bcc", "metadata": {
+            "branch": "fix/ui-step-1", "queued_at": "2026-11-18T19:00:00Z"}});
+        let train = json!({"id": "4a7b9a6e", "metadata": {
+            "branch": "train/20261118-1822", "train_gate": true,
+            "queued_at": "2026-11-18T17:00:00Z"}});
+        assert_eq!(
+            super::past_bound_for(&starved, now, Some(60)),
+            " — PAST the 60-minute bound: goes before the dock's re-gates"
+        );
+        assert_eq!(super::past_bound_for(&fresh, now, Some(60)), "");
+        assert_eq!(super::past_bound_for(&train, now, Some(60)), "");
+        assert_eq!(super::past_bound_for(&starved, now, None), "");
     }
 
     /// The IN TRANSIT fetch is capped at ten trains; a train gate whose
@@ -4503,13 +4633,105 @@ mod tests {
         free["metadata"]["backlog_item"] = json!(free_item);
         let carried = carried_items(&[held, free]);
         assert_eq!(
-            carried[held_item],
+            carried.whole[held_item],
             "HELD at the dock (car fix/held): awaiting an adversarial review"
         );
         assert_eq!(
-            carried[free_item],
+            carried.whole[free_item],
             "IN FLIGHT (car fix/free at Open for review)"
         );
+    }
+
+    #[test]
+    fn open_partial_components_are_named_without_discharging_the_parent() {
+        let item = "11111111-0000-4000-8000-000000000000";
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-23T06:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let mut row = asg(
+            item,
+            "backlog-item",
+            "build",
+            "parent remains",
+            "2026-11-01",
+            item,
+        );
+        row["step"]["status"] = json!("active");
+        row["run"] = json!({"state":"no-run"});
+        let mut held = car(
+            "fix/component-held",
+            "open",
+            "ready",
+            json!({"hold":"review owed"}),
+        );
+        held["id"] = json!("22222222-0000-4000-8000-000000000000");
+        held["metadata"][boss_jobs::car::PARTIAL_ITEM] = json!(item);
+        let mut proof = owing(
+            "33333333-0000-4000-8000-000000000000",
+            "fix/component-proof",
+            "2026-11-23T05:00:00Z",
+            "ready",
+            "ready",
+            json!({}),
+        );
+        proof["metadata"][boss_jobs::car::PARTIAL_ITEM] = json!(item);
+        let mut old = held.clone();
+        old["status"] = json!("closed");
+        old["metadata"]["branch"] = json!("fix/historical");
+        let cars = vec![proof, old, held];
+        let carried = carried_items(&cars);
+        let ids = vec!["agent-codex".to_string()];
+        let section = my_work_section(Some(&ids), &[row.clone()], &cars, &[], now).join("\n");
+        assert!(section.contains("PARTIAL components (2)"), "{section}");
+        assert!(section.contains("remaining parent work"), "{section}");
+        assert!(
+            section.contains("fix/component-held") && section.contains("review owed"),
+            "{section}"
+        );
+        assert!(
+            section.contains("fix/component-proof") && section.contains("awaiting proof"),
+            "{section}"
+        );
+        assert!(
+            section.contains("landed review (boss dispatch 33333333 --step landed-review)"),
+            "{section}"
+        );
+        assert!(
+            section.contains("remaining parent claim(s) with no working run"),
+            "{section}"
+        );
+        assert!(!section.contains("fix/historical"), "{section}");
+        assert!(!section.contains("item closes itself"), "{section}");
+        let board = json!({"outranks":[{
+            "id":item,"kind":"backlog-item","title":"parent remains","priority":"urgent",
+            "age_minutes":60,"at":{"slug":"build","status":"active","assignee_id":"agent-codex","run":{"state":"no-run"}}
+        }]});
+        let outranks = crate::top_board::outranks_lines(&board, &carried).join("\n");
+        assert!(
+            outranks.contains("PARTIAL components (2)")
+                && outranks.contains("remaining parent work"),
+            "{outranks}"
+        );
+        let own = json!({"data":[row],"for":{"ids":ids,"roles":[]}});
+        let needs = crate::top_board::needs_you_lines(&Ok(own), &carried).join("\n");
+        assert!(
+            needs.contains("PARTIAL components (2)") && needs.contains("remaining parent work"),
+            "{needs}"
+        );
+        let mut reverse = cars.clone();
+        reverse.reverse();
+        assert_eq!(
+            my_work_section(Some(&ids), &[row.clone()], &cars, &[], now),
+            my_work_section(Some(&ids), &[row.clone()], &reverse, &[], now)
+        );
+        let closed = cars
+            .iter()
+            .filter(|c| c["status"] == "closed")
+            .cloned()
+            .collect::<Vec<_>>();
+        let after = my_work_section(Some(&ids), &[row], &closed, &[], now).join("\n");
+        assert!(after.contains("STALLED: claimed, no open run"), "{after}");
+        assert!(!after.contains("PARTIAL"), "{after}");
     }
 
     /// A RED DOCK RE-GATE IS NAMED AS NOT BOARDABLE (backlog 2fccbfd6).
@@ -5560,6 +5782,7 @@ mod tests {
             "workflow": workflow,
             "opened_on": opened,
             "priority": "standard",
+            "recovery_window": null,
             "step": { "id": step, "spec_slug": slug, "kind": "task", "status": "ready" },
         })
     }
@@ -5615,6 +5838,61 @@ mod tests {
             .map(str::to_string)
             .collect();
         assert_eq!(kept, ["by-alias", "by-id", "unheld-my-role"]);
+    }
+
+    #[test]
+    fn my_work_explains_observation_without_refusing_work_taking() {
+        let mut row = serde_json::json!({
+            "job_id":"85940e9c-6736-452c-adc1-22e4ba641260",
+            "job_title":"Recovered alarm", "workflow":"backlog-item",
+            "priority":"scheduled", "opened_on":"2026-11-19",
+            "step":{"id":"step", "spec_slug":"triage", "status":"ready"},
+            "recovery_window":{"state":"waiting", "until":"2099-01-08T00:00:00Z"}
+        });
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-23T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let carried = crate::top_board::Carried::default();
+        let far = boss_jobs::recovery_hold::observation(&serde_json::json!({
+            "recovered_at":"9999-12-31T00:00:00Z", "held_days":7,
+        }))
+        .unwrap()
+        .reading(Some(now));
+        println!("canonical extended-year wire: {far}");
+        assert_eq!(far["state"], "waiting");
+        let lines = my_work_lines(&[row.clone()], &carried, now).join("\n");
+        assert!(
+            lines.contains("Recovery observation until 2099-01-08T00:00:00Z"),
+            "{lines}"
+        );
+        assert!(lines.contains("work-taking may end it"), "{lines}");
+        row.as_object_mut().unwrap().remove("recovery_window");
+        let lines = my_work_lines(&[row.clone()], &carried, now).join("\n");
+        assert!(
+            lines.contains("Recovery observation unavailable from this server"),
+            "{lines}"
+        );
+        row["recovery_window"] = serde_json::Value::Null;
+        assert!(
+            !my_work_lines(&[row.clone()], &carried, now)
+                .join("\n")
+                .contains("Recovery observation")
+        );
+        row["recovery_window"] = serde_json::json!({"state":"unknown", "reason":"unread clock"});
+        let lines = my_work_lines(&[row.clone()], &carried, now).join("\n");
+        assert!(lines.contains("Recovery observation unknown"), "{lines}");
+        row["recovery_window"] = far.clone();
+        assert!(
+            my_work_lines(&[row.clone()], &carried, now)
+                .join("\n")
+                .contains(far["until"].as_str().unwrap())
+        );
+        row["recovery_window"] = serde_json::json!({"state":"waiting", "until":"not-an-instant"});
+        assert!(
+            my_work_lines(&[row], &carried, now)
+                .join("\n")
+                .contains("Recovery observation unknown")
+        );
     }
 
     /// URGENT LEADS AGE. On 2026-10-18 the second session drained a
@@ -5897,7 +6175,7 @@ mod tests {
             "on": "a tenant publish run (David runs it)",
             "car": "4b05fe3e-39e7-45b2-92d2-ea575b1804fa",
         });
-        let lines = my_work_lines(&[row], &carried_items(&[]), now);
+        let lines = my_work_lines(&[row.clone()], &carried_items(&[]), now);
         let all = lines.join("\n");
         assert_eq!(
             lines[1],
@@ -5906,6 +6184,23 @@ mod tests {
         );
         assert!(!all.contains("run-car-probe"), "{all}");
         assert!(all.contains("waits on you = "), "{all}");
+        let mut component = car(
+            "fix/owned-component",
+            "open",
+            "ready",
+            json!({"hold":"review owed"}),
+        );
+        component["id"] = json!("22222222-component");
+        component["metadata"][boss_jobs::car::PARTIAL_ITEM] = row["job_id"].clone();
+        let lines = my_work_lines(&[row], &carried_items(&[component]), now);
+        assert!(
+            lines[1].contains("the act this car waits on is yours"),
+            "{lines:#?}"
+        );
+        assert!(
+            lines[1].contains("PARTIAL components (1)") && lines[1].contains("fix/owned-component"),
+            "{lines:#?}"
+        );
     }
 
     /// The whole section, as printed: the count and who it read for;
@@ -6004,7 +6299,7 @@ mod tests {
         let cars = vec![shed, parked, gone];
 
         let carried = carried_items(&cars);
-        assert_eq!(carried.len(), 2, "{carried:?}");
+        assert_eq!(carried.whole.len(), 2, "{carried:?}");
         let lines = my_work_lines(&rows, &carried, now);
         let all = lines.join("\n");
         assert_eq!(
@@ -6854,7 +7149,7 @@ mod tests {
         proven["metadata"]["backlog_item"] = json!(item);
         let carried = carried_items(&[proven]);
         assert_eq!(
-            carried[item],
+            carried.whole[item],
             "LANDED (car fix/proven), proven, awaiting its landed review \
              (boss dispatch aaaaaaaa --step landed-review)"
         );
@@ -6870,12 +7165,12 @@ mod tests {
         both["metadata"]["proof_probe"] = json!("bash x.sh");
         let carried = carried_items(&[both]);
         assert!(
-            carried[item].starts_with("LANDED (car fix/both), awaiting proof: probe pending")
-                && carried[item].ends_with(
+            carried.whole[item].starts_with("LANDED (car fix/both), awaiting proof: probe pending")
+                && carried.whole[item].ends_with(
                     "— and its landed review (boss dispatch bbbbbbbb --step landed-review)"
                 ),
             "{}",
-            carried[item]
+            carried.whole[item]
         );
         let hint = my_work_hint("ship-a-change", "landed-review").unwrap();
         assert!(

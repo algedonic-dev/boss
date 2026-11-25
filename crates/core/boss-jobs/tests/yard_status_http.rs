@@ -411,6 +411,7 @@ fn policy_row() -> StoredPolicy {
             blip_cause_budget: 200,
             ci_host_floor_gb: 10,
             gate_queue_owner: boss_jobs::delivery::legacy_gate_queue_owner(),
+            car_gate_age_bound_mins: boss_jobs::delivery::DEFAULT_CAR_GATE_AGE_BOUND_MINS,
             channels: serde_json::Value::Null,
         },
         status: "active".into(),

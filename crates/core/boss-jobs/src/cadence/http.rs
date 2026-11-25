@@ -21,7 +21,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -59,6 +59,7 @@ pub fn router(state: CadenceApiState) -> Router {
     Router::new()
         .route("/api/cadence/rules", get(list_rules))
         .route("/api/cadence/rules/{name}/last-firing", get(last_firing))
+        .route("/api/cadence/rules/{name}/firings", get(firing_history))
         // The lineage — every version of a name, any status — so a
         // retire or a publish can be read back the way stations' and
         // workflows' can.
@@ -221,6 +222,39 @@ async fn last_firing(
     }
 }
 
+#[derive(serde::Deserialize)]
+struct HistoryQuery {
+    limit: usize,
+}
+
+/// A bounded newest-first window, retaining every original detail key.
+/// N is the alarm's question; this is not a total-count endpoint.
+async fn firing_history(
+    State(state): State<Arc<CadenceApiState>>,
+    CurrentUser(user): CurrentUser,
+    Path(name): Path<String>,
+    Query(query): Query<HistoryQuery>,
+) -> Response {
+    if !can_read(&user) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if !(1..=500).contains(&query.limit) {
+        return (
+            StatusCode::BAD_REQUEST,
+            "history limit must be between 1 and 500",
+        )
+            .into_response();
+    }
+    match state
+        .repo
+        .firing_history(&name, None, None, query.limit)
+        .await
+    {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
 async fn claim_firing(
     State(state): State<Arc<CadenceApiState>>,
     CurrentUser(user): CurrentUser,
@@ -271,6 +305,37 @@ mod tests {
     use boss_clock_client::{ClockNow, FixedClockClient};
     use boss_policy_client::{Action, FakePolicyClient, PolicyClient, Resource, Scope};
     use chrono::{DateTime, TimeZone, Utc};
+
+    #[tokio::test]
+    async fn a_reader_can_read_bounded_firing_history_with_the_original_detail() {
+        let repo = Arc::new(InMemoryCadence::default());
+        repo.claim_firing(&NewFiring {
+            firing_id: "held-board".into(), rule_name: "board".into(),
+            verb: "board".into(), basis: "queue-depth".into(), fired_at: door_now(),
+            detail: serde_json::json!({"dock_depth":8,"rc":4,"board_decision":{"decision":"held","reason":"conductor lock held by refresh pid 42"}}),
+        }).await.unwrap();
+        let app = app_with(repo);
+        let (status, body) = call(
+            &app,
+            "GET",
+            "/api/cadence/rules/board/firings?limit=3",
+            &operator(),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body[0]["firing_id"], "held-board");
+        assert_eq!(body[0]["detail"]["dock_depth"], 8);
+        let (status, _) = call(
+            &app,
+            "GET",
+            "/api/cadence/rules/board/firings?limit=501",
+            &operator(),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
     use http_body_util::BodyExt;
 
     /// The door's clock — what every publish stamps as `created_at`.

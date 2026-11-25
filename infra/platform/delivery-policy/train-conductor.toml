@@ -141,6 +141,56 @@
 # pinned. The v3-v11 notes above are that number's history; its next
 # change is a version bump on the gates row. Every other column is v11's.
 #
+# Version 13 (backlog 7c2ad89b, 2026-11-18): DECLARES
+# car_gate_age_bound_mins = 120, bumped from the LIVE newest (v12, read
+# off /api/delivery/policy/train-conductor at 2026-11-18 20:54Z;
+# versions/13 answered null). The dock's re-gates stand ahead of every
+# car gate, and nothing aged that order: car gate 476673fa waited 17:07Z
+# to about 19:20Z behind five dock re-gates and a train gate, and its
+# re-gate 8df30bcc (20:16Z) was passed again at 20:22Z and 20:34Z. A car
+# gate that has waited this many minutes goes before the dock; a waiting
+# train still goes first. The same age moves a request to the bay
+# line's front tier (backlog 64d960e7, which measured two hours as past
+# any burst yet short of starving), so the requests that pass the dock
+# are the ones at the head of the line. The column came in with
+# migration 20261118210000 at the same default, so v12 read 120 in
+# place; every other column is v12's.
+#
+# Version 14 (backlog 8d35c4e2, found while wiring 528ecf21; repaired
+# after review 8284af23, 2026-11-23): re-pins the
+# infra/oss-quickstart/Dockerfile guard, bumped from the LIVE newest
+# (v13 above, read off /api/delivery/policy/train-conductor at
+# 2026-11-23 12:40Z with guard 9beb4674 and age bound 120; versions/14
+# answered null, versions/13 answered as the control). The car first
+# declared this as v13, which main had already published, and the seed
+# refuses a changed row at an occupied version, so it is v14. v12 and
+# v13 pinned the file as of bbd2d0ae2 (2026-10-16); it has differed
+# since 18e680e09 (2026-10-21), so every train since defaulted heavy and
+# the lighter channel's image skip has been off, unread, because
+# test_delivery_plan.py, which compares the pin to the file, ran
+# nowhere. The re-pin is reviewed, not blind: every COPY added since
+# bbd2d0ae2 is a rust-build-stage input (gate-storage.py,
+# volume-snapshots.py and worker-teardown-witness.py/.sh under
+# infra/forge, infra/step-plugins, infra/platform/superseded-areas.toml,
+# infra/platform/stations), none under a lighter rule's prefix, and the
+# only docs/ the image takes is still docs/architecture, which the docs
+# rule excludes, so the image carries no repository prose a lighter
+# rule could skip. The test now runs in every gate (boss-testing
+# lighter_ci.rs), so a Dockerfile edit without a version bump here is
+# red at its own gate. Every other column is v13's.
+#
+# Version 15 (backlog 5c58d393, slice S2 of plan 4eeb127e, 2026-11-23):
+# re-pins the infra/oss-quickstart/Dockerfile guard, bumped from the
+# LIVE newest (v14 above, read off /api/delivery/policy/train-conductor
+# at 2026-11-23 22:24Z with guard ee9b9581; versions/15 answered null,
+# versions/14 answered as the control). The one change to the file is a
+# rust-build-stage COPY of infra/platform/harnesses, which boss-cli's
+# build.rs now compiles in so `boss dispatch` reads each CLI family's
+# session variable from the binary's own roster. No lighter rule names
+# that prefix, so a harness change keeps image delivery and the compiled
+# roster is rebuilt with it; the image still carries no repository prose
+# a lighter rule could skip. Every other column is v14's.
+#
 # The compiled fallback in delivery_policy.rs is held equal to this
 # file by `the_bundle_equals_the_compiled_fallback` (boss-cli): the
 # conductor runs on these numbers whether or not the registry answers,
@@ -151,7 +201,7 @@
 
 [[delivery_policy]]
 name = "train-conductor"
-version = 12
+version = 15
 status = "active"
 # THE HOLD: red trains a car may be released from before boarding
 # leaves it behind until a human looks.
@@ -172,6 +222,10 @@ blip_cause_budget = 80
 # GB of free disk the CI host's latest host-scope estate observation
 # must show before boarding assembles a consist.
 ci_host_floor_gb = 40
+# THE CAR GATES' AGE BOUND: minutes a car gate waits in the gate line
+# before it goes before the dock's re-gates and joins the line's front
+# tier (a waiting train still goes first). Version 13, backlog 7c2ad89b.
+car_gate_age_bound_mins = 120
 # WHO HOLDS A QUEUED GATE'S PLACE: `resident` since v10 — the gate-run
 # packet, launched by the conductor's supervisor — not the waiter
 # process (`legacy`). See the v10 note in the header.
@@ -192,7 +246,7 @@ enabled = true
 # this guard; a directory label alone never grants an image skip.
 [[delivery_policy.channels.guards]]
 path = "infra/oss-quickstart/Dockerfile"
-sha256 = "9beb46745881d71a674454ef5ad579fc72b6fcdc919b6b72275191b07f22c992"
+sha256 = "ee92dbcd8fb4227fafc5165572bd4cb925a225d44cb4ccde17f447c390f19bf5"
 
 [[delivery_policy.channels.rules]]
 prefix = "docs/"

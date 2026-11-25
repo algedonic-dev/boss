@@ -26,7 +26,7 @@ import { isPageWrite } from './_smokeMocks';
 
 import { expect, test, type Page, type Request, type Route } from './_test';
 import { mountPage, settledReads } from './_helpers';
-import { installSmokeMocks } from './_smokeMocks';
+import { installSmokeMocks, signInWithPolicy } from './_smokeMocks';
 import { FAILURE_MARKER } from './_routes';
 import { parseRoute as parseRouteAt } from '../../src/router';
 import { ADDRESSES } from '../fixtures/station-tree';
@@ -185,26 +185,31 @@ test.describe('/engineering/registry/step-plugins — the controls', () => {
     expect(new URL(reads[0]!).search, 'the page reads every category, unfiltered').toBe('');
     await expect(page.locator('.catalog button')).toHaveCount(0);
     await expect(page.locator('.catalog form')).toHaveCount(0);
-    await expect(page.locator('nav.it-tabs button')).toHaveCount(0);
+    await expect(page.locator('.shell-sidebar .shell-nav button')).toHaveCount(0);
     expect(writes.map((w) => `${w.method()} ${w.url()}`)).toEqual([]);
   });
 
-  test('the eight registry tabs land on catalogued routes, and back returns here', async ({ page }) => {
+  // The Engineering sidebar's registry rows: the IT tab strip's eight
+  // registry tabs until backlog 92bfcb04, rows of their host station
+  // since (Credentials is the vault's).
+  test('the registry rows land on catalogued routes, and back returns here', async ({ page }) => {
     const writes = watchWrites(page);
     await install(page);
+    // The sidebar draws rows for a signed-in role (AppShell `visible`).
+    await signInWithPolicy(page);
     await mountPage(page, PAGE, { titleMatch: new RegExp(TITLE) });
 
-    // Rules joined the strip beside Dispatcher (backlog 0a98d93f).
-    const tabs = page.locator('nav.it-tabs[aria-label="IT registry"] a');
-    await expect(tabs).toHaveText(['Workflows', 'Dispatcher', 'Rules', 'Step plugins', 'Subjects', 'Drift', 'Agents', 'Credentials']);
+    // Rules joined the registry beside Dispatcher (backlog 0a98d93f).
+    const tabs = page.locator('.shell-sidebar a.shell-nav-item[href^="/engineering/registry"]');
+    await expect(tabs).toHaveText(['Registry', 'Step plugins', 'Dispatcher rules', 'Subjects & Classes', 'Protocol drift', 'Agents', 'Rule authoring']);
     const hrefs = await tabs.evaluateAll((as) => as.map((a) => a.getAttribute('href') ?? ''));
     const catalogPaths = new Set(Object.values(ROUTE_CATALOG).map((r) => pagePath(r as NavItem, ADDRESSES) ?? `unplaced:${r.id}`));
     for (const h of hrefs) {
       expect(catalogPaths.has(h), `${h} is a ROUTE_CATALOG path`).toBe(true);
       expect(catalogued(h), `${h} lights a catalogued section`).not.toBeNull();
     }
-    await expect(tabs.nth(3)).toHaveAttribute('aria-current', 'page');
-    await expect(tabs.nth(3)).toHaveAttribute('href', PAGE);
+    await expect(tabs.nth(1)).toHaveClass(/shell-nav-item-active/);
+    await expect(tabs.nth(1)).toHaveAttribute('href', PAGE);
 
     for (const [i, h] of hrefs.entries()) {
       if (h === PAGE) continue;

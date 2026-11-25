@@ -50,9 +50,10 @@
 //! one file per row, published at every start by
 //! `boss-platform-workflow-seed` insert-if-absent (the instance is the
 //! truth, design e187198f: a row an operator narrowed is kept, and the
-//! seed names the field it differs on). [`unregistered`] is the report
-//! that names a writer with no row — `boss automations unregistered`
-//! runs it over the live audit log.
+//! seed names the field it differs on) — except `station`, where a held
+//! row is placed at its file's station ([`placement_differs`]).
+//! [`unregistered`] is the report that names a writer with no row —
+//! `boss automations unregistered` runs it over the live audit log.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -69,6 +70,12 @@ pub const AUTOMATION_PREFIX: &str = "automation:";
 /// as declared plus `declared_by`. None for a row the registry already
 /// held, none per run — the `agent.declared` rule (backlog d9409039).
 pub const AUTOMATION_DECLARED: &str = "automation.declared";
+
+/// The fact the platform seed leaves for each HELD row it placed at its
+/// bundle row's station: the id, the `station` it stands at now, the one
+/// it stood at `from` (null for a row that predates the column), and
+/// `placed_by`. None for a row already there (backlog 096a4354).
+pub const AUTOMATION_PLACED: &str = "automation.placed";
 
 /// One writing automation, as its bundle file declares it and as
 /// `automation_actors` holds it.
@@ -446,12 +453,34 @@ pub fn unregistered<'a>(
 
 /// What the platform seed did with its bundle — or, on a dry run,
 /// would do. A row the registry held is KEPT as the instance holds it
-/// (design e187198f), with every declared field it differs on named.
+/// (design e187198f), with every declared field it differs on named —
+/// except where it stands: a held row whose `station` differs from its
+/// bundle row's is PLACED there, and listed in `placed` beside whatever
+/// else the row is (backlog 096a4354).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct AutomationsSeedOutcome {
     pub inserted: Vec<String>,
     pub present: Vec<String>,
     pub kept: Vec<KeptAutomation>,
+    /// The held rows brought to their bundle row's station.
+    pub placed: Vec<String>,
+}
+
+/// Whether the seed places `held` at `declared`'s station: the bundle
+/// row names one and the held row stands anywhere else, or nowhere.
+///
+/// WHY THE BUNDLE WINS HERE AND NOWHERE ELSE (backlog 096a4354). The
+/// instance is the truth for what a row may DO (design e187198f): a role
+/// an operator narrowed, a tier an owner recorded. Where an automation is
+/// provisioned is not authority; it is the tree's own data, published
+/// from the bundle like the station rows it names, and no door places an
+/// automation on the instance. So a held row that differs on it differs
+/// only because it predates the column (the 46 live rows, NULL since
+/// migration 20261108044535) or an older bundle placed it, and the seed
+/// brings it into agreement. A bundle row naming no station moves
+/// nothing.
+pub fn placement_differs(held: &AutomationActor, declared: &AutomationActor) -> bool {
+    declared.station.is_some() && held.station != declared.station
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -487,6 +516,9 @@ pub fn classify(held: &[AutomationActor], declared: &[AutomationActor]) -> Autom
         match by_id.get(d.id.as_str()) {
             None => out.inserted.push(d.id.clone()),
             Some(h) => {
+                if placement_differs(h, d) {
+                    out.placed.push(d.id.clone());
+                }
                 let differs = differs(h, d);
                 if differs.is_empty() {
                     out.present.push(d.id.clone());
@@ -506,13 +538,18 @@ impl std::fmt::Display for AutomationsSeedOutcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "platform-automation-seed: {} inserted, {} present, {} kept as the instance holds them",
+            "platform-automation-seed: {} inserted, {} present, {} kept as the instance holds them, \
+             {} placed at their bundle station",
             self.inserted.len(),
             self.present.len(),
-            self.kept.len()
+            self.kept.len(),
+            self.placed.len()
         )?;
         if !self.inserted.is_empty() {
             write!(f, "\n  inserted: {}", self.inserted.join(", "))?;
+        }
+        if !self.placed.is_empty() {
+            write!(f, "\n  placed: {}", self.placed.join(", "))?;
         }
         for k in &self.kept {
             write!(
@@ -725,6 +762,57 @@ mod tests {
             unregistered(&rows, &seen),
             vec![("automation:another-new-one", 7)]
         );
+    }
+
+    /// A HELD ROW IS PLACED WHERE ITS BUNDLE ROW STANDS (backlog
+    /// 096a4354). The live rows predate the `station` column, so they hold
+    /// none, and an insert-if-absent seed never gives them one. Placement
+    /// is tree data, like the station rows themselves, and no door places
+    /// an automation on the instance, so the bundle's station is the
+    /// answer: a held row that differs on it is PLACED, beside whatever
+    /// else the instance keeps — a narrowed role stays narrowed.
+    #[test]
+    fn a_held_row_whose_station_differs_from_its_bundle_row_is_placed() {
+        let at = |id: &str, station: Option<&str>| AutomationActor {
+            station: station.map(str::to_string),
+            ..row(id, None)
+        };
+        let narrowed = AutomationActor {
+            role: "audit-readonly".to_string(),
+            ..at("automation:d", None)
+        };
+        let held = vec![
+            at("automation:a", None),
+            at("automation:b", Some("station-old")),
+            at("automation:c", Some("station-c")),
+            narrowed,
+        ];
+        let declared = vec![
+            at("automation:a", Some("station-a")),
+            at("automation:b", Some("station-b")),
+            at("automation:c", Some("station-c")),
+            at("automation:d", Some("station-d")),
+            at("automation:e", Some("station-e")),
+        ];
+        let out = classify(&held, &declared);
+        assert_eq!(out.placed, ["automation:a", "automation:b", "automation:d"]);
+        assert_eq!(out.inserted, ["automation:e"]);
+        assert_eq!(
+            out.present,
+            ["automation:a", "automation:b", "automation:c"]
+        );
+        assert_eq!(
+            out.kept,
+            [KeptAutomation {
+                id: "automation:d".to_string(),
+                differs: vec!["role"],
+            }]
+        );
+        assert!(out.to_string().contains("3 placed"), "{out}");
+        // A bundle row naming no station moves nothing: absence is not a
+        // placement.
+        let out = classify(&held[1..2], &[at("automation:b", None)]);
+        assert!(out.placed.is_empty(), "{out:?}");
     }
 
     #[test]

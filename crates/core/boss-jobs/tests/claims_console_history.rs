@@ -50,7 +50,7 @@ async fn a_blocked_head_read_names_the_pg_budget_and_query() {
         .await
         .unwrap();
     let error = blocked_read_history(&db)
-        .read(None, 24, at)
+        .read(24, at)
         .await
         .unwrap_err()
         .to_string();
@@ -160,7 +160,7 @@ async fn native_source_keeps_unknown_claim_presence_without_copying_its_body() {
             .await
             .unwrap()
     );
-    let reading = history.read(None, 24, Utc::now()).await.unwrap();
+    let reading = history.read(24, Utc::now()).await.unwrap();
     let wire = serde_json::to_value(&reading).unwrap();
     let names = wire["projection"]["unknown_kinds"]
         .as_array()
@@ -298,19 +298,19 @@ async fn native_source_catches_up_in_bounded_prefixes_and_rebuilds_the_same_clai
     }
     assert!(!advance_native_once(&history, &db.pool, 1).await.unwrap());
     assert!(
-        history.read(None, 24, Utc::now()).await.is_err(),
+        history.read(24, Utc::now()).await.is_err(),
         "an unfinished source prefix is not current"
     );
     assert!(!advance_native_once(&history, &db.pool, 1).await.unwrap());
     assert!(advance_native_once(&history, &db.pool, 1).await.unwrap());
-    let before = history.read(None, 24, Utc::now()).await.unwrap();
+    let before = history.read(24, Utc::now()).await.unwrap();
     assert_eq!(before.claims.len(), 1);
     assert_eq!(before.claims[0].step_id, step.to_string());
     assert_eq!(before.projection.sequence_distance, Some(0));
     boss_jobs::claims_console::source::rebuild_native_with(&history, &db.pool)
         .await
         .unwrap();
-    let rebuilt = history.read(None, 24, Utc::now()).await.unwrap();
+    let rebuilt = history.read(24, Utc::now()).await.unwrap();
     assert_eq!(rebuilt.claims, before.claims);
     assert_eq!(rebuilt.pools, before.pools);
     assert_eq!(rebuilt.as_of, before.as_of);
@@ -331,7 +331,7 @@ async fn native_source_catches_up_in_bounded_prefixes_and_rebuilds_the_same_clai
     ));
     let observed = async {
         loop {
-            if let Ok(reading) = history.read(None, 24, Utc::now()).await
+            if let Ok(reading) = history.read(24, Utc::now()).await
                 && reading.as_of > rebuilt.as_of
             {
                 assert!(reading.claims.is_empty());
@@ -378,7 +378,7 @@ async fn every_seeded_pool_reads_back_whole_on_the_claims_console() {
         .expect("relay the published facts into audit_log");
     let history = PgClaimsHistory::for_fold_fixture(db.pool.clone());
     while !advance_native_once(&history, &db.pool, 1024).await.unwrap() {}
-    let reading = history.read(None, 24, Utc::now()).await.unwrap();
+    let reading = history.read(24, Utc::now()).await.unwrap();
     let active: Vec<_> = pools
         .iter()
         .filter(|p| p.status == boss_jobs::registry::WorkflowStatus::Active)
@@ -407,27 +407,6 @@ async fn every_seeded_pool_reads_back_whole_on_the_claims_console() {
     }
 }
 
-// The immutable requested snapshot and the current projection's operational
-// horizon are separate facts. Compare every snapshot field; pin progress too.
-fn same_snapshot_with_later_progress(
-    before: &boss_jobs::claims_console::ClaimsReading,
-    after: &boss_jobs::claims_console::ClaimsReading,
-    old_through: i64,
-    new_through: i64,
-) {
-    assert_eq!(before.projection.through, old_through);
-    assert_eq!(after.projection.through, new_through);
-    assert_eq!(before.projection.generation, after.projection.generation);
-    let mut expected = serde_json::to_value(before).unwrap();
-    let mut actual = serde_json::to_value(after).unwrap();
-    expected.as_object_mut().unwrap().remove("projection");
-    actual.as_object_mut().unwrap().remove("projection");
-    assert_eq!(
-        actual, expected,
-        "every historical snapshot field is conserved"
-    );
-}
-
 boss_testing::adapters_agree! {
     adapters {
         in_memory => {(InMemoryClaimsHistory::default(),())},
@@ -441,38 +420,67 @@ boss_testing::adapters_agree! {
         open_claim_packet_opening_is_not_its_activation_time,
         open_claim_legacy_packet_opening_is_explicitly_null,
         open_claim_missing_run_and_station_are_named_not_inferred,
-        open_claim_context_at_an_old_cut_survives_later_changes,
+        open_claim_context_follows_the_latest_holder_and_keeps_the_opening,
         every_claim_holder_resolves_to_exactly_one_executor_kind,
         unknown_resource_kinds_are_counted_and_make_every_pool_attention,
-        a_historical_read_answers_whole_cuts_and_refuses_a_bisecting_or_pruned_one,
         both_refusal_doors_share_one_attempt_count_and_binding_ties_use_registry_keys,
-        exact_reservations_and_releases_are_generation_bound_historical_vectors,
+        exact_reservations_and_releases_are_generation_bound_vectors,
         a_changed_original_transaction_is_refused_without_mutating_visible_rows,
-        unknown_capacity_is_attention_and_exact_string_capacity_survives_historical_read,
-        unbilled_active_steps_are_visible_and_later_exits_do_not_rewrite_as_of,
-        unobserved_history_is_unavailable_not_a_successful_zero_or_future_sequence,
+        unknown_capacity_is_attention_and_exact_string_capacity_survives_a_republish,
+        unbilled_active_steps_are_visible_until_they_exit,
+        unobserved_history_is_unavailable_not_a_successful_zero,
         duplicate_event_identity_inside_one_batch_cannot_change_the_projection,
         an_undeclared_pool_refusal_is_attention_not_an_invisible_zero,
         a_stale_prepared_batch_cannot_skip_a_new_rebuild_prefix,
         source_lag_and_failure_never_present_a_partial_basis_as_current,
         a_reservation_without_its_active_step_is_unavailable_not_free_capacity,
-        bounded_retention_reclaims_in_passes_without_losing_old_anchors_or_current_state,
+        bounded_retention_reclaims_in_passes_without_losing_current_state,
         a_full_pool_must_keep_draining_and_an_unchanged_republish_cannot_hide_a_stall,
         a_known_pool_with_failed_waiting_claims_and_no_release_is_troubled,
         cumulative_materialized_bytes_are_bounded_without_truncating_valid_waiting_claims,
         an_old_consumer_reads_the_allocations_of_a_live_version_two_claim,
+        a_live_version_three_claim_answers_its_split_which_needs_the_reader_of_1867,
+        retention_reclaims_a_transaction_group_once_its_last_fact_is_pruned,
     }
+}
+
+/// Backlog 4bec011d, second car: the retained-cuts table was the time basis
+/// of the historical read, and that read went with the console's time
+/// travel. The schema keeps no such table; the control is the head table
+/// the head read stands on, which must still be there.
+#[tokio::test]
+async fn the_claims_history_keeps_no_cuts_table() {
+    let db = boss_testing::TestDb::new().await;
+    let regclass = |name: &'static str| {
+        sqlx::query_scalar::<_, Option<String>>("SELECT to_regclass($1)::text")
+            .bind(name)
+            .fetch_one(&db.pool)
+    };
+    assert_eq!(
+        regclass("jobs_claim_history_head")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("jobs_claim_history_head"),
+        "control: the head table is applied by the same schema"
+    );
+    assert_eq!(
+        regclass("jobs_claim_history_cuts").await.unwrap(),
+        None,
+        "the cuts table served only the retired historical read"
+    );
 }
 
 // READERS GO FIRST ON THE CONSOLE TOO (backlog 30c1efe8; review bf361c75
 // P2). `GET /api/claims` is read by every installed CLI: `boss orient`'s
 // `claims_lines` decodes the whole answer into `ClaimsReading`, whose
 // `OpenClaim.allocations` embeds `Allocation`, and main's `Allocation`
-// refuses an unknown field. So while claim doors still write version 2,
-// an allocation the console answers must carry exactly the three fields
-// the reader before version 3 knows — not a reserved/borrowed split the
-// writer has not recorded (that enrichment rides with the writer, item
-// bf2310ed). The frozen `Allocation` here is main's at e11ff0d9.
+// before #1867 refuses an unknown field. So an allocation the console
+// answers carries exactly what its token recorded: a version-2 token's
+// three fields, which that old reader knows, never a reserved/borrowed
+// split the console invented for it; and a version-3 token's split, which
+// only a CLI built at or after #1867 reads (item bf2310ed, the writer).
+// The frozen `Allocation` here is main's at e11ff0d9.
 mod before_version_three {
     use boss_jobs::flow_resources::Amount;
     use serde::{Deserialize, Serialize};
@@ -514,7 +522,7 @@ async fn an_old_consumer_reads_the_allocations_of_a_live_version_two_claim<H: Cl
         ],
     };
     history.materialize(&batch).await.unwrap();
-    let reading = history.read(None, 24, batch.through_at).await.unwrap();
+    let reading = history.read(24, batch.through_at).await.unwrap();
     let wire = serde_json::to_value(&reading).unwrap();
     let answered = wire["claims"][0]["allocations"].clone();
     assert_eq!(
@@ -526,6 +534,66 @@ async fn an_old_consumer_reads_the_allocations_of_a_live_version_two_claim<H: Cl
         let old: before_version_three::Allocation = serde_json::from_value(allocation.clone())
             .unwrap_or_else(|e| panic!("the reader before version 3 refuses {allocation}: {e}"));
         assert_eq!(serde_json::to_value(&old).unwrap(), *allocation);
+    }
+}
+
+/// The version-3 counterpart (item bf2310ed): once the claim door writes
+/// version 3, a live claim's allocations are answered with the split the
+/// token recorded, unchanged. The reader every CLI runs since #1867 reads
+/// it; the frozen reader before it refuses, so a CLI older than #1867
+/// cannot read `GET /api/claims` while a version-3 claim is open: the
+/// reader-version requirement this writer lands on. On 2026-11-20 the dev
+/// pod's CLI was built from d90a3c3a (after #1867), and the forge installs
+/// the converged image's CLI on every tick.
+async fn a_live_version_three_claim_answers_its_split_which_needs_the_reader_of_1867<
+    H: ClaimsHistory,
+>(
+    history: &H,
+    _: &str,
+) {
+    let job = uuid::Uuid::from_u128(3100);
+    let step = uuid::Uuid::from_u128(3101);
+    let allocation = json!({"pool":"vcpu","version":1,"amount":"1","reserved":"0","borrowed":"1"});
+    let claim = json!({"version":3,"id":uuid::Uuid::from_u128(3102),"step_id":step,"job_id":job,"generation":1,"holder":"emp-human","workflow_kind":"fixture","workflow_version":1,"bill":{"vcpu":"1"},"allocations":[allocation],"observed":[{"pool":"vcpu","version":1,"amount":"1","capacity":{"state":"configured","amount":"2"},"held":"0","stock":false,"levels":[{"station":"root","holds":"2","drawn":"0"}]}],"claimed_at":"2027-01-15T08:00:00Z","resolved_duration_ms":3_600_000,"lease_until":"2027-01-15T10:00:00Z"});
+    let parsed: boss_jobs::flow_resources::Claim = serde_json::from_value(claim.clone()).unwrap();
+    parsed.validate().unwrap();
+    let active = json!({"id":step,"job_id":job,"status":"active","assignee_id":"emp-human","metadata":{"resource_claim":claim}});
+    let batch = HistoryBatch {
+        through: 4,
+        through_at: fact(4, "ignored", json!({})).recorded_at,
+        facts: vec![
+            fact(
+                1,
+                "jobs.pool.published",
+                pool(json!({"state":"configured","amount":"2"})),
+            ),
+            fact(2, "jobs.job.created", json!({"id":job,"status":"open"})),
+            fact(3, "jobs.step.updated", active.clone()),
+            fact(
+                4,
+                boss_jobs::flow_resources::RESERVED,
+                json!({"job_id":job,"step_id":step,"claim":claim,"step":active}),
+            ),
+        ],
+    };
+    history.materialize(&batch).await.unwrap();
+    let reading = history.read(24, batch.through_at).await.unwrap();
+    let wire = serde_json::to_value(&reading).unwrap();
+    let answered = wire["claims"][0]["allocations"].clone();
+    assert_eq!(
+        answered,
+        json!([allocation]),
+        "a version-3 claim's allocation is answered with the split its token recorded: {wire:#}"
+    );
+    let current: boss_jobs::claims_console::ClaimsReading = serde_json::from_value(wire.clone())
+        .unwrap_or_else(|e| panic!("the reader of #1867 refuses the console's answer: {e}"));
+    assert_eq!(serde_json::to_value(&current).unwrap(), wire);
+    for allocation in answered.as_array().unwrap() {
+        let old = serde_json::from_value::<before_version_three::Allocation>(allocation.clone());
+        assert!(
+            old.is_err(),
+            "the reader before #1867 cannot read a version-3 allocation, so every CLI reading the console must be at or after it: {allocation}"
+        );
     }
 }
 
@@ -566,7 +634,7 @@ async fn general_waits_are_counted_and_malformed_waits_do_not_blank_the_read<H: 
         .await
         .unwrap();
     let reading = history
-        .read(None, 24, at)
+        .read(24, at)
         .await
         .expect("a legitimate general wait or malformed row must not darken the read");
     assert_eq!(
@@ -608,12 +676,12 @@ async fn general_waits_are_counted_and_malformed_waits_do_not_blank_the_read<H: 
         })
         .await
         .unwrap();
-    let old = history.read(Some(6), 24, at).await.unwrap();
-    same_snapshot_with_later_progress(&reading, &old, 6, 7);
+    let head = history.read(24, at).await.unwrap();
+    assert_eq!(head.projection.through, 7);
     assert_eq!(
-        serde_json::to_value(old).unwrap()["projection"]["other_waits"],
-        wire["projection"]["other_waits"],
-        "later state cannot rewrite historical wait counts"
+        serde_json::to_value(head).unwrap()["projection"]["other_waits"],
+        json!([{"kind":"person","count":1}]),
+        "a step that finished waiting leaves the head's wait counts"
     );
 }
 
@@ -658,7 +726,7 @@ async fn open_claim_station_is_bound_to_its_original_claim_transaction<H: Claims
         })
         .await
         .unwrap();
-    let original = serde_json::to_value(history.read(Some(3), 24, at).await.unwrap()).unwrap();
+    let original = serde_json::to_value(history.read(24, at).await.unwrap()).unwrap();
     assert_eq!(original["claims"][0]["station"], "original-build");
     assert_eq!(
         original["claims"][0]["station_unavailable"],
@@ -669,7 +737,7 @@ async fn open_claim_station_is_bound_to_its_original_claim_transaction<H: Claims
         fact(4,"jobs.step.updated",json!({"id":"station-step","job_id":"station-job","status":"ready","assignee_id":"agent-one","metadata":{}})),
         fact(5,"jobs.step.updated",json!({"id":"station-step","job_id":"station-job","status":"active","assignee_id":"agent-one","metadata":{"agent_run":"run-two"}})),
     ]}).await.unwrap();
-    let head = serde_json::to_value(history.read(None, 24, at).await.unwrap()).unwrap();
+    let head = serde_json::to_value(history.read(24, at).await.unwrap()).unwrap();
     assert_eq!(
         head["claims"][0]["station"],
         serde_json::Value::Null,
@@ -679,8 +747,6 @@ async fn open_claim_station_is_bound_to_its_original_claim_transaction<H: Claims
         head["claims"][0]["station_unavailable"],
         "unmatched-claim-receipt"
     );
-    let old = serde_json::to_value(history.read(Some(3), 24, at).await.unwrap()).unwrap();
-    assert_eq!(old["claims"], original["claims"]);
 }
 
 /// THE PER-STEP CLAIM DOOR RECORDS ITS STATION (backlog 2682c418). Only
@@ -749,7 +815,7 @@ async fn a_per_step_claim_reads_the_station_its_own_fact_recorded<H: ClaimsHisto
         })
         .await
         .unwrap();
-    let wire = serde_json::to_value(history.read(None, 24, at).await.unwrap()).unwrap();
+    let wire = serde_json::to_value(history.read(24, at).await.unwrap()).unwrap();
     let claim_of = |wire: &serde_json::Value, id: &str| {
         wire["claims"]
             .as_array()
@@ -780,7 +846,7 @@ async fn a_per_step_claim_reads_the_station_its_own_fact_recorded<H: ClaimsHisto
         })
         .await
         .unwrap();
-    let kept = serde_json::to_value(history.read(None, 24, at).await.unwrap()).unwrap();
+    let kept = serde_json::to_value(history.read(24, at).await.unwrap()).unwrap();
     assert_eq!(
         claim_of(&kept, "queued-step")["station"],
         "a.platform-admin.opus-5-5"
@@ -803,18 +869,13 @@ async fn a_per_step_claim_reads_the_station_its_own_fact_recorded<H: ClaimsHisto
         })
         .await
         .unwrap();
-    let head = serde_json::to_value(history.read(None, 24, at).await.unwrap()).unwrap();
+    let head = serde_json::to_value(history.read(24, at).await.unwrap()).unwrap();
     let again = claim_of(&head, "queued-step");
     assert_eq!(again["station"], serde_json::Value::Null, "{again}");
     // The earlier activation's receipt is still on the step, so the read
     // names it as unmatched rather than as never recorded — the same
     // answer a stale claim-next receipt gets.
     assert_eq!(again["station_unavailable"], "unmatched-claim-receipt");
-    let old = serde_json::to_value(history.read(Some(3), 24, at).await.unwrap()).unwrap();
-    assert_eq!(
-        old["claims"], wire["claims"],
-        "a later claim rewrites no cut"
-    );
 }
 
 /// AN UNBILLED PER-STEP CLAIM READS ITS STATION (backlog 971a6190). The
@@ -898,7 +959,7 @@ async fn an_unbilled_per_step_claim_reads_its_station_and_a_reclaim_never_inheri
         })
         .await
         .unwrap();
-    let first = serde_json::to_value(history.read(None, 24, at).await.unwrap()).unwrap();
+    let first = serde_json::to_value(history.read(24, at).await.unwrap()).unwrap();
     let read = claim_of(&first, "unbilled-step");
     assert_eq!(
         read["resource_acquisition"],
@@ -926,7 +987,7 @@ async fn an_unbilled_per_step_claim_reads_its_station_and_a_reclaim_never_inheri
         })
         .await
         .unwrap();
-    let kept = serde_json::to_value(history.read(None, 24, at).await.unwrap()).unwrap();
+    let kept = serde_json::to_value(history.read(24, at).await.unwrap()).unwrap();
     assert_eq!(
         claim_of(&kept, "unbilled-step")["station"],
         "a.platform-admin.opus-5-5"
@@ -947,7 +1008,7 @@ async fn an_unbilled_per_step_claim_reads_its_station_and_a_reclaim_never_inheri
         })
         .await
         .unwrap();
-    let again = serde_json::to_value(history.read(None, 24, at).await.unwrap()).unwrap();
+    let again = serde_json::to_value(history.read(24, at).await.unwrap()).unwrap();
     let read = claim_of(&again, "unbilled-step");
     assert_eq!(
         read["station"],
@@ -973,15 +1034,10 @@ async fn an_unbilled_per_step_claim_reads_its_station_and_a_reclaim_never_inheri
         })
         .await
         .unwrap();
-    let third = serde_json::to_value(history.read(None, 24, at).await.unwrap()).unwrap();
+    let third = serde_json::to_value(history.read(24, at).await.unwrap()).unwrap();
     assert_eq!(
         claim_of(&third, "unbilled-step")["station"],
         "q.platform-admin.task"
-    );
-    let old = serde_json::to_value(history.read(Some(4), 24, at).await.unwrap()).unwrap();
-    assert_eq!(
-        old["claims"], first["claims"],
-        "a later claim rewrites no cut"
     );
 }
 
@@ -1025,7 +1081,7 @@ async fn native_station_artifacts_respect_source_owner_without_dropping_prefix_f
     boss_jobs::claims_console::source::advance_native_once(&history, &db.pool, 1024)
         .await
         .expect("foreign source kinds are not jobs receipt artifacts");
-    let before = history.read(None, 24, Utc::now()).await.unwrap();
+    let before = history.read(24, Utc::now()).await.unwrap();
     assert_eq!(before.claims.len(), 1);
     assert_eq!(
         serde_json::to_value(&before).unwrap()["claims"][0]["run"],
@@ -1050,7 +1106,7 @@ async fn native_station_artifacts_respect_source_owner_without_dropping_prefix_f
         .await
         .unwrap();
     assert_eq!(
-        history.read(None, 24, Utc::now()).await.unwrap().claims,
+        history.read(24, Utc::now()).await.unwrap().claims,
         before.claims
     );
 }
@@ -1091,7 +1147,7 @@ async fn ungrouped_legacy_station_context_does_not_invent_acquisition_provenance
     boss_jobs::claims_console::source::advance_native_once(&history, &db.pool, 1024)
         .await
         .unwrap();
-    let before = history.read(None, 24, Utc::now()).await.unwrap();
+    let before = history.read(24, Utc::now()).await.unwrap();
     // PgAuditWriter does not record an original producer transaction group.
     // An unbilled legacy fact therefore cannot prove which acquisition it names.
     assert_eq!(
@@ -1106,7 +1162,7 @@ async fn ungrouped_legacy_station_context_does_not_invent_acquisition_provenance
         .await
         .unwrap();
     assert_eq!(
-        history.read(None, 24, Utc::now()).await.unwrap().claims,
+        history.read(24, Utc::now()).await.unwrap().claims,
         before.claims
     );
     // The historical redundant copy is itself validator input. Projection
@@ -1130,17 +1186,8 @@ async fn ungrouped_legacy_station_context_does_not_invent_acquisition_provenance
     assert!(error.to_string().contains("receipt disagrees"), "{error}");
     assert_eq!(history.cursor().await.unwrap(), cursor);
     assert!(
-        history.read(None, 24, Utc::now()).await.is_err(),
+        history.read(24, Utc::now()).await.is_err(),
         "a failed native receipt validation must mark the latest basis unavailable"
-    );
-    assert_eq!(
-        history
-            .read(Some(cursor.through), 24, Utc::now())
-            .await
-            .unwrap()
-            .claims,
-        before.claims,
-        "a failed new prefix must preserve the explicitly requested older cut"
     );
 }
 
@@ -1163,7 +1210,7 @@ async fn native_source_preserves_open_claim_packet_and_run_provenance() {
     boss_jobs::claims_console::source::advance_native_once(&history, &db.pool, 1024)
         .await
         .unwrap();
-    let wire = serde_json::to_value(history.read(None, 24, Utc::now()).await.unwrap()).unwrap();
+    let wire = serde_json::to_value(history.read(24, Utc::now()).await.unwrap()).unwrap();
     assert_eq!(
         wire["claims"][0]["packet_opened_at"],
         "2027-01-14T08:00:00Z"
@@ -1172,7 +1219,7 @@ async fn native_source_preserves_open_claim_packet_and_run_provenance() {
     boss_jobs::claims_console::source::rebuild_native_with(&history, &db.pool)
         .await
         .unwrap();
-    let rebuilt = serde_json::to_value(history.read(None, 24, Utc::now()).await.unwrap()).unwrap();
+    let rebuilt = serde_json::to_value(history.read(24, Utc::now()).await.unwrap()).unwrap();
     assert_eq!(rebuilt["claims"], wire["claims"]);
 }
 
@@ -1201,7 +1248,7 @@ async fn open_claim_packet_opening_is_not_its_activation_time<H: ClaimsHistory>(
 ) {
     context_fixture(history, true, Some("run-one")).await;
     let at = fact(2, "ignored", json!({})).recorded_at;
-    let wire = serde_json::to_value(history.read(None, 24, at).await.unwrap()).unwrap();
+    let wire = serde_json::to_value(history.read(24, at).await.unwrap()).unwrap();
     assert_eq!(
         wire["claims"][0]["packet_opened_at"],
         "2027-01-14T08:00:00Z"
@@ -1219,7 +1266,7 @@ async fn open_claim_legacy_packet_opening_is_explicitly_null<H: ClaimsHistory>(
 ) {
     context_fixture(history, false, None).await;
     let at = fact(2, "ignored", json!({})).recorded_at;
-    let wire = serde_json::to_value(history.read(None, 24, at).await.unwrap()).unwrap();
+    let wire = serde_json::to_value(history.read(24, at).await.unwrap()).unwrap();
     assert_eq!(
         wire["claims"][0].get("packet_opened_at"),
         Some(&serde_json::Value::Null)
@@ -1232,7 +1279,7 @@ async fn open_claim_missing_run_and_station_are_named_not_inferred<H: ClaimsHist
 ) {
     context_fixture(history, true, None).await;
     let at = fact(2, "ignored", json!({})).recorded_at;
-    let wire = serde_json::to_value(history.read(None, 24, at).await.unwrap()).unwrap();
+    let wire = serde_json::to_value(history.read(24, at).await.unwrap()).unwrap();
     let claim = &wire["claims"][0];
     assert_eq!(claim.get("run"), Some(&serde_json::Value::Null));
     assert_eq!(claim["run_unavailable"], "not-recorded");
@@ -1240,13 +1287,16 @@ async fn open_claim_missing_run_and_station_are_named_not_inferred<H: ClaimsHist
     assert_eq!(claim["station_unavailable"], "not-recorded");
 }
 
-async fn open_claim_context_at_an_old_cut_survives_later_changes<H: ClaimsHistory>(
+/// The head's claim context follows the step's latest holder and run, and
+/// the packet's opening survives the job's own later write. Until backlog
+/// 4bec011d this also read the old cut back unchanged; that read is gone.
+async fn open_claim_context_follows_the_latest_holder_and_keeps_the_opening<H: ClaimsHistory>(
     history: &H,
     _: &str,
 ) {
     context_fixture(history, true, Some("run-one")).await;
     let at = fact(4, "ignored", json!({})).recorded_at;
-    let before = serde_json::to_value(history.read(Some(2), 24, at).await.unwrap()).unwrap();
+    let before = serde_json::to_value(history.read(24, at).await.unwrap()).unwrap();
     assert_eq!(before["claims"][0]["run"], "run-one");
     history.materialize(&HistoryBatch {
         through: 4,
@@ -1256,9 +1306,8 @@ async fn open_claim_context_at_an_old_cut_survives_later_changes<H: ClaimsHistor
             fact(4, "jobs.step.updated", json!({"id":"context-step","job_id":"context-job","status":"active","assignee_id":"agent-two","metadata":{"agent_run":"run-two"}})),
         ],
     }).await.unwrap();
-    let old = serde_json::to_value(history.read(Some(2), 24, at).await.unwrap()).unwrap();
-    let head = serde_json::to_value(history.read(None, 24, at).await.unwrap()).unwrap();
-    assert_eq!(old["claims"], before["claims"]);
+    let head = serde_json::to_value(history.read(24, at).await.unwrap()).unwrap();
+    assert_eq!(head["claims"][0]["holder"], "agent-two");
     assert_eq!(head["claims"][0]["run"], "run-two");
     assert_eq!(
         head["claims"][0]["packet_opened_at"],
@@ -1342,7 +1391,7 @@ async fn every_claim_holder_resolves_to_exactly_one_executor_kind<H: ClaimsHisto
         })
         .await
         .unwrap();
-    let wire = serde_json::to_value(history.read(None, 24, at).await.unwrap()).unwrap();
+    let wire = serde_json::to_value(history.read(24, at).await.unwrap()).unwrap();
     let claims: std::collections::BTreeMap<String, &serde_json::Value> = wire["claims"]
         .as_array()
         .unwrap()
@@ -1413,7 +1462,7 @@ async fn unknown_resource_kinds_are_counted_and_make_every_pool_attention<H: Cla
         ],
     };
     history.materialize(&initial).await.unwrap();
-    let before = history.read(None, 24, initial.through_at).await.unwrap();
+    let before = history.read(24, initial.through_at).await.unwrap();
     let batch = HistoryBatch {
         through: 8,
         through_at: fact(8, "ignored", json!({})).recorded_at,
@@ -1424,7 +1473,7 @@ async fn unknown_resource_kinds_are_counted_and_make_every_pool_attention<H: Cla
         ],
     };
     history.materialize(&batch).await.unwrap();
-    let reading = history.read(None, 24, batch.through_at).await.unwrap();
+    let reading = history.read(24, batch.through_at).await.unwrap();
     let wire = serde_json::to_value(&reading).unwrap();
     assert_eq!(
         wire["projection"]["unknown_kinds"],
@@ -1442,14 +1491,14 @@ async fn unknown_resource_kinds_are_counted_and_make_every_pool_attention<H: Cla
     assert_eq!(reading.claims, before.claims);
     history.materialize(&batch).await.unwrap();
     assert_eq!(
-        history.read(None, 24, batch.through_at).await.unwrap(),
+        history.read(24, batch.through_at).await.unwrap(),
         reading,
         "duplicate immutable facts cannot count twice"
     );
-    let historical = history.read(Some(5), 24, batch.through_at).await.unwrap();
     assert_eq!(
-        serde_json::to_value(historical).unwrap()["projection"]["unknown_kinds"],
-        json!([])
+        serde_json::to_value(before).unwrap()["projection"]["unknown_kinds"],
+        json!([]),
+        "the head before the unknown facts arrived named none"
     );
 }
 
@@ -1484,7 +1533,7 @@ async fn cumulative_materialized_bytes_are_bounded_without_truncating_valid_wait
         .await
         .unwrap();
     assert_eq!(
-        history.read(None, 24, at).await.unwrap().waiting_on.len(),
+        history.read(24, at).await.unwrap().waiting_on.len(),
         2,
         "a valid bounded basis must remain readable"
     );
@@ -1497,7 +1546,7 @@ async fn cumulative_materialized_bytes_are_bounded_without_truncating_valid_wait
         })
         .await
         .unwrap();
-    match history.read(None, 24, at).await {
+    match history.read(24, at).await {
         Err(boss_jobs::claims_console::ClaimsError::Unavailable(why)) => assert!(
             why.contains("byte bound"),
             "actual refusal must name bytes: {why}"
@@ -1506,9 +1555,7 @@ async fn cumulative_materialized_bytes_are_bounded_without_truncating_valid_wait
     }
 }
 
-async fn bounded_retention_reclaims_in_passes_without_losing_old_anchors_or_current_state<
-    H: ClaimsHistory,
->(
+async fn bounded_retention_reclaims_in_passes_without_losing_current_state<H: ClaimsHistory>(
     history: &H,
     _: &str,
 ) {
@@ -1547,12 +1594,7 @@ async fn bounded_retention_reclaims_in_passes_without_losing_old_anchors_or_curr
         })
         .await
         .unwrap();
-    let retained = history.read(Some(5), 24, now).await.unwrap();
-    let current = history.read(None, 24, now).await.unwrap();
-    assert_eq!(
-        retained.pools[0].state,
-        boss_jobs::regions::RegionState::Attention
-    );
+    let current = history.read(24, now).await.unwrap();
     let cursor = history.cursor().await.unwrap();
     let mut deleted = 0;
     let mut completed = false;
@@ -1567,22 +1609,10 @@ async fn bounded_retention_reclaims_in_passes_without_losing_old_anchors_or_curr
     }
     assert!(completed);
     assert!(
-        deleted >= 13,
-        "four facts, four cuts, three closed row versions and both closed current entities must actually be reclaimed"
+        deleted >= 9,
+        "four facts, three closed row versions and both closed current entities must actually be reclaimed"
     );
-    assert_eq!(
-        history.read(Some(5), 24, now).await.unwrap(),
-        retained,
-        "retained old snapshot needs the earlier pool anchor"
-    );
-    assert_eq!(history.read(None, 24, now).await.unwrap(), current);
-    assert!(
-        matches!(
-            history.read(Some(1), 24, now).await,
-            Err(boss_jobs::claims_console::ClaimsError::OutsideRetention(_))
-        ),
-        "a pruned old cut is410, not an invented empty snapshot"
-    );
+    assert_eq!(history.read(24, now).await.unwrap(), current);
     assert!(history.prune(cursor, now, 0).await.is_err());
 }
 
@@ -1627,7 +1657,7 @@ async fn a_full_pool_must_keep_draining_and_an_unchanged_republish_cannot_hide_a
         })
         .await
         .unwrap();
-    let fresh = history.read(None, 24, start).await.unwrap();
+    let fresh = history.read(24, start).await.unwrap();
     assert_eq!(fresh.pools[0].state, RegionState::Full);
     assert_eq!(
         fresh.pools[0].band.as_deref(),
@@ -1647,7 +1677,7 @@ async fn a_full_pool_must_keep_draining_and_an_unchanged_republish_cannot_hide_a
         .await
         .unwrap();
     assert_eq!(
-        history.read(None, 24, later).await.unwrap().pools[0].state,
+        history.read(24, later).await.unwrap().pools[0].state,
         RegionState::Troubled,
         "full without observed draining is not healthy forever"
     );
@@ -1664,7 +1694,7 @@ async fn a_full_pool_must_keep_draining_and_an_unchanged_republish_cannot_hide_a
         })
         .await
         .unwrap();
-    let stalled = history.read(Some(6), 24, later).await.unwrap();
+    let stalled = history.read(24, later).await.unwrap();
     assert_eq!(
         stalled.pools[0].state,
         RegionState::Troubled,
@@ -1702,15 +1732,9 @@ async fn a_full_pool_must_keep_draining_and_an_unchanged_republish_cannot_hide_a
         })
         .await
         .unwrap();
-    let moving = history.read(None, 24, later).await.unwrap();
+    let moving = history.read(24, later).await.unwrap();
     assert_eq!(moving.pools[0].state, RegionState::Full);
     assert_eq!(moving.pools[0].releases, 1);
-    same_snapshot_with_later_progress(
-        &stalled,
-        &history.read(Some(6), 24, later).await.unwrap(),
-        6,
-        10,
-    );
 }
 
 async fn a_known_pool_with_failed_waiting_claims_and_no_release_is_troubled<H: ClaimsHistory>(
@@ -1759,7 +1783,7 @@ async fn a_known_pool_with_failed_waiting_claims_and_no_release_is_troubled<H: C
         })
         .await
         .unwrap();
-    let reading = history.read(None, 24, at).await.unwrap();
+    let reading = history.read(24, at).await.unwrap();
     assert_eq!(reading.waiting_on.len(), 1);
     assert_eq!(reading.binding.as_deref(), Some("vcpu"));
     assert!(reading.pools[0].reserved.is_zero());
@@ -1811,7 +1835,7 @@ async fn a_reservation_without_its_active_step_is_unavailable_not_free_capacity<
         .await
         .unwrap();
     assert_eq!(
-        history.read(None, 24, at).await.unwrap().pools[0]
+        history.read(24, at).await.unwrap().pools[0]
             .reserved
             .to_string(),
         "1"
@@ -1828,14 +1852,8 @@ async fn a_reservation_without_its_active_step_is_unavailable_not_free_capacity<
         .await
         .unwrap();
     assert!(
-        history.read(None, 24, at).await.is_err(),
+        history.read(24, at).await.is_err(),
         "a missing release cannot erase an outstanding reservation into zero"
-    );
-    assert_eq!(
-        history.read(Some(4), 24, at).await.unwrap().pools[0]
-            .reserved
-            .to_string(),
-        "1"
     );
 }
 
@@ -1865,16 +1883,15 @@ async fn source_lag_and_failure_never_present_a_partial_basis_as_current<H: Clai
         )
         .await
         .unwrap();
-    let past = serde_json::to_value(history.read(Some(1), 24, now).await.unwrap()).unwrap();
-    assert_eq!(past["projection"]["observed_audit_head"], 5);
-    assert_eq!(past["projection"]["through"], 1);
-    assert_eq!(
-        past["projection"]["sequence_distance"], 4,
-        "distance is not a count of missing facts; IDs may have gaps"
-    );
+    // The lagging prefix is never answered — the historical read that
+    // could show it went in backlog 4bec011d — so the refusal itself names
+    // both horizons.
+    let lagging = history.read(24, now).await.unwrap_err().to_string();
     assert!(
-        history.read(None, 24, now).await.is_err(),
-        "default current cannot quietly mean the unfinished prefix"
+        lagging.contains("catch-up pending: materialized through1")
+            && lagging.contains("observed audit head")
+            && lagging.contains('5'),
+        "the head cannot quietly mean the unfinished prefix: {lagging}"
     );
     let cursor = history.cursor().await.unwrap();
     history
@@ -1889,7 +1906,7 @@ async fn source_lag_and_failure_never_present_a_partial_basis_as_current<H: Clai
         )
         .await
         .unwrap();
-    let current = serde_json::to_value(history.read(None, 24, now).await.unwrap()).unwrap();
+    let current = serde_json::to_value(history.read(24, now).await.unwrap()).unwrap();
     assert_eq!(current["as_of"], 5);
     assert_eq!(current["projection"]["sequence_distance"], 0);
     let cursor = history.cursor().await.unwrap();
@@ -1897,14 +1914,13 @@ async fn source_lag_and_failure_never_present_a_partial_basis_as_current<H: Clai
         .source_failed(cursor, now + chrono::Duration::seconds(1))
         .await
         .unwrap();
+    let failed = history.read(24, now).await.unwrap_err().to_string();
     assert!(
-        history.read(None, 24, now).await.is_err(),
-        "source unavailable is not a newly healthy current zero"
-    );
-    let retained = serde_json::to_value(history.read(Some(5), 24, now).await.unwrap()).unwrap();
-    assert_eq!(
-        retained["projection"]["source_unavailable_at"],
-        serde_json::json!(now + chrono::Duration::seconds(1))
+        failed.contains(&format!(
+            "native source unavailable at{}",
+            now + chrono::Duration::seconds(1)
+        )) && failed.contains("materialized through5"),
+        "source unavailable is not a newly healthy current zero: {failed}"
     );
 }
 
@@ -1944,7 +1960,7 @@ async fn a_stale_prepared_batch_cannot_skip_a_new_rebuild_prefix<H: ClaimsHistor
         "a former generation's prepared suffix cannot become the new prefix"
     );
     assert!(
-        history.read(None, 24, at).await.is_err(),
+        history.read(24, at).await.is_err(),
         "a reset projection is unavailable until it observes its new prefix"
     );
     assert_eq!(history.cursor().await.unwrap(), fresh);
@@ -1960,7 +1976,7 @@ async fn a_stale_prepared_batch_cannot_skip_a_new_rebuild_prefix<H: ClaimsHistor
         )
         .await
         .unwrap();
-    let rebuilt = serde_json::to_value(history.read(Some(2), 24, at).await.unwrap()).unwrap();
+    let rebuilt = serde_json::to_value(history.read(24, at).await.unwrap()).unwrap();
     assert_eq!(rebuilt["pools"][0]["pool"]["capacity"]["amount"], "2");
     assert!(
         history.advance(fresh, &stale, observed).await.is_err(),
@@ -2003,7 +2019,7 @@ async fn an_undeclared_pool_refusal_is_attention_not_an_invisible_zero<H: Claims
         })
         .await
         .unwrap();
-    let reading = serde_json::to_value(history.read(None, 24, at).await.unwrap()).unwrap();
+    let reading = serde_json::to_value(history.read(24, at).await.unwrap()).unwrap();
     assert_eq!(
         reading["pools"].as_array().unwrap().len(),
         1,
@@ -2036,7 +2052,7 @@ async fn duplicate_event_identity_inside_one_batch_cannot_change_the_projection<
         })
         .await
         .unwrap();
-    let before = history.read(None, 24, at).await.unwrap();
+    let before = history.read(24, at).await.unwrap();
     let mut changed = pool(json!({"state":"configured","amount":"2"}));
     changed["version"] = json!(2);
     let one = fact(2, "jobs.pool.published", changed.clone());
@@ -2054,7 +2070,7 @@ async fn duplicate_event_identity_inside_one_batch_cannot_change_the_projection<
             .is_err(),
         "one immutable event cannot acquire a second sequence within a batch"
     );
-    assert_eq!(history.read(None, 24, at).await.unwrap(), before);
+    assert_eq!(history.read(24, at).await.unwrap(), before);
 }
 
 fn fact(seq: i64, kind: &str, payload: serde_json::Value) -> SequencedFact {
@@ -2133,7 +2149,7 @@ async fn both_refusal_doors_share_one_attempt_count_and_binding_ties_use_registr
         facts,
     };
     history.materialize(&batch).await.unwrap();
-    let reading = history.read(None, 24, at).await.unwrap();
+    let reading = history.read(24, at).await.unwrap();
     assert_eq!(
         reading
             .pools
@@ -2145,19 +2161,13 @@ async fn both_refusal_doors_share_one_attempt_count_and_binding_ties_use_registr
     assert_eq!(reading.binding.as_deref(), Some("ram_gb"));
     history.materialize(&batch).await.unwrap();
     assert_eq!(
-        history.read(None, 24, at).await.unwrap(),
+        history.read(24, at).await.unwrap(),
         reading,
         "replay cannot count the same immutable attempt twice"
     );
-    assert!(
-        history.read(Some(4), 24, at).await.is_err(),
-        "the two records of one original transaction cannot be split"
-    );
 }
 
-async fn exact_reservations_and_releases_are_generation_bound_historical_vectors<
-    H: ClaimsHistory,
->(
+async fn exact_reservations_and_releases_are_generation_bound_vectors<H: ClaimsHistory>(
     history: &H,
     _: &str,
 ) {
@@ -2194,7 +2204,7 @@ async fn exact_reservations_and_releases_are_generation_bound_historical_vectors
         })
         .await
         .unwrap();
-    let before = history.read(Some(4), 24, at).await.unwrap();
+    let before = history.read(24, at).await.unwrap();
     assert_eq!(before.claims[0].resource_acquisition, Some(claim.clone()));
     assert_eq!(
         before.pools[0].reserved.to_string(),
@@ -2216,11 +2226,10 @@ async fn exact_reservations_and_releases_are_generation_bound_historical_vectors
         })
         .await
         .unwrap();
-    let after = history.read(None, 24, at).await.unwrap();
+    let after = history.read(24, at).await.unwrap();
     assert!(after.claims.is_empty());
     assert!(after.pools[0].reserved.is_zero());
     assert_eq!(after.pools[0].releases, 1);
-    same_snapshot_with_later_progress(&before, &history.read(Some(4), 24, at).await.unwrap(), 4, 6);
 }
 
 async fn a_changed_original_transaction_is_refused_without_mutating_visible_rows<
@@ -2259,7 +2268,7 @@ async fn a_changed_original_transaction_is_refused_without_mutating_visible_rows
         })
         .await
         .unwrap();
-    let before = history.read(None, 24, at).await.unwrap();
+    let before = history.read(24, at).await.unwrap();
     let mut changed = pool(json!({"state":"configured","amount":"9"}));
     changed["version"] = json!(2);
     let second = grouped(fact(2, "jobs.pool.published", changed), group);
@@ -2274,13 +2283,13 @@ async fn a_changed_original_transaction_is_refused_without_mutating_visible_rows
             .is_err()
     );
     assert_eq!(
-        history.read(None, 24, at).await.unwrap(),
+        history.read(24, at).await.unwrap(),
         before,
         "a refused batch must conserve rows and horizon together"
     );
 }
 
-async fn unknown_capacity_is_attention_and_exact_string_capacity_survives_historical_read<
+async fn unknown_capacity_is_attention_and_exact_string_capacity_survives_a_republish<
     H: ClaimsHistory,
 >(
     history: &H,
@@ -2296,7 +2305,7 @@ async fn unknown_capacity_is_attention_and_exact_string_capacity_survives_histor
         })
         .await
         .unwrap();
-    let reading = history.read(Some(1), 24, at).await.unwrap();
+    let reading = history.read(24, at).await.unwrap();
     assert_eq!(reading.as_of, 1);
     assert_eq!(
         reading.pools.len(),
@@ -2322,25 +2331,14 @@ async fn unknown_capacity_is_attention_and_exact_string_capacity_survives_histor
         })
         .await
         .unwrap();
-    let current = history.read(None, 24, at).await.unwrap();
+    let current = history.read(24, at).await.unwrap();
     assert_eq!(
         serde_json::to_value(&current.pools[0]).unwrap()["pool"]["capacity"]["amount"],
         "0.1234567890123456789012345678"
     );
-    same_snapshot_with_later_progress(
-        &reading,
-        &history.read(Some(1), 24, at).await.unwrap(),
-        1,
-        2,
-    );
 }
 
-async fn unbilled_active_steps_are_visible_and_later_exits_do_not_rewrite_as_of<
-    H: ClaimsHistory,
->(
-    history: &H,
-    _: &str,
-) {
+async fn unbilled_active_steps_are_visible_until_they_exit<H: ClaimsHistory>(history: &H, _: &str) {
     let job = uuid::Uuid::from_u128(1);
     let step = uuid::Uuid::from_u128(2);
     let create = fact(1, "jobs.job.created", json!({"id":job,"status":"open"}));
@@ -2358,7 +2356,7 @@ async fn unbilled_active_steps_are_visible_and_later_exits_do_not_rewrite_as_of<
         })
         .await
         .unwrap();
-    let before = history.read(Some(2), 24, at).await.unwrap();
+    let before = history.read(24, at).await.unwrap();
     let wire = serde_json::to_value(&before).unwrap();
     assert_eq!(
         wire["claims"].as_array().unwrap().len(),
@@ -2392,18 +2390,15 @@ async fn unbilled_active_steps_are_visible_and_later_exits_do_not_rewrite_as_of<
         })
         .await
         .unwrap();
-    assert!(history.read(None, 24, at).await.unwrap().claims.is_empty());
-    same_snapshot_with_later_progress(&before, &history.read(Some(2), 24, at).await.unwrap(), 2, 3);
+    assert!(history.read(24, at).await.unwrap().claims.is_empty());
 }
 
-async fn unobserved_history_is_unavailable_not_a_successful_zero_or_future_sequence<
-    H: ClaimsHistory,
->(
+async fn unobserved_history_is_unavailable_not_a_successful_zero<H: ClaimsHistory>(
     history: &H,
     _: &str,
 ) {
     let at = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
-    assert!(history.read(None, 24, at).await.is_err());
+    assert!(history.read(24, at).await.is_err());
     history
         .materialize(&HistoryBatch {
             through: 1,
@@ -2412,40 +2407,31 @@ async fn unobserved_history_is_unavailable_not_a_successful_zero_or_future_seque
         })
         .await
         .unwrap();
-    let measured = history.read(None, 24, at).await.unwrap();
+    let measured = history.read(24, at).await.unwrap();
     assert_eq!(measured.as_of, 1);
     assert!(measured.claims.is_empty());
     assert!(measured.binding.is_none());
-    assert!(
-        history.read(Some(2), 24, at).await.is_err(),
-        "not-yet-materialized is not a guessed future zero"
-    );
 }
 
-/// The historical read the replay tests still lean on: every recorded whole
-/// cut answers at its own time, a sequence inside an original transaction
-/// is refused, and a pruned one is outside retention. The retained-cuts
-/// index carried these assertions until backlog 4bec011d retired it; the
-/// read they witness stays until that item's second car retires it with the
-/// replay comparisons that use it.
-async fn a_historical_read_answers_whole_cuts_and_refuses_a_bisecting_or_pruned_one<
-    H: ClaimsHistory,
->(
+/// Retention reclaims an original transaction's group once every fact up to
+/// its last sequence is pruned, and deletes nothing else beside the facts:
+/// the prune watermark is the newest pruned FACT (backlog 4bec011d, second
+/// car), where it was the newest pruned cut, and no cut row is written or
+/// reclaimed. Facts 7 and 8 are one transaction. The head read answers
+/// throughout, because it never needed what retention takes.
+async fn retention_reclaims_a_transaction_group_once_its_last_fact_is_pruned<H: ClaimsHistory>(
     history: &H,
     _: &str,
 ) {
     use boss_events::original_group::{GroupReference, OriginalGroup};
-    use boss_jobs::claims_console::ClaimsError;
     let at = |seq: i64| fact(seq, "ignored", json!({})).recorded_at;
-    // Three batches: facts 1..=3, 4..=5, 6..=9. Facts 7 and 8 are one original
-    // transaction, so cut 7 bisects it and is not answerable; cut 8 is whole.
     let mut facts: Vec<SequencedFact> = (1..=9)
         .map(|seq| fact(seq, "jobs.unrelated", json!({"seq": seq})))
         .collect();
     let ids = vec![facts[6].event_id, facts[7].event_id];
     let group = OriginalGroup {
         reference: GroupReference {
-            id: uuid::Uuid::from_u128(4700),
+            id: uuid::Uuid::from_u128(4701),
             schema_version: 1,
             event_count: 2,
             member_hash: OriginalGroup::roster_hash(&ids),
@@ -2471,31 +2457,19 @@ async fn a_historical_read_answers_whole_cuts_and_refuses_a_bisecting_or_pruned_
             .await
             .unwrap();
     }
-    let now = at(9) + chrono::Duration::hours(1);
-    for seq in [1, 2, 3, 4, 5, 6, 8, 9] {
-        let reading = history
-            .read(Some(seq), 24, now)
-            .await
-            .unwrap_or_else(|e| panic!("recorded whole cut {seq} must be answerable: {e}"));
-        assert_eq!((reading.as_of, reading.as_of_at), (seq, at(seq)));
-    }
-    assert!(
-        matches!(
-            history.read(Some(7), 24, now).await,
-            Err(ClaimsError::Invalid(_))
-        ),
-        "a sequence inside an original transaction is refused"
-    );
-
-    // Retention passes cuts 1..=5: the read refuses what was pruned and still
-    // answers the first retained cut.
-    let later = at(5) + chrono::Duration::hours(168) + chrono::Duration::seconds(1);
+    let retained = |seq: i64| at(seq) + chrono::Duration::hours(168) + chrono::Duration::seconds(1);
     let cursor = history.cursor().await.unwrap();
-    while history.prune(cursor, later, 1024).await.unwrap() == 1024 {}
-    assert!(matches!(
-        history.read(Some(5), 24, later).await,
-        Err(ClaimsError::OutsideRetention(_))
-    ));
-    let first = history.read(Some(6), 24, later).await.unwrap();
-    assert_eq!((first.as_of, first.as_of_at), (6, at(6)));
+    assert_eq!(
+        history.prune(cursor, retained(7), 1024).await.unwrap(),
+        7,
+        "facts 1..=7 go; the group's last fact 8 is retained, so the group is too"
+    );
+    assert_eq!(
+        history.prune(cursor, retained(8), 1024).await.unwrap(),
+        2,
+        "fact 8 goes, and with it the group it closes"
+    );
+    assert_eq!(history.prune(cursor, retained(8), 1024).await.unwrap(), 0);
+    let head = history.read(24, retained(8)).await.unwrap();
+    assert_eq!((head.as_of, head.as_of_at), (9, at(9)));
 }

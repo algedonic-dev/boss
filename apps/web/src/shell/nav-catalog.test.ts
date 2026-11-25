@@ -28,6 +28,7 @@ import {
   type NavItem,
 } from './nav-catalog';
 import { withRoster } from './sections';
+import { STATION_OWNERS } from '../../scripts/open-page-audits';
 import { sidebarOf } from './station-trail';
 import { parseRoute } from '../router';
 import { pagePath } from './page-address';
@@ -80,10 +81,10 @@ const SEEDED: ReadonlyArray<Department> = registryDepartments().map((code) => ({
   label: code,
 }));
 /// Verbatim copy of AppShell.svelte's deleted `MODEL_ROUTES`. These
-/// surfaces have now moved wholesale from the retired `model` app
-/// into `it` — the review resolved that IT is the department and
-/// System Model lives inside it, rather than the two being separate
-/// tabs (architecture-decisions.md §Step UX & frontend). The MEMBERSHIP
+/// surfaces moved wholesale from the retired `model` app into `it` —
+/// the review resolved that IT is the department and System Model lives
+/// inside it — and, when IT retired as a department (backlog 92bfcb04),
+/// to the tier-1 stations that host them. The MEMBERSHIP
 /// is still pinned verbatim: the app they belong to changed, which
 /// surfaces belong together did not. If a future change moves a
 /// surface into or out of the set, this list is the thing to update,
@@ -101,6 +102,42 @@ const LEGACY_MODEL_ROUTES: ReadonlyArray<string> = [
 ];
 
 const entries = Object.entries(ROUTE_CATALOG) as ReadonlyArray<[string, NavItem]>;
+
+/// The station rows the platform seed publishes (infra/platform/stations/),
+/// read the way the seed reads them, so the ids and names the catalog
+/// spells are held to the rows (CLAUDE.md §9a). Car 1 of design deba3000
+/// (backlog 03fb75c8) read them for the hosts; the owner pins read them
+/// too since backlog 92bfcb04, because a page IT owned is owned by the
+/// tier-1 station it is hosted at or beneath.
+type StationRow = Readonly<{ id: string; name: string; status: string; parent?: string }>;
+const STATIONS_DIR = new URL('../../../../infra/platform/stations/', import.meta.url);
+const STATION_ROWS: ReadonlyArray<StationRow> = readdirSync(STATIONS_DIR)
+  .filter((f) => f.endsWith('.toml'))
+  .flatMap((f) => {
+    const parsed = Bun.TOML.parse(readFileSync(new URL(f, STATIONS_DIR), 'utf8')) as {
+      station?: ReadonlyArray<StationRow>;
+    };
+    return parsed.station ?? [];
+  });
+const byId = new Map(STATION_ROWS.map((r) => [r.id, r]));
+/// The root: the one row naming no parent.
+const ROOT = STATION_ROWS.find((r) => r.parent === undefined)!;
+/// The station and every station above it, nearest first.
+function lineage(id: string): ReadonlyArray<StationRow> {
+  const row = byId.get(id);
+  return row === undefined ? [] : [row, ...(row.parent ? lineage(row.parent) : [])];
+}
+/// A department is a tier-1 station: a direct child of the root
+/// (docs/design/factory-taxonomy-v2.md). Their names are owners too.
+const TIER_ONE: ReadonlySet<string> = new Set(
+  STATION_ROWS.filter((r) => r.parent === ROOT.id && r.status === 'active').map((r) => r.name),
+);
+/// The owner a page hosted at `host` takes: the tier-1 station at or
+/// above it, or Home for a page the root itself hosts.
+function tierOneOwner(host: string): string {
+  const above = lineage(host);
+  return above.find((s) => TIER_ONE.has(s.name))?.name ?? 'home';
+}
 
 describe('nav catalog — app assignment', () => {
   it('every catalog entry declares an owner', () => {
@@ -124,156 +161,82 @@ describe('nav catalog — app assignment', () => {
     expect(stale).toEqual([]);
   });
 
-  /// IT surfaces added SINCE the app split, listed explicitly.
-  ///
-  /// The pin below is about surfaces not silently CHANGING app; it was
-  /// never meant to freeze IT at its 2026-08-05 size. Growth goes here
-  /// deliberately, one line per surface, so the two properties stay
-  /// separable: nothing drifted, and this is what we added.
-  const IT_SURFACES_ADDED_SINCE: ReadonlyArray<string> = [
-    // The feedback triage board and the IT backlog board were rows here
-    // ('system-feedback', 'system-backlog') until car N3 of design
-    // e765b3fc (2026-09-25) moved each board into a station's panel on
-    // the Department Map — receiving for feedback, receiving and
-    // marshalling for the backlog — and retired their pages.
-    // The Operating System map — the executor network. Sits beside
-    // the dispatcher cascade: same IT audience, different question
-    // (job traffic, not rule wiring).
-    // Flow — the team's own throughput, in wall-clock time. Distinct
-    // from System Monitoring on purpose: monitoring answers what the
-    // machine is doing, Flow answers what the people got through.
-    // Fleet (Bottlenecks), Incidents and Atlas were rows here until
-    // step 1 of design 01fa5bdf (2026-11-17) took them with the map.
-    // The Crew Board, the Receiving Yard and the Marshalling Yard were
-    // rows here (04c5bbc0, 92921c2f) and LEFT the catalog with car N1
-    // of design e765b3fc (2026-09-25): each is a station on the
-    // Department Map, selected there — `/it?at=shop-floor`,
-    // `?at=receiving`, `?at=marshalling` — and a catalog row existed
-    // only to be a sidebar row.
-    // The train yard — the departure board over the pipeline's queues
-    // and the IT app's guest-visible landing (departure-board.md Q1).
-    // Its car landed without this line; added when the map arrived. The
-    // alarms board since design 01fa5bdf step 1.
-    'system-yard',
-    'system-performance',
-    // The hardware registry page — declared beside observed, plus the
-    // dev-workspace ssh door (59ef456a).
-    'system-estate',
-    // The codebase — the tree's own numbers and trend; a row since
-    // David's feedback 9827c699 (2026-09-14), formerly a Design tab.
-    'system-codebase',
-    // The Drift tab on Registry — the newest maintenance-protocol-drift
-    // packet rendered (4ae9969e, car 2 of 8f4e9cc0). A TAB, not a row:
-    // it gates under `workflows` like the registry it is a view of.
-    'system-registry-drift',
-    // The Agents tab on Registry — the agents registry as a directory
-    // (backlog 62988516; David 2026-09-26: agents get a page in IT,
-    // never the People roster). A TAB, not a row, gated like Drift.
-    'system-agents',
-    // The Credentials tab on Registry — the credentials registry drawn,
-    // with rotate / retire / declare filed as packets (backlog 851259b9;
-    // design 76155676 step 3). A TAB, not a row, gated like Agents.
-    'system-credentials',
+  /// The surfaces IT owned when it retired as a department: the System
+  /// Model set above plus what IT gained after the app split. Each one
+  /// is owned since backlog 92bfcb04 (car 3 of design df0ecd8b) by the
+  /// tier-1 station it is hosted at or beneath, with no host moved — so
+  /// a surface still cannot silently change owner: its owner is derived
+  /// from where it is hosted, and this list is what IT handed over.
+  const FORMERLY_IT: ReadonlyArray<string> = [
+    ...LEGACY_MODEL_ROUTES,
+    'system-yard', 'system-performance', 'system-estate', 'system-codebase',
+    'system-registry-drift', 'system-agents', 'system-credentials',
   ];
 
-  it('the IT app contains the System Model set plus what we added deliberately', () => {
-    const derived = entries
-      .filter(([, v]) => v.owner === 'it')
-      .map(([k]) => k)
-      .sort();
-    const expected = [...LEGACY_MODEL_ROUTES, ...IT_SURFACES_ADDED_SINCE].sort();
-    expect(derived).toEqual(expected);
+  it('IT owns no surface: each page it owned is owned by the tier-1 station above its host', () => {
+    // The finish line of backlog 92bfcb04: no catalog row is owned by
+    // `it` (17 were at e1cf1b465, 2026-11-21).
+    expect(entries.filter(([, v]) => (v.owner as string) === 'it').map(([k]) => k)).toEqual([]);
+    for (const key of FORMERLY_IT) {
+      const e = (ROUTE_CATALOG as Readonly<Record<string, NavItem | undefined>>)[key];
+      expect({ key, hosted: e?.host !== undefined }).toEqual({ key, hosted: true });
+      expect({ key, owner: e!.owner }).toEqual({ key, owner: tierOneOwner(e!.host!) });
+    }
+    // The three owners that answer: the root's page is Home's, the rest
+    // are Engineering's or Operations'.
+    expect([...new Set(FORMERLY_IT.map((k) => ROUTE_CATALOG[k as keyof typeof ROUTE_CATALOG].owner))].sort()).toEqual([
+      'engineering', 'home', 'operations',
+    ]);
   });
 
-  // A route can sit in the catalog under IT and still be unreachable. It
-  // was a SOURCE-level check against AppShell's own IT_GROUPS list until
-  // car 2 of design 8c3e9599 (backlog 64656a46) deleted that list: the
-  // sidebar is the catalog entries in
-  // catalog order minus the `unlisted` ones, so the check reads the rows
-  // the shell renders instead of scraping a component.
-  it('the IT sidebar holds exactly seven surface rows, and every other IT surface is a tab or a documented door', () => {
-    // The 2026-08-31 consolidation (packet 1f6d55e0): David — "we do
-    // have too many IT pages though. We should consolidate." The
-    // sidebar is EXACTLY seven surface rows; every remaining IT catalog
-    // entry must be reachable as a tab on one of them (ItTabs.svelte) or
-    // be on the short documented list of parent-reached doors. This test
-    // is also the executable "17 pages became 6, plus one decided since"
-    // claim.
-    const SIDEBAR_ROWS: ReadonlyArray<string> = [
-      'system-yard',        // /it — the alarms board, the landing
-      'system-monitoring',  // Operate — the audit log since design 01fa5bdf
-      'workflows',          // Registry
-      'system-design',      // Design
-      'system-codebase',    // Codebase — see below
-      'system-estate',      // Estate
-      'system-kb',          // Knowledge Base
+  // The IT tab strip drew the Registry family and the Operate pair as
+  // tabs over one row each (the 2026-08-31 consolidation, 1f6d55e0).
+  // Since backlog 92bfcb04 a station's sidebar is the strip: every page
+  // it hosts is a row there (backlog 474e2c1c), so each tab is a row of
+  // its host station's sidebar, and only the doors reached from a page
+  // stay unlisted.
+  it('the tabs IT drew are rows of their host station sidebar; only the documented doors stay unlisted', () => {
+    const FORMER_TABS: ReadonlyArray<string> = [
+      'system-performance', 'system-dispatcher', 'system-dispatcher-rules', 'system-step-plugins',
+      'system-subjects', 'system-registry-drift', 'system-agents', 'system-credentials',
     ];
-    // No EIGHTH surface row.
-    //
-    // The count still exists and still bites — the consolidation's point
-    // was that a family belongs behind one row — so a new row needs a
-    // decision of David's, not an edit to this line. Each change so far
-    // had one: the Crew Board (04c5bbc0, 2026-09-11), the Codebase
-    // (9827c699, 2026-09-14), and the Receiving and Marshalling Yards
-    // (92921c2f, 2026-09-18) took it from six to ten; and then the map
-    // took it back to seven (design e765b3fc, car N1, decided
-    // 2026-09-25): "remove the left nav bar items associated with
-    // navigating to different areas on the map and consolidate to maybe
-    // just Department Map" — the three yards and the Crew Board are
-    // stations on the one map, selected there. The Jobs row after them
-    // is not a surface of IT's: every department ends on it (design
-    // 8c3e9599 §9, approved 2026-09-25), IT included. Since backlog
-    // 474e2c1c no sidebar is a department's: each of these rows sits in
-    // its host station's sidebar, and the Jobs row is gone.
-    const rows = entries.filter(([, v]) => v.owner === 'it' && v.unlisted !== true).map(([k]) => k);
-    expect(rows).toEqual([...SIDEBAR_ROWS]);
-
-    const tabs = readFileSync(
-      new URL('../it/ItTabs.svelte', import.meta.url),
-      'utf8',
-    );
-    // Doors reached from a parent page rather than sidebar or tabs.
-    const DOCUMENTED_DOORS: ReadonlyArray<string> = [
-      'system-dispatcher-rules', // reached from the cascade
-      'system-dispatcher-rule',
-      'auth-admin',              // unlisted by design (1f6d55e0)
-    ];
-    const unreachable = entries
-      .filter(([, v]) => v.owner === 'it')
-      // ItTabs names each tab's page by catalog id (backlog 0bc2eb68).
-      .map(([k]) => [k, k] as const)
-      .filter(([k]) => !SIDEBAR_ROWS.includes(k) && !DOCUMENTED_DOORS.includes(k))
-      .filter(([, path]) => !tabs.includes(`'${path}'`));
-    expect(
-      unreachable.map(([k]) => k),
-      `IT surfaces neither sidebar, tab, nor documented door: ${unreachable.map(([k]) => k).join(', ')}`,
-    ).toEqual([]);
-    // And every one of them is marked `unlisted`, which is what keeps it
-    // out of the rows above — a tab left unmarked becomes an eighth row.
-    const listed = entries
-      .filter(([k, v]) => v.owner === 'it' && !SIDEBAR_ROWS.includes(k) && v.unlisted !== true)
-      .map(([k]) => k);
-    expect(listed).toEqual([]);
+    for (const key of FORMER_TABS) {
+      const e = ROUTE_CATALOG[key as keyof typeof ROUTE_CATALOG];
+      const s = sidebarOf({ kind: 'station', id: e.host! }, ADDRESSES);
+      const ids = s.kind === 'ready' ? s.items.map((i) => i.id) : [];
+      expect({ key, unlisted: e.unlisted === true, inSidebar: ids.includes(key) }).toEqual({
+        key, unlisted: false, inSidebar: true,
+      });
+    }
+    // Doors reached from a parent page rather than a sidebar row: the
+    // rule editor from the rules list, Auth admin by design (1f6d55e0).
+    for (const key of ['system-dispatcher-rule', 'auth-admin'] as const) {
+      expect({ key, unlisted: ROUTE_CATALOG[key].unlisted }).toEqual({ key, unlisted: true });
+    }
   });
 
-  it('the IT sidebar leads with the alarms board, which is also where the IT tab lands', () => {
-    // Design e765b3fc, car N1 (David, 2026-09-25): ONE sidebar row for
-    // the map where Receiving Yard, Marshalling Yard, Train Yard and Crew
-    // Board stood (design 55417146's flow-ordered four). Step 1 of design
-    // 01fa5bdf pulled the map out and kept the row for what it left: the
-    // alarms board. The landing is the entry flagged `landing` (design
-    // 8c3e9599 §5), so it does not rest on coming first in catalog order.
+  it('a landing is the entry naming its code: /it the alarms board, /finance Finance, and a station its own page', () => {
+    // Design 8c3e9599 §5. The alarms board is Home's since backlog
+    // 92bfcb04 and still answers /it, which car 2 of design df0ecd8b
+    // keeps; Finance's page answers /finance without the tree.
     expect(departmentLanding('it')?.id).toBe('system-yard');
-    expect(ROUTE_CATALOG['system-yard'].landing).toBe(true);
+    expect(departmentLanding('finance')?.id).toBe('finance');
     expect(ROUTE_CATALOG['system-yard'].label).toBe('Alarms');
-    // Hosted at the root, so its own address is its slug (backlog
-    // 0bc2eb68); /it, the IT tab's address, renders it in place.
     expect(pageAt('system-yard')).toBe('/alarms');
     expect(parseRoute('/it')).toEqual({ kind: 'systemYard' });
     expect(parseRoute('/alarms', '', ADDRESSES)).toEqual({ kind: 'systemYard' });
-    // One landing per department, or the flag answers nothing.
-    const flagged = entries.filter(([, v]) => v.landing === true).map(([, v]) => v.owner);
-    expect(flagged.length).toBe(new Set(flagged).size);
+    // No code takes a first-owned-entry fallback: Engineering and
+    // Operations own pages now, and a fallback would render the Registry
+    // at /engineering and the audit log at /operations in place of the
+    // stations' own pages.
+    for (const code of ['engineering', 'operations', 'home', 'sales']) {
+      expect({ code, landing: departmentLanding(code)?.id }).toEqual({ code, landing: undefined });
+    }
+    expect(parseRoute('/engineering', '', ADDRESSES)).toEqual({ kind: 'department', code: 'engineering' });
+    expect(parseRoute('/operations', '', ADDRESSES)).toEqual({ kind: 'department', code: 'operations' });
+    // One entry per code, or the field answers nothing.
+    const named = entries.map(([, v]) => v.landing).filter((c): c is string => c !== undefined);
+    expect(named.length).toBe(new Set(named).size);
     // The four rows the map replaced are gone from the catalog too — no
     // row is left pointing at a floor page (no shims before 1.0.0).
     const catalog = ROUTE_CATALOG as Readonly<Record<string, NavItem | undefined>>;
@@ -332,13 +295,6 @@ describe('nav catalog — app assignment', () => {
     expect(missing, `listed catalog surfaces without a sidebar entrance: ${missing.join(', ')}`).toEqual([]);
   });
 
-  it('nothing from the original System Model set has left the IT app', () => {
-    // The half of the pin that matters most: a surface silently
-    // changing app is the failure this list was written for.
-    const inIt = new Set(entries.filter(([, v]) => v.owner === 'it').map(([k]) => k));
-    const missing = LEGACY_MODEL_ROUTES.filter((r) => !inIt.has(r));
-    expect(missing, `these left the IT app: ${missing.join(', ')}`).toEqual([]);
-  });
   it('no surface is left in the retired catch-all "user" app', () => {
     // `/ux` was one tab holding 24 surfaces. The split exists to end
     // that; a straggler here means a surface nobody re-homed.
@@ -361,7 +317,7 @@ describe('nav catalog — app assignment', () => {
 
 describe('appForSection — the App.svelte tab derivation', () => {
   it('resolves surfaces to their app', () => {
-    expect(appForSection('system-yard')).toBe('it');
+    expect(appForSection('system-yard')).toBe('home');
     expect(appForSection('accounts')).toBe('sales');
     expect(appForSection('finance')).toBe('finance');
     // 'All jobs' sat on Home deliberately until the list went with step
@@ -369,7 +325,8 @@ describe('appForSection — the App.svelte tab derivation', () => {
     // section for the same reason (feedback 4b454768: "I shouldn't be
     // jerked around through apps as I work").
     expect(appForSection('vendors')).toBe('finance');
-    expect(appForSection('system-monitoring')).toBe('it');
+    expect(appForSection('system-monitoring')).toBe('operations');
+    expect(appForSection('workflows')).toBe('engineering');
     expect(appForSection('inbox')).toBe('home');
   });
 
@@ -383,15 +340,27 @@ describe('appForSection — the App.svelte tab derivation', () => {
 });
 
 describe('departments map to apps', () => {
-  it('every catalog owner names a seeded department', () => {
-    // The other half of "apps are departments": the tabs are the
-    // registry's now, so a catalog entry owned by a department the
-    // registry does not declare would render under no tab at all.
+  it('every catalog owner names a seeded department or a tier-1 station', () => {
+    // The other half of "apps are departments": a catalog entry owned by
+    // a department the registry does not declare would render under no
+    // tab at all. A department is a tier-1 station, so since backlog
+    // 92bfcb04 (IT retiring) a tier-1 station's name is an owner too —
+    // read from the station rows, never typed here.
     const codes = new Set(SEEDED.map((d) => d.code));
+    expect(TIER_ONE.has('engineering') && TIER_ONE.has('operations')).toBe(true);
     const invented = entries
       .map(([, v]) => v.owner)
       .filter((a): a is string => a !== undefined && a !== 'home' && a !== 'simulator')
-      .filter((a) => !codes.has(a));
+      .filter((a) => !codes.has(a) && !TIER_ONE.has(a));
+    // The owners that are stations and no department row are the set the
+    // page-audit march audits under `it` (scripts/open-page-audits.ts):
+    // one fact in two places, so it is held equal here (CLAUDE.md §9a).
+    const stationOnly = new Set(
+      entries
+        .map(([, v]) => v.owner)
+        .filter((a): a is string => a !== undefined && a !== 'home' && a !== 'simulator' && !codes.has(a)),
+    );
+    expect([...stationOnly].sort()).toEqual([...STATION_OWNERS].sort());
     expect(
       [...new Set(invented)],
       `these catalog owners name no department in 01-registries.sql or the playground seed: ${invented.join(', ')}`,
@@ -521,10 +490,10 @@ describe('a surface that lists a department names it by its owner', () => {
   // Service department's packets now, under the Service tab.
   const SEEDED_CODES = new Set(registryDepartments());
 
-  it('every department owner is one the Class registry seeds', () => {
+  it('every department owner is one the Class registry seeds, or a tier-1 station', () => {
     for (const [key, e] of entries) {
       if (e.owner === 'home') continue;
-      expect([key, SEEDED_CODES.has(e.owner!)]).toEqual([key, true]);
+      expect([key, SEEDED_CODES.has(e.owner!) || TIER_ONE.has(e.owner!)]).toEqual([key, true]);
     }
   });
 
@@ -563,32 +532,15 @@ describe('every page names the station that hosts it', () => {
   // the rows from infra/platform/stations/, the files the platform seed
   // publishes, so the ids the catalog spells are held to the rows they
   // name (CLAUDE.md §9a) rather than restated.
-  type StationRow = Readonly<{ id: string; name: string; status: string; parent?: string }>;
-  const STATIONS_DIR = new URL('../../../../infra/platform/stations/', import.meta.url);
-  const rows: ReadonlyArray<StationRow> = readdirSync(STATIONS_DIR)
-    .filter((f) => f.endsWith('.toml'))
-    .flatMap((f) => {
-      const parsed = Bun.TOML.parse(readFileSync(new URL(f, STATIONS_DIR), 'utf8')) as {
-        station?: ReadonlyArray<StationRow>;
-      };
-      return parsed.station ?? [];
-    });
-  const byId = new Map(rows.map((r) => [r.id, r]));
+  // The rows are read once, at module scope (STATION_ROWS below), since
+  // the owner pins read them too (backlog 92bfcb04).
+  const rows = STATION_ROWS;
   // A reader that silently matched nothing would make every assertion
   // below vacuous.
   expect(rows.length).toBeGreaterThan(10);
-
-  /// The root: the one row naming no parent (validate_station_tree
-  /// refuses a tree with any other number of roots).
-  const roots = rows.filter((r) => r.parent === undefined);
-  expect(roots.length).toBe(1);
-  const ROOT = roots[0]!;
-
-  /// The station and every station above it, nearest first.
-  function lineage(id: string): ReadonlyArray<StationRow> {
-    const row = byId.get(id);
-    return row === undefined ? [] : [row, ...(row.parent ? lineage(row.parent) : [])];
-  }
+  // The root: the one row naming no parent (validate_station_tree
+  // refuses a tree with any other number of roots).
+  expect(rows.filter((r) => r.parent === undefined).length).toBe(1);
 
   it('every station the catalog names is an active row, under the name it is given here', () => {
     for (const [name, id] of Object.entries(STATION)) {

@@ -35,7 +35,12 @@
 #
 # NO VALUE EVER LEAVES A VARIABLE except into the file: it reaches disk
 # through printf (a builtin), never an argv, and every message names the
-# credential, the path, the last eight and the expiry — never the value.
+# credential, the path, the token's LENGTH and the expiry — never any of
+# its characters. It used to print the last eight, and this line lands in
+# the ops-request answer of every GitHub act and in the audit log, both
+# immutable, so each act wrote a token fragment into the record forever
+# (backlog 76b90bfd; 28 answers carried one by 2026-11-21). The pin is
+# credential_render_sh.rs: no four characters of a token, on any path.
 #
 # Exit: 0 done (including "empty", "absent" and "not ready"); 1 a fault
 # this pass names on the converge packet (an expired token, an
@@ -165,7 +170,6 @@ else
     fi
 fi
 
-last8() { if [ "${#1}" -le 8 ]; then printf '%s' "$1"; else printf '%s' "${1: -8}"; fi; }
 # live <rfc3339> — the instant is more than a minute ahead.
 live() {
     local at
@@ -229,8 +233,8 @@ if [ -n "$USED_FILE" ]; then
             STATE="not marked: key $KEY of $NS/$NAME does not decode, so whether it holds the token the act used cannot be read — $STILL"
         elif [ "$TOKEN" != "$USED" ]; then
             HELD="no token"
-            [ -z "$TOKEN" ] || HELD="…$(last8 "$TOKEN")"
-            STATE="left: $NS/$NAME holds $HELD, not the token the act used (…$(last8 "$USED")) — minted for another act since; its expiry stands"
+            [ -z "$TOKEN" ] || HELD="another token (${#TOKEN} chars)"
+            STATE="left: $NS/$NAME holds $HELD, not the token the act used (${#USED} chars at $USED_FILE) — minted for another act since; its expiry stands"
         elif [[ ! $RV =~ ^[0-9]+$ ]]; then
             rc=1
             STATE="not marked: $NS/$NAME answered no resourceVersion ('$RV') to make the write conditional on — $STILL"
@@ -239,7 +243,7 @@ if [ -n "$USED_FILE" ]; then
             NOW_B64="$(printf '%s' "$NOW" | base64 -w0)"
             PATCH="[{\"op\":\"test\",\"path\":\"/metadata/resourceVersion\",\"value\":\"$RV\"},{\"op\":\"add\",\"path\":\"/data/$EXPIRES_KEY\",\"value\":\"$NOW_B64\"}]"
             if "${KUBECTL[@]}" -n "$NS" patch secret "$NAME" --type json -p "$PATCH" >/dev/null 2>"$KERR"; then
-                STATE="marked expired: …$(last8 "$USED") in $NS/$NAME reads expired at $NOW — the broker's next mint replaces it"
+                STATE="marked expired: the token the act used (${#USED} chars at $USED_FILE) in $NS/$NAME reads expired at $NOW — the broker's next mint replaces it"
             else
                 rc=1
                 STATE="not marked: $NS/$NAME moved since it was read, or refused the write ($(kerr)) — $STILL"
@@ -284,17 +288,17 @@ elif READ="$("${KUBECTL[@]}" -n "$NS" get secret "$NAME" \
     elif ! live "$EXPIRES"; then
         drop
         rc=1
-        STATE="expired: $NS/$NAME holds a token (…$(last8 "$TOKEN")) whose recorded expiry '${EXPIRES:-none}' is not live — the broker's refresh has stopped; the push refuses on its empty slot"
+        STATE="expired: $NS/$NAME holds a token of ${#TOKEN} chars whose recorded expiry '${EXPIRES:-none}' is not live — the broker's refresh has stopped; the push refuses on its empty slot"
     elif [ "$REQUEST_GIVEN" -eq 1 ] && [ "$MINTED" != "$REQUEST" ]; then
         # The key is named after the request, and the broker writes whom it
         # minted the token for beside it in the same patch: the two agree,
         # or the token is someone else's however it got there.
         drop
         rc=1
-        STATE="not ours: key $KEY of $NS/$NAME holds a token (…$(last8 "$TOKEN")) minted for '${MINTED:-nothing recorded}', not request $REQUEST — never rendered; the act refuses on its empty slot"
+        STATE="not ours: key $KEY of $NS/$NAME holds a token of ${#TOKEN} chars minted for '${MINTED:-nothing recorded}', not request $REQUEST — never rendered; the act refuses on its empty slot"
     elif [ ! -L "$DEST" ] && [ -s "$DEST" ] && [ "$(cat -- "$DEST")" = "$TOKEN" ] \
         && [ "$HELD_EXPIRES" = "$EXPIRES" ] && held_is_ours; then
-        STATE="held: …$(last8 "$TOKEN"), valid until $EXPIRES"
+        STATE="held: ${#TOKEN} chars at $DEST, valid until $EXPIRES"
     else
         mkdir -p -m 700 "$(dirname "$DEST")"
         # A slot is never left naming one request beside another's token:
@@ -306,7 +310,7 @@ elif READ="$("${KUBECTL[@]}" -n "$NS" get secret "$NAME" \
         fi
         put "$DEST" "$TOKEN"
         put "$DEST.expires-at" "$EXPIRES"
-        STATE="rendered: …$(last8 "$TOKEN"), valid until $EXPIRES"
+        STATE="rendered: ${#TOKEN} chars at $DEST, valid until $EXPIRES"
     fi
     TOKEN=""
 elif grep -q 'NotFound' "$KERR"; then

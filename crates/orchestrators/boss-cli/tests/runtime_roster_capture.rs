@@ -1,9 +1,4 @@
-use boss_core::{job::JobId, port::EventBus, publisher::DomainPublisher};
-use boss_jobs::http::{JobsApiState, router};
-use boss_jobs::{InMemoryJobs, InMemoryWorkflows, JobsRepository, WorkflowRegistry};
-use boss_policy_client::{Action, FakePolicyClient, PolicyClient, Resource, Scope};
 use serde_json::{Value, json};
-use std::sync::Arc;
 
 const CALL: &str = "call_zAWnX5kBA1bfzOlhUgdi36cU";
 const NATIVE: &str = include_str!("fixtures/native-roster.jsonl");
@@ -129,307 +124,59 @@ async fn duplicate_paths_are_a_failed_capture_and_invalid_provenance_refuses() {
     }
 }
 
-struct World {
-    root: tempfile::TempDir,
-    jobs: Arc<InMemoryJobs>,
-    base: String,
-    server: tokio::task::JoinHandle<()>,
+/// `boss roster record` as a spawned binary, with NO network leg
+/// (backlog 9bff920d; review 94a5f2d4 M1 on car 2e942f5b). The verb's
+/// production client bounds each request at ten seconds, and a spawned
+/// child on a real socket has no clock a test can hold, so a smoke that
+/// reached the in-process router went red at 10.17 s when that router's
+/// first answer was held eleven seconds — the saturated gate host this
+/// item is about, on a car that touched nothing here. What the record
+/// DOES is judged in `src/roster/tests.rs`, through the private recorder
+/// with its signed dependencies injected and its phases held explicitly;
+/// the canonical `rule:` actor's ownership and credit are asserted there.
+/// What stays here is only what a spawned binary can show: the argv
+/// reaches the signed write door, and each refusal ends the process
+/// non-zero before any request exists to be timed.
+fn record_without_network(root: &std::path::Path, actor: Option<&str>) -> std::process::Command {
+    let input = root.join("native.jsonl");
+    std::fs::write(&input, NATIVE).unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_boss"));
+    command
+        .args(["roster", "record", "--call-id", CALL, "--transcript"])
+        .arg(input)
+        .env_remove("BOSS_JOBS_URL")
+        .env_remove("BOSS_ACTOR")
+        .env("BOSS_ACTOR_FILE", root.join("no-actor-file"))
+        .env("HOME", root)
+        .env(boss_core::machine_token::TOKEN_DIR_ENV, root.join("token"));
+    if let Some(actor) = actor {
+        command.env("BOSS_ACTOR", actor);
+    }
+    command
 }
 
-// Exercise Q7 admission through its real port: the responsible human
-// owns the packet, while the signed agent performs the capture.
-struct HumanRoster;
-
-#[async_trait::async_trait]
-impl boss_jobs::owner_resolution::RosterLookup for HumanRoster {
-    async fn active_holders(&self, role: &str) -> Result<Vec<String>, String> {
-        Ok(if role == "platform-admin" {
-            vec!["emp-david".to_string()]
-        } else {
-            vec![]
-        })
-    }
-
-    async fn is_active_employee(&self, id: &str) -> Result<bool, String> {
-        Ok(id == "emp-david")
-    }
-}
-impl Drop for World {
-    fn drop(&mut self) {
-        self.server.abort();
-    }
-}
-impl World {
-    async fn new(allow: bool, mode: &'static str) -> Self {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir(root.path().join("fixture-token")).unwrap();
-        std::fs::write(
-            root.path().join("fixture-token/current"),
-            "synthetic-roster-fixture",
-        )
+#[test]
+fn cli_record_signs_its_write_before_any_network_leg() {
+    let root = tempfile::tempdir().unwrap();
+    // Nobody named: the write is refused at the signing door.
+    let unnamed = record_without_network(root.path(), None).output().unwrap();
+    let stderr = String::from_utf8_lossy(&unnamed.stderr);
+    assert!(!unnamed.status.success(), "{unnamed:?}");
+    assert!(unnamed.stdout.is_empty(), "{unnamed:?}");
+    assert!(
+        stderr.contains("refusing to sign POST /api/jobs"),
+        "record did not reach the signed write door: {stderr}"
+    );
+    // Named: signing passes, and the verb refuses only for want of a
+    // system of record, which it never defaults.
+    let named = record_without_network(root.path(), Some("rule:roster-capture"))
+        .output()
         .unwrap();
-        std::fs::write(root.path().join("native.jsonl"), NATIVE).unwrap();
-        let jobs = Arc::new(InMemoryJobs::new());
-        let workflows = Arc::new(InMemoryWorkflows::for_fixture());
-        let spec = boss_jobs::seed_loader::load_workflows(
-            boss_testing::repo_root().join("infra/platform/workflows"),
-        )
-        .unwrap()
-        .into_iter()
-        .find(|s| s.kind == "runtime-roster-capture")
-        .unwrap();
-        workflows.seed(spec).unwrap();
-        let policy: Arc<dyn PolicyClient> = if allow {
-            Arc::new(
-                FakePolicyClient::builder()
-                    .allow(
-                        "platform-admin",
-                        Action::Create,
-                        Resource::job(),
-                        Scope::All,
-                    )
-                    .allow("platform-admin", Action::Read, Resource::job(), Scope::All)
-                    .allow(
-                        "platform-admin",
-                        Action::Update,
-                        Resource::step(),
-                        Scope::All,
-                    )
-                    .build(),
-            )
-        } else {
-            Arc::new(FakePolicyClient::builder().build())
-        };
-        let bus = boss_testing::RecordingEventBus::new();
-        let dynbus: Arc<dyn EventBus> = bus.clone();
-        let state = JobsApiState {
-            kind_registry: Some(workflows as Arc<dyn WorkflowRegistry>),
-            roster: (mode == "human-owner").then(|| {
-                Arc::new(HumanRoster) as Arc<dyn boss_jobs::owner_resolution::RosterLookup>
-            }),
-            ..JobsApiState::minimal(
-                jobs.clone(),
-                bus,
-                DomainPublisher::new(dynbus, "jobs"),
-                policy,
-                Arc::new(boss_clock_client::WallClockClient),
-            )
-        };
-        let app = router(state).layer(axum::middleware::from_fn(
-            move |req: axum::extract::Request, next: axum::middleware::Next| async move {
-                let patch = req.method() == axum::http::Method::PATCH;
-                let read = req.method() == axum::http::Method::GET;
-                let mut response = next.run(req).await;
-                if mode == "silent-write" && patch {
-                    *response.body_mut() = axum::body::Body::empty();
-                    *response.status_mut() = axum::http::StatusCode::OK;
-                }
-                if mode == "wrong-readback" && read {
-                    *response.body_mut() = axum::body::Body::from("{\"id\":\"other\"}");
-                }
-                response
-            },
-        ));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        Self {
-            root,
-            jobs,
-            base,
-            server,
-        }
-    }
-    async fn record(&self, text: &str) -> std::process::Output {
-        self.record_as(text, "agent-codex").await
-    }
-
-    async fn record_as(&self, text: &str, actor: &str) -> std::process::Output {
-        let path = self.root.path().join("native.jsonl");
-        std::fs::write(&path, text).unwrap();
-        let started = std::time::Instant::now();
-        loop {
-            let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_boss"))
-                .args(["roster", "record", "--call-id", CALL, "--transcript"])
-                .arg(&path)
-                .env("BOSS_JOBS_URL", &self.base)
-                .env("BOSS_ACTOR", actor)
-                .env(
-                    "BOSS_MACHINE_TOKEN_DIR",
-                    self.root.path().join("fixture-token"),
-                )
-                .kill_on_drop(true)
-                .output()
-                .await
-                .unwrap();
-            if !starved(&out) {
-                return out;
-            }
-            assert!(
-                started.elapsed() < HANG_GUARD,
-                "every record for {HANG_GUARD:?} timed out against a stub in this process; \
-                 the last: {out:?}"
-            );
-        }
-    }
-}
-
-/// How long a record may go on being replayed before a test calls the
-/// runner HUNG. Never a measure of speed (backlog ec131700; the same guard
-/// and the same reasoning as `dispatched_execution.rs`).
-const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(300);
-
-/// THE VERB'S TIMEOUT IS NOT A VERDICT ON THE VERB (backlog ec131700).
-/// `boss roster record` bounds each request at ten seconds, a production
-/// bound against a stuck jobs door, and here it is a real child process on
-/// a real socket: there is no clock for a test to hold. So every case in
-/// this file was also a test of the runner. On gate-run 8857fd0c
-/// (2026-10-07, three gates running, this target 85 s against under one
-/// second on the dev pod) the first POST read "operation timed out" from
-/// the stub this file serves, on a car that touches nothing here. Worse
-/// than the red: the cases that assert a REFUSAL pass on that same timeout,
-/// for a reason that is not the refusal.
-///
-/// A record that timed out is therefore run again, and the outcome judged
-/// is the first one the verb reached on its own terms. That leans on the
-/// verb's contract and on nothing else: an equal replay is idempotent, and
-/// a record cut short resumes from what the door holds. Reproduced by
-/// holding the stub's first answer for eleven seconds: red before, green
-/// here on the second run. Measured the same day, the whole file one case
-/// at a time with the stub's Nth request held eleven seconds, for 12
-/// positions before the request was handled and 25 after its write had
-/// landed: 9 of 9 every time. Only this one error is replayed; a refusal,
-/// a conflict and a failed read-back all return at once, as before.
-fn starved(out: &std::process::Output) -> bool {
-    !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("operation timed out")
-}
-
-#[tokio::test]
-async fn recording_accepts_the_signers_canonical_event_spelling() {
-    let w = World::new(true, "human-owner").await;
-    let out = w.record_as(NATIVE, "rule:roster-capture").await;
-    assert!(out.status.success(), "{out:?}");
-    let replay = w.record_as(NATIVE, "automation:rule:roster-capture").await;
-    assert!(replay.status.success(), "{replay:?}");
-    let foreign = w.record_as(NATIVE, "agent-other").await;
-    assert!(!foreign.status.success(), "foreign recorder accepted");
-}
-
-#[tokio::test]
-async fn recording_preserves_human_owner_and_credits_the_agent_executor() {
-    let w = World::new(true, "human-owner").await;
-    let out = w.record(NATIVE).await;
-    assert!(out.status.success(), "{out:?}");
-    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let id =
-        JobId::from_uuid(uuid::Uuid::parse_str(receipt["capture_id"].as_str().unwrap()).unwrap());
-    let job = w.jobs.get_job(&id).await.unwrap().unwrap();
-    assert_eq!(job.owner_id.to_string(), "emp-david");
-    assert_eq!(job.metadata["opened_by"], "agent-codex");
-    let steps = w.jobs.list_steps(&id).await.unwrap();
-    let capture = steps
-        .iter()
-        .find(|s| s.spec_slug.as_deref() == Some("capture"))
-        .unwrap();
-    assert_eq!(
-        capture.completed_by.as_ref().map(ToString::to_string),
-        Some("agent-codex".into())
+    let stderr = String::from_utf8_lossy(&named.stderr);
+    assert!(!named.status.success(), "{named:?}");
+    assert!(named.stdout.is_empty(), "{named:?}");
+    assert!(
+        !stderr.contains("refusing to sign") && stderr.contains("BOSS_JOBS_URL is not set"),
+        "a named actor did not pass the signing door: {stderr}"
     );
-    let again = w.record(NATIVE).await;
-    assert!(again.status.success(), "{again:?}");
-    assert_eq!(
-        serde_json::to_value(w.jobs.list_steps(&id).await.unwrap()).unwrap(),
-        serde_json::to_value(steps).unwrap()
-    );
-}
-
-#[tokio::test]
-async fn signed_real_router_capture_is_read_back_immutable_and_equal_replay_idempotent() {
-    let w = World::new(true, "normal").await;
-    let out = w.record(NATIVE).await;
-    assert!(out.status.success(), "{out:?}");
-    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let id =
-        JobId::from_uuid(uuid::Uuid::parse_str(receipt["capture_id"].as_str().unwrap()).unwrap());
-    let job = w.jobs.get_job(&id).await.unwrap().unwrap();
-    let first_steps = w.jobs.list_steps(&id).await.unwrap();
-    assert_eq!(job.kind, "runtime-roster-capture");
-    let step = first_steps
-        .iter()
-        .find(|s| s.spec_slug.as_deref() == Some("capture"))
-        .unwrap();
-    assert_eq!(
-        step.completed_by.as_ref().map(ToString::to_string),
-        Some("agent-codex".into())
-    );
-    assert_eq!(
-        step.metadata["snapshot"]["native_receipt"]["response"],
-        rows()[2]
-    );
-    let events = w.jobs.events_for_job(&id, 1000).await.unwrap();
-    assert!(!events.is_empty());
-    let replayed = events
-        .iter()
-        .filter_map(|e| e.payload.get("metadata").and_then(|md| md.get("snapshot")))
-        .next_back()
-        .unwrap();
-    assert_eq!(replayed, &step.metadata["snapshot"]);
-    let again = w.record(NATIVE).await;
-    assert!(again.status.success(), "{again:?}");
-    assert_eq!(
-        serde_json::to_value(w.jobs.list_steps(&id).await.unwrap()).unwrap(),
-        serde_json::to_value(&first_steps).unwrap()
-    );
-    assert_eq!(
-        w.jobs.events_for_job(&id, 1000).await.unwrap().len(),
-        events.len()
-    );
-    let client = reqwest::Client::new();
-    let denied = client
-        .patch(format!(
-            "{}/api/jobs/{id}/steps/{}/metadata",
-            w.base, step.id
-        ))
-        .header(
-            "x-boss-user",
-            "{\"id\":\"agent-codex\",\"role\":\"platform-admin\"}",
-        )
-        .json(&json!({"snapshot":{"complete":false}}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(denied.status(), reqwest::StatusCode::CONFLICT);
-    let mut conflicting = rows();
-    conflicting[2]["payload"]["output"] = json!("{\"agents\":[]}");
-    assert!(!w.record(&encode(&conflicting)).await.status.success());
-    assert_eq!(
-        serde_json::to_value(w.jobs.list_steps(&id).await.unwrap()).unwrap(),
-        serde_json::to_value(&first_steps).unwrap()
-    );
-}
-
-#[tokio::test]
-async fn authority_and_unverified_write_or_readback_never_claim_success() {
-    for (allow, mode) in [
-        (false, "normal"),
-        (true, "silent-write"),
-        (true, "wrong-readback"),
-    ] {
-        let w = World::new(allow, mode).await;
-        assert!(!w.record(NATIVE).await.status.success(), "{mode}");
-    }
-}
-
-#[tokio::test]
-async fn failed_native_collection_is_recorded_without_a_healthy_empty_claim() {
-    let w = World::new(true, "normal").await;
-    let mut input = rows();
-    input[2]["payload"]["output"] = json!("Tool failed");
-    let out = w.record(&encode(&input)).await;
-    assert!(out.status.success(), "{out:?}");
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["complete"], false);
-    assert_eq!(v["result"], "failed");
 }

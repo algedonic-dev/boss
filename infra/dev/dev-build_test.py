@@ -71,12 +71,14 @@ def host_git(argv, **kwargs):
 ROOMY = [longhorn_node("w-1", 2000, 2000)]
 
 
-def longhorn_reply(argv, nodes=ROOMY, floor="25"):
-    """The fake reader's answer to the two Longhorn reads, or None."""
+def longhorn_reply(argv, nodes=ROOMY, floor="25", overprovision="100"):
+    """The fake reader's answer to the bounded Longhorn reads, or None."""
     if argv[:2] == ["get", "nodes.longhorn.io"]:
         return subprocess.CompletedProcess(argv, 0, json.dumps({"items": nodes}).encode(), b"")
     if argv[:3] == ["get", "settings.longhorn.io", "storage-minimal-available-percentage"]:
         return subprocess.CompletedProcess(argv, 0, json.dumps({"value": floor}).encode(), b"")
+    if argv[:3] == ["get", "settings.longhorn.io", "storage-over-provisioning-percentage"]:
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"value": overprovision}).encode(), b"")
     return None
 
 
@@ -3689,9 +3691,9 @@ sys.exit(mod.cli())
             receipt = receipts[0]
             self.assertEqual(base64.b64decode(receipt["stdout_base64"]), b"returned bytes" * 10000)
             self.assertEqual(base64.b64decode(receipt["stderr_base64"]), b"acknowledgment lost")
-            self.assertEqual(len(calls), 4)
+            self.assertEqual(len(calls), 5)
             self.assertEqual(receipt["exit"], 28)
-            self.assertEqual(json.loads(calls[3][1])["kind"], "PersistentVolumeClaim", "a token-bearing init must never start before private fresh storage is acknowledged")
+            self.assertEqual(json.loads(calls[4][1])["kind"], "PersistentVolumeClaim", "a token-bearing init must never start before private fresh storage is acknowledged")
 
     # Backlog 2346fe79 (2026-10-18): nine workers in one burst each held a
     # 150Gi volume, six failed with no readable cause, and two more could
@@ -3845,7 +3847,7 @@ sys.exit(mod.cli())
     def incident_gib(self, gib):
         return "%.1f" % (gib * self.mod.WORKER_VOLUME_GIB / 100)
 
-    def budget_launch(self, nodes, held_count, floor="25", longhorn_exit=0, retiring=0):
+    def budget_launch(self, nodes, held_count, floor="25", longhorn_exit=0, retiring=0, overprovision="100"):
         held = [{"metadata": {"name": "dev-build-%016x" % i}} for i in range(held_count)]
         held += [{"metadata": {"name": "dev-build-%016x" % i, "deletionTimestamp": "2026-10-22T03:50:00Z"}}
                  for i in range(held_count, held_count + retiring)]
@@ -3855,7 +3857,7 @@ sys.exit(mod.cli())
             calls.append(argv)
             if argv[:2] == ["get", "pvc"]:
                 return subprocess.CompletedProcess(argv, 0, json.dumps({"items": held}).encode(), b"")
-            reply = longhorn_reply(argv, nodes, floor)
+            reply = longhorn_reply(argv, nodes, floor, overprovision)
             if reply and longhorn_exit:
                 return subprocess.CompletedProcess(argv, longhorn_exit, b'{"items": []}', b"Error from server (Forbidden)")
             if reply:
@@ -4005,11 +4007,96 @@ sys.exit(mod.cli())
                  longhorn_node("w-4", 1000, 1000, disk_allow=False),
                  longhorn_node("w-5", 1000, 1000, disk_eviction=True),
                  longhorn_node("w-6", 1000, 100)]
-        disks = self.mod.placeable_disks(nodes, 25)
+        disks = self.mod.placeable_disks(nodes, 25, 100)
         self.assertEqual([(d["node"], d["placeable"] // GIB) for d in disks], [("w-1", 371), ("w-6", 0)])
         message, verbs = self.budget_launch(nodes[1:5], 0)
         self.assertIn("worker storage budget reached", message)
         self.assertIn("no disk", message)
+        self.assertNotIn("create", verbs)
+
+    def test_worker_disk_room_is_bounded_by_the_scheduling_ledger(self):
+        node = longhorn_node("w-1", 1000, 900)
+        node["spec"]["disks"]["u-scratch"]["storageReserved"] = 300 * GIB
+        node["status"]["diskStatus"]["u-scratch"]["storageScheduled"] = 650 * GIB
+        disks = self.mod.placeable_disks([node], 25, 100)
+        self.assertEqual(disks[0]["placeable"], 50 * GIB)
+        self.assertEqual(disks[0]["ledger_room"], 50 * GIB)
+        self.assertEqual(self.mod.placeable_disks([node], 25, 200)[0]["placeable"], 650 * GIB)
+        node["status"]["diskStatus"]["u-scratch"]["storageScheduled"] = 701 * GIB
+        self.assertEqual(self.mod.placeable_disks([node], 25, 100)[0]["placeable"], 0)
+
+    def test_the_worker_setting_reads_match_the_narrow_storage_role(self):
+        path = Path(__file__).resolve().parents[2] / "infra/cluster/manifests/boss-dev-access.yaml"
+        roles = [block for block in path.read_text().split("---")
+                 if "\nkind: Role\n" in block and "\n  name: dev-session-storage-read\n" in block]
+        self.assertEqual(len(roles), 1)
+        names = [line.split(":", 1)[1].strip().strip("[]")
+                 for line in roles[0].splitlines() if line.strip().startswith("resourceNames:")]
+        self.assertEqual(len(names), 1)
+        self.assertEqual({name.strip() for name in names[0].split(",")},
+                         {self.mod.LONGHORN_FLOOR_SETTING, self.mod.LONGHORN_OVERPROVISION_SETTING})
+        self.assertIn("resources: [settings]\n", roles[0])
+        self.assertIn("verbs: [get]\n", roles[0])
+        # The comment above the Role is the only written justification for
+        # how narrow it is, so it names every setting the grant names
+        # (review 82eb5dd5 B1: it read "the ONE setting ... no other name"
+        # above a grant of two).
+        comment = " ".join(line.lstrip("# ").strip() for line in roles[0].splitlines() if line.startswith("#"))
+        for name in names[0].split(","):
+            self.assertIn(name.strip(), comment)
+
+    def test_scheduled_volumes_are_not_debited_from_ledger_room_twice(self):
+        node = longhorn_node("w-1", 1000, 900)
+        size = self.mod.WORKER_VOLUME_GIB
+        node["spec"]["disks"]["u-scratch"]["storageReserved"] = 300 * GIB
+        node["status"]["diskStatus"]["u-scratch"]["storageScheduled"] = (700 - size) * GIB
+        message, verbs = self.budget_launch([node], 2)
+        self.assertIn("fresh private volume not acknowledged", message)
+        self.assertIn("create", verbs)
+
+    def test_launch_reads_the_ledger_setting_before_any_storage_write(self):
+        node = longhorn_node("w-1", 1000, 900)
+        node["spec"]["disks"]["u-scratch"]["storageReserved"] = 300 * GIB
+        node["status"]["diskStatus"]["u-scratch"]["storageScheduled"] = 701 * GIB
+        message, verbs = self.budget_launch([node], 0, overprovision="100")
+        self.assertIn("worker storage budget reached", message)
+        self.assertIn("ledger", message)
+        self.assertNotIn("create", verbs)
+        message, verbs = self.budget_launch([node], 0, overprovision="200")
+        self.assertIn("fresh private volume not acknowledged", message)
+        self.assertIn("create", verbs)
+        for value in ("", "unknown", "-1", "1.5"):
+            with self.subTest(value=value):
+                message, verbs = self.budget_launch([node], 0, overprovision=value)
+                self.assertIn("worker storage budget cannot be measured", message)
+                self.assertNotIn("create", verbs)
+
+    def test_unplaceable_node_and_disk_conditions_never_create_storage(self):
+        for condition in ("node-schedulable", "node-eviction", "disk-ready"):
+            with self.subTest(condition=condition):
+                node = longhorn_node("w-1", 1000, 900)
+                if condition == "node-schedulable":
+                    node["status"]["conditions"] = disk_conditions(Ready=True, Schedulable=False)
+                elif condition == "node-eviction":
+                    node["spec"]["evictionRequested"] = True
+                else:
+                    node["status"]["diskStatus"]["u-scratch"]["conditions"] = disk_conditions(Ready=False)
+                message, verbs = self.budget_launch([node], 0)
+                self.assertIn("worker storage budget reached", message)
+                self.assertNotIn("create", verbs)
+
+    def test_missing_storage_figures_and_invalid_floor_never_create_storage(self):
+        for field in ("storageMaximum", "storageAvailable", "storageScheduled", "storageReserved"):
+            with self.subTest(field=field):
+                node = longhorn_node("w-1", 1000, 900)
+                record = (node["spec"]["disks"]["u-scratch"] if field == "storageReserved"
+                          else node["status"]["diskStatus"]["u-scratch"])
+                del record[field]
+                message, verbs = self.budget_launch([node], 0)
+                self.assertIn("worker storage budget cannot be measured", message)
+                self.assertNotIn("create", verbs)
+        message, verbs = self.budget_launch([longhorn_node("w-1", 1000, 900)], 0, floor="101")
+        self.assertIn("worker storage budget cannot be measured", message)
         self.assertNotIn("create", verbs)
 
     # Backlog e14a472d (option C, David 2026-10-29): the worker volume's
@@ -4024,7 +4111,7 @@ sys.exit(mod.cli())
         nodes = [longhorn_node("w-1", 928.9, 603.8),
                  longhorn_node("cp-3", 1000, 900, tags=()),
                  longhorn_node("w-2", 1000, 900, tags=("fast",))]
-        disks = self.mod.placeable_disks(nodes, 25)
+        disks = self.mod.placeable_disks(nodes, 25, 100)
         self.assertEqual([d["node"] for d in disks], ["w-1"])
         message, verbs = self.budget_launch(nodes[1:], 0)
         self.assertIn("worker storage budget reached", message)
@@ -4047,7 +4134,7 @@ sys.exit(mod.cli())
                        "u-scratch", 931.5, 931.5, ("scratch",))
         w2 = longhorn_node("w-2", 1000, 280.6, disk="default-disk", disk_tags=())
         w4 = longhorn_node("w-4", 1000, 1000, disk="u-fast", disk_tags=("durable",))
-        disks = self.mod.placeable_disks([w1, w2, w4], 25)
+        disks = self.mod.placeable_disks([w1, w2, w4], 25, 100)
         self.assertEqual([(d["node"], d["disk"]) for d in disks], [("w-1", "u-scratch")])
         self.assertEqual(disks[0]["placeable"] // GIB, 698)
         # Held to the ceiling, the reading names the Kingston's room and
@@ -4810,7 +4897,7 @@ sys.exit(mod.cli())
             records = [p for p in root.glob("dev-build-*.json") if not any(tag in p.name for tag in (".intent", ".volume", ".launch-"))]
             self.assertEqual(len(records), 1)
             self.assertEqual(json.loads(records[0].read_text())["volume_uid"], "pvc-uid")
-            self.assertEqual([argv[0] for argv in calls], ["get", "get", "get", "create", "create", "patch", "get"])
+            self.assertEqual([argv[0] for argv in calls], ["get", "get", "get", "get", "create", "create", "patch", "get"])
 
     def test_replaced_volume_patch_refuses_before_worker_admission(self):
         calls, transport = self.launch_transport(replacement=True)
@@ -4818,7 +4905,7 @@ sys.exit(mod.cli())
             config = {"worker_image": "registry.invalid/build@sha256:" + "b" * 64, "postgres_image": "registry.invalid/postgres@sha256:" + "c" * 64, "forge_url": "http://forge.invalid/owner/repo.git"}
             with self.assertRaises(RuntimeError):
                 self.mod.launch("a" * 40, config, Path(tmp), transport=transport)
-            self.assertEqual([argv[0] for argv in calls], ["get", "get", "get", "create", "create", "patch"])
+            self.assertEqual([argv[0] for argv in calls], ["get", "get", "get", "get", "create", "create", "patch"])
 
     def test_a_receipt_fifo_is_refused_without_blocking_the_controller(self):
         import os

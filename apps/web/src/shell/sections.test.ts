@@ -88,8 +88,11 @@ describe('sections resolve in the nav catalog', () => {
     expect(appForRoute({ kind: 'department', code: 'sales' })).toBe('sales');
     expect(appForRoute({ kind: 'department', code: 'operations' })).toBe('operations');
     // Every other route still answers through the catalog.
-    expect(appForRoute({ kind: 'systemYard' })).toBe('it');
-    expect(appForRoute({ kind: 'systemYard', at: 'dock' })).toBe('it');
+    // The alarms board is Home's since backlog 92bfcb04 (IT retiring as
+    // a department), and the Registry is Engineering's.
+    expect(appForRoute({ kind: 'systemYard' })).toBe('home');
+    expect(appForRoute({ kind: 'systemYard', at: 'dock' })).toBe('home');
+    expect(appForRoute({ kind: 'workflows' })).toBe('engineering');
     expect(appForRoute({ kind: 'watchlist' })).toBe('sales');
     expect(appForRoute({ kind: 'jobDetail', jobId: 'j' })).toBe('home');
     expect(appForRoute({ kind: 'me' })).toBe('home');
@@ -113,21 +116,27 @@ describe('sections resolve in the nav catalog', () => {
     // never its own department's chrome, for a department the company
     // does not have.
     // Pinned on the Service queue until it went with step 1 of design
-    // 01fa5bdf; Finance carries it now.
-    const roster = [{ code: 'it', label: 'IT' }, { code: 'sales', label: 'Sales' }];
-    const finance: Route = { kind: 'finance', view: { tab: 'overview', entry: '', fact: '' } };
-    const gone = withRoster(finance, '/finance', roster);
-    expect(gone).toEqual({ kind: 'notFound', path: '/finance', department: 'finance' });
+    // 01fa5bdf, then on Finance until backlog 92bfcb04 made a station's
+    // own pages answer to the tree rather than the registry; the Churn
+    // watchlist, Sales's, carries it now.
+    const roster = [{ code: 'it', label: 'IT' }, { code: 'finance', label: 'Finance' }];
+    const gone = withRoster({ kind: 'watchlist' }, '/watchlist', roster);
+    expect(gone).toEqual({ kind: 'notFound', path: '/watchlist', department: 'sales' });
     expect(sectionForRoute(gone)).toBe('me');
     expect(appForRoute(gone)).toBe('home');
     expect(moduleForRoute(gone)).toBeNull();
-    // Even IT's own pages answer to the registry: a roster without `it`
-    // has no IT department, and its chrome is not the way back.
-    const noIt = withRoster({ kind: 'systemYard' }, '/it', [{ code: 'sales', label: 'Sales' }]);
-    expect(noIt).toEqual({ kind: 'notFound', path: '/it', department: 'it' });
-    expect(appForRoute(noIt)).toBe('home');
+    // A page a station of the tree owns answers to the tree, not to the
+    // registry (backlog 92bfcb04): Engineering and Operations are no
+    // department rows, and their pages still render; so does the alarms
+    // board, Home's, with no `it` row at all.
+    const noDepartments = [{ code: 'sales', label: 'Sales' }];
+    expect(withRoster({ kind: 'workflows' }, '/engineering/registry', noDepartments)).toEqual({ kind: 'workflows' });
+    expect(withRoster({ kind: 'systemEstate' }, '/operations/estate', noDepartments)).toEqual({ kind: 'systemEstate' });
+    expect(withRoster({ kind: 'systemYard' }, '/it', noDepartments)).toEqual({ kind: 'systemYard' });
+    const finance: Route = { kind: 'finance', view: { tab: 'overview', entry: '', fact: '' } };
+    expect(withRoster(finance, '/finance', noDepartments)).toEqual(finance);
     // A department the roster has, and Home's pages, pass untouched.
-    expect(withRoster({ kind: 'watchlist' }, '/watchlist', roster)).toEqual({ kind: 'watchlist' });
+    expect(withRoster({ kind: 'watchlist' }, '/watchlist', [{ code: 'sales', label: 'Sales' }])).toEqual({ kind: 'watchlist' });
     expect(withRoster({ kind: 'jobDetail', jobId: 'j' }, '/ux/jobs/j', roster)).toEqual({ kind: 'jobDetail', jobId: 'j' });
     expect(withRoster({ kind: 'department', code: 'it' }, '/it/jobs', roster)).toEqual({
       kind: 'department',
@@ -159,7 +168,7 @@ describe('sections resolve in the nav catalog', () => {
     // where its one door leads, since backlog 92bfcb04.
     for (const at of ['gates', 'receiving', 'marshalling', 'dock', 'shop-floor']) {
       expect(sectionForRoute({ kind: 'systemYard', at }), at).toBe('system-yard');
-      expect(appForRoute({ kind: 'systemYard', at }), at).toBe('it');
+      expect(appForRoute({ kind: 'systemYard', at }), at).toBe('home');
     }
     expect(sectionForRoute({ kind: 'notFound', path: '/it/yard/dock' })).toBe('me');
     expect(sectionForRoute({ kind: 'notFound', path: '/it/crew' })).toBe('me');

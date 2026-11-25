@@ -1,14 +1,14 @@
 // The My Day read surface: the assignments lens (queue-visibility Q1, in the decision record).
 //
-// One indexed call replaces the capped jobs?status=open scan — the
-// server's WHERE is the queue definition, and this module only
-// splits the rows into the two queues the page renders: mine
-// (personal queue) and up-for-grabs (my role's group queue,
-// unassigned). Rows where someone else is mid-flight on a
-// role-matched step are visible context, not claimable work.
+// The server owns the viewer, aliases and queue definition. Personal
+// work is read independently of the role backlog, so a cut or failed
+// shared read cannot bury the person's decisions (128e3917). Rows
+// someone else holds are visible context, not claimable work.
 
 import { carRow, partitionOf, type CarRow, type Partition } from '../it/yard/yard';
 import { ageBand, ageDays, type AgeBand } from '../it/receiving/receiving';
+import { readAssignments } from './assignment-read';
+import { routedOwnedWait, type AssignmentOwnedWait } from './assignment-owned-wait';
 
 export type AssignmentStep = Readonly<{
   id: string;
@@ -64,18 +64,41 @@ export type AssignmentRow = Readonly<{
    *  (boss-jobs port.rs AssignmentRow, d6e53a35). Optional so a row from
    *  a server that predates it still parses, and reads as a clean car. */
   red_trains?: number;
+  owned_wait?: AssignmentOwnedWait;
+  recovery_window?: RecoveryWindow | null;
   step: AssignmentStep;
 }>;
+
+export type RecoveryWindow =
+  | Readonly<{ state: 'waiting'; until: string }>
+  | Readonly<{ state: 'elapsed'; until: string }>
+  | Readonly<{ state: 'unknown'; reason: string }>;
+
+// The server's canonical reader judges the recorded deadline. This is
+// explanatory context: neither queue membership nor action authority changes.
+export function recoveryObservation(row: AssignmentRow): string | null {
+  const window = row.recovery_window;
+  if (window === undefined) return 'Recovery observation unavailable from this server';
+  if (window === null) return null;
+  if (window.state === 'waiting') return `Recovery observation until ${window.until}; work-taking may end it`;
+  if (window.state === 'elapsed') return `Recovery observation elapsed at ${window.until}`;
+  return `Recovery observation unknown: ${window.reason}; work-taking may end it`;
+}
 
 /// How a step reaches `completed` — the server sends the step kind's
 /// `StepType::completion` on every row. `null` when this deployment's
 /// registry does not know the kind.
-export type Completion =
-  | 'human'
-  | 'agent'
-  | 'child-job'
-  | 'external'
-  | 'auto-on-materialize';
+export type Completion = string;
+
+// Only known non-person contracts leave the human queue. A newer
+// registry string stays unknown to this reader, never falsely automated.
+const NON_PERSON_COMPLETIONS: ReadonlySet<Completion> = new Set([
+  'agent', 'child-job', 'external', 'auto-on-materialize',
+]);
+
+function completionNeedsPerson(completion: Completion | null | undefined): boolean {
+  return !NON_PERSON_COMPLETIONS.has(completion ?? '');
+}
 
 /// The upgrade the roster below documented arrived the same day it
 /// shipped: `decision_shaped` is now a StepType registry fact the row
@@ -95,7 +118,7 @@ export const VERDICT_KINDS: ReadonlySet<string> = new Set([
 export function isVerdict(row: AssignmentRow): boolean {
   const decides =
     row.step.decision_shaped ?? VERDICT_KINDS.has(row.step.kind);
-  return decides && (row.step.completion ?? 'human') === 'human';
+  return decides && completionNeedsPerson(row.step.completion);
 }
 
 export type MyDayQueues = Readonly<{
@@ -120,11 +143,8 @@ export type MyDayQueues = Readonly<{
 /// intentionally do not want many protocols where policy requires a
 /// human because that is slow."*
 ///
-/// The predicate is `completion === 'human'`, not a list of kinds.
-/// Five of the registry's kinds are `agent`, one is `child-job`, one
-/// is `auto-on-materialize`, and the rest default to `human` — but
-/// that census is registry data and will move, so the frontend must
-/// not hold a copy of it (CLAUDE.md §9a).
+/// Read the completion contract, not a list of step kinds. The server
+/// derives it from the registry; a new kind needs no client branch.
 ///
 /// UNKNOWN COUNTS AS HUMAN. A missing contract puts the packet in
 /// front of somebody rather than filing it under "an agent will get
@@ -140,8 +160,7 @@ export type MyDayQueues = Readonly<{
 /// nothing picked up is still seen.
 export function needsAPerson(row: AssignmentRow): boolean {
   if (row.step.agent_takes === true) return false;
-  const c = row.step.completion;
-  return c === undefined || c === null || c === 'human';
+  return completionNeedsPerson(row.step.completion);
 }
 
 const PRIORITY_RANK: Record<string, number> = {
@@ -223,14 +242,19 @@ export function waitingOf(row: AssignmentRow, today: string): Waiting | null {
 
 export function splitQueues(
   rows: readonly AssignmentRow[],
-  uid: string,
+  uid: string | readonly string[],
 ): MyDayQueues {
-  const assigned = rows.filter(r => r.step.assignee_id === uid);
+  const ids = new Set(typeof uid === 'string' ? [uid] : uid);
+  const acts = new Set(rows.filter(row => {
+    const wait = routedOwnedWait(row);
+    return wait !== null && ids.has(wait.owner);
+  }));
+  const assigned = rows.filter(r => !acts.has(r) && ids.has(r.step.assignee_id ?? ''));
   const verdicts = assigned.filter(isVerdict);
-  const mine = assigned.filter(r => !isVerdict(r));
-  const unclaimed = rows.filter(r => !r.step.assignee_id);
+  const mine = [...assigned.filter(r => !isVerdict(r)), ...acts];
+  const unclaimed = rows.filter(r => !acts.has(r) && !r.step.assignee_id);
   const inFlightElsewhere = rows.filter(
-    r => r.step.assignee_id && r.step.assignee_id !== uid,
+    r => !acts.has(r) && r.step.assignee_id && !ids.has(r.step.assignee_id),
   );
   return {
     verdicts: orderVerdicts(verdicts),
@@ -252,22 +276,26 @@ export function splitQueues(
 /// once rendered as "you have no work". Same honesty contract the
 /// watchlist keeps with its unavailable/error states.
 export type MyDayFetch =
-  | { kind: 'ready'; queues: MyDayQueues }
-  | { kind: 'error'; status: number };
+  | { kind: 'ready'; queues: MyDayQueues; sharedError: string | null }
+  | { kind: 'error'; status: number; reason?: string };
 
 export async function fetchMyDay(
   uid: string,
   role: string,
+  onPersonal?: (queues: MyDayQueues) => void,
 ): Promise<MyDayFetch> {
-  const params = new URLSearchParams({ assignee_id: uid, roles: role });
-  try {
-    const resp = await fetch(`/api/jobs/assignments?${params}`);
-    if (!resp.ok) return { kind: 'error', status: resp.status };
-    const body = (await resp.json()) as { data?: AssignmentRow[] };
-    return { kind: 'ready', queues: splitQueues(body.data ?? [], uid) };
-  } catch {
-    return { kind: 'error', status: 0 };
-  }
+  const personal = await readAssignments(uid, role, true);
+  if (personal.kind === 'error') return personal;
+  const queues = splitQueues(personal.rows, personal.ids);
+  // Publish personal decisions before the larger role read, which may
+  // fail or never answer. A role backlog must not hold an approval hostage.
+  onPersonal?.(queues);
+  const shared = await readAssignments(uid, role, false);
+  if (shared.kind === 'error') return { kind: 'ready', queues, sharedError: 'Shared work could not be read in full.' };
+  if (JSON.stringify(personal.ids) !== JSON.stringify(shared.ids)) return { kind: 'ready', queues, sharedError: 'The signed-in identity changed while shared work was being read.' };
+  const personalSteps = new Set(personal.rows.map(row => row.step.id));
+  const others = shared.rows.filter(row => !personal.ids.includes(row.step.assignee_id ?? '') && !personalSteps.has(row.step.id));
+  return { kind: 'ready', queues: splitQueues([...personal.rows, ...others], personal.ids), sharedError: null };
 }
 
 // My Day rows render as packet cards — the same card the train yard
@@ -290,6 +318,8 @@ export async function fetchMyDay(
 // stay off them.
 export function assignmentPacket(row: AssignmentRow): CarRow {
   const actionable = row.step.status === 'ready' || row.step.status === 'active';
+  const wait = routedOwnedWait(row);
+  const observation = recoveryObservation(row);
   return {
     ...carRow({
       id: row.job_id,
@@ -299,7 +329,7 @@ export function assignmentPacket(row: AssignmentRow): CarRow {
       partition: partitionOf(row),
       red_trains: row.red_trains,
     }),
-    branch: row.step.title,
+    branch: `${wait ? `Waiting on your act: ${wait.on}` : row.step.title}${observation ? ` — ${observation}` : ''}`,
     tags: [
       ...(actionable ? [] : ['blocked']),
       ...(row.priority !== 'standard' ? [row.priority] : []),

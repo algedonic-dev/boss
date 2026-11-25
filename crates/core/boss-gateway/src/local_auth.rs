@@ -83,6 +83,9 @@ use sha2::{Digest, Sha256};
 
 use crate::session::{self, Session};
 
+/// Shared request budget for the gateway's authentication routes.
+pub const AUTH_BODY_LIMIT: usize = 8 * 1024;
+
 // --------------------------------------------------------------------
 // On-disk model.
 // --------------------------------------------------------------------

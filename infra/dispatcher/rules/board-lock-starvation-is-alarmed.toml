@@ -1,0 +1,17 @@
+# 30590b0d: a refresh outran its cadence; boards repeatedly lost the
+# conductor lock and looked idle. This observer never takes that lock.
+[[rule]]
+name = "board-lock-starvation-is-alarmed"
+version = 1
+why = """
+A TIMER over a THRESHOLD: no packet causes three consecutive boarding
+attempts to find the conductor lock held. The rule declares N; the
+handler reads the newest N whole firing records, including dock depth,
+HELD decisions and holder diagnostics. It files one urgent alarm per
+standing streak, and withdraws it on a completed decision breaking the
+streak. It never needs the conductor lock it watches (30590b0d).
+"""
+schedule = { cadence = "every-5-minutes", anchor_date = "2026-11-13" }
+[[rule.do]]
+handler = "cadence.board_lock_alarm"
+args = { n = "3" }

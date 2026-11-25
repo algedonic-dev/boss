@@ -344,3 +344,36 @@ fn no_command_the_rules_show_is_a_shape_the_worktree_guard_refuses() {
         refused.join("\n  ")
     );
 }
+
+/// Rule 7 names the one route a scratch probe takes into the worker:
+/// `dev-build exec --stdin <session> -- bash -s < <scratch>/probe.sh`.
+/// MEASURED 2026-11-21 (backlog e5ac0174, analyst run 5191b631): with no
+/// route named, builders put the probe into `target/` (refused, exit 75,
+/// run ce41d7bd) or at an untracked source path (the next pre-flight
+/// refused it, 980e6936 and 4479e235), and of 11 runs that said where
+/// they rehearsed, none named the command and no two used the same one.
+#[test]
+fn rule_seven_rehearses_a_probe_in_the_worker_through_exec_stdin() {
+    let text = rules();
+    let start = text.find("\n7. ").map(|i| i + 1).unwrap_or_default();
+    let end = text[start..]
+        .find("\n8. ")
+        .map(|i| i + start)
+        .unwrap_or(text.len());
+    let seven = &text[start..end];
+    for phrase in [
+        "exec --stdin <session> -- bash -s < <scratch>/probe.sh",
+        "probe-main.sh",
+        "sha256",
+        "target/",
+        "infra/dev/probe-rehearsal",
+        "stand-in",
+    ] {
+        assert!(
+            seven.contains(phrase),
+            "rule 7 of {RULES} must say `{phrase}`: a scratch probe rehearses in the \
+             worker through dev-build exec --stdin, with nothing put into its tree \
+             (backlog e5ac0174):\n{seven}"
+        );
+    }
+}

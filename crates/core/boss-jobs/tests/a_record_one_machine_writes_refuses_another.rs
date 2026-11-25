@@ -79,6 +79,12 @@ fn header(id: &str) -> String {
 }
 
 fn app() -> axum::Router {
+    app_and_jobs().0
+}
+
+/// The router and the repository behind it, so a test can seed a step
+/// in the state it needs (a completed one, for the corrections door).
+fn app_and_jobs() -> (axum::Router, Arc<InMemoryJobs>) {
     let kinds = Arc::new(InMemoryWorkflows::for_fixture());
     kinds.seed(spec()).expect("seed the kind");
     let jobs = Arc::new(InMemoryJobs::new());
@@ -91,6 +97,13 @@ fn app() -> axum::Router {
                 Scope::All,
             )
             .allow("platform-admin", Action::Read, Resource::job(), Scope::All)
+            // The corrections door asks the job metadata merge's gate.
+            .allow(
+                "platform-admin",
+                Action::Update,
+                Resource::job(),
+                Scope::All,
+            )
             .allow(
                 "platform-admin",
                 Action::Update,
@@ -101,16 +114,17 @@ fn app() -> axum::Router {
     );
     let bus = RecordingEventBus::new();
     let bus_dyn: Arc<dyn EventBus> = bus.clone();
-    router(JobsApiState {
+    let app = router(JobsApiState {
         kind_registry: Some(kinds as Arc<dyn WorkflowRegistry>),
         ..JobsApiState::minimal(
-            jobs,
+            jobs.clone(),
             bus,
             DomainPublisher::new(bus_dyn, "jobs"),
             policy,
             Arc::new(boss_clock_client::WallClockClient),
         )
-    })
+    });
+    (app, jobs)
 }
 
 async fn send(app: &axum::Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
@@ -261,4 +275,178 @@ async fn the_declaration_cannot_be_deleted_to_get_round_it() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["refused_keys"], serde_json::json!(["written_by"]));
+}
+
+// THE CORRECTIONS DOOR (backlog 8839d18e). The merge door's reservation
+// holds only while the step is open, and a correction is accepted only
+// once it is closed, so the two never met: a rule-reserved field stopped
+// being reserved at exactly the moment a correction became possible. The
+// shape is the deposit-key packet's `install` step, reduced: completed,
+// `written_by` naming the broker's rule, and `public_key` a declared
+// field the enrolling person is told to compare against.
+
+const BROKER: &str = "rule:broker-prepares-the-runner-deposit-key";
+const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIbroker runner@deposit";
+
+/// A packet with a completed step the broker's rule wrote: `public_key`
+/// is a declared field, `note` is context the step holds but does not
+/// declare. Answers `(job id, step id)`.
+async fn seed_completed_install(jobs: &Arc<InMemoryJobs>) -> (String, String) {
+    use boss_core::job::{Job, JobStatus, Priority, Step, StepField, StepStatus, Subject};
+    use boss_jobs::JobsRepository;
+    let job = Job {
+        status: JobStatus::Open,
+        ..Job::new(
+            KIND,
+            Subject::new("custom", "boss-gcp"),
+            "Prepare the runner's deposit key",
+            "emp-bootstrap-admin",
+            Priority::Standard,
+            chrono::NaiveDate::from_ymd_opt(2026, 11, 21).unwrap(),
+        )
+    };
+    jobs.create_job(&job).await.unwrap();
+    let mut install = Step::new(job.id, "task", "Read back the pair in declared storage", 0);
+    install.status = StepStatus::Completed;
+    install.fields = vec![StepField::new("public_key", "non-empty-string")];
+    install.metadata = serde_json::json!({
+        "written_by": BROKER,
+        "public_key": KEY,
+        "note": "read back from the deposit volume",
+    });
+    jobs.add_step(&install).await.unwrap();
+    (job.id.to_string(), install.id.to_string())
+}
+
+async fn correct(
+    app: &axum::Router,
+    job: &str,
+    step: &str,
+    as_actor: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    send(
+        app,
+        Request::builder()
+            .method("POST")
+            .uri(format!("/api/jobs/{job}/steps/{step}/corrections"))
+            .header("content-type", "application/json")
+            .header("x-boss-user", header(as_actor))
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    )
+    .await
+}
+
+fn a_second_key() -> serde_json::Value {
+    serde_json::json!({
+        "field": "public_key",
+        "reads": "AAAAIbroker",
+        "should_read": "AAAAIsomeone-else",
+        "why": "a key no broker issued",
+    })
+}
+
+async fn corrections_on(jobs: &Arc<InMemoryJobs>, job: &str) -> Vec<serde_json::Value> {
+    use boss_jobs::JobsRepository;
+    let id = boss_core::job::JobId::from_uuid(job.parse::<uuid::Uuid>().unwrap());
+    let stored = jobs.get_job(&id).await.unwrap().unwrap();
+    boss_jobs::corrections::list(&stored.metadata).to_vec()
+}
+
+#[tokio::test]
+async fn an_agent_correcting_a_reserved_field_is_refused_and_nothing_is_appended() {
+    let (app, jobs) = app_and_jobs();
+    let (job, step) = seed_completed_install(&jobs).await;
+    for actor in ["agent-claude", "automation:rule:another-rule"] {
+        let (status, body) = correct(&app, &job, &step, actor, a_second_key()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{actor}: {body}");
+        assert_eq!(body["actor_id"], actor, "{body}");
+        assert_eq!(body["written_by"], BROKER, "{body}");
+        assert_eq!(
+            body["refused_keys"],
+            serde_json::json!(["public_key"]),
+            "{body}"
+        );
+        assert_eq!(
+            body["door"],
+            format!("POST /api/jobs/{job}/steps/{step}/corrections"),
+            "the refusal names the door it came from: {body}"
+        );
+    }
+    assert!(
+        corrections_on(&jobs, &job).await.is_empty(),
+        "a refused correction appends nothing"
+    );
+}
+
+#[tokio::test]
+async fn the_declared_writer_corrects_its_own_record() {
+    let (app, jobs) = app_and_jobs();
+    let (job, step) = seed_completed_install(&jobs).await;
+    let (status, body) = correct(&app, &job, &step, BROKER, a_second_key()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(corrections_on(&jobs, &job).await.len(), 1);
+}
+
+/// Never on a person's path (DR rule 62dac114): a person correcting a
+/// record a machine wrote is a decision, and the entry says whose.
+#[tokio::test]
+async fn a_person_correcting_a_reserved_field_is_never_refused() {
+    let (app, jobs) = app_and_jobs();
+    let (job, step) = seed_completed_install(&jobs).await;
+    let (status, body) = correct(&app, &job, &step, "emp-bootstrap-admin", a_second_key()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let list = corrections_on(&jobs, &job).await;
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["by"], "emp-bootstrap-admin", "{list:?}");
+}
+
+/// A withdrawal is judged by the field of the entry it withdraws: the
+/// writer's own correction is part of its record, so another machine
+/// may not take it back either.
+#[tokio::test]
+async fn an_agent_may_not_withdraw_the_writers_correction() {
+    let (app, jobs) = app_and_jobs();
+    let (job, step) = seed_completed_install(&jobs).await;
+    let (status, body) = correct(&app, &job, &step, BROKER, a_second_key()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = correct(
+        &app,
+        &job,
+        &step,
+        "agent-claude",
+        serde_json::json!({"withdraws": 0, "why": "taking the broker's word back"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        body["refused_keys"],
+        serde_json::json!(["public_key"]),
+        "{body}"
+    );
+    assert_eq!(corrections_on(&jobs, &job).await.len(), 1);
+}
+
+/// The reservation covers the step's DECLARED fields only, as at the
+/// merge door: context the step holds but does not declare stays
+/// correctable by anyone with Update on the job.
+#[tokio::test]
+async fn a_key_the_step_does_not_declare_is_not_reserved() {
+    let (app, jobs) = app_and_jobs();
+    let (job, step) = seed_completed_install(&jobs).await;
+    let (status, body) = correct(
+        &app,
+        &job,
+        &step,
+        "agent-claude",
+        serde_json::json!({
+            "field": "note",
+            "reads": "deposit volume",
+            "should_read": "deposit Secret",
+            "why": "it was read back from the Secret",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
 }

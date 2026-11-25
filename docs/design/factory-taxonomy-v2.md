@@ -195,6 +195,23 @@ product. A station with machines fails either as a **product defect** (a
 red gate) or as a **machine fault** (a dead runner, a disk floor), and the
 record never writes one as the other.
 
+**R13. Every station has an admission queue, and a finished step is sent
+to one** (David, 2026-11-08 ~23:30Z and ~23:35Z, on design 689d1f7f;
+backlog 72912818). "A station never needs to worry about what happens
+next. It should just be able to finish its work and send the job on
+(assuming it is leaving the station) so that resources can be
+reallocated." "Every station has an admission priority queue by default,
+so that is where any other stations can send a completed job step when
+the next address is that station." Two rules, stated under §Admission
+queues and sends below: (1) every station has a default admission
+priority queue, which no row has to declare and any row may reorder;
+(2) completing a step whose next address is another station sends the
+packet to that station's admission queue and releases every allocation
+the sending station granted, in one recorded act, and the receiving
+station admits by its discipline when its constraint allows. As of
+2026-11-25, (1) is built and pinned, and (2) is decided and not yet
+built as one mechanism.
+
 ---
 
 ## Station specs, addresses and resolution
@@ -226,6 +243,75 @@ this order:
 
 Resolution never creates a standing station; standing stations are
 declared. An ad hoc station is released when its last claim releases (Q4).
+
+---
+
+## Admission queues and sends (R13)
+
+**(1) Every station has an admission priority queue by default.** It is
+where a packet whose current step is addressed to the station waits until
+the station admits it. No row declares a queue to have one, and a row
+that declares a `discipline` reorders its own. Built, measured on
+origin/main `f07d9db3` on 2026-11-25:
+
+- A station row's `discipline` defaults to `priority, then age`
+  (`station_queue::default_discipline`) in the bundle loader
+  (`seed_loader::StationToml`) and in `StationSpec` itself; a station the
+  protocols project (`station_projection`) takes the same default. Each of
+  the 25 rows in `infra/platform/stations/` declares one today: sixteen
+  the default, and nine an override (seven `age`, two `recency`).
+- `GET /api/stations/{name}/queue` answers for every station
+  `GET /api/stations` lists, because both resolve a name through the same
+  two sources in the same order (`http/stations.rs`, `station_queue`). Its
+  envelope names the station, echoes the discipline and carries the full
+  membership `total`. The claim door asks the same `at_station` question
+  the queue does. A pull takes the first eligible member in queue order
+  for that executor. An earlier member can remain visible in the queue
+  when it is assigned to someone else.
+- Pinned by `crates/core/boss-jobs/tests/every_station_answers_its_admission_queue.rs`:
+  every listed station, bundled and projected, answers its queue with 200
+  and its row's discipline; a row that declares none is ordered
+  `priority, then age`; and a name nothing lists is refused 404.
+
+Membership is derived from the record, not written: a packet stands in a
+station's queue when the station's predicate matches it, or, for a tree
+station, when its current step is addressed inside the station's subtree
+(`station_queue::addressed_here`). So when a step completes and its
+successor's `ready_when` holds, the packet appears in the queue of the
+station that successor is addressed to without a separate write.
+
+**(2) Finishing a step sends the packet on and releases what the sender
+allocated, in one recorded act.** Completing a step whose next address
+is another station sends the packet to that station's admission queue and
+releases every allocation the sending station granted to the step. The
+receiving station admits from its queue by its discipline when its
+constraint (a seat, a bay, a pool) allows. The sender does not wait for,
+judge or follow the work it sent.
+
+This rule is decided and, as of 2026-11-25, not built as one mechanism.
+What holds on origin/main `f07d9db3`:
+
+- A step that holds a FLOW resource claim (`flow_resources`) releases it
+  in the same transaction as the write that takes the step out of Active:
+  the `jobs.step.released` fact, with reason `completed`, is refused
+  unless its attributed step event is in that transaction
+  (`flow_resources::exit_event`). That is the release half for the
+  step's own pool draws.
+- Rule (2) asks for more than that: one act that names the station it
+  sends to and releases every allocation the sending station granted,
+  beyond the step's own claim. No such act exists yet. The arrival is the
+  derived membership described under (1), and the four handoffs below
+  each send and release in their own way.
+
+Today's bespoke handoffs, each mapped onto a send, with the work that
+owns it (read 2026-11-25):
+
+| handoff | today | as a send | owner |
+|---|---|---|---|
+| builder → gates | `boss gate` files a gate-run, which waits in the gates station's resident supervisor queue for a bay. Once that submission is accepted, the verb completes the run's `building` step `result = handed`, and that completion exits the run's robot and host claim (agent-run.toml, `building`) | the build step's completion sends the change to the gates' admission queue and releases the robot seat | the release half is built (backlog 87d1ae40, closed); the gate-run stays a child packet under Q2 of design 689d1f7f, and the build step fulfilled by its car is collapse car 4 (d057d3e4) |
+| gates → dock | on a green gate-run carrying park intent, the auto-park handler (`jobs_auto_park.rs`) files the car or refreshes it in place | the gate step's completion sends the car to the dock's admission queue and releases the bay | collapse car 3 (37111b65) retires park/refresh, car 4 (d057d3e4) the `--park-*-item` flags, car 5 (eda94515) the yard's car/gate join |
+| dock → train | the conductor's boarding cycle (`Conductor::board`) takes releasable parked cars into a `pr-train` | the dock is the train line's admission queue (design 689d1f7f); boarding is the train station admitting by its discipline | 8ce887cf (the conductor as an automaton at a station, pulling from admission queues); bfd35dc7 (depart on demand) |
+| train → probe-shed | a train closing `arrived` fires `run-car-probes-on-train-arrived`, which files one `run-car-probe` ops-request per car; the ops runner proves it | the merged step's completion sends each car to the probe shed's admission queue, which already holds every open car whose `proven` step is ready or being worked | 8ce887cf is the nearest owner; no open item names this send alone |
 
 ---
 

@@ -820,12 +820,17 @@ pub(crate) fn retry_unlaunched_reason(
 // it released is owed one — the dock's old behaviour, for the cars that
 // actually rode the red. The marker is paid the pass a re-gate is FILED
 // (`owed_paid`) or the pass the car is found boardable, so a red costs each
-// car at most one re-gate, never one per landing after it.
+// car at most one re-gate, never one per landing after it — and it is paid
+// off the dock too, when a fresh green is copied onto the car (`boss rerail
+// --finish`, `boss park`, the auto-park refresh): that green is the answer
+// the re-gate was owed (`boss_jobs::car::regate_owed_payment`, backlog 316f50d4),
+// sent to the conditional door expecting the marker it judged (review a1ae0317).
 // ---------------------------------------------------------------------------
 
 /// The car key that says a red train owes this car a re-gate — the only
-/// thing that sends a car through `judge` since 96f02540.
-pub(crate) const REGATE_OWED: &str = "regate_owed";
+/// thing that sends a car through `judge` since 96f02540. Spelled once, in
+/// core, because the regate writer there pays it too (backlog 316f50d4).
+pub(crate) const REGATE_OWED: &str = boss_jobs::car::REGATE_OWED;
 
 /// PURE: does the car carry an owed re-gate?
 pub(crate) fn owes_regate(car: &Value) -> bool {

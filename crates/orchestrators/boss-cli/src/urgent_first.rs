@@ -21,7 +21,11 @@
 //! `GET /api/jobs/assignments?for=me` — the read `boss orient`'s MY WORK
 //! and `dispatch --next` make, whose server expands the caller through
 //! the agents registry (design ea906603 Q2), so the alias rule lives in
-//! one place. Ranked by `top_board::priority_rank`, the drain order every
+//! one place. It asks for the caller's own rows alone, `held=own`, and
+//! refuses an answer that does not echo it (backlog fa402f71): the role
+//! half holds nothing the door counts, and past 1000 rows written
+//! between pages it made every dispatch refuse.
+//! Ranked by `top_board::priority_rank`, the drain order every
 //! other surface keeps. A candidate is then CONFIRMED with the reads a
 //! dispatch of it would itself make — its packet, the cars that name it,
 //! the open runs that name it, and its kind's row when its step carries
@@ -189,7 +193,7 @@ pub(crate) fn excluded(
     if crate::dispatch::unheld_review_refusal(text(job, "/kind"), slug, step).is_some() {
         return Some("its car carries no hold — its review is owed after it lands".to_string());
     }
-    if let Some(state) = crate::orient::carried_items(cars).get(packet) {
+    if let Some(state) = crate::orient::carried_items(cars).whole.get(packet) {
         return Some(state.clone());
     }
     if let Some(run) = runs.iter().find(|r| {
@@ -481,7 +485,10 @@ where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<Option<Value>>>,
 {
-    let for_me = match crate::top_board::read_for_me(&get).await {
+    // The caller's OWN rows only (backlog fa402f71): role-held rows are
+    // never a candidate (`queued`), and paging a role queue past 1000
+    // rows that the factory writes between pages refused every dispatch.
+    let for_me = match crate::top_board::read_own(&get).await {
         Ok(body) => body,
         Err(why) => return Verdict::Unread(why),
     };
@@ -560,10 +567,12 @@ mod tests {
         })
     }
 
+    /// The caller's OWN queue as the door reads it — `for=me&held=own`,
+    /// which echoes the selector and no roles (backlog fa402f71).
     fn for_me(rows: Vec<Value>) -> Value {
         let n = rows.len();
         json!({ "data": rows, "total": n,
-                "for": { "ids": ME, "roles": ["platform-admin"] } })
+                "for": { "ids": ME, "roles": [], "held": "own" } })
     }
 
     /// The urgent packet as the jobs API answers it: open, its build
@@ -672,6 +681,15 @@ mod tests {
         let why = excluded(&r, &clean, None, &[held_car], &[], &me()).expect("carried");
         assert!(why.contains("HELD at the dock"), "{why}");
         assert!(why.contains("fix/the-urgent-thing"), "{why}");
+
+        // A component is explanatory provenance, not the closing edge:
+        // remaining urgent work keeps precisely its existing eligibility.
+        let partial = json!({
+            "id":"11111111-0000-4000-8000-000000000000", "status":"open",
+            "metadata":{"partial_item":URGENT,"branch":"fix/a-component"},
+            "steps":[{"spec_slug":"review","title":"Open for review","status":"ready","metadata":{"hold":"component review"}}]
+        });
+        assert_eq!(excluded(&r, &clean, None, &[partial], &[], &me()), None);
 
         let mut shut = clean.clone();
         shut["status"] = json!("closed");
@@ -834,7 +852,7 @@ mod tests {
         last["offset"] = json!(1000);
         last["has_more"] = json!(false);
         last["snapshot"] = first["snapshot"].clone();
-        let path = crate::top_board::for_me_path();
+        let path = crate::top_board::own_path();
         let (get, log) = served(vec![
             (format!("{path}&offset=1000"), Ok(last)),
             (format!("{path}&offset=0"), Ok(first)),
@@ -1210,6 +1228,163 @@ mod tests {
         match judge(get, TARGET).await {
             Verdict::Unread(why) => assert!(why.contains("0 of at least 3"), "{why}"),
             other => panic!("expected unread, got {other:?}"),
+        }
+    }
+
+    // ---- backlog fa402f71: the door reads the caller's own rows -------
+
+    /// One page of a queue of `total` rows read for `who`, as a paging
+    /// server answers `path`, its snapshot `version` — or the unpaged cut
+    /// answer when `path` names no offset. Every row is role-held and
+    /// urgent: in the whole queue that is what the 930 of 1000 were.
+    fn queue_page(path: &str, who: &Value, total: usize, version: u64) -> Value {
+        let offset = path
+            .split("&offset=")
+            .nth(1)
+            .and_then(|o| o.parse::<usize>().ok());
+        let from = offset.unwrap_or(0);
+        let to = total.min(from + crate::top_board::FOR_ME_LIMIT);
+        let rows: Vec<Value> = (from..to)
+            .map(|n| row(&format!("role-{n}"), "urgent", "ready", None))
+            .collect();
+        let mut page = json!({ "data": rows, "total": total, "for": who });
+        match offset {
+            None => page["truncated"] = json!(to < total),
+            Some(o) => {
+                page["offset"] = json!(o);
+                page["has_more"] = json!(to < total);
+                page["snapshot"] = json!(format!("{version:064x}"));
+            }
+        }
+        page
+    }
+
+    /// The measured jobs API of 2026-11-21 (backlog fa402f71): the WHOLE
+    /// `for=me` queue holds 1452 rows, mostly role-held, and a write
+    /// lands between every two of its pages — its snapshot changes on
+    /// each read. The own-only read answers `own`, or, when `own` is
+    /// `None`, is itself a 1452-row queue drifting the same way. Every
+    /// other read goes to `routes`; every read is logged.
+    fn role_heavy(
+        own: Option<Result<Value, &'static str>>,
+        routes: Vec<(String, Result<Value, &'static str>)>,
+    ) -> (
+        impl Fn(String) -> std::future::Ready<anyhow::Result<Option<Value>>>,
+        Reads,
+    ) {
+        let drifting_own = own.is_none();
+        let mut all = Vec::new();
+        if let Some(own) = own {
+            all.push((crate::top_board::own_path(), own));
+        }
+        all.extend(routes);
+        let (inner, log) = served(all);
+        let l = log.clone();
+        let writes = std::sync::atomic::AtomicU64::new(0);
+        let get = move |path: String| {
+            let version = writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if path.starts_with(&crate::top_board::for_me_path()) {
+                l.lock().unwrap().push(path.clone());
+                let who = json!({ "ids": ME, "roles": ["platform-admin"] });
+                return std::future::ready(Ok(Some(queue_page(&path, &who, 1452, version))));
+            }
+            if drifting_own && path.starts_with(&crate::top_board::own_path()) {
+                l.lock().unwrap().push(path.clone());
+                let who = json!({ "ids": ME, "roles": [], "held": "own" });
+                return std::future::ready(Ok(Some(queue_page(&path, &who, 1452, version))));
+            }
+            inner(path)
+        };
+        (get, log)
+    }
+
+    /// THE SEAT DISPATCHES WHATEVER THE ROLE QUEUE DOES (backlog
+    /// fa402f71). Measured 2026-11-21T01:05Z: agent-claude-b's whole
+    /// queue passed 1000 rows, the door paged it, a write landed between
+    /// pages on each of three attempts, and every dispatch refused —
+    /// over 930 role-held rows the door never counts. It now reads the
+    /// caller's own rows alone (`for=me&held=own`): an own urgent row
+    /// holds, none clears, and the whole queue is never read at all.
+    #[tokio::test]
+    async fn the_door_judges_the_own_queue_however_large_and_drifting_the_role_queue_is() {
+        // Control: the fake really is the measured failure — the whole
+        // queue cannot be read whole through the shared reader.
+        let (get, _) = role_heavy(Some(Ok(for_me(vec![]))), vec![]);
+        let whole = crate::top_board::read_queue(&get, crate::top_board::for_me_path(), None).await;
+        assert!(
+            whole.as_ref().is_err_and(|e| e.contains("3 attempts")),
+            "{whole:?}"
+        );
+
+        let (get, log) = role_heavy(
+            Some(Ok(for_me(vec![row(
+                URGENT,
+                "urgent",
+                "ready",
+                Some("claude-b@algedonic.dev"),
+            )]))),
+            vec![
+                (at(URGENT), Ok(packet(URGENT, json!({})))),
+                ("/api/jobs?".into(), empty()),
+            ],
+        );
+        match judge(get, TARGET).await {
+            Verdict::Holding { urgent, .. } => {
+                assert_eq!(urgent.len(), 1);
+                assert_eq!(urgent[0].packet, URGENT);
+            }
+            other => panic!("expected holding, got {other:?}"),
+        }
+        let reads = log.lock().unwrap().clone();
+        assert!(
+            !reads
+                .iter()
+                .any(|p| p.starts_with(&crate::top_board::for_me_path())),
+            "the role queue is never read: {reads:?}"
+        );
+
+        let (get, _) = role_heavy(
+            Some(Ok(for_me(vec![row(
+                OTHER,
+                "standard",
+                "ready",
+                Some("agent-claude-b"),
+            )]))),
+            vec![],
+        );
+        assert_eq!(judge(get, TARGET).await, Verdict::Clear);
+    }
+
+    /// AND IT STILL REFUSES WHAT IT CANNOT READ (backlog fa402f71). The
+    /// own-only read failing; answering without its `for` block; answering
+    /// with one that does not echo `held: "own"` — an older server, which
+    /// ignores the key and hands back the whole queue looking filtered;
+    /// or itself cut and written between its pages on every attempt —
+    /// each is Unread, and dispatch refuses an Unread verdict whatever
+    /// `--force-standard` says (dispatch.rs, c4153946).
+    #[tokio::test]
+    async fn an_own_queue_it_cannot_read_whole_is_unread_never_clear() {
+        let mut old = for_me(vec![]);
+        old["for"] = json!({ "ids": ME, "roles": ["platform-admin"] });
+        for (case, own, says) in [
+            (
+                "errors",
+                Some(Err("connection refused")),
+                "connection refused",
+            ),
+            (
+                "no for block",
+                Some(Ok(json!({ "data": [], "total": 0 }))),
+                "`for` block",
+            ),
+            ("no held echo", Some(Ok(old)), "held"),
+            ("cut and drifting", None, "3 attempts"),
+        ] {
+            let (get, _) = role_heavy(own, vec![]);
+            match judge(get, TARGET).await {
+                Verdict::Unread(why) => assert!(why.contains(says), "{case}: {why}"),
+                other => panic!("{case}: expected unread, got {other:?}"),
+            }
         }
     }
 

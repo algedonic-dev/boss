@@ -1519,7 +1519,9 @@ RE_MESSAGE_END = re.compile(r"^(note: run with `RUST_BACKTRACE|stack backtrace:$
 # (2026-10-19) quoted cargo's `could not compile` summary as its only
 # error line while the E0308 and its file:line sat in the log tail
 # (backlog 6e2709ab).
-RE_ERROR = re.compile(r"^\s*(error(\[E\d{4}\])?|Error|ERROR)[: ]")
+# svelte-check --output machine prefixes ERROR with an epoch timestamp.
+# Keep this aligned with gate.sh's marker through the shared native fixture.
+RE_ERROR = re.compile(r"^\s*(?:[0-9]+\s+)?(error(\[E\d{4}\])?|Error|ERROR)[: ]")
 # Cargo's own summary of the errors above it. It names the crate, never
 # the cause, so error_lines ranks it after every line that does.
 RE_ERROR_SUMMARY = re.compile(r"^\s*error: (could not compile|aborting due to)\b")

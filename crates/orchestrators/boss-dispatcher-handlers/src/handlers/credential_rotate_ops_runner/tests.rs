@@ -263,6 +263,7 @@ async fn jobs(dir: PathBuf, step_statuses: &[(&str, &str)]) -> Jobs {
             rotation_policy: "on-demand".into(),
             rotated_at: None,
             notes: String::new(),
+            retired_at: None,
         },
     ]));
     let delivery_registry = registry.clone();

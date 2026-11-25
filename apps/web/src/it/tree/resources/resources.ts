@@ -33,9 +33,8 @@
 //               with the event that moved it. Current activity only
 //               (David, 2026-11-08 00:50Z): no replay.
 //
-// RESERVED VS BORROWED arrives with car D (30c1efe8). Until a read records
-// a reservation every unit is lendable: `Unit.reserved` is null on every
-// unit, the shape car D fills.
+// Positions are layout only. ResourcesPage reads reservation quantities
+// from one authoritative snapshot; an empty position proves no availability.
 //
 // Pure functions of the reads, pinned in resources.test.ts;
 // ResourcesPage.svelte owns the reads, the stream and the strokes.
@@ -295,8 +294,7 @@ export type Unit = Readonly<{
   /** The box it stands in; null in the rail, or held where the record
    *  cannot place it (`held` says which). */
   box: string | null;
-  /** The station that reserved it as its own; null: lendable. Car D
-   *  (30c1efe8) records reservations; until then every unit is lendable. */
+  /** Legacy layout annotation; never an admission or availability signal. */
   reserved: string | null;
 }>;
 

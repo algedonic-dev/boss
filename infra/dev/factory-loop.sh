@@ -257,7 +257,16 @@ prompt_file=${FACTORY_PROMPT_FILE:-$seat_prompt}
 log=${FACTORY_LOG:-$HOME/.local/state/boss/factory-loop${seat:+-$seat}.log}
 actor=${FACTORY_SESSION_ACTOR:-$seat_actor}
 pause=${FACTORY_TURN_PAUSE:-$seat_pause}
-turn_timeout=${FACTORY_TURN_TIMEOUT:-14400}
+# The kill bound is a BACKSTOP for a turn that never returns, never a
+# budget (backlog ba40cad5): factory-drain.md rules 6-7 never wait on a
+# gate, end a wait-only turn after ~20 minutes, and wait on a builder
+# only until its report (the build, then ~12 minutes past its gate
+# launch), so an obeying turn is done long before it. 14400 s (4 h) killed claude-b-factory turn 111 on
+# 2026-11-22 after four hours of waiting on gates, and both builder
+# subagents it held. 7200 s: in the five seat logs to that day, codex's
+# longest turn was 2321 s and claude-b's p95 7172 s, the latter with its
+# gate waits still inside.
+turn_timeout=${FACTORY_TURN_TIMEOUT:-7200}
 sleep_cmd=${FACTORY_SLEEP:-sleep}
 max_turns=${FACTORY_MAX_TURNS:-0}
 session=${FACTORY_CODEX_SESSION:-}

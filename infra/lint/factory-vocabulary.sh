@@ -55,6 +55,12 @@
 #     file has no legal use of them. The files that must name them, the
 #     designs that retire them, are exempt by name below, as is this lint
 #     and its own proof.
+#     One typed compatibility token remains live: policy-client's
+#     Scope::Territory (types.rs and predicates.rs; backlog 996d5d12).
+#     In Rust code under crates/ only, its exact token is masked before
+#     this same retired-word predicate is reapplied. Comments, literals,
+#     other paths/languages and qualified/lookalike tokens stay judged;
+#     every other word on the line and every other predicate stays intact.
 #   * machine — only where it is the VALUE of an executor kind or of a
 #     `kind`: `executor_kind` or `ExecutorKind` and `machine` on one line (any case, which
 #     covers `ExecutorKind::Machine`), `kind` `=`/`:` `"machine"` or
@@ -154,10 +160,79 @@ lint_scanned "$LINT" "$n_tracked" "tracked file(s), $n_added added against $trun
 # A quote of any of the three kinds, for the patterns below.
 Q="[\"'\`]"
 hits=""
+RETIRED_PATTERN='mover|territory|machinery'
 if [ "$n_added" -gt 0 ]; then
     # Whole-word, any case; -I skips binaries. Exit 1 is "no match".
-    retired=$(git_answer "$LINT" 0,1 grep -n -I -i -w -E 'mover|territory|machinery' -- "${added[@]}")
+    retired=$(git_answer "$LINT" 0,1 grep -n -I -i -w -E "$RETIRED_PATTERN" -- "${added[@]}")
     status=$?; [ "$status" -eq "$LINT_CANNOT_ANSWER" ] && exit "$LINT_CANNOT_ANSWER"
+    if [ -n "$retired" ]; then
+        retired=$(python3 - "$LINT_DIR/lib/extensible-fixtures.py" "$RETIRED_PATTERN" "$retired" <<'PY'
+import importlib.util
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+# Reuse the existing Rust lexer: a compatibility reference in prose or a
+# quoted/raw fixture is not a typed use. No whole line or file is exempt.
+spec = importlib.util.spec_from_file_location("factory_rust_tokens", sys.argv[1])
+lexer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(lexer)
+cache = {}
+
+def allowed(path):
+    if path in cache:
+        return cache[path]
+    spans = {}
+    try:
+        source = Path(path).read_bytes().decode("utf-8")
+        ts = lexer.tokens(source)
+        # An unmatched ordinary quote is not evidence of a typed token.
+        if any(t[0] == '"' for t in ts):
+            raise ValueError("unparsed quote")
+        for i in range(len(ts) - 2):
+            if [t[0] for t in ts[i:i + 3]] != ["Scope", "::", "Territory"]:
+                continue
+            start, end = ts[i][1], ts[i + 2][2]
+            if source[start:end] != "Scope::Territory":
+                continue
+            if (i and ts[i - 1][0] == "::") or (i + 3 < len(ts) and ts[i + 3][0] == "::"):
+                continue
+            line = source.count("\n", 0, start) + 1
+            column = start - source.rfind("\n", 0, start) - 1
+            spans.setdefault(line, []).append((column, column + end - start))
+        result = source.split("\n"), spans
+    except (OSError, UnicodeError, ValueError):
+        result = [], {}
+    cache[path] = result
+    return result
+
+for row in sys.argv[3].split("\n"):
+    # Unusual/quoted filename shapes fail closed: no compatibility mask.
+    hit = re.fullmatch(r"(crates/[^:]*\.rs):([1-9][0-9]*):(.*)", row)
+    if hit is None:
+        print(row)
+        continue
+    path, line, text = hit[1], int(hit[2]), hit[3]
+    lines, spans = allowed(path)
+    if line > len(lines) or lines[line - 1] != text:
+        print(row)
+        continue
+    masked = text
+    for start, end in reversed(spans.get(line, [])):
+        masked = masked[:start] + " " * (end - start) + masked[end:]
+    # The ORIGINAL GNU grep predicate judges every remaining byte. Only
+    # its no-match permits omission of this original, unmodified finding.
+    answer = subprocess.run(["grep", "-I", "-i", "-w", "-E", sys.argv[2]],
+                            input=masked.encode() + b"\n", capture_output=True)
+    if answer.returncode == 0:
+        print(row)
+    elif answer.returncode != 1:
+        sys.stderr.buffer.write(answer.stderr)
+        sys.exit(3)
+PY
+        ) || exit "$LINT_CANNOT_ANSWER"
+    fi
     kind=$(git_answer "$LINT" 0,1 grep -n -I -i -E \
         -e 'executor_?kind.*machine' \
         -e "kind[[:space:]]*[:=][[:space:]]*${Q}machine${Q}" \

@@ -1004,6 +1004,8 @@ async fn opus_5_5_is_priced_at_its_own_published_rates() {
 /// https://developers.openai.com/api/docs/pricing and `gemini-2.5-pro`
 /// off https://ai.google.dev/gemini-api/docs/pricing that day, so each
 /// row below is held to ITS page's read date, not to one date for all.
+/// `gpt-6.2-sol` joined on 2026-11-24 (backlog e80977eb), read off that
+/// pricing page and https://developers.openai.com/api/docs/models/gpt-6.2-sol.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_rate_card_is_each_published_page_as_read() {
     let db = TestDb::new().await;
@@ -1095,6 +1097,16 @@ async fn the_rate_card_is_each_published_page_as_read() {
             Some(100_000),
             Some(2_500_000),
         ),
+        // agent-codex's model since backlog e80977eb (David 2026-11-24):
+        // the same page and the model's own page, read 2026-11-24, price
+        // it as 6.1 is priced, Standard short context, 30m cache writes.
+        (
+            "gpt-6.2-sol",
+            2_000_000,
+            10_000_000,
+            Some(100_000),
+            Some(2_500_000),
+        ),
         // GPT-6 Sol's own Standard short-context page, fetched 2026-10-04.
         // API USD proxy per MTok, not actual Codex credit spend.
         (
@@ -1127,6 +1139,7 @@ async fn the_rate_card_is_each_published_page_as_read() {
     for (model, .., note) in &card {
         let read_on = match model.as_str() {
             "gpt-6-sol" => "fetched 2026-10-04",
+            "gpt-6.2-sol" => "read 2026-11-24",
             "gpt-6.1-sol" | "gemini-2.5-pro" => "read 2026-10-01",
             _ => "read 2026-09-25",
         };

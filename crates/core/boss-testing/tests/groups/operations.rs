@@ -21,6 +21,8 @@ mod host_check_sh;
 mod join_a_node_verbs_sh;
 #[path = "../node_maintenance_verbs_sh.rs"]
 mod node_maintenance_verbs_sh;
+#[path = "../node_reboot_sh.rs"]
+mod node_reboot_sh;
 #[path = "../node_roles_sh.rs"]
 mod node_roles_sh;
 #[path = "../ops_runner_approval_sh.rs"]

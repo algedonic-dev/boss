@@ -130,8 +130,11 @@ fn rendered_instances_have_distinct_required_nodes_and_no_cp1_fallback() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    // The playground stands on w-3, off the build node (backlog 2b7c78f8:
+    // its 2 vCPU / 4Gi request on w-1 was one of the reasons a fourth
+    // builder beside three gates waited in the scheduler).
     for (namespace, target, control_plane) in
-        [("boss", "cp-3", true), ("boss-playground", "w-1", false)]
+        [("boss", "cp-3", true), ("boss-playground", "w-3", false)]
     {
         let text = std::fs::read_to_string(out.join(namespace).join("boss.yaml")).unwrap();
         let deployment: Vec<Value> = yaml_serde::Deserializer::from_str(&text)
@@ -146,7 +149,7 @@ fn rendered_instances_have_distinct_required_nodes_and_no_cp1_fallback() {
         if !control_plane {
             assert!(spec["nodeSelector"]["node-role.kubernetes.io/control-plane"].is_null());
         }
-        for node in ["cp-1", "cp-2", "cp-3", "w-1", "w-2"] {
+        for node in ["cp-1", "cp-2", "cp-3", "w-1", "w-2", "w-3"] {
             let mut labels = BTreeMap::from([("kubernetes.io/hostname", node)]);
             if node.starts_with("cp-") {
                 labels.insert("node-role.kubernetes.io/control-plane", "");
@@ -204,7 +207,7 @@ fn placement_follows_instance_data_and_missing_placement_refuses_before_renderin
     .unwrap();
     let original =
         std::fs::read_to_string(repo_root().join("infra/cluster/instances.toml")).unwrap();
-    let changed = original.replace("stack_node = \"w-1\"", "stack_node = \"w-2\"");
+    let changed = original.replace("stack_node = \"w-3\"", "stack_node = \"w-2\"");
     assert_ne!(original, changed);
     std::fs::write(cluster.join("instances.toml"), &changed).unwrap();
     let out = tree.join("rendered");
@@ -238,7 +241,7 @@ fn placement_follows_instance_data_and_missing_placement_refuses_before_renderin
     ));
     assert!(!eligible(
         spec,
-        &BTreeMap::from([("kubernetes.io/hostname", "w-1")])
+        &BTreeMap::from([("kubernetes.io/hostname", "w-3")])
     ));
     std::fs::remove_dir_all(&out).unwrap();
     std::fs::write(
@@ -347,6 +350,70 @@ fn the_actual_boss_deployment_requires_cp3_and_keeps_its_unmeasured_limit() {
         boss[0]["resources"]["requests"]["memory"].as_str(),
         Some("4Gi")
     );
+}
+
+/// CLAUDE.md §9a: where each instance's stack stands lives twice — the
+/// placement row in infra/cluster/instances.toml, and the fixed targets of
+/// the stack memory reader (infra/forge/stack-memory.py), which reads the
+/// kubelet summary of the node it expects the stack on. Moving the
+/// playground off w-1 (backlog 2b7c78f8) without the reader would have
+/// left `read-stack-memory` answering `unavailable` for it on every run,
+/// silently. The reader's list is a fixed literal on purpose (no packet
+/// parameter, no arbitrary node), so this pins it to the rows.
+#[test]
+fn the_stack_memory_reader_targets_the_nodes_the_instances_declare() {
+    let rows = std::fs::read_to_string(repo_root().join("infra/cluster/instances.toml")).unwrap();
+    let value = |line: &str, key: &str| -> Option<String> {
+        let rest = line.trim().strip_prefix(key)?.trim_start();
+        let quoted = rest.strip_prefix('=')?.trim();
+        Some(quoted.trim_matches('"').to_string())
+    };
+    let mut declared: Vec<(String, String)> = Vec::new();
+    let mut namespace: Option<String> = None;
+    for line in rows.lines() {
+        if line.starts_with('[') {
+            namespace = None;
+        } else if let Some(ns) = value(line, "namespace") {
+            namespace = Some(ns);
+        } else if let Some(node) = value(line, "stack_node") {
+            declared.push((
+                namespace.clone().expect("namespace before stack_node"),
+                node,
+            ));
+        }
+    }
+    assert_eq!(
+        declared.len(),
+        2,
+        "two instances declare a stack node: {declared:?}"
+    );
+    let expected = format!(
+        "STACK_INSTANCES = ({})",
+        declared
+            .iter()
+            .map(|(ns, node)| format!("('{ns}', '{node}')"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let reader = std::fs::read_to_string(repo_root().join("infra/forge/stack-memory.py")).unwrap();
+    let line = reader
+        .lines()
+        .find(|l| l.starts_with("STACK_INSTANCES = "))
+        .expect("stack-memory.py declares its fixed targets as STACK_INSTANCES");
+    assert_eq!(
+        line, expected,
+        "the reader's targets drifted from instances.toml"
+    );
+    let allow = reader
+        .lines()
+        .find(|l| l.starts_with("STACK_NODES = "))
+        .expect("stack-memory.py declares its node allow-list as STACK_NODES");
+    for (_, node) in &declared {
+        assert!(
+            allow.contains(&format!("'{node}'")),
+            "STACK_NODES must admit {node}: {allow}"
+        );
+    }
 }
 
 #[test]

@@ -234,8 +234,9 @@
 #      than `measure` recorded. The `superseded` terminal is unchanged.
 #      A signed packet is never superseded.
 #  24. `measure` (2h) and `review` (4h) declare `duration_hours`, and
-#      agent-held-real-work-is-watched-hourly declares the same hours
-#      for both (held equal by platform_bundle_publish_to_github.rs).
+#      agent-held-real-work-is-watched-hourly names both and reads
+#      these hours off the packet's pinned version (its version 4,
+#      backlog 82007279; it restated them until then).
 #      Under a day on purpose: a packet superseded daily must still be
 #      able to raise its alarm first.
 #

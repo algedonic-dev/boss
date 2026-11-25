@@ -57,6 +57,24 @@ use boss_core::tenant_manifest::TenantToml;
 // from `infra/platform/workflows/*.toml` by build.rs, which carries
 // the reasoning.
 include!(concat!(env!("OUT_DIR"), "/platform_workflow_kinds.rs"));
+// `PLATFORM_STATION_FILES` — the platform's station rows as
+// (file name, text), compiled in from `infra/platform/stations/` by the
+// same build.rs (backlog e9bb77b3).
+include!(concat!(env!("OUT_DIR"), "/platform_station_files.rs"));
+
+/// The platform's station rows, parsed by the loader the seed publishes
+/// them with — what a tenant workflow's station audience and owner are
+/// judged against, because a tenant declares no stations of its own.
+fn platform_stations() -> Result<Vec<boss_jobs::stations::StationSpec>, String> {
+    let mut rows = Vec::new();
+    for (name, text) in PLATFORM_STATION_FILES {
+        let source = format!("infra/platform/stations/{name}");
+        rows.extend(
+            boss_jobs::seed_loader::parse_stations(text, &source).map_err(|e| e.to_string())?,
+        );
+    }
+    Ok(rows)
+}
 
 /// One file the product reads from a tenant directory. The order of
 /// [`CONTRACT`] is the order `check` reports and the doc's table.
@@ -723,6 +741,21 @@ fn parse_workflows(path: &Path, ctx: &Ctx) -> Result<String, String> {
     let specs = boss_jobs::seed_loader::load_workflows_with_owning_team(path, &ctx.tenant_id)
         .map_err(|e| e.to_string())?;
     refuse_if_stray(&read(path)?, "workflow", specs.len())?;
+    // The publish gate's station half, run where the loader's lint
+    // cannot: a station audience naming no station, or an owner that is
+    // no standing station, would publish a step no queue holds. Tenant
+    // run ad88fe8f's draft named `marketing` on four steps and passed
+    // here, with no marketing station anywhere (backlog e9bb77b3).
+    let stations = platform_stations()?;
+    let refused: Vec<String> = specs
+        .iter()
+        .filter_map(|s| boss_jobs::workflow_lint::gate_active_at(s, &stations).err())
+        .flatten()
+        .map(|e| e.to_string())
+        .collect();
+    if !refused.is_empty() {
+        return Err(refused.join("; "));
+    }
     let kinds: Vec<&str> = specs.iter().map(|s| s.kind.as_str()).collect();
     Ok(match kinds.len() {
         0 => "0 workflows".to_string(),
@@ -3733,6 +3766,119 @@ terminal = { outcome = "sponsored" }
         let wf = status_of(&r, "seeds/workflows.toml").unwrap();
         assert_eq!(wf.status, Status::Invalid, "{wf:?}");
         assert!(!wf.detail.is_empty());
+    }
+
+    /// One tenant workflow whose task step is for `station`, and whose
+    /// `metadata` is `metadata` (a TOML inline-table body, may be empty).
+    fn station_audience_workflow(station: &str, metadata: &str) -> String {
+        format!(
+            "[[workflow]]\nkind = \"plan-a-campaign\"\nlabel = \"Plan a campaign\"\n\
+             category = \"marketing\"\nsubject_kinds = [\"custom\"]\nmetadata = {{ {metadata} }}\n\n\
+             [[workflow.step]]\ntitle = \"draft-brief\"\nkind = \"task\"\nready_when = \"true\"\n\
+             audience = {{ station = \"{station}\" }}\n\n\
+             [[workflow.step]]\ntitle = \"planned\"\nkind = \"outcome\"\n\
+             ready_when = \"steps.draft-brief.done\"\n\
+             metadata_defaults = {{ outcome_kind = \"completed\" }}\n\
+             terminal = {{ outcome = \"planned\" }}\n"
+        )
+    }
+
+    /// A station audience names a station that exists (backlog e9bb77b3).
+    /// Tenant run ad88fe8f's draft declared `{ station = "marketing" }` on
+    /// four steps and this check said PASS, though no marketing station
+    /// exists anywhere: published, those steps would sit in no queue. A
+    /// tenant declares no stations file, so the roster is the platform's
+    /// own bundle, compiled in. The refusal names the step and the
+    /// station; a station the bundle declares passes.
+    #[test]
+    fn a_station_audience_naming_no_station_is_invalid_naming_the_step_and_the_station() {
+        let dir = scratch_dir("boss-cli-tenant-check-station-audience-missing");
+        put(&dir, "tenant.toml", "[meta]\ntenant_id = \"t\"\n");
+        put(
+            &dir,
+            "seeds/workflows.toml",
+            &station_audience_workflow("marketing", ""),
+        );
+        let wf = status_of(&check(&dir), "seeds/workflows.toml")
+            .unwrap()
+            .clone();
+        assert_eq!(wf.status, Status::Invalid, "{wf:?}");
+        assert!(wf.detail.contains("draft-brief"), "{wf:?}");
+        assert!(wf.detail.contains("`marketing`"), "{wf:?}");
+
+        let dir = scratch_dir("boss-cli-tenant-check-station-audience-present");
+        put(&dir, "tenant.toml", "[meta]\ntenant_id = \"t\"\n");
+        put(
+            &dir,
+            "seeds/workflows.toml",
+            &station_audience_workflow("design-review", ""),
+        );
+        let wf = status_of(&check(&dir), "seeds/workflows.toml")
+            .unwrap()
+            .clone();
+        assert_eq!(wf.status, Status::Ok, "{wf:?}");
+    }
+
+    /// The compiled station rows ARE `infra/platform/stations/` as the
+    /// seed loads it (CLAUDE.md §9a): a stale build would judge tenant
+    /// audiences against a roster the deployment no longer runs.
+    #[test]
+    fn the_compiled_station_rows_are_the_platform_station_bundle() {
+        let bundle = boss_jobs::seed_loader::load_stations(
+            boss_jobs::station_seed::platform_stations_path(),
+        )
+        .expect("the platform station bundle parses");
+        let names = |rows: &[boss_jobs::stations::StationSpec]| {
+            let mut n: Vec<String> = rows.iter().map(|s| s.name.clone()).collect();
+            n.sort();
+            n
+        };
+        let compiled = platform_stations().expect("the compiled rows parse");
+        assert_eq!(
+            names(&compiled),
+            names(&bundle),
+            "PLATFORM_STATION_FILES is not infra/platform/stations/*.toml — rebuild"
+        );
+    }
+
+    /// The owner half, judged by `station_tree::validate_protocol_owners`:
+    /// an owner id no active standing station carries is invalid, and the
+    /// engineering station's id passes.
+    #[test]
+    fn an_owner_naming_no_standing_station_is_invalid_naming_the_owner() {
+        let ghost = "00000000-0000-4000-8000-000000000000";
+        let dir = scratch_dir("boss-cli-tenant-check-owner-missing");
+        put(&dir, "tenant.toml", "[meta]\ntenant_id = \"t\"\n");
+        put(
+            &dir,
+            "seeds/workflows.toml",
+            &station_audience_workflow("design-review", &format!("owner = \"{ghost}\"")),
+        );
+        let wf = status_of(&check(&dir), "seeds/workflows.toml")
+            .unwrap()
+            .clone();
+        assert_eq!(wf.status, Status::Invalid, "{wf:?}");
+        assert!(wf.detail.contains(ghost), "{wf:?}");
+
+        let engineering = boss_jobs::seed_loader::load_stations(
+            boss_jobs::station_seed::platform_stations_path(),
+        )
+        .expect("the platform station bundle parses")
+        .into_iter()
+        .find(|s| s.name == "engineering")
+        .and_then(|s| s.id)
+        .expect("the bundle declares the engineering station with an id");
+        let dir = scratch_dir("boss-cli-tenant-check-owner-present");
+        put(&dir, "tenant.toml", "[meta]\ntenant_id = \"t\"\n");
+        put(
+            &dir,
+            "seeds/workflows.toml",
+            &station_audience_workflow("design-review", &format!("owner = \"{engineering}\"")),
+        );
+        let wf = status_of(&check(&dir), "seeds/workflows.toml")
+            .unwrap()
+            .clone();
+        assert_eq!(wf.status, Status::Ok, "{wf:?}");
     }
 
     /// The demo roster had one reader, boss-observability, and it

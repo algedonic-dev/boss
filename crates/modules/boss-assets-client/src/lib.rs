@@ -16,6 +16,7 @@
 
 use async_trait::async_trait;
 use boss_core::http_client::{self, HttpClientError, ServiceLabel};
+use boss_policy_client::User;
 
 /// Service-name marker for the shared [`HttpClientError`] —
 /// `Display` text reads `"assets service unreachable: …"`.
@@ -32,6 +33,9 @@ pub type AssetsClientError = HttpClientError<Assets>;
 
 /// Questions domain services ask assets before running destructive
 /// operations on their own data.
+/// The caller is the existing request's authenticated User, forwarded
+/// unchanged for the asset read policy decision. Neither an identityless
+/// request nor a refusal may be converted into a zero count.
 #[async_trait]
 pub trait AssetsClient: Send + Sync {
     /// Count of currently-open service tickets associated with the
@@ -39,6 +43,7 @@ pub trait AssetsClient: Send + Sync {
     /// boss-people account delete guard.
     async fn open_ticket_count_for_account(
         &self,
+        caller: &User,
         account_id: &str,
     ) -> Result<u64, AssetsClientError>;
 
@@ -46,7 +51,11 @@ pub trait AssetsClient: Send + Sync {
     /// decommissioned) that reference the given catalog SKU.
     /// Returns `0` for unknown SKUs. Used by the boss-catalog
     /// system-model delete guard.
-    async fn active_asset_count_for_sku(&self, sku: &str) -> Result<u64, AssetsClientError>;
+    async fn active_asset_count_for_sku(
+        &self,
+        caller: &User,
+        sku: &str,
+    ) -> Result<u64, AssetsClientError>;
 }
 
 /// Production `AssetsClient` that calls the assets HTTP API over
@@ -63,8 +72,28 @@ impl ReqwestAssetsClient {
         Self { base_url, http }
     }
 
-    async fn fetch_count(&self, url: &str) -> Result<u64, AssetsClientError> {
-        let body: serde_json::Value = http_client::get_json(&self.http, url).await?;
+    async fn fetch_count(&self, caller: &User, url: &str) -> Result<u64, AssetsClientError> {
+        // Forward the request's caller unchanged. The receiving CurrentUser
+        // extractor reads precisely this User JSON; machine auth alone is not
+        // authority to read the count. Never replace a missing caller here.
+        let caller = serde_json::to_string(caller)
+            .map_err(|e| AssetsClientError::MalformedBody(e.to_string()))?;
+        let response = self
+            .http
+            .get(url)
+            .header("x-boss-user", caller)
+            .send()
+            .await
+            .map_err(|e| AssetsClientError::Unreachable(e.to_string()))?;
+        if !response.status().is_success() {
+            return Err(AssetsClientError::UnexpectedStatus(
+                response.status().as_u16(),
+            ));
+        }
+        let body: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| AssetsClientError::MalformedBody(e.to_string()))?;
         body.get("count")
             .and_then(|v| v.as_u64())
             .ok_or_else(|| AssetsClientError::MalformedBody(format!("missing count in {body}")))
@@ -75,18 +104,23 @@ impl ReqwestAssetsClient {
 impl AssetsClient for ReqwestAssetsClient {
     async fn open_ticket_count_for_account(
         &self,
+        caller: &User,
         account_id: &str,
     ) -> Result<u64, AssetsClientError> {
         let url = format!(
             "{}/api/assets/accounts/{}/open-tickets/count",
             self.base_url, account_id
         );
-        self.fetch_count(&url).await
+        self.fetch_count(caller, &url).await
     }
 
-    async fn active_asset_count_for_sku(&self, sku: &str) -> Result<u64, AssetsClientError> {
+    async fn active_asset_count_for_sku(
+        &self,
+        caller: &User,
+        sku: &str,
+    ) -> Result<u64, AssetsClientError> {
         let url = format!("{}/api/assets/kb/{}/active-count", self.base_url, sku);
-        self.fetch_count(&url).await
+        self.fetch_count(caller, &url).await
     }
 }
 
@@ -186,12 +220,17 @@ impl FakeAssetsClient {
 impl AssetsClient for FakeAssetsClient {
     async fn open_ticket_count_for_account(
         &self,
+        _caller: &User,
         account_id: &str,
     ) -> Result<u64, AssetsClientError> {
         self.answer(account_id)
     }
 
-    async fn active_asset_count_for_sku(&self, sku: &str) -> Result<u64, AssetsClientError> {
+    async fn active_asset_count_for_sku(
+        &self,
+        _caller: &User,
+        sku: &str,
+    ) -> Result<u64, AssetsClientError> {
         self.answer(sku)
     }
 }
@@ -200,16 +239,73 @@ impl AssetsClient for FakeAssetsClient {
 mod tests {
     use super::*;
 
+    fn caller() -> User {
+        User {
+            id: "fixture-delete-reader".into(),
+            role: "fixture-asset-reader".into(),
+            access_tier: boss_policy_client::AccessTier::User,
+            territory_account_ids: vec!["fixture-account".into()],
+            direct_report_ids: vec!["fixture-report".into()],
+            department: Some("fixture-department".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn count_requests_preserve_the_request_caller_on_the_wire() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for account in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client =
+                ReqwestAssetsClient::new(format!("http://{}", listener.local_addr().unwrap()));
+            let served = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let mut buf = [0; 4096];
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert_ne!(n, 0);
+                    head.extend_from_slice(&buf[..n]);
+                }
+                socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{\"count\":0}").await.unwrap();
+                String::from_utf8(head).unwrap()
+            });
+            let count = if account {
+                client
+                    .open_ticket_count_for_account(&caller(), "fixture-account")
+                    .await
+            } else {
+                client
+                    .active_asset_count_for_sku(&caller(), "fixture-sku")
+                    .await
+            };
+            assert_eq!(count.unwrap(), 0);
+            let head = served.await.unwrap();
+            let caller = head
+                .lines()
+                .find_map(|line| line.strip_prefix("x-boss-user: "))
+                .unwrap_or_else(|| {
+                    panic!("count request omitted the authenticated caller: {head}")
+                });
+            let received: serde_json::Value = serde_json::from_str(caller).unwrap();
+            assert_eq!(received, serde_json::to_value(self::caller()).unwrap());
+        }
+    }
+
     #[tokio::test]
     async fn with_count_returns_constant_and_records_calls() {
         let fake = FakeAssetsClient::with_count(3);
         assert_eq!(
-            fake.open_ticket_count_for_account("account-1")
+            fake.open_ticket_count_for_account(&caller(), "account-1")
                 .await
                 .unwrap(),
             3
         );
-        assert_eq!(fake.active_asset_count_for_sku("sku-a").await.unwrap(), 3);
+        assert_eq!(
+            fake.active_asset_count_for_sku(&caller(), "sku-a")
+                .await
+                .unwrap(),
+            3
+        );
         assert_eq!(fake.calls(), vec!["account-1", "sku-a"]);
     }
 
@@ -219,13 +315,13 @@ mod tests {
         map.insert("account-1".to_string(), 5u64);
         let fake = FakeAssetsClient::with_per_account(map);
         assert_eq!(
-            fake.open_ticket_count_for_account("account-1")
+            fake.open_ticket_count_for_account(&caller(), "account-1")
                 .await
                 .unwrap(),
             5
         );
         assert_eq!(
-            fake.open_ticket_count_for_account("account-2")
+            fake.open_ticket_count_for_account(&caller(), "account-2")
                 .await
                 .unwrap(),
             0
@@ -235,7 +331,10 @@ mod tests {
     #[tokio::test]
     async fn unreachable_fails_every_call() {
         let fake = FakeAssetsClient::unreachable("connection refused");
-        let err = fake.active_asset_count_for_sku("sku-a").await.unwrap_err();
+        let err = fake
+            .active_asset_count_for_sku(&caller(), "sku-a")
+            .await
+            .unwrap_err();
         assert!(matches!(err, AssetsClientError::Unreachable(_)));
     }
 }

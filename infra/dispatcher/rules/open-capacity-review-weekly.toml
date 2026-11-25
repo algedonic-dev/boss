@@ -1,0 +1,34 @@
+# Design 27c94d85, car 1 / f75cebe0. Weekly, in normal backlog order.
+# The first anchor is the next Monday after authoring; the clock fires
+# at its existing UTC day boundary. No ad hoc hardware review is filed
+# or purchase authorized by adding this row.
+#
+# One company-wide identity, including ad hoc reviews: capacity-review
+# about custom:estate-capacity. An open review suppresses a twin. Keep
+# the guard exactly on the literal identity jobs.spawn files below:
+# cadence_roster::clock_cadences derives its weekly expectation and
+# OpenPacket guard from this shape. The silence sweep reports the
+# holding packet as SUPPRESSED and alarms on prolonged suppression.
+# A guard is not permission to retire the cadence; after that packet
+# closes, the next weekly firing still opens a review. No second list
+# of expected cadences or hardcoded balance lives here.
+
+[[rule]]
+name = "open-capacity-review-weekly"
+version = 1
+why = """
+A TIMER, the standing exemption: a week passing is not a packet event.
+David approved a weekly capacity review in design 27c94d85 so hardware
+needs are anticipated, after checking whether existing equipment can
+answer them. This rule only files the capacity-review protocol, whose
+steps own measurement, use-first, proposals and the human decisions.
+One open company-wide review suppresses its twin, with that suppression
+watched by the existing cadence silence sweep. It neither purchases nor
+provisions hardware and does not raise this work above normal priority.
+"""
+schedule = { cadence = "weekly", anchor_date = "2026-11-16" }
+when = 'NOT open_job_exists("capacity-review", "estate-capacity")'
+
+[[rule.do]]
+handler = "jobs.spawn"
+args = { kind = '"capacity-review"', subject_kind = '"custom"', subject = '"estate-capacity"', title = '"Weekly estate capacity review"', "metadata.trigger" = '"weekly"', "metadata.area" = '"estate"', "metadata.design" = '"27c94d85-fa02-4890-9810-10435ea483a3"' }

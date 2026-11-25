@@ -83,6 +83,7 @@ fn scheduled_credential() -> CredentialRow {
         rotation_policy: "scheduled".into(),
         rotated_at: None,
         notes: String::new(),
+        retired_at: None,
     }
 }
 

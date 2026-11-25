@@ -171,6 +171,12 @@ def fixture_root():
     return Path(tempfile.mkdtemp(prefix=f"artifact-inventory-{os.getuid()}-{os.getpid()}-", dir=base))
 
 
+def disk_sample(free_blocks):
+    """A complete statvfs input; shared gate disk activity is not fixture data."""
+    return os.statvfs_result((4096, 4096, 268435456, free_blocks, free_blocks,
+                             1000000, 999999, 999999, 0, 255))
+
+
 def plant(path, data, age_s):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
@@ -514,9 +520,46 @@ class InventoryTests(unittest.TestCase):
         plant(self.scratch / "run-a/a.json", b"a" * 10, 9 * DAY)
         plant(self.sessions / "s/t.jsonl", b"t" * 10, 9 * DAY)
         proc = fake_proc(self.root)
-        first, second = self.run_inventory(proc), self.run_inventory(proc)
-        first.pop("mount"), second.pop("mount")
+        # 71bea6c2, repeated by gate38f51d29: free disk is an input too.
+        # Dropping mount left its live reading in retention.says, so an
+        # unrelated writer could break equality. Fix the sample, then
+        # compare the WHOLE report, including both representations.
+        with patch.object(inv.os, "statvfs", return_value=disk_sample(129189806)):
+            first, second = self.run_inventory(proc), self.run_inventory(proc)
         self.assertEqual(json.dumps(first, sort_keys=True), json.dumps(second, sort_keys=True))
+
+    def test_changed_disk_samples_change_both_measurement_and_retention_without_mutation(self):
+        plant(self.scratch / "run-a/a.json", b"a" * 10, 9 * DAY)
+        plant(self.sessions / "s/t.jsonl", b"t" * 10, 9 * DAY)
+        proc = fake_proc(self.root)
+        before = tree_state(self.root)
+        with patch.object(inv.os, "statvfs", side_effect=[disk_sample(129189806),
+                                                         disk_sample(129187185)]):
+            first, second = self.run_inventory(proc), self.run_inventory(proc)
+        self.assertEqual(first["mount"]["free_bytes"], 129189806 * 4096)
+        self.assertEqual(second["mount"]["free_bytes"], 129187185 * 4096)
+        self.assertIn("492.82 GiB free", first["retention"]["says"])
+        self.assertIn("492.81 GiB free", second["retention"]["says"])
+        self.assertNotEqual(first["retention"]["says"], second["retention"]["says"])
+        self.assertEqual(first["families"], second["families"])
+        self.assertEqual(first["totals"], second["totals"])
+        self.assertFalse(first["mutated"])
+        self.assertFalse(second["mutated"])
+        self.assertEqual(before, tree_state(self.root))
+
+    def test_a_denied_disk_sample_remains_unread_and_does_not_claim_the_reserve_is_met(self):
+        proc = fake_proc(self.root)
+        before = tree_state(self.root)
+        with patch.object(inv.os, "statvfs", side_effect=PermissionError(13, "Permission denied")):
+            report = self.run_inventory(proc)
+        self.assertEqual(report["mount"]["unread"], "Permission denied")
+        self.assertNotIn("free_bytes", report["mount"])
+        self.assertIsNone(report["retention"]["met"])
+        self.assertIsNone(report["retention"]["shortfall_bytes"])
+        self.assertIn("unread (Permission denied), so its reserve cannot be judged",
+                      report["retention"]["says"])
+        self.assertFalse(report["mutated"])
+        self.assertEqual(before, tree_state(self.root))
 
     def test_the_real_kernel_names_this_process_as_the_writer(self):
         live = plant(self.scratch / "run-a/live.log", b"l" * 10, 9 * DAY)

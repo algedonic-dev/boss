@@ -2,7 +2,7 @@
   {
     "id": "agent-codex",
     "display_name": "Codex (engineering)",
-    "default_model": "gpt-6.1-sol",
+    "default_model": "gpt-6.2-sol",
     "aliases": ["codex@algedonic.dev"],
     "role": "platform-admin",
     "department": "it",

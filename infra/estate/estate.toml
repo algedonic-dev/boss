@@ -171,7 +171,7 @@ cpu = 12
 memory_gb = 31
 disk_gb = 236
 disks = [{ model = "SAMSUNG MZALQ256HBJD-00BL2", size_bytes = 256060514304 }]
-notes = "Most cores of the three control-plane nodes, and an etcd member — a stall here is felt by every node whose KubePrism routes to its apiserver (incident a398c4d3, 2026-09-11). Registered BOSS stack placement is required per instance: production on cp-3 and playground on w-1 (instances.toml). The dev pod is NOT pinned here: it prefers the build node w-1 (boss-dev.yaml nodeAffinity)."
+notes = "Most cores of the three control-plane nodes, and an etcd member — a stall here is felt by every node whose KubePrism routes to its apiserver (incident a398c4d3, 2026-09-11). Registered BOSS stack placement is required per instance: production on cp-3 and playground on w-3, off the build node since backlog 2b7c78f8 (instances.toml). The dev pod is NOT pinned here: it prefers the build node w-1 (boss-dev.yaml nodeAffinity)."
 
 [[node]]
 id = "cp-3"
@@ -230,7 +230,7 @@ cpu = 8
 memory_gb = 63
 disk_gb = 447
 disks = [{ model = "SSDSC2BB480G7R", size_bytes = 480103981056 }, { model = "ST1000VX005-2EZ1", size_bytes = 1000204886016 }]
-notes = "THE DATA NODE (boss.dev/purpose=database), design 3c475a19: the system-of-record PostgreSQL and durable Longhorn on its two Micron 7400 PRO 960 GB drives, fitted in its PCIe adapter cards on 2026-11-11 after the join and not yet read by any door; the dev pod standby host (47601829); never a build node or a control plane. Joined 2026-11-11 by network boot from the forge (car d825bd38). Installed on the SSDSC2BB480G7R (wwid naa.55cd2e414e09e330); the 1 TB ST1000VX005-2EZ1 is rotational, unused, and not in the placement."
+notes = "THE DATA NODE (boss.dev/purpose=database), design 3c475a19: the system-of-record PostgreSQL and durable Longhorn on its two Micron 7400 PRO 960 GB drives, fitted in its PCIe adapter cards on 2026-11-11 after the join and not yet read by any door; the dev pod standby host (47601829); the playground stack (instances.toml, backlog 2b7c78f8: an application stack, not a build); never a build node or a control plane. Joined 2026-11-11 by network boot from the forge (car d825bd38). Installed on the SSDSC2BB480G7R (wwid naa.55cd2e414e09e330); the 1 TB ST1000VX005-2EZ1 is rotational, unused, and not in the placement."
 
 [[node]]
 id = "forge"

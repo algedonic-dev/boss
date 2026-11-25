@@ -2,8 +2,8 @@
 # verb acts on, and whether it may (backlog f0aaa72f; design 8457c07b,
 # the w-1 second-NVMe window). Sourced by cordon-node.sh, shutdown-node.sh,
 # talos-get.sh, talos-read-diskstats.sh, node-status.sh, node-disk-usage.sh,
-# node-converge.sh, wipe-a-partition.sh, node-labels.sh, node-pods.sh and
-# registry-probe.sh, so the verbs cannot disagree about
+# node-converge.sh, wipe-a-partition.sh, node-labels.sh, node-pods.sh,
+# registry-probe.sh and reboot-node.sh, so the verbs cannot disagree about
 # what a worker is, which pods a drain evicts, or which budgets hold it
 # (CLAUDE.md §9a).
 #
@@ -126,12 +126,14 @@ node_require_worker() {
 }
 
 # node_require_talos <node> — refuse unless the registry's primary role
-# is one of the two Talos roles (after node_read_registry). The one verb
-# that may act on a control plane uses this in place of
+# is one of the two Talos roles (after node_read_registry). The two verbs
+# that may act on a control plane use this in place of
 # node_require_worker: node-converge (backlog 9d56c616), because design
 # 1bc4b4ed decided the per-node declaration is converged on EVERY node
-# that has one, and bounded the act instead — no reboot, ever, and a
-# passkey on the rendered diff. A node with no Talos role has no Talos
+# that has one, and bounded the act instead — no reboot, and a passkey on
+# the rendered diff; and reboot-node (backlog 1695feb6, David 2026-10-18
+# reopening 1bc4b4ed for reboot), bounded by an etcd quorum check and a
+# passkey on the rendered plan. A node with no Talos role has no Talos
 # API and no declaration, so it is refused before any door opens.
 node_require_talos() {
     case "$NODE_ROLE" in
@@ -234,6 +236,48 @@ node_pods() {
                 stays: ((.metadata.annotations // {})["kubernetes.io/config.mirror"] != null or ($o.kind // "") == "DaemonSet") }]
             | sort_by(.ref)' "$WORK/pods.json" > "$WORK/pods.sel" 2> "$WORK/pods.jq"; then
         NODE_ERR="the pod list for $1 would not parse: $(tr '\n' ' ' < "$WORK/pods.jq")"
+        return 1
+    fi
+}
+
+# node_longhorn_volumes <node> — every Longhorn volume with a HEALTHY
+# replica on <node>, into $WORK/lhvols.json as [{name, pvc, state,
+# robustness, attached, last}] sorted by name: pvc "<ns>/<claim>" or "",
+# attached the node its engine runs on ("" detached), and last true when
+# no healthy replica of it is on any other node. Returns 1 with NODE_ERR
+# set when it could not look.
+#
+# Healthy is Longhorn's own test for a replica a budget protects:
+# spec.healthyAt set and spec.failedAt empty. ONE reading for node-status
+# (the volumes that hold a drain) and reboot-node (the volumes a reboot
+# takes offline), so the two cannot disagree about which replica is a
+# volume's last (CLAUDE.md §9a; backlog 1695feb6, review 44ef5a88).
+node_longhorn_volumes() {
+    local lh=longhorn-system
+    # shellcheck disable=SC2086 # K is one line the door prints to be word-split
+    if ! $K get replicas.longhorn.io -n "$lh" -o json --request-timeout=30s > "$WORK/replicas.json" 2> "$WORK/replicas.err"; then
+        NODE_ERR="replicas.longhorn.io: $(tr '\n' ' ' < "$WORK/replicas.err")"
+        return 1
+    fi
+    # shellcheck disable=SC2086
+    if ! $K get volumes.longhorn.io -n "$lh" -o json --request-timeout=30s > "$WORK/volumes.json" 2> "$WORK/volumes.err"; then
+        NODE_ERR="volumes.longhorn.io: $(tr '\n' ' ' < "$WORK/volumes.err")"
+        return 1
+    fi
+    if ! jq -c --arg n "$1" --slurpfile vols "$WORK/volumes.json" '
+            [.items[] | select((.spec.healthyAt // "") != "" and (.spec.failedAt // "") == "")] as $h
+            | [$h[] | select(.spec.nodeID == $n) | .spec.volumeName] | unique
+            | map(. as $v
+                | ([$vols[0].items[]? | select(.metadata.name == $v)] | .[0]) as $vo
+                | ($vo.status.kubernetesStatus // {}) as $ks
+                | { name: $v,
+                    pvc: (if ($ks.pvcName // "") != "" then "\($ks.namespace)/\($ks.pvcName)" else "" end),
+                    state: ($vo.status.state // "state unread"),
+                    robustness: ($vo.status.robustness // "unread"),
+                    attached: ($vo.status.currentNodeID // ""),
+                    last: ([$h[] | select(.spec.volumeName == $v and .spec.nodeID != $n)] | length == 0) })' \
+            "$WORK/replicas.json" > "$WORK/lhvols.json" 2> "$WORK/lhvols.err"; then
+        NODE_ERR="replicas.longhorn.io would not parse: $(tr '\n' ' ' < "$WORK/lhvols.err")"
         return 1
     fi
 }

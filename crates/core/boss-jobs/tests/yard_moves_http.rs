@@ -256,7 +256,7 @@ async fn the_page_is_the_record_after_a_seq_with_the_undrawn_routes_it_took() {
 /// mover's row active, so after every deploy that touched the mover the
 /// two answers disagreed. A superseded mover's row is its own
 /// disposition and its own count, the raw total is conserved, and what
-/// the band counts is exactly `active` plus `unknown`.
+/// the band counts is exactly `active`.
 #[tokio::test]
 async fn a_superseded_movers_row_is_its_own_disposition_and_the_band_counts_only_active() {
     let app = app_on(
@@ -285,9 +285,14 @@ async fn a_superseded_movers_row_is_its_own_disposition_and_the_band_counts_only
         "it names the mover that wrote it"
     );
     let history = &body["history"];
-    assert_eq!(history["raw"], 6, "the raw total is conserved: {history}");
-    assert_eq!(history["active"], 5, "{history}");
-    assert_eq!(history["superseded_mover"], 1, "{history}");
+    assert_eq!(
+        history,
+        &serde_json::json!({"raw": 6, "active": 5, "superseded_mover": 1}),
+        "the raw total is conserved, in the read's two classes: {history}"
+    );
+    // The correction ledger is retired (backlog a9c424ee): the read
+    // carries no `corrections`, and no row has a third disposition.
+    assert!(body.get("corrections").is_none(), "{body}");
     // The band's crossings are the active rows: seq 4 and 5 are the two
     // undeclared shed -> arrivals among them, and seq 6 is not counted.
     assert_eq!(body["undeclared"]["moves"], 2, "{body}");
@@ -296,6 +301,60 @@ async fn a_superseded_movers_row_is_its_own_disposition_and_the_band_counts_only
         body["undeclared"].get("mover_build").is_some(),
         "the version names its build (null only when unstamped): {body}"
     );
+}
+
+/// THE REPLAY-ERA CORRECTION DOORS ARE GONE (backlog a9c424ee). The
+/// diagnosis, admission-observation, correction and withdrawal routes
+/// under one recorded move served the replay scrubber, whose UI was
+/// deleted in 7381cde96 (2026-11-08); measured 2026-11-21, the log held
+/// two diagnoses and one admission observation, the newest 35 days old,
+/// and never a correction or a withdrawal. Each of the five shapes now
+/// answers no route, on a router whose moves read still answers 200 —
+/// the control that tells a deleted door from an unwired record.
+#[tokio::test]
+async fn the_retired_move_correction_doors_answer_no_route() {
+    let app = app(true).await;
+    let (status, body) = get(app.clone(), "/api/yard/moves", "operator").await;
+    assert_eq!(status, StatusCode::OK, "the control read answers: {body}");
+    let diagnosis = Uuid::from_u128(0xd1a6);
+    let request = Uuid::from_u128(0x0b5e);
+    for (method, uri) in [
+        ("POST", "/api/yard/moves/1/diagnoses".to_string()),
+        (
+            "POST",
+            format!("/api/yard/moves/1/diagnoses/{diagnosis}/admission-observations"),
+        ),
+        (
+            "GET",
+            format!("/api/yard/moves/1/diagnoses/{diagnosis}/admission-observations/{request}"),
+        ),
+        ("POST", "/api/yard/moves/1/corrections".to_string()),
+        ("POST", "/api/yard/moves/1/withdrawals".to_string()),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(&uri)
+                    .header("x-boss-user", user("operator"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"request_id":"00000000-0000-0000-0000-000000000001"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                resp.status(),
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+            ),
+            "{method} {uri} still answers {}",
+            resp.status()
+        );
+    }
 }
 
 #[tokio::test]

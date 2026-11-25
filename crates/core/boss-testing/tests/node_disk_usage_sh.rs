@@ -467,3 +467,322 @@ fn the_verb_file_bounds_what_a_packet_can_ask() {
     assert!(!about.contains("MUTATING"), "{about}");
     assert!(v["effect"].is_null(), "a read declares no effect");
 }
+
+// The first attribution slice collects complete, bounded source documents;
+// it does not interpret an orphan count or a volume's actualSize as disk bytes.
+#[test]
+fn disk_evidence_retains_native_documents_without_inventing_allocated_bytes() {
+    let e = Estate::new("disk-evidence-native-documents");
+    let stub = STUB.replace("case \"$1 $2\" in", "[ ! -f \"$S/deny-$2\" ] || { echo 'Forbidden: original native denial' >&2; exit 1; }\ncase \"$1 $2\" in").replace(
+        "\"get node\")",
+        r#""get namespace" | "get daemonset" | "get customresourcedefinition")
+    echo 'fixture native warning' >&2
+    cat "$S/$2.json"; exit 0 ;;
+"get orphans.longhorn.io")
+    # kubectl v1.33.3 ordinary get reassembles this generic envelope;
+    # it loses the server's resourceVersion and pagination witness.
+    echo 'fixture native warning' >&2
+    jq '{apiVersion:"v1",kind:"List",metadata:{resourceVersion:""},items:.items}' "$S/orphans.longhorn.io.json"
+    exit $? ;;
+"get node")"#,
+    ).replace(
+        "\"get --raw\")",
+        r#""get --raw")
+    if [ "$3" = /apis/longhorn.io/v1beta2/namespaces/longhorn-system/orphans ]; then
+        [ "$#" -eq 4 ] && [ "$4" = --request-timeout=20s ] || { echo 'stub: raw read has unexpected flags' >&2; exit 2; }
+        [ ! -f "$S/deny-orphans.longhorn.io" ] || { echo 'Forbidden: original native denial' >&2; exit 1; }
+        echo 'fixture native warning' >&2
+        cat "$S/orphans.longhorn.io.json"; exit 0
+    fi"#,
+    );
+    write_exec(&e.dir.join("bin/sudo"), &stub);
+    let identity = |kind: &str, name: &str, namespace: Option<&str>| {
+        let mut v = json!({"apiVersion":"v1","kind":kind,"metadata":{"name":name,"uid":format!("{name}-uid"),"resourceVersion":"123"}});
+        if let Some(ns) = namespace {
+            v["metadata"]["namespace"] = json!(ns);
+        }
+        v
+    };
+    let ns = identity("Namespace", "longhorn-system", None);
+    e.state("namespace.json", &ns.to_string());
+    let mut node = identity("Node", "w-2", None);
+    node["status"] = json!({"addresses":[{"type":"InternalIP","address":test_net_1(16).to_string()}],"nodeInfo":{"kubeletVersion":"v1.33.3","osImage":"Talos (v1.10.7)"}});
+    e.state("node-w-2.json", &node.to_string());
+    let mut ds = identity("DaemonSet", "longhorn-manager", Some("longhorn-system"));
+    ds["apiVersion"] = json!("apps/v1");
+    ds["spec"] = json!({"template":{"spec":{"containers":[{"name":"longhorn-manager","image":"longhornio/longhorn-manager:v1.11.3"}]}}});
+    e.state("daemonset.json", &ds.to_string());
+    let mut crd = identity("CustomResourceDefinition", "orphans.longhorn.io", None);
+    crd["apiVersion"] = json!("apiextensions.k8s.io/v1");
+    crd["spec"] = json!({"group":"longhorn.io","scope":"Namespaced","names":{"plural":"orphans","kind":"Orphan","listKind":"OrphanList"},"versions":[{"name":"v1beta2","served":true,"storage":true,"schema":{"openAPIV3Schema":{"type":"object"}}}]});
+    e.state("customresourcedefinition.json", &crd.to_string());
+    let orphans = json!({"apiVersion":"longhorn.io/v1beta2","kind":"OrphanList","metadata":{"resourceVersion":"456"},"items":[{"apiVersion":"longhorn.io/v1beta2","kind":"Orphan","metadata":{"name":"unmeasured","namespace":"longhorn-system","uid":"orphan-uid","resourceVersion":"450"},"spec":{"nodeID":"w-2","orphanType":"replica","parameters":{"DiskPath":"/do/not/follow","DiskUUID":"disk-uuid-1"}},"status":{"conditions":[]}}]});
+    e.state("orphans.longhorn.io.json", &orphans.to_string());
+    let mut lh = identity("Node", "w-2", Some("longhorn-system"));
+    lh["apiVersion"] = json!("longhorn.io/v1beta2");
+    lh["spec"] = json!({"disks":{"disk-one":{"path":"/var/lib/longhorn"}}});
+    lh["status"] = json!({"diskStatus":{"disk-one":{"diskUUID":"disk-uuid-1"}}});
+    e.state("lhnode-w-2.json", &lh.to_string());
+    // Positive tool-envelope control: the old argv must see a real generic
+    // kubectl List, not the typed server body that only --raw preserves.
+    let ordinary = Command::new(e.dir.join("bin/sudo"))
+        .args([
+            "--kubeconfig=/kc",
+            "get",
+            "orphans.longhorn.io",
+            "-n",
+            "longhorn-system",
+            "--chunk-size=64",
+            "-o",
+            "json",
+        ])
+        .env("STUB_ARGV", e.dir.join("ordinary-argv"))
+        .env("STUB_STATE", e.dir.join("state"))
+        .output()
+        .unwrap();
+    assert!(ordinary.status.success(), "{}", text(&ordinary));
+    let ordinary_list: Value = serde_json::from_slice(&ordinary.stdout).unwrap();
+    assert_eq!(ordinary_list["apiVersion"], "v1");
+    assert_eq!(ordinary_list["kind"], "List");
+    assert_eq!(ordinary_list["metadata"], json!({"resourceVersion":""}));
+    assert_eq!(ordinary_list["items"], orphans["items"]);
+    let run = |args: &[&str]| {
+        let path = format!(
+            "{}:{}",
+            e.dir.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        Command::new("bash")
+            .arg(repo_root().join("infra/forge/node-disk-evidence.sh"))
+            .args(args)
+            .env("PATH", path)
+            .env_remove("HOME")
+            .env_remove("BOSS_JOBS_URL")
+            .env("BOSS_SOR_ENV", e.dir.join("absent-sor.env"))
+            .env("BOSS_MACHINE_TOKEN_DIR", e.dir.join("no-machine-token"))
+            .env(
+                "BOSS_ESTATE_NODES_URL",
+                format!("file://{}", e.dir.join("nodes.json").display()),
+            )
+            .env("BOSS_FORGE_REGISTRY_HOST", "reg.test")
+            .env("BOSS_OPS_DIR", e.dir.join("boss-ops"))
+            .env("STUB_ARGV", e.dir.join("argv"))
+            .env("STUB_STATE", e.dir.join("state"))
+            .output()
+            .unwrap()
+    };
+    let decode = |encoded: &str| {
+        write_file(&e.dir.join("original.b64"), encoded);
+        let o = Command::new("base64")
+            .arg("--decode")
+            .arg(e.dir.join("original.b64"))
+            .output()
+            .unwrap();
+        assert!(o.status.success());
+        o.stdout
+    };
+    let o = run(&["w-2"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(
+        decode(
+            v["raw_stderr_base64"]["orphans"]
+                .as_str()
+                .expect("successful native warnings must survive collection")
+        ),
+        b"fixture native warning\n"
+    );
+    for (name, original) in [
+        ("node", &node),
+        ("namespace", &ns),
+        ("manager_desired", &ds),
+        ("orphan_crd", &crd),
+        ("orphans", &orphans),
+        ("longhorn_node", &lh),
+    ] {
+        assert_eq!(
+            decode(v["raw_documents_base64"][name].as_str().unwrap()),
+            original.to_string().as_bytes(),
+            "full original {name}"
+        );
+    }
+    assert_eq!(v["identities"]["node"]["uid"], "w-2-uid");
+    assert!(
+        v.get("documents").is_none(),
+        "do not duplicate whole parsed documents alongside originals"
+    );
+    assert_eq!(v["attribution"]["allocated_bytes"], "UNKNOWN");
+    assert_eq!(v["attribution"]["remainder_bytes"], "UNAVAILABLE");
+    assert!(v["collection_started_at"].as_str().is_some());
+    assert!(v["collection_finished_at"].as_str().is_some());
+    let calls = e.calls();
+    assert_eq!(calls.len(), 6, "{calls:?}");
+    assert!(
+        calls
+            .iter()
+            .all(|c| c.starts_with("get ") && !c.contains("/do/not/follow"))
+    );
+    assert_eq!(
+        calls.iter().filter(|c| c.starts_with("get --raw ")).collect::<Vec<_>>(),
+        [&"get --raw /apis/longhorn.io/v1beta2/namespaces/longhorn-system/orphans --request-timeout=20s".to_string()]
+    );
+    // The complete native documents are evidence even when no size exists.
+    // Paging, identity, version and oversized inputs must not appear complete.
+    for bad in [
+        json!({"apiVersion":"longhorn.io/v1beta2","kind":"OrphanList","metadata":{"resourceVersion":"456","continue":"next"},"items":[]}),
+        json!({"apiVersion":"longhorn.io/v1beta2","kind":"OrphanList","metadata":{"resourceVersion":"456","remainingItemCount":1},"items":[]}),
+        json!({"apiVersion":"longhorn.io/v1beta2","kind":"OrphanList","metadata":{},"items":[]}),
+        json!({"apiVersion":"longhorn.io/v999","kind":"OrphanList","metadata":{"resourceVersion":"456"},"items":[]}),
+        json!({"apiVersion":"longhorn.io/v1beta2","kind":"OrphanList","metadata":{"resourceVersion":"456"},"items":[{"apiVersion":"longhorn.io/v1beta2","kind":"Orphan","metadata":{"namespace":"other","name":"bad","uid":"bad","resourceVersion":"1"}}]}),
+    ] {
+        e.state("orphans.longhorn.io.json", &bad.to_string());
+        let o = run(&["w-2"]);
+        assert!(!o.status.success(), "accepted {bad}: {}", text(&o));
+        assert!(o.stdout.is_empty(), "no apparently complete prefix");
+        assert!(text(&o).contains("CANNOT ANSWER"));
+    }
+    e.state("orphans.longhorn.io.json", &orphans.to_string());
+    // No size decoding occurs, even when the source carries malformed,
+    // negative or future-version fields; the original document stays intact.
+    for size in [Value::Null, json!("not-a-size"), json!(-1), json!(17)] {
+        let mut raw = orphans.clone();
+        raw["items"][0]["status"]["size"] = size;
+        e.state("orphans.longhorn.io.json", &raw.to_string());
+        let o = run(&["w-2"]);
+        assert!(o.status.success(), "{}", text(&o));
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+        let original: Value = serde_json::from_slice(&decode(
+            v["raw_documents_base64"]["orphans"].as_str().unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(original, raw);
+        assert_eq!(v["attribution"]["allocated_bytes"], "UNKNOWN");
+    }
+    let raw_body = format!(
+        " \n{}\n",
+        orphans.to_string().replace(
+            "\"conditions\":[]",
+            "\"conditions\":[],\"uninterpretedSize\":9007199254740993"
+        )
+    );
+    e.state("orphans.longhorn.io.json", &raw_body);
+    let o = run(&["w-2"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(
+        decode(v["raw_documents_base64"]["orphans"].as_str().unwrap()),
+        raw_body.as_bytes(),
+        "whitespace and integers above jq's exact range survive in the original artifact"
+    );
+    e.state("orphans.longhorn.io.json", &orphans.to_string());
+    for resource in [
+        "node",
+        "namespace",
+        "daemonset",
+        "customresourcedefinition",
+        "orphans.longhorn.io",
+        "nodes.longhorn.io",
+    ] {
+        e.state(&format!("deny-{resource}"), "deny");
+        let o = run(&["w-2"]);
+        assert!(!o.status.success(), "denied {resource}: {}", text(&o));
+        assert!(o.stdout.is_empty());
+        assert!(text(&o).contains("Forbidden: original native denial"));
+        std::fs::remove_file(e.dir.join("state").join(format!("deny-{resource}"))).unwrap();
+    }
+    for bad in [
+        json!({"apiVersion":"v1","kind":"Node","metadata":{"name":"other","uid":"node-uid","resourceVersion":"1"},"status":node["status"]}),
+        json!({"apiVersion":"v1","kind":"Node","metadata":{"name":"w-2","uid":"","resourceVersion":"1"},"status":node["status"]}),
+        json!({"apiVersion":"v1","kind":"Node","metadata":{"name":"w-2","uid":"node-uid","resourceVersion":"1"},"status":{"addresses":[{"type":"InternalIP","address":test_net_1(99).to_string()}]}}),
+    ] {
+        e.state("node-w-2.json", &bad.to_string());
+        let o = run(&["w-2"]);
+        assert!(!o.status.success(), "wrong node: {}", text(&o));
+        assert!(o.stdout.is_empty());
+    }
+    e.state("node-w-2.json", &node.to_string());
+    let before = e.calls().len();
+    for args in [vec!["w-2", "/arbitrary/path"], vec!["forge"], vec![]] {
+        let o = run(&args);
+        assert_eq!(o.status.code(), Some(78), "{}", text(&o));
+    }
+    assert_eq!(
+        e.calls().len(),
+        before,
+        "argument refusal opens no native door"
+    );
+    e.state(
+        "orphans.longhorn.io.json",
+        &json!({"apiVersion":"longhorn.io/v1beta2","kind":"OrphanList","metadata":{"resourceVersion":"456"},"items":[]}).to_string(),
+    );
+    let o = run(&["w-2"]);
+    assert!(o.status.success(), "complete empty list: {}", text(&o));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let original: Value = serde_json::from_slice(&decode(
+        v["raw_documents_base64"]["orphans"].as_str().unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(original["items"], json!([]));
+    assert_eq!(v["attribution"]["allocated_bytes"], "UNKNOWN");
+    e.state("orphans.longhorn.io.json", &orphans.to_string());
+    for body in ["", "{", "{} {}"] {
+        e.state("orphans.longhorn.io.json", body);
+        let o = run(&["w-2"]);
+        assert!(!o.status.success(), "unread raw collection: {}", text(&o));
+        assert!(o.stdout.is_empty());
+    }
+    let mut large_orphans = orphans.clone();
+    large_orphans["metadata"]["annotations"] = json!({"fixture":"x".repeat(1_048_576)});
+    e.state("orphans.longhorn.io.json", &large_orphans.to_string());
+    let o = run(&["w-2"]);
+    assert!(!o.status.success(), "oversized raw input: {}", text(&o));
+    assert!(o.stdout.is_empty());
+    assert!(text(&o).contains("exceeds1MiB"));
+    e.state("orphans.longhorn.io.json", &orphans.to_string());
+    for body in ["", "{", "{} {}"] {
+        e.state("customresourcedefinition.json", body);
+        let o = run(&["w-2"]);
+        assert!(!o.status.success(), "invalid document: {}", text(&o));
+        assert!(o.stdout.is_empty());
+    }
+    let mut not_served = crd.clone();
+    not_served["spec"]["versions"][0]["served"] = json!(false);
+    e.state("customresourcedefinition.json", &not_served.to_string());
+    let o = run(&["w-2"]);
+    assert!(!o.status.success(), "unserved API: {}", text(&o));
+    assert!(o.stdout.is_empty());
+    e.state("customresourcedefinition.json", &crd.to_string());
+    let mut duplicate = orphans.clone();
+    duplicate["items"]
+        .as_array_mut()
+        .unwrap()
+        .push(orphans["items"][0].clone());
+    e.state("orphans.longhorn.io.json", &duplicate.to_string());
+    let o = run(&["w-2"]);
+    assert!(!o.status.success(), "duplicate identity: {}", text(&o));
+    assert!(o.stdout.is_empty());
+    e.state("orphans.longhorn.io.json", &orphans.to_string());
+    let mut large = crd.clone();
+    large["metadata"]["annotations"] = json!({"fixture":"x".repeat(100_000)});
+    e.state("customresourcedefinition.json", &large.to_string());
+    let o = run(&["w-2"]);
+    assert!(
+        !o.status.success(),
+        "oversized complete evidence must refuse"
+    );
+    assert!(o.stdout.is_empty());
+    let verb: Value = serde_json::from_str(
+        &std::fs::read_to_string(repo_root().join("infra/ops/verbs/read-node-disk-evidence.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(verb["hosts"], json!(["forge"]));
+    assert_eq!(
+        verb["argv"],
+        json!(["infra/forge/node-disk-evidence.sh", "{1}"])
+    );
+    assert_eq!(verb["params"].as_array().unwrap().len(), 1);
+    assert_eq!(verb["params"][0]["name"], "node");
+    assert!(verb["about"].as_str().unwrap().starts_with("READ-ONLY:"));
+    assert!(verb["effect"].is_null());
+}

@@ -449,9 +449,20 @@ pub(crate) async fn from_hook_at(
             // a prompt printed on a pod that has since rolled and pasted
             // here must say where the agent is starting now, or a live
             // run is ended as dead within one observer pass.
+            // The session goes with its source (review 08686447): a run
+            // the shell filed as `shell` and the hook now relinks
+            // carries the hook's packet, and must say so.
             let mut link = json!({ "host": host });
             if let Some(session) = session {
-                link["session"] = json!(session);
+                crate::dispatch_session::Linked {
+                    session: session.to_string(),
+                    source: crate::dispatch_session::Source::Hook,
+                    // The hook reads a Claude Code payload and observed no
+                    // shell family; the null deletes a stale shell one
+                    // through the merge door (backlog 5c58d393, S2).
+                    namespace: None,
+                }
+                .record(&mut link);
             }
             api_at(
                 Method::PATCH,
@@ -1077,6 +1088,11 @@ mod wire_tests {
             .expect("a run was filed");
         assert_eq!(filed["metadata"]["brief"], prompt);
         assert_eq!(filed["metadata"]["session"], SESSION);
+        // The hook handed it, and the run says so (review 08686447).
+        assert_eq!(
+            filed["metadata"][crate::dispatch_session::SESSION_SOURCE_KEY],
+            "hook"
+        );
         assert_eq!(filed["metadata"]["packet"], PACKET);
         assert_eq!(filed["metadata"]["model"], "opus-5[1m]");
         assert!(
@@ -1195,9 +1211,15 @@ mod wire_tests {
         let calls = calls.lock().unwrap().clone();
         assert_eq!(calls[0].0, "PATCH");
         assert_eq!(calls[0].1, format!("/api/jobs/{RUN}/metadata"));
+        // The link names its source too: a run the shell filed and the
+        // hook then linked carries the HOOK's session, so the source
+        // beside it must say hook, not the shell's (review 08686447) —
+        // and the shell's family, which the hook did not observe, is
+        // deleted by the merge door's null (backlog 5c58d393, S2).
         assert_eq!(
             calls[0].2,
-            json!({ "session": SESSION, "host": "boss-dev-0" })
+            json!({ "session": SESSION, "session_source": "hook",
+                    "session_namespace": null, "host": "boss-dev-0" })
         );
         // A run this stub cannot read records no launch, and is still
         // linked: the record is never the call's refusal.

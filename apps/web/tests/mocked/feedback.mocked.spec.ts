@@ -64,10 +64,15 @@ test.describe('feedback control', () => {
     const body = posted as unknown as {
       kind: string;
       subject: { subject_kind: string; id: string };
-      metadata: { message: string; route: string };
+      metadata: { message: string; route: string; input_channel: string };
       tags: string[];
     };
     expect(body.kind).toBe('user-feedback');
+    // The door stamps its lane (backlog 4fd2fa99): the server reads a
+    // lane only off `metadata.input_channel`, so 17 of 19 feedback
+    // packets filed here read as unclassified while their kind said
+    // exactly where they came from.
+    expect(body.metadata.input_channel).toBe('user-feedback');
     // Identity-first shape. The pre-2026-06-13 {custom_kind, ref_id}
     // form 422s with "missing field `id`" — the failure that left the
     // design-review button dead for weeks.

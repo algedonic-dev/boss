@@ -1,8 +1,20 @@
 //! Declarative wiring pin: a lighter judgement must govern the actual jobs.
+//!
+//! tree-wide pin — the planner controls read infra/forge/delivery-*.py,
+//! the delivery policy and the guarded Dockerfile through Python, which
+//! no changed-file map can attribute to this file.
 use boss_testing::repo_root;
 
+/// Every delivery planner suite under infra/forge, discovered by one
+/// glob. Until 2026-11-21 the pattern named test_delivery_ci_workflow.py
+/// alone, so test_delivery_ci.py, test_delivery_plan.py and
+/// test_delivery_plan_git.py ran nowhere, and test_delivery_plan.py's
+/// guard check had been red since 18e680e09 (2026-10-21) with nobody
+/// reading it (backlog 528ecf21, 8d35c4e2). Discovery from the directory,
+/// not `python3 -I <file>`, because test_delivery_ci.py imports
+/// test_delivery_plan_git from beside it.
 #[test]
-fn the_actual_ci_commands_cannot_run_a_candidates_eligibility_adapter() {
+fn every_delivery_planner_control_runs_and_passes() {
     let output = std::process::Command::new("python3")
         .args([
             "-m",
@@ -11,17 +23,33 @@ fn the_actual_ci_commands_cannot_run_a_candidates_eligibility_adapter() {
             "-s",
             "infra/forge",
             "-p",
-            "test_delivery_ci_workflow.py",
+            "test_delivery_*.py",
             "-v",
         ])
         .current_dir(repo_root())
         .output()
-        .expect("start the actual workflow selector controls");
+        .expect("start the actual delivery planner controls");
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
-        "workflow selector controls failed:\n{}\n{}",
+        "delivery planner controls failed:\n{}\n{stderr}",
         String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    );
+    // A glob that stops matching a suite exits 0 just the same.
+    for module in [
+        "test_delivery_ci",
+        "test_delivery_ci_workflow",
+        "test_delivery_plan",
+        "test_delivery_plan_git",
+    ] {
+        assert!(
+            stderr.contains(&format!("({module}.")),
+            "{module} did not run:\n{stderr}"
+        );
+    }
+    assert!(
+        !stderr.contains(" ... skipped"),
+        "a control skipped:\n{stderr}"
     );
 }
 

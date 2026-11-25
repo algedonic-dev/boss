@@ -106,7 +106,6 @@ export const treeNode = (rows: ReadonlyArray<Row>, r: Row) => ({
     ...(r.bays === undefined ? {} : { bays: r.bays }),
     ...(r.department === undefined ? {} : { department: r.department }),
     ...(r.line === undefined ? {} : { line: r.line }),
-    ...(r.machines === undefined ? {} : { machines: r.machines }),
     ...(r.allocation === undefined ? {} : { allocation: r.allocation }),
     ...(r.edges === undefined ? {} : { edges: r.edges }),
     ...(r.placement === undefined ? {} : { placement: r.placement }),
@@ -114,6 +113,9 @@ export const treeNode = (rows: ReadonlyArray<Row>, r: Row) => ({
     created_at: '2026-11-06T00:00:00Z',
   },
   address: addressOf(rows, r.name),
+  // Beside the station, not on its row: the server reads a station's
+  // machines from the automation rows that name it (backlog 096a4354).
+  machines: r.machines ?? [],
   depth: depthOf(rows, r.name),
   children: childrenOf(rows, r.name),
 });
@@ -156,6 +158,7 @@ export function treeRead(top: string = ROOT, rows: ReadonlyArray<Row> = TREE_ROW
     pools: POOLS.filter((p) => isRoot || held.has(p.pool.name)),
     pools_unavailable: null,
     hosts_unavailable: null,
+    machines_unavailable: null,
     hosts_without_pool: isRoot ? ['forge'] : [],
     outside_tree: ['my-watchlist'],
   };

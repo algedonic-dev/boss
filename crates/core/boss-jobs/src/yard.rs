@@ -2171,7 +2171,7 @@ const FAILED_LINE_CHARS: usize = 200;
 
 // Kept equal to the inline runner's RE_ERROR by the test below: the
 // runner is delivered as one ConfigMap file, so it cannot import Rust.
-const ERROR_LINE_PATTERN: &str = r"^\s*(error(\[E\d{4}\])?|Error|ERROR)[: ]";
+const ERROR_LINE_PATTERN: &str = r"^\s*(?:[0-9]+\s+)?(error(\[E\d{4}\])?|Error|ERROR)[: ]";
 
 /// WHY the red gate-run failed, in one line: the first line of the
 /// failed check's `fails_excerpt` that reads as the failure. Since #372
@@ -5489,6 +5489,7 @@ mod tests {
             blip_cause_budget: 200,
             ci_host_floor_gb: 10,
             gate_queue_owner: crate::delivery::legacy_gate_queue_owner(),
+            car_gate_age_bound_mins: crate::delivery::DEFAULT_CAR_GATE_AGE_BOUND_MINS,
             channels: serde_json::Value::Null,
         };
         let t = policy_thresholds(Some(&policy));
@@ -6630,6 +6631,42 @@ mod tests {
     }
 
     #[test]
+    fn a_timestamped_machine_error_precedes_its_wrapper_in_the_failed_line() {
+        let log = std::fs::read_to_string(
+            boss_testing::repo_root()
+                .join("crates/core/boss-testing/tests/fixtures/svelte-machine-dd305699.txt"),
+        )
+        .unwrap();
+        let warning = log.lines().find(|line| line.contains(" WARNING ")).unwrap();
+        let diagnostic = log
+            .lines()
+            .find(|line| line.starts_with("1795425023932 ERROR "))
+            .unwrap();
+        let wrapper = log
+            .lines()
+            .find(|line| line.starts_with("error: script "))
+            .unwrap();
+        let excerpt = format!("{warning}\n{diagnostic}\n{wrapper}");
+        let steps = vec![step(
+            "record-verdict",
+            "Record the receipt",
+            StepStatus::Completed,
+            json!({"receipt":serde_json::to_string(&json!({
+                "verdict":"failed", "checks":[{"name":"svelte-check","result":"fail"}],
+                "fails_excerpt":{"svelte-check":excerpt}
+            })).unwrap()}),
+        )];
+        let line = failed_line(&steps).unwrap();
+        assert!(
+            line.starts_with("1795425023932 ERROR \"src/me/myday-read.test.ts\" 144:32"),
+            "the yard must name the same diagnostic as the runner, not its wrapper: {line}"
+        );
+        assert!(line.contains("No overload matches this call"), "{line}");
+        assert_eq!(line.chars().count(), FAILED_LINE_CHARS + 1);
+        assert!(line.ends_with('…'));
+    }
+
+    #[test]
     fn compiler_error_pattern_matches_the_runners_definition() {
         let runner =
             std::fs::read_to_string(boss_testing::repo_root().join("infra/gate-runner/run.sh"))
@@ -6642,6 +6679,7 @@ mod tests {
             "error: unused",
             " Error: failed",
             "ERROR failed",
+            "1795425023932 ERROR \"src/me/myday-read.test.ts\" 144:32 \"No overload matches this call\"",
         ] {
             assert!(re.is_match(line), "{line}");
         }
@@ -6650,6 +6688,7 @@ mod tests {
             "error[E12345]: mismatch",
             "error[lint]: mismatch",
             "note: error[E0308]: mismatch",
+            "1795425023924 WARNING \"src/warn.svelte\" 1:2 \"mentions ERROR without failing\"",
         ] {
             assert!(!re.is_match(line), "{line}");
         }
@@ -7329,6 +7368,7 @@ mod tests {
             blip_cause_budget: 200,
             ci_host_floor_gb: 10,
             gate_queue_owner: crate::delivery::legacy_gate_queue_owner(),
+            car_gate_age_bound_mins: crate::delivery::DEFAULT_CAR_GATE_AGE_BOUND_MINS,
             channels: serde_json::Value::Null,
         };
 
@@ -7413,6 +7453,7 @@ mod tests {
             blip_cause_budget: 200,
             ci_host_floor_gb: 10,
             gate_queue_owner: crate::delivery::legacy_gate_queue_owner(),
+            car_gate_age_bound_mins: crate::delivery::DEFAULT_CAR_GATE_AGE_BOUND_MINS,
             channels: serde_json::Value::Null,
         };
         let status = |gate_bays| {
@@ -7454,6 +7495,7 @@ mod tests {
             blip_cause_budget: 200,
             ci_host_floor_gb: 10,
             gate_queue_owner: crate::delivery::legacy_gate_queue_owner(),
+            car_gate_age_bound_mins: crate::delivery::DEFAULT_CAR_GATE_AGE_BOUND_MINS,
             channels: serde_json::Value::Null,
         };
         let status = build_status(YardInputs {

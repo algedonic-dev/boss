@@ -110,6 +110,10 @@ async fn floor_fault(
     let bus_dyn: Arc<dyn EventBus> = bus.clone();
     let app = router(JobsApiState {
         kind_registry: Some(workflows as Arc<dyn WorkflowRegistry>),
+        // A registry holding no tree: the claim door resolves a billed
+        // claim's station from it (review 87c07f9c B1), and with no tree
+        // the claim is judged on the pool alone.
+        stations: Some(Arc::new(boss_jobs::InMemoryStations::new())),
         ..JobsApiState::minimal(
             jobs.clone(),
             bus,

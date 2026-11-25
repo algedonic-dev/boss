@@ -803,3 +803,406 @@ fn the_gate_postgres_admits_every_client_the_widest_run_opens() {
         max_width * clients_per_binary
     );
 }
+
+// A WARM NODE LAUNCHES THE DELIVERY PODS WITH THE REGISTRY DARK (backlog
+// dafb35b4, measured by agent-run 0a16d025 on 2026-11-20). The gate and
+// consist pods pulled boss-ci:rust1.96 with `Always`, and the conductor
+// declared no policy over a `:latest` placeholder, so the API server
+// defaulted it to `Always`: every launch and every conductor restart
+// needed the forge registry even on a node already holding the image.
+// `Always` on a moving tag was the cure for a stale cache (6aa603ef); a
+// DIGEST is the cure that does not need the registry, because a node
+// holding that digest holds exactly that image. The precedent is
+// infra/dev/dev-build.py's worker_job, which refuses anything else.
+//
+// This alone does not keep gates running with the forge dark: run.sh and
+// the consist clone still read git from the forge (design 62ea8a61).
+
+/// The forge's boss-ci repository, as every delivery manifest names it.
+const BOSS_CI: &str = "10.20.0.15:3000/david/boss-ci";
+const CONSIST: &str = "infra/consist-worker/job.json";
+const CONDUCTOR: &str = "infra/cluster/manifests/boss-conductor.yaml";
+
+fn yaml_documents(rel: &str) -> Vec<serde_json::Value> {
+    use serde::Deserialize;
+    let text = read(rel);
+    yaml_serde::Deserializer::from_str(&text)
+        .map(|doc| {
+            serde_json::Value::deserialize(doc).unwrap_or_else(|e| panic!("{rel} is YAML: {e}"))
+        })
+        .collect()
+}
+
+/// Every container of a pod template, init containers first, as
+/// (name, image, imagePullPolicy-or-None).
+fn pulls(pod: &serde_json::Value) -> Vec<(String, String, Option<String>)> {
+    ["initContainers", "containers"]
+        .iter()
+        .flat_map(|k| pod[*k].as_array().cloned().unwrap_or_default())
+        .map(|c| {
+            (
+                c["name"].as_str().unwrap_or("?").to_string(),
+                c["image"].as_str().unwrap_or("").to_string(),
+                c["imagePullPolicy"].as_str().map(str::to_string),
+            )
+        })
+        .collect()
+}
+
+/// `<repo>@sha256:<64 lowercase hex>` with no tag: the one spelling a
+/// node can answer from its own store (dev-build.py's worker_job regex).
+fn pinned_by_digest(image: &str) -> Option<&str> {
+    let (repo, hex) = image.split_once("@sha256:")?;
+    let last = repo.rsplit('/').next()?;
+    (!repo.is_empty()
+        && !last.contains(':')
+        && hex.len() == 64
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then_some(hex)
+}
+
+fn refuse_a_registry_bound_pull(what: &str, pulls: &[(String, String, Option<String>)]) {
+    assert!(!pulls.is_empty(), "{what} declares no container");
+    for (name, image, policy) in pulls {
+        assert_eq!(
+            policy.as_deref(),
+            Some("IfNotPresent"),
+            "{what}: container {name} ({image}) must declare imagePullPolicy: IfNotPresent — \
+             `Always` asks the forge registry on every start even when the node holds the \
+             image, and an absent policy is defaulted to `Always` by the API server for an \
+             untagged or `:latest` image (backlog dafb35b4)"
+        );
+    }
+}
+
+#[test]
+fn a_warm_node_launches_every_gate_and_consist_container_with_the_registry_dark() {
+    let job = yaml_documents(SHARED)
+        .into_iter()
+        .find(|d| d["kind"] == "Job")
+        .unwrap_or_else(|| panic!("{SHARED} has no Job document"));
+    let gate = pulls(&job["spec"]["template"]["spec"]);
+    refuse_a_registry_bound_pull(SHARED, &gate);
+
+    // boss-ci is REQUIRED by digest: its tag is rebuilt in place by every
+    // train that changes the recipe, so a tag with IfNotPresent would run
+    // whatever build a node last cached.
+    let digests: std::collections::BTreeSet<&str> = gate
+        .iter()
+        .filter(|(_, image, _)| image.starts_with(BOSS_CI))
+        .map(|(name, image, _)| {
+            pinned_by_digest(image).unwrap_or_else(|| {
+                panic!(
+                    "{SHARED}: container {name} names {image}, a moving tag; boss-ci must be \
+                     pinned as {BOSS_CI}@sha256:<digest>"
+                )
+            })
+        })
+        .collect();
+    assert_eq!(
+        digests.len(),
+        1,
+        "{SHARED}: every boss-ci container runs ONE pinned build, found {digests:?}"
+    );
+
+    // The consist Job runs the same image: boss-cli's consist_job.rs fills
+    // `$IMAGE` from the gate container's line of this manifest, compiled
+    // in, so the digest is held there by construction, not by a copy.
+    let consist: serde_json::Value =
+        serde_json::from_str(&read(CONSIST)).unwrap_or_else(|e| panic!("{CONSIST} is JSON: {e}"));
+    let consist = pulls(&consist["spec"]["template"]["spec"]);
+    refuse_a_registry_bound_pull(CONSIST, &consist);
+    for (name, image, _) in &consist {
+        assert_eq!(
+            image, "$IMAGE",
+            "{CONSIST}: container {name} must take the gate's pinned image, not name its own"
+        );
+    }
+}
+
+/// The converge's own image repository, as `cluster-deploy-runner.sh`
+/// hands it to `manifests_with_image`.
+const BOSS: &str = "10.20.0.15:3000/david/boss";
+
+/// Stage one manifest the way the converge does: the repository's own
+/// `manifests_with_image` (cluster-deploy-lib.sh), never a stand-in
+/// renderer, into a private directory. `stamp` is what the runner passes:
+/// the converged short sha, or `none` when the stamp file is absent
+/// (cluster-deploy-runner.sh: `LAST=$(cat "$STAMP_FILE" ... || echo none)`).
+/// Returns the helper's output and the staged file, when one was staged.
+fn stage(
+    case: &str,
+    file: &str,
+    body: &str,
+    stamp: &str,
+) -> (std::process::Output, Option<String>) {
+    let root = boss_testing::scratch_dir(case);
+    let (src, dst) = (root.join("src"), root.join("dst"));
+    boss_testing::create_dir(&src);
+    boss_testing::write_file(&src.join(file), body);
+    let out = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            ". {}\nmanifests_with_image {} {} {BOSS} {stamp}\n",
+            repo_root()
+                .join("infra/forge/cluster-deploy-lib.sh")
+                .display(),
+            src.display(),
+            dst.display()
+        ))
+        .output()
+        .expect("the lib runs");
+    let staged = std::fs::read_to_string(dst.join(file)).ok();
+    (out, staged)
+}
+
+fn staged_images(staged: &str) -> Vec<&str> {
+    staged
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("image: "))
+        .collect()
+}
+
+/// A reference no registry can move under a node: a digest, or a tag of
+/// 7 to 40 lowercase hex digits, the shape `$HEAD` and the stamp take.
+fn immutable(image: &str) -> bool {
+    if pinned_by_digest(image).is_some() {
+        return true;
+    }
+    image
+        .rsplit_once(':')
+        .filter(|(repo, _)| *repo == BOSS)
+        .is_some_and(|(_, tag)| {
+            (7..=40).contains(&tag.len())
+                && tag
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+
+/// The conductor: both containers pull only what the node lacks, and no
+/// path of the deploy hands them a moving tag. With a stamp, the apply
+/// carries the converged sha; WITHOUT one — the first converge, or a
+/// recovered host whose stamp is gone — the apply carries the committed
+/// placeholder untouched, so that placeholder must itself be an immutable
+/// build. Review f2dbaa66 of car 507392c5 measured the second path
+/// staging `boss:latest` under IfNotPresent: a node holding an old
+/// `:latest` would have run it, with nothing asking the registry, until
+/// the roll's `set image` — and indefinitely if the converge failed first.
+#[test]
+fn the_conductor_pulls_only_an_image_its_node_lacks_and_never_latest() {
+    let deployment = yaml_documents(CONDUCTOR)
+        .into_iter()
+        .find(|d| d["kind"] == "Deployment" && d["metadata"]["name"] == "boss-conductor")
+        .unwrap_or_else(|| panic!("{CONDUCTOR} has no boss-conductor Deployment"));
+    let containers = pulls(&deployment["spec"]["template"]["spec"]);
+    refuse_a_registry_bound_pull(CONDUCTOR, &containers);
+    let names: Vec<&str> = containers.iter().map(|(n, _, _)| n.as_str()).collect();
+    assert_eq!(names, ["prepare-diagnostics", "conductor"], "{CONDUCTOR}");
+
+    // A known stamp: the converged sha replaces whatever is committed.
+    let (out, staged) = stage(
+        "conductor-staged-image",
+        "boss-conductor.yaml",
+        &read(CONDUCTOR),
+        "b6d8f17",
+    );
+    assert!(
+        out.status.success(),
+        "manifests_with_image: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let staged = staged.expect("staged");
+    assert_eq!(
+        staged_images(&staged),
+        [
+            "10.20.0.15:3000/david/boss:b6d8f17",
+            "10.20.0.15:3000/david/boss:b6d8f17"
+        ],
+        "the staged conductor must name the converged sha tag, never :latest"
+    );
+
+    // NO stamp — the reviewer's case, through the caller's own value.
+    let (out, staged) = stage(
+        "conductor-staged-bootstrap",
+        "boss-conductor.yaml",
+        &read(CONDUCTOR),
+        "none",
+    );
+    assert!(
+        out.status.success(),
+        "a first converge must still stage the conductor: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let staged = staged.expect("staged");
+    let images = staged_images(&staged);
+    assert_eq!(images.len(), 2, "{images:?}");
+    for image in &images {
+        assert!(
+            immutable(image),
+            "with no stamp the conductor stages {image} under IfNotPresent: a node holding \
+             an older build under that tag runs it without asking the registry. The \
+             committed placeholder must be an immutable build (review f2dbaa66)"
+        );
+    }
+
+    // The roll after the apply: both containers to :$HEAD, and $HEAD is
+    // the head's short sha — immutable, so IfNotPresent cannot run stale.
+    let runner = read("infra/forge/cluster-deploy-runner.sh");
+    assert!(
+        runner.lines().any(|l| l.trim() == "HEAD=${HEAD_FULL:0:7}"),
+        "cluster-deploy-runner.sh: $HEAD is no longer the short commit sha"
+    );
+    assert!(
+        runner.lines().any(|l| l.contains("deploy/boss-conductor")
+            && l.contains("\"conductor=$REGISTRY:$HEAD\"")
+            && l.contains("\"prepare-diagnostics=$REGISTRY:$HEAD\"")),
+        "cluster-deploy-runner.sh must roll both conductor containers to $REGISTRY:$HEAD"
+    );
+}
+
+/// THE STAGING HELPER REFUSES A MOVING TAG IT WOULD PULL ONLY IF ABSENT —
+/// for every manifest and both stamp arms, so the conductor's placeholder
+/// is not the only thing standing between a node's stale cache and the
+/// cluster (review f2dbaa66 of car 507392c5). "Moving" is Kubernetes's own
+/// line: an untagged or `:latest` reference is the one the API server
+/// defaults to `Always`, and declaring `IfNotPresent` over it is the
+/// combination that runs whatever a node last cached. A refusal stages
+/// nothing, so the runner (`set -e`) stops before its apply.
+#[test]
+fn staging_refuses_a_moving_tag_a_node_would_pull_only_if_absent() {
+    let container = |lines: &[&str]| {
+        let mut body = String::from(
+            "apiVersion: apps/v1\nkind: Deployment\nspec:\n  template:\n    spec:\n      containers:\n",
+        );
+        for l in lines {
+            body.push_str("        ");
+            body.push_str(l);
+            body.push('\n');
+        }
+        body
+    };
+    let latest_ifnp = container(&[
+        "- name: conductor",
+        "  image: 10.20.0.15:3000/david/boss:latest",
+        "  # a comment between the two keys",
+        "  imagePullPolicy: IfNotPresent",
+        "  command: [\"/usr/local/bin/boss\"]",
+    ]);
+    let refused = |case: &str, body: &str, stamp: &str, image: &str| {
+        let (out, staged) = stage(case, "pod.yaml", body, stamp);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{case}: staged {image} under IfNotPresent with stamp {stamp}: {staged:?}"
+        );
+        assert!(
+            err.contains("REFUSING") && err.contains("pod.yaml") && err.contains(image),
+            "{case}: the refusal must name the file and the image: {err}"
+        );
+        assert_eq!(staged, None, "{case}: a refusal stages nothing");
+    };
+    let staged_ok = |case: &str, body: &str, stamp: &str| {
+        let (out, staged) = stage(case, "pod.yaml", body, stamp);
+        assert!(
+            out.status.success(),
+            "{case}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        staged.expect("staged")
+    };
+
+    // The reviewer's case: no stamp leaves `:latest` in place, so it is refused.
+    refused("stage-latest-none", &latest_ifnp, "none", "boss:latest");
+    // The same file with a stamp is rewritten to the converged sha.
+    let rewritten = staged_ok("stage-latest-stamped", &latest_ifnp, "b6d8f17");
+    assert_eq!(staged_images(&rewritten), [format!("{BOSS}:b6d8f17")]);
+    // Untagged, and the policy written before the image: refused alike.
+    refused(
+        "stage-untagged",
+        &container(&[
+            "- imagePullPolicy: IfNotPresent",
+            "  name: c",
+            "  image: \"10.20.0.15:3000/david/boss\"",
+        ]),
+        "none",
+        "10.20.0.15:3000/david/boss",
+    );
+    // The rewrite touches only the converge's repository, so another
+    // registry's `:latest` is refused even with a stamp.
+    refused(
+        "stage-foreign-latest",
+        &container(&[
+            "- name: c",
+            "  image: alpine:latest",
+            "  imagePullPolicy: IfNotPresent",
+        ]),
+        "b6d8f17",
+        "alpine:latest",
+    );
+
+    // Allowed: `:latest` with no declared policy (the chores' shape) is
+    // defaulted to Always and asks the registry on every start; a digest
+    // under IfNotPresent; and the judgement is per CONTAINER, so a moving
+    // tag beside an immutable IfNotPresent sibling is not mistaken for it.
+    staged_ok(
+        "stage-latest-always",
+        &container(&["- name: c", "  image: 10.20.0.15:3000/david/boss:latest"]),
+        "none",
+    );
+    staged_ok(
+        "stage-digest",
+        &container(&[
+            "- name: c",
+            &format!("  image: {BOSS_CI}@sha256:{}", "d".repeat(64)),
+            "  imagePullPolicy: IfNotPresent",
+        ]),
+        "none",
+    );
+    staged_ok(
+        "stage-siblings",
+        &container(&[
+            "- name: chore",
+            "  image: 10.20.0.15:3000/david/boss:latest",
+            "  env:",
+            "    - name: X",
+            "      value: \"1\"",
+            "- name: pinned",
+            "  image: 10.20.0.15:3000/david/boss:b2814ef",
+            "  imagePullPolicy: IfNotPresent",
+        ]),
+        "none",
+    );
+}
+
+/// The bootstrap still stages: the whole committed manifest tree, with no
+/// stamp, passes the refusal above. A guard that refused the first
+/// converge outright would trade a stale cache for a converge that can
+/// never start.
+#[test]
+fn the_whole_manifest_tree_stages_on_a_first_converge() {
+    let dst = boss_testing::scratch_dir("stage-whole-tree").join("dst");
+    let out = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            ". {}\nmanifests_with_image {} {} {BOSS} none\n",
+            repo_root()
+                .join("infra/forge/cluster-deploy-lib.sh")
+                .display(),
+            repo_root().join("infra/cluster/manifests").display(),
+            dst.display()
+        ))
+        .output()
+        .expect("the lib runs");
+    assert!(
+        out.status.success(),
+        "a first converge of the committed tree is refused: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        dst.join("boss-conductor.yaml").is_file(),
+        "conductor staged"
+    );
+}

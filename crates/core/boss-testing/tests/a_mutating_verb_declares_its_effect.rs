@@ -574,6 +574,26 @@ const NOT_EFFECTS: &[(&str, &str)] = &[
         "shutdown-node",
         "shutdown-node: FAILED — talosctl accepted the shutdown of w-1, and after 721s it is NOT proven down: Kubernetes Ready=unread: connection refused, Talos API silent: error: rpc error: code = Unavailable",
     ),
+    // reboot-node (backlog 1695feb6): the plan-still-holds line before the
+    // reboot, talosctl's acceptance (what a verb reading its exit code
+    // alone would call success), and the read-back's refusals — a reboot
+    // never taken, and a node back on another Talos version.
+    (
+        "reboot-node",
+        "reboot-node: plan 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef still holds — rebooting cp-2 (10.20.0.12)",
+    ),
+    (
+        "reboot-node",
+        "reboot-node: talosctl accepted the reboot of cp-2 — reading it back (up to 1200s: the Node's boot id, Ready condition and cordon, the Talos version, etcd member 1a2b3c4d5e6f0002, Longhorn, and 3 pod(s))",
+    ),
+    (
+        "reboot-node",
+        "reboot-node: FAILED — talosctl accepted the reboot of w-1, and after 1201s it is NOT proven back: boot id boot-0 (was boot-0), Kubernetes Ready=True, cordoned no (was no), Talos API v1.13.8 (was v1.13.8), etcd not a member, longhorn node Ready=True, volumes not healthy: none, pods not back: none. It ran Talos v1.13.8 before this reboot, and a reboot installs nothing, so the way back is a hand at its console if it is not back; read its stage with talos-get w-1 machinestatus and what holds it with node-status w-1",
+    ),
+    (
+        "reboot-node",
+        "reboot-node: FAILED — talosctl accepted the reboot of cp-2, and after 1201s it is NOT proven back: boot id boot-1 (was boot-0), Kubernetes Ready=True, cordoned yes (was no), Talos API v1.14.0 (was v1.13.8), etcd healthy, longhorn node not read back, volumes not healthy: pvc-ccc (degraded), pods not back: boss/web-0. It ran Talos v1.13.8 before this reboot, and a reboot installs nothing, so the way back is a hand at its console if it is not back; read its stage with talos-get cp-2 machinestatus and what holds it with node-status cp-2",
+    ),
     // node-converge (backlog 9d56c616): the plan-still-holds line before
     // the apply, Talos's acceptance (what a verb reading talosctl's exit
     // code alone would call success), and the read-back's refusal.

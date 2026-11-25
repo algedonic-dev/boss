@@ -213,8 +213,23 @@ fn step<'a>(job: &'a Value, slug: &str) -> Result<&'a Value> {
     Ok(found[0])
 }
 
-async fn record_snapshot(mut snapshot: Value) -> Result<()> {
+async fn record_snapshot(snapshot: Value) -> Result<()> {
     let actor = crate::identity::sign(&reqwest::Method::POST, "/api/jobs")?;
+    let base = crate::sor_client::resolve_jobs_base(None)?;
+    let http = crate::sor_client::machine_client_with(
+        reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)),
+    )?;
+    let snapshot = record_snapshot_with(snapshot, actor, base, http).await?;
+    println!("{}", serde_json::to_string(&snapshot)?);
+    Ok(())
+}
+
+async fn record_snapshot_with(
+    mut snapshot: Value,
+    actor: String,
+    base: String,
+    http: crate::machine_http::MachineClient,
+) -> Result<Value> {
     // Read the same canonical event identity the jobs API records; a
     // signed `rule:name` is stamped as `automation:rule:name` there.
     let user: boss_policy_client::User = serde_json::from_str(&crate::identity::header(&actor))?;
@@ -222,10 +237,6 @@ async fn record_snapshot(mut snapshot: Value) -> Result<()> {
         .ambient_actor()
         .context("native recorder has no execution identity")?
         .to_string();
-    let base = crate::sor_client::resolve_jobs_base(None)?;
-    let http = crate::sor_client::machine_client_with(
-        reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)),
-    )?;
     let id = text(&snapshot, "capture_id")?.to_string();
     let signature = crate::identity::Signature::As(actor.clone());
     let body = json!({"id":id,"kind":KIND,"subject":{"subject_kind":"custom","id":snapshot["namespace"]},
@@ -348,6 +359,8 @@ async fn record_snapshot(mut snapshot: Value) -> Result<()> {
     if held["status"] != "closed" || step(&held, "recorded")?["status"] != "completed" {
         bail!("capture terminal did not read back");
     }
-    println!("{}", serde_json::to_string(&snapshot)?);
-    Ok(())
+    Ok(snapshot)
 }
+
+#[cfg(test)]
+mod tests;

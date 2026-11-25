@@ -41,6 +41,12 @@
 //! own paths undone — and NAMES the successor rather than opening one
 //! ([`unland_reverted`]).
 //!
+//! THE THIRD READING, CODE A LATER CAR REMOVED (backlog 0029b5a6). A
+//! revert and a later deletion are the same fact — main no longer carries
+//! the car's content — but a deletion is not a loss and nothing rides
+//! again, so `--removed-by <car|sha>` closes the car through its own
+//! terminal, `superseded`, on a reading of its own ([`removed`]).
+//!
 //! ONE WRITER, TWO CALLERS. The conductor's merge-lost arm calls
 //! [`unland_car`] for every car of a train that ends `merge-lost`,
 //! through its own client ([`crate::car_retire::Door`]); an operator
@@ -61,6 +67,8 @@ use serde_json::{Value, json};
 
 use crate::car_retire::{Door, Http, apply_via, read_via};
 use crate::git_auth::ForgeAuth;
+
+pub(crate) mod removed;
 
 /// What git read about forge main and one merge.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,7 +324,8 @@ fn patch_id(repo: &Path, diff: &[u8]) -> Result<Option<String>, String> {
 /// the car's change. Every field is a reading; [`RevertReading::refusal`]
 /// is the judgement. Reusable by any reader that must tell a merge main
 /// still carries from one main took back — `boss dispatch`'s ALREADY ON
-/// MAIN refusal reads the merge alone and cannot (backlog 5314fb42).
+/// MAIN refusal reads the merge alone and cannot, so it names this verb as
+/// the repair for a reverted car instead (backlog 5314fb42).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RevertReading {
     /// Forge main the reading was judged against.
@@ -430,28 +439,7 @@ pub(crate) fn read_revert(
     let on_main = is_ancestor(repo, &revert, main)?;
     let descends = revert != merge && is_ancestor(repo, &merge, &revert)?;
     let before = format!("{merge}^1");
-    let merged = changed_paths(repo, &[&before, &merge])?;
-    let boarded = boarded
-        .map(str::trim)
-        .filter(|b| !b.is_empty())
-        .map(|b| (b, commit_or_fetch(repo, b)));
-    let (paths, paths_from): (Vec<String>, String) = match boarded {
-        Some((_, Ok(head))) => {
-            let own = changed_paths(repo, &[&format!("{before}...{head}")])?;
-            (
-                merged.into_iter().filter(|p| own.contains(p)).collect(),
-                format!("its boarded head {}", s12(&head)),
-            )
-        }
-        Some((b, Err(e))) => (
-            merged,
-            format!("the merge's whole diff — its boarded head {b} is not readable here: {e}"),
-        ),
-        None => (
-            merged,
-            "the merge's whole diff — the car records no boarded head".to_string(),
-        ),
-    };
+    let (paths, paths_from) = own_paths(repo, &merge, boarded)?;
     let revert_before = format!("{revert}^1");
     let mut reverted = Vec::new();
     let mut unreverted = Vec::new();
@@ -482,6 +470,45 @@ pub(crate) fn read_revert(
         paths,
         reverted,
         unreverted,
+    })
+}
+
+/// The car's OWN paths in its merge (a full sha), and where they came
+/// from: the merge's paths restricted to `git diff <merge>^1...<boarded>`
+/// when the boarded head is readable, so another car in the same train
+/// is not asked about; unreadable or unrecorded, the merge's whole diff.
+/// For the REVERT reading that can only refuse more (every path must be
+/// undone); for the REMOVAL reading it could admit more (another car's
+/// deleted paths would fill `removed`), so that reading refuses when the
+/// paths are not scoped (review of car aac39bf2, N1). One reading for
+/// the reverted and the removed merge (backlog 0029b5a6).
+fn own_paths(
+    repo: &Path,
+    merge: &str,
+    boarded: Option<&str>,
+) -> Result<(Vec<String>, String), String> {
+    let before = format!("{merge}^1");
+    let merged = changed_paths(repo, &[&before, merge])?;
+    let boarded = boarded
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(|b| (b, commit_or_fetch(repo, b)));
+    Ok(match boarded {
+        Some((_, Ok(head))) => {
+            let own = changed_paths(repo, &[&format!("{before}...{head}")])?;
+            (
+                merged.into_iter().filter(|p| own.contains(p)).collect(),
+                format!("its boarded head {}", s12(&head)),
+            )
+        }
+        Some((b, Err(e))) => (
+            merged,
+            format!("the merge's whole diff — its boarded head {b} is not readable here: {e}"),
+        ),
+        None => (
+            merged,
+            "the merge's whole diff — the car records no boarded head".to_string(),
+        ),
     })
 }
 
@@ -585,16 +612,19 @@ fn admit(car_json: &Value, merge: &str) -> Result<()> {
     Ok(())
 }
 
-/// The commit `--reverted-by` names, and the revert car when it named
-/// one. A full sha is a commit. Anything shorter is asked of BOTH the
-/// jobs API (a car's id prefix → that car's merge) and the clone (an
-/// abbreviated sha); exactly one may answer, because picking between a
-/// car and a commit that share eight characters is how the wrong revert
-/// gets recorded.
-async fn resolve_revert(
+/// The commit `--reverted-by` (or `--removed-by`) names, and its car
+/// when it named one. A full sha is a commit. Anything shorter is asked
+/// of BOTH the jobs API (a car's id prefix → that car's merge, read by
+/// `car_merge`) and the clone (an abbreviated sha); exactly one may
+/// answer, because picking between a car and a commit that share eight
+/// characters is how the wrong cause gets recorded. `what` names the
+/// cause in the refusals ("revert", "removal").
+async fn resolve_cause(
     door: &dyn Door,
     repo: &Path,
     given: &str,
+    what: &str,
+    car_merge: fn(&Value) -> Result<&str, String>,
 ) -> Result<(String, Option<String>)> {
     let given = given.trim();
     if is_full_sha(given) {
@@ -606,21 +636,20 @@ async fn resolve_revert(
     };
     let as_commit = commit_here(repo, given);
     match (as_car, as_commit) {
-        (Some(revert_car), None) => {
-            let merge =
-                core::revert_car_merge(&revert_car).map_err(|e| anyhow!("REFUSED — {e}"))?;
-            Ok((merge.to_string(), Some(id_of(&revert_car)?)))
+        (Some(cause_car), None) => {
+            let merge = car_merge(&cause_car).map_err(|e| anyhow!("REFUSED — {e}"))?;
+            Ok((merge.to_string(), Some(id_of(&cause_car)?)))
         }
         (None, Some(sha)) => Ok((sha, None)),
-        (Some(revert_car), Some(sha)) => bail!(
+        (Some(cause_car), Some(sha)) => bail!(
             "REFUSED — `{given}` names both car {} and commit {} — give the full sha or the \
              full car id",
-            short(&id_of(&revert_car)?),
+            short(&id_of(&cause_car)?),
             s12(&sha)
         ),
         (None, None) => bail!(
             "REFUSED — `{given}` is neither a car the jobs API holds nor a commit this clone \
-             holds — name the revert's car or its merge sha"
+             holds — name the {what}'s car or its merge sha"
         ),
     }
 }
@@ -690,7 +719,8 @@ pub(crate) async fn unland_reverted(
     let sid = id_of(&successor)?;
     let carried =
         core::reverted_successor(&car_json, &successor).map_err(|e| anyhow!("REFUSED — {e}"))?;
-    let (revert, revert_car) = resolve_revert(door, repo, reverted_by).await?;
+    let (revert, revert_car) =
+        resolve_cause(door, repo, reverted_by, "revert", core::revert_car_merge).await?;
     let boarded = crate::train::boarded_head(&car_json);
     let reading = read_revert(repo, &main.main, &main.merge, &revert, boarded)
         .map_err(|e| anyhow!("REFUSED — could not read the revert {revert}: {e}"))?;
@@ -919,6 +949,7 @@ pub(crate) async fn unland(
     merge_ref: &str,
     reverted_by: Option<&str>,
     superseded_by: Option<&str>,
+    removed_by: Option<&str>,
     dry_run: bool,
     now: DateTime<Utc>,
 ) -> Result<()> {
@@ -932,12 +963,18 @@ pub(crate) async fn unland(
     let (found, branch) = crate::rerail::find_car(&http, given).await?;
     let id = id_of(&found)?;
     println!("boss car unland: car {} ({branch})", short(&id));
+    // The terminal this reading closes through: a removal has its own.
+    let terminal = if removed_by.is_some() {
+        boss_jobs::car_supersede::SUPERSEDED_SLUG
+    } else {
+        UNLANDED_SLUG
+    };
     // A car pinned to a version without the terminal is MOVED first —
     // through the conversion door, which previews, refuses an unsafe
     // move by step, and records the re-pin on the packet (7cf202a9).
-    if car::find_step(&found, UNLANDED_SLUG, "").is_none() {
+    if car::find_step(&found, terminal, "").is_none() {
         println!(
-            "  car {} is pinned to v{} with no `{UNLANDED_SLUG}` terminal — converting it",
+            "  car {} is pinned to v{} with no `{terminal}` terminal — converting it",
             short(&id),
             found["workflow_version"]
         );
@@ -946,6 +983,30 @@ pub(crate) async fn unland(
             println!("boss car unland: DRY — nothing written past the conversion preview");
             return Ok(());
         }
+    }
+    if let Some(removed_by) = removed_by {
+        let done = removed::supersede_removed(
+            &Http(&http),
+            Path::new("."),
+            &id,
+            merge_ref,
+            removed_by,
+            dry_run,
+            now,
+        )
+        .await
+        .map_err(|e| anyhow!("boss car unland: {e}"))?;
+        if let Some(evidence) = &done.evidence {
+            println!("  evidence: {evidence}");
+        }
+        if !dry_run {
+            println!(
+                "  closed through `{terminal}`: a later change ({}) removed its code from \
+                 main — the item it answered is not closed by this",
+                s12(&done.removed_by)
+            );
+        }
+        return Ok(());
     }
     if let Some((reverted_by, superseded_by)) = reverted {
         let done = unland_reverted(
@@ -1692,7 +1753,7 @@ pub(crate) mod tests {
 
     /// A packet the in-memory router holds, closed with `outcome` — the
     /// hand close, the one write that names an outcome with the close.
-    async fn close_as(door: &dyn Door, id: &str, outcome: &str) {
+    pub(crate) async fn close_as(door: &dyn Door, id: &str, outcome: &str) {
         let mut job = read_via(door, id).await.unwrap();
         job["status"] = json!("closed");
         job["metadata"]["outcome"] = json!(outcome);
@@ -1976,7 +2037,7 @@ pub(crate) mod tests {
     }
 
     /// The signer the roster and the policy know.
-    fn admin_caller() -> Option<crate::identity::Caller> {
+    pub(crate) fn admin_caller() -> Option<crate::identity::Caller> {
         Some(crate::identity::Caller {
             id: "emp-bootstrap-admin".into(),
             source: crate::identity::Source::Env,

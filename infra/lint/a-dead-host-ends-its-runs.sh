@@ -36,6 +36,13 @@
 #      whose only gate is red IS ended — nobody is left to repair it;
 #   5. a run whose `building` already completed is untouched, and so is
 #      one whose gate-run read answered NOTHING — silence is not "no gate";
+#   5a. every request the pass sends is one the jobs API ANSWERS: the stub
+#      refuses a nested `metadata=` document 400 as the server does, and a
+#      gate whose submission names the run is found by the census of
+#      submitted gate-runs (`metadata_has=`, read once a pass) — red, it
+#      ends the run; open, it does not. A census refused, cut short,
+#      silent, unpicked or carrying an unreadable submission, and a stamp
+#      and submission that disagree, end NO run (backlog d792f11f);
 #   6. BEST-EFFORT: when the pods read is refused the observation still
 #      posts, the observer exits 0, nothing is written, and the refusal
 #      is spoken with the server's reason;
@@ -49,6 +56,10 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 manifest="$here/../cluster/manifests/boss-estate-observe.yaml"
 [[ -f "$manifest" ]] || { echo "a-dead-host-ends-its-runs: missing $manifest" >&2; exit 1; }
 command -v jq >/dev/null 2>&1 || { echo "a-dead-host-ends-its-runs: no jq — the observer is sh + jq, so this check cannot run without it" >&2; exit 1; }
+# `jq -e` over NO document exits 0 on jq-1.6 (backlog d96e38ab), so every
+# `jq -e` here, the curl stub's included, asks jq_doc_* first.
+# shellcheck source=infra/lib/jq.sh
+. "$here/../lib/jq.sh" || exit 3
 
 fail() { echo "a-dead-host-ends-its-runs: FAIL — $*" >&2; exit 1; }
 
@@ -156,6 +167,13 @@ GREEN=33333333-0000-4000-8000-000000000006
 RED=44444444-0000-4000-8000-000000000007
 REPORTING=55555555-0000-4000-8000-000000000008
 SILENT=66666666-0000-4000-8000-000000000009
+# Gated the way every gate since #1206 is: the flat stamp AND the
+# immutable submission both name the run (1,406 of 1,458 submitted
+# gate-runs on 2026-11-20). A red one ends its run; an open one does not.
+MODERN_RED=77777777-0000-4000-8000-00000000000a
+MODERN_OPEN=88888888-0000-4000-8000-00000000000b
+# A run no gate names, whose submitted census still holds other runs'.
+FOREIGN=99999999-0000-4000-8000-00000000000c
 
 # A run as GET /api/jobs?kind=agent-run&status=open lists it: its host,
 # and the four steps that matter here. `building` carries the metadata a
@@ -169,7 +187,7 @@ run() { # id host building-status
         "$1" "$2" "${1:0:8}" "${1:0:8}" "${1:0:8}" "$3" "${1:0:8}" "$([[ $3 == completed ]] && echo ready || echo pending)"
 }
 {
-    printf '{"total":9,"limit":200,"offset":0,"data":['
+    printf '{"total":11,"limit":200,"offset":0,"data":['
     run "$EVICTED"   boss-dev-bc5b956bf-wvsrg  ready;     printf ','
     run "$GONE"      boss-dev-bc5b956bf-lx2cw  ready;     printf ','
     run "$LIVE"      boss-dev-7889cd5f98-hnl2n active;    printf ','
@@ -178,10 +196,12 @@ run() { # id host building-status
     run "$GREEN"     boss-dev-859b7899cc-wf8hk ready;     printf ','
     run "$RED"       boss-dev-859b7899cc-wf8hk ready;     printf ','
     run "$REPORTING" boss-dev-bc5b956bf-lx2cw  completed; printf ','
-    run "$SILENT"    boss-dev-bc5b956bf-lx2cw  ready
+    run "$SILENT"    boss-dev-bc5b956bf-lx2cw  ready;     printf ','
+    run "$MODERN_RED"  boss-dev-bc5b956bf-lx2cw ready;    printf ','
+    run "$MODERN_OPEN" boss-dev-bc5b956bf-lx2cw ready
     printf ']}\n'
 } >"$tmp/runs.json"
-[[ "$(jq -r '.data | length' "$tmp/runs.json" 2>/dev/null)" == 9 ]] || fail "the runs fixture does not parse"
+[[ "$(jq -r '.data | length' "$tmp/runs.json" 2>/dev/null)" == 11 ]] || fail "the runs fixture does not parse"
 
 gate() { # id status verdict
     printf '{"id":"%s","kind":"gate-run","status":"%s","metadata":{},
@@ -199,6 +219,28 @@ done
 # silence as a pass under -e, and here that would mean "no gate owns this
 # run" and end a live one (backlog d96e38ab).
 : >"$tmp/gates-$SILENT.empty"
+# submitted RUN [RECORDED [BOUND]] — a gate-run (on stdin) as the gate has
+# filed one since #1206: the flat stamp names RUN, the recorded submission
+# names RECORDED (default RUN) and the copy the server bound immutable
+# names BOUND (default RECORDED). "-" leaves the bound copy out.
+submitted() {
+    local flat="$1" recorded="${2:-$1}" bound="${3:-${2:-$1}}"
+    jq --arg flat "$flat" --arg recorded "$recorded" --arg bound "$bound" '
+        .metadata.agent_run = $flat
+        | .metadata.gate_submission = {contract_version: 1, source: {agent_run: $recorded}}
+        | if $bound == "-" then . else .metadata._immutable_metadata = {gate_submission: {contract_version: 1, source: {agent_run: $bound}}} end'
+}
+modern_red=$(gate dddd0001-0000-4000-8000-00000000000a closed failed | submitted "$MODERN_RED")
+modern_open=$(gate dddd0002-0000-4000-8000-00000000000b open '' | submitted "$MODERN_OPEN")
+foreign_open=$(gate dddd0003-0000-4000-8000-00000000000c open '' | submitted "$FOREIGN")
+# An operator's gate: submitted, naming no run at all (52 on 2026-11-20).
+operator_gate=$(gate dddd0004-0000-4000-8000-00000000000d closed failed | jq '
+    .metadata.gate_submission = {contract_version: 1, source: {branch: "fix/x"}}
+    | .metadata.branch = "fix/x" | .metadata._immutable_metadata = {gate_submission: .metadata.gate_submission}')
+printf '{"total":1,"data":[%s]}\n' "$modern_red"  >"$tmp/gates-$MODERN_RED.json"
+printf '{"total":1,"data":[%s]}\n' "$modern_open" >"$tmp/gates-$MODERN_OPEN.json"
+printf '[%s,%s,%s,%s]\n' "$modern_red" "$modern_open" "$foreign_open" "$operator_gate" >"$tmp/submitted.json"
+jq_doc_file "$tmp/submitted.json" && jq -e 'length == 4' "$tmp/submitted.json" >/dev/null || fail "the submitted census fixture does not parse"
 
 # ----- stubs -----
 mkdir -p "$tmp/bin"
@@ -223,29 +265,108 @@ fi
 echo "kubectl stub: unexpected args: $*" >&2
 exit 99
 STUB
+# THE STUB REFUSES WHAT THE SERVER REFUSES (backlog d792f11f). Until
+# 2026-11-20 it answered any gate-run URL naming gate_submission with a
+# fixture at 200, and the server it modelled did not exist: the jobs API
+# refuses a nested `metadata=` document 400
+# (boss_jobs::metadata_containment), so the observer's canonical read
+# failed on every live pass for 35 days while this check passed. Now a
+# `metadata=` that is not a flat object of string values, and a repeated
+# parameter (the server's `duplicate field`), answer 400 — through `-f`
+# as curl's exit 22 — and every refusal is logged to $REFUSED, which a
+# clean pass must leave empty. The census (`metadata_has=`) is answered
+# from $FIXTURES/submitted.json by the server's own rules: the key, the
+# page, slim steps unless `full=true`, and `pick=` as `picked`, whose
+# path walk here is a plain one (the server's also tries dotted keys and
+# JSON inside strings, which no fixture spells).
 cat >"$tmp/bin/curl" <<'STUB'
 #!/usr/bin/env bash
-method=GET; url=""; body=""; prev=""; want_code=""
+method=GET; url=""; body=""; prev=""; want_code=""; fail=""
 for a in "$@"; do
     case "$prev" in
         -X) method="$a" ;;
         --data-binary) if [[ "$a" == @* ]]; then body="$(tr '\n' ' ' <"${a#@}")"; else body="${a//$'\n'/ }"; fi ;;
         -w) want_code=1 ;;
     esac
+    case "$prev:$a" in
+        -[HXwmo]:*|--data-binary:*) ;;
+        *:--fail) fail=1 ;;
+        *:--*) ;;
+        *:-*f*) fail=1 ;;
+    esac
     [[ "$a" == http* ]] && url="$a"
     prev="$a"
 done
 printf '%s\t%s\t%s\n' "$method" "$url" "$body" >>"$LOG"
+refuse() { # code reason
+    printf '%s\t%s\t%s\n' "$1" "$url" "$2" >>"$REFUSED"
+    if [[ -n "$fail" ]]; then echo "curl: (22) The requested URL returned error: $1" >&2; exit 22; fi
+    printf '%s' "$2"; [[ -n "$want_code" ]] && printf '\n%s' "$1"
+    exit 0
+}
+query="${url#*\?}"; [[ "$query" == "$url" ]] && query=""
+param() { # name -> its url-decoded value; 1 when absent
+    local kv v IFS='&'
+    for kv in $query; do
+        [[ "${kv%%=*}" == "$1" ]] || continue
+        v="${kv#*=}"; printf '%b' "${v//%/\\x}"; return 0
+    done
+    return 1
+}
+repeated=$(tr '&' '\n' <<<"$query" | cut -d= -f1 | sort | uniq -d | tr '\n' ' ')
+[[ -z "$repeated" ]] || refuse 400 "Failed to deserialize query string: duplicate field \`${repeated% }\`"
+# An EMPTY `metadata=` is no document, and the server's parse refuses it
+# as `not JSON`; a bare `jq -e` over it exits 0 on jq-1.6 and would have
+# answered it (backlog d96e38ab). So the stub asks jq_doc_text first.
+. "$FIXTURES/jq.sh" || exit 98
+if meta=$(param metadata); then
+    { jq_doc_text "$meta" && jq -e 'type == "object" and all(.[]; type == "string")' <<<"$meta" >/dev/null 2>&1; } \
+        || refuse 400 '{"error":"metadata must be a flat JSON object of string values — nested objects, arrays, numbers, booleans and null are not accepted"}'
+fi
 case "$method $url" in
     "POST "*/api/estate/observation) printf '{"recorded":true}\n202' ;;
     "GET "*"/api/jobs?kind=agent-run"*) cat "$FIXTURES/runs.json" ;;
     "GET "*"/api/jobs?kind=gate-run"*)
         id="${url##*agent_run%22%3A%22}"; id="${id%%%22*}"
-        if [[ "$url" == *gate_submission* ]]; then
-            if [[ -f "$FIXTURES/canonical-gates-$id.json" ]]; then cat "$FIXTURES/canonical-gates-$id.json"; else printf '{"total":0,"data":[]}'; fi
-        elif [[ "$url" == *offset=1* && -f "$FIXTURES/gates-$id-offset1.json" ]]; then cat "$FIXTURES/gates-$id-offset1.json"
-        elif [[ -f "$FIXTURES/gates-$id.empty" ]]; then :
-        elif [[ -f "$FIXTURES/gates-$id.json" ]]; then cat "$FIXTURES/gates-$id.json"; else printf '{"total":0,"data":[]}'; fi ;;
+        if has=$(param metadata_has); then
+            [[ -f "$FIXTURES/submitted.refused" ]] && refuse 500 '{"error":"census refused by the fixture"}'
+            [[ -s "$FIXTURES/submitted.json" ]] || exit 0
+            # A 200 carrying NO document: nothing at all, or whitespace,
+            # which `[ -s ]` calls a body and jq-1.6's `-e` a pass.
+            [[ -f "$FIXTURES/submitted.silent" ]] && exit 0
+            [[ -f "$FIXTURES/submitted.blank" ]] && { printf '  \n\t\n'; exit 0; }
+            pick=$(param pick) || pick=""
+            [[ -f "$FIXTURES/submitted.nopick" ]] && pick=""
+            jq --arg key "$has" --arg pick "$pick" --arg full "$(param full || echo false)" \
+               --argjson offset "$(param offset || echo 0)" --argjson limit "$(param limit || echo 50)" \
+               --argjson total "$(cat "$FIXTURES/submitted.total" 2>/dev/null || echo null)" '
+                def has_path($p): reduce $p[] as $k ({ok: true, v: .};
+                    if .ok and (.v | type) == "object" and (.v | has($k)) then .v = .v[$k] else .ok = false end) | .ok;
+                [ .[] | select(.metadata | has($key)) ] as $rows
+                | { total: ($total // ($rows | length)), limit: $limit, offset: $offset, full: ($full == "true"),
+                    data: [ $rows[$offset:$offset + $limit][]
+                            | if $pick == "" then . else
+                                .metadata as $m | del(.metadata)
+                                | .picked = (reduce ($pick | split(","))[] as $path ({};
+                                    ($path | split(".")) as $p
+                                    | if ($m | has_path($p)) then .[$path] = ($m | getpath($p)) else . end))
+                              end
+                            | if $full == "true" then . else .steps |= map(del(.metadata, .fields)) end ] }
+            ' "$FIXTURES/submitted.json"
+        # The per-run read is served by the same full/slim rule as the
+        # census: a page asked without `full=true` carries no step
+        # metadata, so no green verdict. Until review 33bbf5a3 this branch
+        # served every page whole, and a helper that dropped `full=true`
+        # from its second page passed while a run whose green gate sat
+        # past the first page was ended (backlog d792f11f).
+        else
+            if [[ "$url" == *offset=1* && -f "$FIXTURES/gates-$id-offset1.json" ]]; then page="$FIXTURES/gates-$id-offset1.json"
+            elif [[ -f "$FIXTURES/gates-$id.empty" ]]; then exit 0
+            elif [[ -f "$FIXTURES/gates-$id.json" ]]; then page="$FIXTURES/gates-$id.json"
+            else printf '{"total":0,"data":[]}'; exit 0; fi
+            if [[ "$(param full)" == true ]]; then cat "$page"
+            else jq -c '.data |= map(.steps |= map(del(.metadata, .fields)))' "$page"; fi
+        fi ;;
     "PATCH "*/steps/*/metadata) [[ -n "$want_code" ]] && printf '204' ;;
     # The step PUT carries the status alone (backlog e39a9d2a, design
     # 93d2bddb): a metadata body is refused, as the server's end state
@@ -261,12 +382,32 @@ esac
 exit 0
 STUB
 chmod +x "$tmp/bin/kubectl" "$tmp/bin/curl"
+cp "$here/../lib/jq.sh" "$tmp/jq.sh" || fail "could not hand the curl stub infra/lib/jq.sh"
+
+# The stub itself, held to the server's answers before anything is judged
+# by it: the nested document #1206 sent is refused through -f (curl's 22),
+# its flat twin and the census by key are answered, and a repeated
+# parameter is refused as the server's `duplicate field` is.
+stub_says() { # expected-exit url
+    local rc=0
+    LOG="$tmp/log-stub" REFUSED="$tmp/refused-stub" FIXTURES="$tmp" "$tmp/bin/curl" -fsS "$2" >/dev/null 2>&1 || rc=$?
+    [[ $rc == "$1" ]] || fail "the curl stub exited $rc for $2, where the jobs API's answer is exit $1 — the stub models a server that does not exist"
+}
+nested=$(jq -rn --arg run "$MODERN_RED" '{gate_submission:{source:{agent_run:$run}}}|tojson|@uri')
+flat=$(jq -rn --arg run "$MODERN_RED" '{agent_run:$run}|tojson|@uri')
+stub_says 22 "http://stub/api/jobs?kind=gate-run&metadata=$nested&limit=50&full=true&offset=0"
+stub_says 0  "http://stub/api/jobs?kind=gate-run&metadata=$flat&limit=50&full=true&offset=0"
+stub_says 0  "http://stub/api/jobs?kind=gate-run&metadata_has=gate_submission&limit=50&full=false&offset=0"
+stub_says 22 "http://stub/api/jobs?kind=gate-run&metadata_has=gate_submission&full=false&limit=50&full=true&offset=0"
+# An empty document is not JSON to the server's parse; jq-1.6's `-e` alone
+# would have let the stub answer it 200.
+stub_says 22 "http://stub/api/jobs?kind=gate-run&metadata=&limit=50&full=true&offset=0"
 
 run_observer() {
     local work="$tmp/work-$1"
     mkdir -p "$work"
-    : >"$tmp/log-$1"
-    LOG="$tmp/log-$1" FIXTURES="$tmp" PATH="$tmp/bin:$PATH" JOBS_API="http://stub" \
+    : >"$tmp/log-$1"; : >"$tmp/refused-$1"
+    LOG="$tmp/log-$1" REFUSED="$tmp/refused-$1" FIXTURES="$tmp" PATH="$tmp/bin:$PATH" JOBS_API="http://stub" \
         BOSS_OBSERVE_WORK="$work" BOSS_GATE_NAMESPACE="boss-dev" BOSS_DEV_NAMESPACE="boss-dev" \
         bash "$tmp/observe.sh" >"$tmp/out-$1" 2>&1
 }
@@ -276,9 +417,13 @@ run_observer end; rc=$?
 [[ $rc -eq 0 ]] || { cat "$tmp/out-end" >&2; fail "the observer exited $rc"; }
 grep -q 'POST	http://stub/api/estate/observation' "$tmp/log-end" \
     || { cat "$tmp/out-end" >&2; fail "the node observation was not posted — ending runs must ride behind it, never replace it"; }
+[[ ! -s "$tmp/refused-end" ]] \
+    || { cat "$tmp/refused-end" >&2; fail "the observer sent a request the jobs API refuses — every run behind it is left for the clock (backlog d792f11f)"; }
 puts=$(grep -c '^PUT	' "$tmp/log-end")
-[[ "$puts" -eq 3 ]] || { cat "$tmp/log-end" "$tmp/out-end" >&2; fail "expected exactly THREE step writes (evicted host, absent host, red-gated run), got $puts"; }
-for r in "$EVICTED:boss-dev-bc5b956bf-wvsrg:Failed/Evicted" "$GONE:boss-dev-bc5b956bf-lx2cw:no longer exists" "$RED:boss-dev-859b7899cc-wf8hk:no longer exists"; do
+[[ "$puts" -eq 4 ]] || { cat "$tmp/log-end" "$tmp/out-end" >&2; fail "expected exactly FOUR step writes (evicted host, absent host, red-gated run, red-gated run whose gate carries a submission), got $puts"; }
+census_reads=$(grep -c '^GET	http://stub/api/jobs?kind=gate-run&metadata_has=gate_submission&.*&offset=0	' "$tmp/log-end")
+[[ "$census_reads" -eq 1 ]] || { cat "$tmp/log-end" >&2; fail "the submitted census was read $census_reads times in one pass — once a pass, not once a run"; }
+for r in "$EVICTED:boss-dev-bc5b956bf-wvsrg:Failed/Evicted" "$GONE:boss-dev-bc5b956bf-lx2cw:no longer exists" "$RED:boss-dev-859b7899cc-wf8hk:no longer exists" "$MODERN_RED:boss-dev-bc5b956bf-lx2cw:no longer exists"; do
     id="${r%%:*}"; rest="${r#*:}"; host="${rest%%:*}"; seen="${rest#*:}"
     # Two writes (backlog e39a9d2a, Stage 2): the keys through the step
     # merge door, then the status alone. The server keeps the step's
@@ -299,12 +444,16 @@ for r in "$EVICTED:boss-dev-bc5b956bf-wvsrg:Failed/Evicted" "$GONE:boss-dev-bc5b
     grep -qF "$seen" <<<"$(jq -r '.host_gone.seen' <<<"$md")" \
         || fail "run $id: host_gone does not say what was seen ('$seen') — a verdict must name what failed (merge: $md)"
 done
-for id in "$LIVE" "$ELSEWHERE" "$GATING" "$GREEN" "$REPORTING" "$SILENT"; do
+for id in "$LIVE" "$ELSEWHERE" "$GATING" "$GREEN" "$REPORTING" "$SILENT" "$MODERN_OPEN"; do
     grep -qE "^(PUT|PATCH)	http://stub/api/jobs/$id/" "$tmp/log-end" \
         && { cat "$tmp/log-end" >&2; fail "run $id was written — a live host, a foreign host, a gate still owning the ending, or a finished build must be left alone"; }
 done
-grep -q 'aaaaaaaa-0000-4000-8000-00000000000a' "$tmp/out-end" \
-    || { cat "$tmp/out-end" >&2; fail "the run left to its open gate did not name that gate-run on stdout — quiet is a loan against the next diagnosis"; }
+for g in aaaaaaaa-0000-4000-8000-00000000000a dddd0002-0000-4000-8000-00000000000b; do
+    grep -q "$g is open or green" "$tmp/out-end" \
+        || { cat "$tmp/out-end" >&2; fail "the run left to its open gate $g did not name that gate-run on stdout — quiet is a loan against the next diagnosis"; }
+done
+grep -q 'submitted gate-runs: read 4 whole' "$tmp/out-end" \
+    || { cat "$tmp/out-end" >&2; fail "the census of submitted gate-runs was not spoken with its count"; }
 grep -q 'building ended died' "$tmp/out-end" \
     || { cat "$tmp/out-end" >&2; fail "the ended runs were not spoken on stdout"; }
 
@@ -329,19 +478,77 @@ ownership_failures=0
 owned_kept() {
     local label="$1" status=0
     run_observer "$label" || status=$?
-    if [[ $status != 0 ]] || grep -qE "^(PUT|PATCH)[[:space:]]http://stub/api/jobs/$GONE/" "$tmp/log-$label"; then
-        cat "$tmp/runs.json" "$tmp/gates-$GONE.json" "$tmp/canonical-gates-$GONE.json" "$tmp/log-$label" "$tmp/out-$label" >&2
-        echo "durable observer control $label: wrong run completion or observer failure" >&2
+    if [[ $status != 0 ]] || grep -qE "^(PUT|PATCH)[[:space:]]http://stub/api/jobs/$GONE/" "$tmp/log-$label" \
+        || ! grep -qE "run $GONE: .*(left for the clock|is open or green)" "$tmp/out-$label"; then
+        cat "$tmp/runs.json" "$tmp/gates-$GONE.json" "$tmp/submitted.json" "$tmp/log-$label" "$tmp/out-$label" >&2
+        echo "durable observer control $label: wrong run completion, observer failure, or a retention not spoken" >&2
         ownership_failures=$((ownership_failures+1))
     fi
 }
-printf '{"total":1,"data":[%s]}\n' "$durable" >"$tmp/canonical-gates-$GONE.json"
+# The positive control the retentions below are measured against: the
+# same run, its gate filed as every gate is now — flat stamp and both
+# submission copies naming it — and red. Nothing is wrong, so it ENDS;
+# each control after it breaks exactly one thing and must not.
+owned_ended() {
+    local label="$1" status=0
+    run_observer "$label" || status=$?
+    if [[ $status != 0 ]] || [[ -s "$tmp/refused-$label" ]] \
+        || ! grep -qE "^PUT[[:space:]]http://stub/api/jobs/$GONE/steps/${GONE:0:8}-u[[:space:]]" "$tmp/log-$label"; then
+        cat "$tmp/runs.json" "$tmp/gates-$GONE.json" "$tmp/submitted.json" "$tmp/refused-$label" "$tmp/log-$label" "$tmp/out-$label" >&2
+        echo "durable observer control $label: a run whose only gate is red, read whole and agreeing, was not ended" >&2
+        ownership_failures=$((ownership_failures+1))
+    fi
+}
+both_red=$(gate eeee0001-0000-4000-8000-00000000000e closed failed | submitted "$GONE")
+printf '{"total":1,"data":[%s]}\n' "$both_red" >"$tmp/gates-$GONE.json"
+printf '[%s,%s]\n' "$both_red" "$foreign_open" >"$tmp/submitted.json"
+owned_ended indexed-red
+# The census refused, cut short, silent, or served by a server that
+# ignored the pick: the same red gate, and the run is retained.
+: >"$tmp/submitted.refused"
+owned_kept census-refused
+rm -f "$tmp/submitted.refused"
+printf '3\n' >"$tmp/submitted.total"
+owned_kept census-truncated
+rm -f "$tmp/submitted.total"
+: >"$tmp/submitted.nopick"
+owned_kept census-without-pick
+rm -f "$tmp/submitted.nopick"
+# The census answered 200 with an EMPTY body, then with whitespace only:
+# no document is not "no gate names this run". A census that said nothing
+# cannot rule out an open gate naming the run only in its submission, so
+# even with the flat read's red gate in hand the run is retained.
+: >"$tmp/submitted.silent"
+owned_kept census-empty-body
+rm -f "$tmp/submitted.silent"
+: >"$tmp/submitted.blank"
+owned_kept census-blank-body
+rm -f "$tmp/submitted.blank"
+# Another run's submission the observer cannot read refuses EVERY run's
+# decision: nobody can say it does not name this one.
+printf '[%s,%s]\n' "$both_red" "$(jq '.metadata.gate_submission = "unreadable"' <<<"$foreign_open")" >"$tmp/submitted.json"
+owned_kept unreadable-submission
+printf '[%s,%s]\n' "$both_red" "$(jq '.metadata.gate_submission.source.agent_run = 7' <<<"$foreign_open")" >"$tmp/submitted.json"
+owned_kept non-string-owner
+# The flat stamp names this run and the submission another: conflicting.
+conflict=$(gate eeee0002-0000-4000-8000-00000000000f closed failed | submitted "$GONE" "$FOREIGN")
+printf '{"total":1,"data":[%s]}\n' "$conflict" >"$tmp/gates-$GONE.json"
+printf '[%s]\n' "$conflict" >"$tmp/submitted.json"
+owned_kept flat-names-run-submission-does-not
+# Only the bound copy names this run; the stamp and the recorded copy name
+# another. The flat read cannot return it, so it is a moved index.
+bound_only=$(gate eeee0003-0000-4000-8000-000000000010 open '' | submitted "$FOREIGN" "$FOREIGN" "$GONE")
+printf '{"total":1,"data":[%s]}\n' "$both_red" >"$tmp/gates-$GONE.json"
+printf '[%s,%s]\n' "$both_red" "$bound_only" >"$tmp/submitted.json"
+owned_kept bound-copy-names-run
+printf '{"total":0,"data":[]}\n' >"$tmp/gates-$GONE.json"
+printf '[%s]\n' "$durable" >"$tmp/submitted.json"
 owned_kept locator-corruption
-printf '{"total":1,"data":[%s]}\n' "$(jq 'del(.metadata._immutable_metadata)' <<<"$durable")" >"$tmp/canonical-gates-$GONE.json"
+printf '[%s]\n' "$(jq 'del(.metadata._immutable_metadata)' <<<"$durable")" >"$tmp/submitted.json"
 owned_kept unbound-presence
-: >"$tmp/canonical-gates-$GONE.json"
+: >"$tmp/submitted.json"
 owned_kept canonical-silence
-printf '{"total":0,"data":[]}\n' >"$tmp/canonical-gates-$GONE.json"
+printf '[]\n' >"$tmp/submitted.json"
 legacy_red=$(gate eeeeeeee-0000-4000-8000-00000000000e closed failed | jq --arg run "$GONE" '.metadata.agent_run=$run')
 printf '{"total":2,"data":[%s]}\n' "$legacy_red" >"$tmp/gates-$GONE.json"
 owned_kept incomplete-pages
@@ -353,6 +560,25 @@ owned_kept later-page-owner
 if ! grep -q 'ffffffff-0000-4000-8000-00000000000f' "$tmp/out-later-page-owner"; then
     cat "$tmp/log-later-page-owner" "$tmp/out-later-page-owner" >&2
     echo 'observer never identified the owner on its later page' >&2
+    ownership_failures=$((ownership_failures+1))
+fi
+# A CLOSED GREEN gate on the second page keeps its run, and every page of
+# the per-run read asks for whole rows. Review 33bbf5a3 measured the
+# helper sending `full=true` on page one and its own validation word in
+# its place on page two, so a green verdict past the first page arrived
+# slim, read as no verdict, and the run was ended died (backlog d792f11f).
+legacy_green=$(gate abababab-0000-4000-8000-000000000011 closed green | jq --arg run "$GONE" '.metadata.agent_run=$run')
+printf '{"total":2,"data":[%s]}\n' "$legacy_green" >"$tmp/gates-$GONE-offset1.json"
+owned_kept later-page-green
+if ! grep -q 'abababab-0000-4000-8000-000000000011 is open or green' "$tmp/out-later-page-green"; then
+    cat "$tmp/log-later-page-green" "$tmp/out-later-page-green" >&2
+    echo 'observer did not name the green gate on its later page as the owner of the ending' >&2
+    ownership_failures=$((ownership_failures+1))
+fi
+slim_pages=$(grep -E "^GET[[:space:]]http://stub/api/jobs\?kind=gate-run&metadata=" "$tmp/log-later-page-green" | grep -cv '&full=true&')
+if [[ "$slim_pages" != 0 ]]; then
+    cat "$tmp/log-later-page-green" >&2
+    echo "the per-run gate read asked $slim_pages page(s) without full=true — a verdict on them is invisible" >&2
     ownership_failures=$((ownership_failures+1))
 fi
 [[ $ownership_failures == 0 ]] || fail "$ownership_failures durable ownership/pagination controls failed"

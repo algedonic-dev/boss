@@ -242,7 +242,6 @@ mod tests {
             parent: None,
             mode: None,
             capacity: None,
-            machines: Vec::new(),
             allocation: Default::default(),
             borrow_limit: Default::default(),
             line: None,

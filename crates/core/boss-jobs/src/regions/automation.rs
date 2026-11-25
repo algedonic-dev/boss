@@ -21,11 +21,12 @@
 //! WHY THE EXITS ARE READ HERE AND NOT A FIELD ON THE CROSSING. The
 //! first build of this car added `completed` to `routes::Crossing` and
 //! `routes::Source::Workflow`, and gate-run 20724417 went red on two
-//! pins: `routes.rs` is one of the source files the v2 move-diagnosis
-//! model hashes into its content address (`move_diagnosis::model`), and
-//! that address is immutable model data. So `routes.rs` stays
-//! byte-identical, and the exit step is read off the crossing's own
-//! `step` and `via` ([`completed_step`]), in the shapes the walk writes.
+//! pins: `routes.rs` was then one of the source files the v2
+//! move-diagnosis model hashed into its content address, immutable
+//! model data. So the exit step is read off the crossing's own `step`
+//! and `via` ([`completed_step`]), in the shapes the walk writes. That
+//! model and its pins were deleted with the correction ledger (backlog
+//! a9c424ee).
 //!
 //! WHO MOVED A PACKET A TERMINAL CLOSED is read off the packet, not the
 //! walk (backlog 8bc32104). The walk names ONE step behind a terminal —

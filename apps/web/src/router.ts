@@ -34,6 +34,7 @@ export type Route =
   /// guessed prefix; it re-parses when the read lands (backlog 0bc2eb68).
   | { kind: 'resolving'; path: string }
   | { kind: 'login' }
+  | { kind: 'nativeHandoff' }
   | { kind: 'authAdmin' }
   | { kind: 'me' }
   | { kind: 'jobDetail'; jobId: string }
@@ -179,7 +180,7 @@ function segment(s: string): string {
 /// lead, so it leads Home — "Service is not a department on this
 /// instance", with one way back (e543c6fe).
 export function notFoundBack(pathname: string, department?: string): { href: string; label: string } {
-  if (department !== undefined) return { href: '/', label: 'Back to Home' };
+  if (department !== undefined) return { href: myDayPath(), label: 'Back to Home' };
   return { href: myDayPath(), label: 'Back to My Day' };
 }
 
@@ -329,6 +330,20 @@ function routeOfPage(entry: NavItem, search: string, at: StationAddresses): Rout
 export function parseRoute(pathname: string, search = '', at: StationAddresses = ADDRESSES_LOADING): Route {
   const raw = routable(pathname);
   if (raw === '/login') return { kind: 'login' };
+  if (raw === '/native/handoff') return { kind: 'nativeHandoff' };
+
+  // David's split (474e2c1c): / is the company station; Home is /me.
+  // The shared registry read already found the root by its parent,
+  // never a tenant name. Until it answers, do not invent a station or
+  // silently substitute the person's page.
+  if (raw === '/') {
+    if (at.kind === 'loading') return { kind: 'resolving', path: pathname };
+    if (at.kind === 'failed') return { kind: 'notFound', path: pathname, why: `the station tree could not be read: ${at.why}` };
+    const root = at.stations.find((s) => s.parent === null);
+    return root === undefined
+      ? { kind: 'notFound', path: pathname, why: 'the station tree read holds no root' }
+      : { kind: 'systemStation', station: root.name };
+  }
 
   // ===== The person's own station — /me (backlog 5cb56bb3) =====
   //
@@ -357,7 +372,7 @@ export function parseRoute(pathname: string, search = '', at: StationAddresses =
   // answered below for as long as the registry keeps IT's row (car 2 of
   // that design retires it).
 
-  // ===== User Experiences perspective — /ux/* (canonical); bare / is the public alias for the UX home.
+  // ===== Existing User Experiences perspective — /ux/*.
   // Unprefixed legacy paths still resolve here (defensive). =====
   const p = raw === '/' || raw === '/ux' ? '/' : raw.startsWith('/ux/') ? raw.slice('/ux'.length) : raw;
   // A department's address (design 8c3e9599 §5, car 2): /<code> and
@@ -379,7 +394,8 @@ export function parseRoute(pathname: string, search = '', at: StationAddresses =
   // "agreements/<id>". An id holding a slash arrives percent-encoded
   // (entityHref encodes every id) and is decoded by `segment`.
   //
-  // `/` and `/ux` render My Day in place; its own address is /me, above.
+  // `/ux` still renders My Day in place; its own address is /me, above.
+  // The company root / was resolved from the registry before this branch.
   // /ux/me, /ux/inbox, /inbox, /ux/calendar/me and /calendar/me answered
   // here until backlog 5cb56bb3 moved the person's pages to /me, and
   // they retired with no alias (David, 2026-09-25: no shims before

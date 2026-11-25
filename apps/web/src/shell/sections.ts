@@ -23,7 +23,7 @@ import { notFoundBack, parseRoute, routable, type Route } from '../router';
 import { ADDRESSES_LOADING, stationAtPath, type StationAddresses } from './page-address';
 import type { Department } from '@boss/web-kit/nav';
 import { moduleOn, type ManifestState } from '@boss/web-kit/session/manifest-inline';
-import { ROUTE_CATALOG, appForSection, type AppId, type NavItem } from './nav-catalog';
+import { ROUTE_CATALOG, STATION, appForSection, type AppId, type NavItem } from './nav-catalog';
 
 /// Sections that deliberately resolve to the Home app instead of a
 /// catalog entry, each with the reason. The bar for adding one is
@@ -84,8 +84,9 @@ export function appForRoute(route: Route): AppId {
 /// route renders as it always did.
 ///
 /// Home and the Simulator are not departments and pass untouched, as
-/// does a path the router already could not match. IT's pages answer to
-/// the registry like any department's: IT is a row (design 8c3e9599 §2).
+/// does a path the router already could not match, and so does a page a
+/// station of the tree owns (backlog 92bfcb04): the tree, not the
+/// registry, says whether a station exists.
 ///
 /// A bare /<code> that is no department here but IS a top-level station's
 /// address in the tree is that station's page (backlog 0bc2eb68: a
@@ -102,6 +103,13 @@ export function withRoster(
   const owner = appForRoute(route);
   if (owner === 'home' || owner === 'simulator') return route;
   if (roster.some((d) => d.code === owner)) return route;
+  // A station that owns pages is a row of the tree, not of the
+  // departments registry: since backlog 92bfcb04 (IT retiring as a
+  // department) Engineering and Operations own IT's pages, and neither
+  // is a department row, so the roster cannot say they are absent. The
+  // page still renders only at an address the tree has placed. A bare
+  // /<code> is no page of theirs: it resolves below, to the station.
+  if (route.kind !== 'department' && Object.hasOwn(STATION, owner)) return route;
   const station = route.kind === 'department' ? stationAtPath(at, routable(pathname)) : null;
   if (station !== null) return { kind: 'systemStation', station: station.name };
   return { kind: 'notFound', path: pathname, department: owner };
@@ -173,6 +181,7 @@ const SECTION_FOR_KIND: Readonly<Record<Route['kind'], string>> = {
   // Renders outside AppShell (or has no sidebar row) — see
   // HOME_CHROME_SECTIONS for the reasons.
   login: 'me',
+  nativeHandoff: 'me',
   stepFocus: 'me',
   home: 'me',
   // The kind half only: `sectionForRoute` answers by the path's

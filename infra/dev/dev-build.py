@@ -92,12 +92,14 @@ CHECKOUT_RENEWAL_DOOR = "/work/tools/dev-control/dev-build renew-checkout"
 # 603.8 GiB available, and Longhorn refuses a replica that would take a
 # disk under its minimal-available floor (25%), so 371.6 GiB was
 # placeable, three volumes, and a fourth start would have been refused
-# by Longhorn naming its floor. The budget reads Longhorn's own disks
-# and floor before each start. The read is `list` on its Nodes and `get`
-# on the one setting, granted by dev-session-storage-read in
+# by Longhorn naming its floor. The budget reads Longhorn's own disks,
+# its floor and its scheduling ledger's over-provisioning percentage
+# before each start (aa9a84c7). The read is `list` on its Nodes and `get`
+# on those two named settings, granted by dev-session-storage-read in
 # infra/cluster/manifests/boss-dev-access.yaml, and nothing else there.
 LONGHORN_NAMESPACE = "longhorn-system"
 LONGHORN_FLOOR_SETTING = "storage-minimal-available-percentage"
+LONGHORN_OVERPROVISION_SETTING = "storage-over-provisioning-percentage"
 # Read with each refusal: what a pod is waiting on is in events, never in
 # its status (a pod whose volume cannot attach reads PodInitializing).
 UNPLACEABLE_STORAGE = "not ready for workloads"
@@ -2752,11 +2754,14 @@ def condition_true(conditions, kind):
     return any(c.get("type") == kind and c.get("status") == "True" for c in conditions or [])
 
 
-def placeable_disks(nodes, floor_percent):
+def placeable_disks(nodes, floor_percent, overprovision_percent):
     """Every disk Longhorn may place a new replica on, with its room.
 
-    Room is what Longhorn's own floor leaves: available bytes less
-    `floor_percent` of the disk's maximum, never below zero. A node that
+    Room is bounded by both Longhorn's physical floor and its scheduling
+    ledger (aa9a84c7): reserved bytes are excluded from the provisioned
+    limit, and scheduled bytes already consume it. The held-volume
+    budget remains conservative: it also counts each held volume at its
+    full size, rather than treating thin allocation as free capacity. A node that
     is not Ready and Schedulable (w-2 while it is off), a node or disk
     that refuses scheduling, and a disk being evicted hold no room. A
     node without WORKER_NODE_TAG holds none either: the worker class
@@ -2780,9 +2785,15 @@ def placeable_disks(nodes, floor_percent):
             if WORKER_DISK_TAG not in (disk.get("tags") or []):
                 continue
             maximum, available = int(state["storageMaximum"]), int(state["storageAvailable"])
+            reserved, scheduled = int(disk["storageReserved"]), int(state["storageScheduled"])
+            if maximum <= 0 or min(available, reserved, scheduled) < 0 or max(available, reserved) > maximum:
+                raise ValueError("invalid Longhorn storage figures for %s/%s" % (node["metadata"]["name"], name))
             floor = maximum * floor_percent // 100
+            ledger_room = max(0, (maximum - reserved) * overprovision_percent // 100 - scheduled)
             disks.append({"node": node["metadata"]["name"], "disk": name, "maximum": maximum,
-                          "available": available, "floor": floor, "placeable": max(0, available - floor)})
+                          "available": available, "floor": floor, "reserved": reserved, "scheduled": scheduled,
+                          "overprovision_percent": overprovision_percent, "ledger_room": ledger_room,
+                          "placeable": max(0, min(available - floor, ledger_room))})
     return disks
 
 
@@ -2790,6 +2801,13 @@ def longhorn_floor(setting):
     value = str(setting.get("value", ""))
     if not value.isdigit() or int(value) > 100:
         raise ValueError("%s reads %r, not a percentage" % (LONGHORN_FLOOR_SETTING, value))
+    return int(value)
+
+
+def longhorn_overprovision(setting):
+    value = str(setting.get("value", ""))
+    if not value.isdigit():
+        raise ValueError("%s reads %r, not a nonnegative percentage" % (LONGHORN_OVERPROVISION_SETTING, value))
     return int(value)
 
 
@@ -2819,8 +2837,7 @@ def held_note(held, retiring=()):
     and read as a stop that had failed. A volume marked for deletion
     (its PVC carries a deletionTimestamp) still counts: until
     pvc-protection releases it, its Longhorn replica keeps its full size
-    in the scheduling ledger, which this budget does not read (review
-    52a992e6 B1). So the refusal names it as already marked and says to
+    in the scheduling ledger. So the refusal names it as already marked and says to
     wait, and offers `stop` only while a volume not yet marked remains.
     """
     note = ""
@@ -2841,17 +2858,24 @@ def storage_refusal(held, disks, floor_percent, retiring=()):
     refusing early, never toward a start Longhorn then refuses. One
     already marked for deletion (`retiring`) counts the same (held_note).
     """
-    if len(held) < placeable_slots(disks):
+    if placeable_slots(disks, held=len(held)) > 0:
         return None
     return ("worker storage budget reached: %d worker volume(s) held (%s) and %s; %snothing created"
             % (len(held), ", ".join(held) or "none", longhorn_reading(disks, floor_percent),
                held_note(held, retiring)))
 
 
-def placeable_slots(disks):
-    """How many worker volumes the measured disks can still place."""
+def placeable_slots(disks, held=0):
+    """New slots under the physical promise and the scheduling ledger.
+
+    Held volumes reserve their full size against physical room. They
+    already appear in storageScheduled, so debiting them from the ledger
+    room again refuses a new volume that both limits can accommodate.
+    """
     size = WORKER_VOLUME_GIB * 2 ** 30
-    return sum(d["placeable"] // size for d in disks)
+    physical = sum(max(0, d["available"] - d["floor"]) // size for d in disks)
+    placeable = sum(d["placeable"] // size for d in disks)
+    return min(max(0, physical - held), placeable)
 
 
 def longhorn_reading(disks, floor_percent):
@@ -2863,8 +2887,10 @@ def longhorn_reading(disks, floor_percent):
     worker door, the ceiling's included, says what Longhorn read.
     """
     gib = lambda n: "%.1f" % (n / 2 ** 30)
-    measured = "; ".join("%s/%s %s GiB placeable (%s GiB available less the %d%% floor of %s GiB)" % (
-        d["node"], d["disk"], gib(d["placeable"]), gib(d["available"]), floor_percent, gib(d["maximum"])) for d in disks)
+    measured = "; ".join("%s/%s %s GiB placeable (%s GiB available less the %d%% floor of %s GiB; "
+                         "ledger %s GiB remaining at %d%%, %s GiB reserved, %s GiB scheduled)" % (
+        d["node"], d["disk"], gib(d["placeable"]), gib(d["available"]), floor_percent, gib(d["maximum"]),
+        gib(d["ledger_room"]), d["overprovision_percent"], gib(d["reserved"]), gib(d["scheduled"])) for d in disks)
     return "Longhorn can place %d of %s: %s" % (
         placeable_slots(disks), WORKER_VOLUME,
         measured or ("Longhorn reports no disk a worker volume may be placed on (only disks tagged %s on nodes "
@@ -2972,6 +2998,7 @@ def launch(head, config, root, local_root=None, transport=None, retire=None, nam
         # ceiling too, so that refusal names the reading (0c55e31d).
         try:
             floor_percent = longhorn_floor(read(["get", "settings.longhorn.io", LONGHORN_FLOOR_SETTING, "--namespace=" + LONGHORN_NAMESPACE]))
+            overprovision_percent = longhorn_overprovision(read(["get", "settings.longhorn.io", LONGHORN_OVERPROVISION_SETTING, "--namespace=" + LONGHORN_NAMESPACE]))
             nodes = read(["get", "nodes.longhorn.io", "--namespace=" + LONGHORN_NAMESPACE]).get("items", [])
             not_ready = all_tagged_nodes_not_ready(nodes)
             if not_ready:
@@ -2980,13 +3007,14 @@ def launch(head, config, root, local_root=None, transport=None, retire=None, nam
                 print("worker storage budget: all tagged nodes NotReady; rereading once after 2s: " + "; ".join(not_ready), file=sys.stderr)
                 time.sleep(2)
                 floor_percent = longhorn_floor(read(["get", "settings.longhorn.io", LONGHORN_FLOOR_SETTING, "--namespace=" + LONGHORN_NAMESPACE]))
+                overprovision_percent = longhorn_overprovision(read(["get", "settings.longhorn.io", LONGHORN_OVERPROVISION_SETTING, "--namespace=" + LONGHORN_NAMESPACE]))
                 nodes = read(["get", "nodes.longhorn.io", "--namespace=" + LONGHORN_NAMESPACE]).get("items", [])
-            disks = placeable_disks(nodes, floor_percent)
+            disks = placeable_disks(nodes, floor_percent, overprovision_percent)
         except (RuntimeError, ValueError, KeyError, TypeError, AttributeError) as error:
             if len(held) >= WORKER_VOLUME_LIMIT:
-                raise ceiling("the live reading was not taken: Longhorn's disks or floor were not read (%s); full transport "
+                raise ceiling("the live reading was not taken: Longhorn's disks or settings were not read (%s); full transport "
                               "evidence retained" % error) from None
-            raise RuntimeError("worker storage budget cannot be measured: Longhorn's disks or floor were not read (%s); full transport evidence retained; nothing created" % error) from None
+            raise RuntimeError("worker storage budget cannot be measured: Longhorn's disks or settings were not read (%s); full transport evidence retained; nothing created" % error) from None
         if len(held) >= WORKER_VOLUME_LIMIT:
             raise ceiling("the live reading: " + longhorn_reading(disks, floor_percent))
         refusal = storage_refusal(held, disks, floor_percent, retiring)
@@ -3717,6 +3745,10 @@ def arguments():
                                              "lost or unjudged, newest first, as JSON (design 141be047 D4)")
     receipt.add_argument("--run", required=True)
     receipt.add_argument("--head", help="only receipts for commands run on this head")
+    receipt.add_argument("--archive", type=Path,
+                         help="write the whole run's exact started and terminal records and decoded streams to "
+                              "this new file (receipt-archive.py); exit 3 when it names anything UNKNOWN, "
+                              "4 when a step after the link failed or the path's identity could not be read")
     receipt.add_argument("argv", nargs=argparse.REMAINDER, help="-- then a prefix of the command as typed")
     return parser
 
@@ -3736,8 +3768,58 @@ def main(argv=None, root=Path("/work/home/.config/boss/workers")):
     args = parse_arguments(argv)
     # D2: a verb that runs a worker command records a SIGTERM or SIGHUP as
     # an interrupted receipt before it exits, rather than vanishing.
-    with trapped_interruptions(args.verb in ("exec", "exec-auto", "put", "get")):
+    archiving = args.verb == "receipt" and args.archive is not None
+    with trapped_interruptions(args.verb in ("exec", "exec-auto", "put", "get") or archiving):
         return run_verb(args, root)
+
+
+def archive_receipts(args, root):
+    """`receipt --archive`: the run's exact originals, not its summary.
+
+    Backlog 25022367 (2026-11-23): every archive of a run's controller
+    records was hand-built, and run c893a508's held 57 summaries and no
+    started record. receipt-archive.py, published beside this controller,
+    reads only the records the summary names and writes one new file. The
+    archive is the WHOLE run, so a --head or command filter is refused
+    rather than producing a partial archive that looks complete.
+    """
+    if args.head is not None or [a for a in args.argv if a != "--"]:
+        raise ValueError("--archive takes the whole run; --head and a command prefix filter the summary only")
+    path = Path(__file__).resolve().with_name("receipt-archive.py")
+    spec = importlib.util.spec_from_file_location("receipt_archive", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    try:
+        answer = module.archive(root, args.run, args.archive, lambda: exec_receipts(root, args.run))
+    except Interrupted as error:
+        # Said from the path itself, read now: the archive links only a
+        # file it has round-tripped, and never over another.
+        stands = os.path.lexists(args.archive)
+        print("dev-build: receipt archive INTERRUPTED — %s; %s" % (
+            error, "a file stands at %s" % args.archive if stands
+            else "nothing stands at %s and its temporary is removed" % args.archive), file=sys.stderr)
+        return 128 + error.signum
+    print(json.dumps(answer))
+    if answer["post_publication_errors"]:
+        # Review 5ae510bd B1 (2026-11-23): a step after the link failed. The
+        # archive was linked, so this is no refusal: say what stands and
+        # what is unconfirmed, and exit 4, ahead of complete's 3, which the
+        # JSON above still states.
+        failed = "; ".join("%s failed: %s" % (e["step"], e["error"]) for e in answer["post_publication_errors"])
+        if answer["identity"] != "confirmed":
+            # Review a2bb8fd1 B1: the path's identity was not read, so
+            # nothing is said to stand there; the kept temporary is named.
+            print("dev-build: receipt archive linked at %s, its identity there UNKNOWN: %s; the archive verified "
+                  "(%d bytes, sha256 %s) is kept at %s (identity %s); nothing is claimed at the path, retried or "
+                  "removed" % (answer["artifact"], failed, answer["bytes"], answer["sha256"],
+                               answer["retained"]["path"], answer["retained"]["identity"]), file=sys.stderr)
+        else:
+            print("dev-build: receipt archive PUBLISHED at %s (%d bytes, sha256 %s), durable %s; UNCONFIRMED after "
+                  "the link: %s; nothing is retried or removed" % (
+                      answer["artifact"], answer["bytes"], answer["sha256"], str(answer["durable"]).lower(), failed),
+                  file=sys.stderr)
+        return 4
+    return 0 if answer["complete"] else 3
 
 
 def run_verb(args, root):
@@ -3764,6 +3846,8 @@ def run_verb(args, root):
     if args.verb == "owned-runs":
         print(json.dumps(owned_runs(root, args.after, args.limit, args.retired_after, args.unowned_after)))
         return 0
+    if args.verb == "receipt" and args.archive is not None:
+        return archive_receipts(args, root)
     if args.verb == "receipt":
         prefix = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
         print(json.dumps({"run": args.run, "head": args.head, "argv_prefix": prefix,

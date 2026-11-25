@@ -13,7 +13,9 @@ use boss_core::event::Event;
 use boss_core::publish::PublishMode;
 use boss_core::publisher::EventStamp;
 
-use super::automations::{AUTOMATION_DECLARED, AutomationActor, AutomationsSeedOutcome};
+use super::automations::{
+    AUTOMATION_DECLARED, AUTOMATION_PLACED, AutomationActor, AutomationsSeedOutcome,
+};
 use super::types::{AgentInput, AgentRow, AgentsBatchOutcome, FieldChange, SeatOutcome};
 
 /// The fact a tenant's declaration leaves: one per agent row the
@@ -236,4 +238,25 @@ pub fn automation_declared_event(
         );
     }
     Ok(stamp.event(AUTOMATION_DECLARED, payload))
+}
+
+/// Build the `automation.placed` event for one held row the seed moved
+/// to its bundle row's station: where it stands now, where it stood
+/// `from`, and `placed_by`, the stamp's actor — one builder for both
+/// adapters (backlog 096a4354).
+pub fn automation_placed_event(
+    stamp: &EventStamp,
+    id: &str,
+    from: Option<&str>,
+    station: &str,
+) -> Event {
+    stamp.event(
+        AUTOMATION_PLACED,
+        serde_json::json!({
+            "id": id,
+            "station": station,
+            "from": from,
+            "placed_by": stamp.actor().to_string(),
+        }),
+    )
 }

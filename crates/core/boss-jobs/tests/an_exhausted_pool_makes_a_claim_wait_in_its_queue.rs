@@ -36,6 +36,10 @@ struct Fixture<J> {
     jobs: Arc<J>,
     pools: Arc<dyn PoolRegistry>,
     workflows: Arc<dyn WorkflowRegistry>,
+    /// The station registry the claim door resolves a billed claim's
+    /// station from (review 87c07f9c B1): it holds no tree here, so the
+    /// claim is judged on the pool alone.
+    stations: Arc<dyn boss_jobs::StationRegistry>,
 }
 
 boss_testing::adapters_agree! {
@@ -44,11 +48,11 @@ boss_testing::adapters_agree! {
             let pools=Arc::new(boss_jobs::pools::InMemoryPools::default());
             let workflows=Arc::new(boss_jobs::registry::InMemoryWorkflows::for_fixture());
             let jobs=Arc::new(boss_jobs::InMemoryJobs::new().with_workflows(workflows.clone()).with_resource_pools(pools.clone()));
-            (Fixture{jobs,pools,workflows},())
+            (Fixture{jobs,pools,workflows,stations:Arc::new(boss_jobs::InMemoryStations::new())},())
         },
         postgres => {
             let db=TestDb::new().await;
-            (Fixture{jobs:Arc::new(PgJobs::new(db.pool.clone())),pools:Arc::new(PgPools::new(db.pool.clone())),workflows:Arc::new(PgWorkflows::for_fixture(db.pool.clone()))},db)
+            (Fixture{jobs:Arc::new(PgJobs::new(db.pool.clone())),pools:Arc::new(PgPools::new(db.pool.clone())),workflows:Arc::new(PgWorkflows::for_fixture(db.pool.clone())),stations:Arc::new(boss_jobs::PgStations::new(db.pool.clone()))},db)
         },
     }
     cases {
@@ -121,6 +125,7 @@ fn app<J: JobsRepository + 'static>(f: &Fixture<J>) -> axum::Router {
     );
     router(JobsApiState {
         kind_registry: Some(f.workflows.clone()),
+        stations: Some(f.stations.clone()),
         ..JobsApiState::minimal(
             f.jobs.clone(),
             bus,

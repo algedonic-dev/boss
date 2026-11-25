@@ -42,16 +42,21 @@
 # apps/web/src/it/tree/station-page.ts), and the seed refuses a declared
 # one. The retired department label is removed with its floor reader
 # (backlog aa82eb11); the station's parent places it in the tree.
+#
+# Version 5 (backlog 096a4354; bumped from the LIVE newest, v4, read
+# 2026-11-22 on GET /api/stations/deploy/versions): the machines list
+# goes. A station's machines are the automation rows whose station is
+# this row's id, read from them (station_tree::machines_at). Nothing else
+# changed.
 # ---------------------------------------------------------------------------
 
 [[station]]
 name = "deploy"
-version = 4
+version = 5
 id = "57b72e1f-490e-443a-9a9f-870a9977c9fb"
 parent = "9660c60f-eb47-4405-ae08-fcbb30c71e5f"
 mode = "standing"
 capacity = 1
-machines = ["automation:forge-converge", "automation:boss-gcp-converge"]
 status = "active"
 title = "Deploy — forge main built and rolled onto the cluster"
 kind = "equipment"

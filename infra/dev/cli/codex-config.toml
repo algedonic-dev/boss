@@ -7,10 +7,13 @@
 
 # ONE named model, so the registry states what runs (backlog 5840c068):
 # agent-codex in infra/dev/cli/agents.json is priced as this model, and
-# a boss-jobs test holds the two equal. gpt-6.1-sol is priority 1 in
-# codex-cli 0.159.3's bundled catalog ("Latest workhorse model for
-# coding"), listed and API-supported. Unpinned, the CLI picks its own.
-model = "gpt-6.1-sol"
+# a boss-jobs test holds the two equal. Unpinned, the CLI picks its own.
+# gpt-6.1-sol was priority 1 in codex-cli 0.159.3's bundled catalog;
+# David moved Codex to gpt-6.2-sol on 2026-11-24 (backlog e80977eb),
+# which the pod's installed catalog lists beside it. This template
+# reaches a PVC home that has no config; one David has edited keeps
+# its own `model` line until he changes it.
+model = "gpt-6.2-sol"
 
 # Writes confined to the workspace (the checkout the session starts in).
 sandbox_mode = "workspace-write"

@@ -20,6 +20,12 @@ pub enum FileError {
     #[error("duplicate object_key for sha256 {0}")]
     DuplicateObject(String),
 
+    /// The row's state refuses the operation: a detach of a pinned
+    /// row, or a pin of a detached one (design 6ab85352 car 3). The
+    /// text is `types::pinned_refusal` / `types::detached_pin_refusal`.
+    #[error("{0}")]
+    Conflict(String),
+
     /// Row metadata-layer failure (sqlx, in-memory map, …).
     #[error("repository failure: {0}")]
     Repository(String),

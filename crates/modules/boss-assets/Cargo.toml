@@ -76,3 +76,7 @@ required-features = ["postgres"]
 [[test]]
 name = "the_adapters_agree_on_the_assets_store_pg"
 required-features = ["postgres"]
+
+[[test]]
+name = "every_asset_read_asks_policy_or_is_named_public"
+required-features = ["postgres"]

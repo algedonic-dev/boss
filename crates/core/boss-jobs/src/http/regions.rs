@@ -1209,9 +1209,9 @@ const NEXT_UP_WITHHELD: &str = "this caller's policy scope does not read every p
 /// (`edge_hold` in boss-cli's conductor): a row that came back is
 /// `Found` with its steps, a row the store does not hold is `Absent`,
 /// and every failure is `Unreadable` — which the dock, like the
-/// conductor, counts as boardable and SAYS it could not judge. One
-/// failed read therefore never fails the map, and never reads as "no
-/// such car" either.
+/// conductor, counts as HELD and says it could not read (backlog
+/// c303aa90). One failed read therefore never fails the map, and never
+/// reads as "no such car" either.
 ///
 /// READ BY ID, JUDGED AGAINST THE CALLER'S SCOPE (review 500f8a23 of
 /// backlog 0964ba80). The id comes off the caller's own car, but the row
@@ -1229,9 +1229,11 @@ async fn read_predecessors<R: JobsRepository + 'static, B: EventBus + 'static>(
     for id in ids {
         let reading = match parse_job_id(id) {
             // The edge is ref-checked and prefix-normalised at the write,
-            // so a stored value that is not an id is a malformed stamp —
-            // not an answer about any Job.
-            None => Predecessor::Unreadable(format!("'{id}' is not a job id")),
+            // so a stored value that is not an id is a malformed stamp: a
+            // fact about the stored reference that no retry clears, so it
+            // is the hold a person fixes, beside the id the store does not
+            // hold (design 87c7a624 D3) — never an unread wait.
+            None => Predecessor::Absent,
             Some(job_id) => match state.jobs.get_job(&job_id).await {
                 Ok(None) => Predecessor::Absent,
                 Err(e) => Predecessor::Unreadable(e.to_string()),
@@ -1992,5 +1994,48 @@ mod station_flow_tests {
             "the fixture places a packet in marshalling, or it proves nothing"
         );
         assert_eq!(snapshot(&placed), snapshot(&counted));
+    }
+}
+
+#[cfg(test)]
+mod predecessor_read_tests {
+    use super::*;
+    use crate::InMemoryJobs;
+    use crate::car::Predecessor;
+    use boss_core::port::EventBus;
+    use boss_core::publisher::DomainPublisher;
+
+    /// A MALFORMED PREDECESSOR ID IS ABSENT, NOT UNREADABLE (backlog
+    /// c303aa90, design 87c7a624 D3). A stored `boards_after` that is not
+    /// a job id is a fact about the stored reference: retrying never
+    /// clears it, so it is the hold a person must fix, beside the id the
+    /// store does not hold. Read as unreadable it would wait forever on
+    /// a next pass that can only answer the same.
+    #[tokio::test]
+    async fn a_malformed_predecessor_id_is_absent_not_unreadable() {
+        let jobs = Arc::new(InMemoryJobs::new());
+        let bus = boss_testing::RecordingEventBus::new();
+        let publisher = DomainPublisher::new(bus.clone() as Arc<dyn EventBus>, "jobs");
+        let state = Arc::new(JobsApiState::minimal(
+            jobs,
+            bus,
+            publisher,
+            Arc::new(boss_policy_client::FakePolicyClient::builder().build()),
+            Arc::new(boss_clock_client::WallClockClient),
+        ));
+        let missing = "dddddddd-1111-2222-3333-444444444444".to_string();
+        let read = read_predecessors(
+            &state,
+            &crate::port::JobScope::All,
+            &["not-a-job-id".to_string(), missing.clone()],
+        )
+        .await;
+        assert_eq!(
+            read,
+            vec![
+                ("not-a-job-id".to_string(), Predecessor::Absent),
+                (missing, Predecessor::Absent),
+            ]
+        );
     }
 }

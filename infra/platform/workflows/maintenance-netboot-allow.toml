@@ -1,0 +1,40 @@
+# The timer executes; its packet retains refresh/down evidence (0fafa280).
+[[workflow]]
+kind = "maintenance-netboot-allow"
+label = "Refresh forge PXE allowlists"
+category = "platform"
+subject_kinds = ["custom"]
+# department stays until boss_jobs::department reads the station owner.
+metadata = { owner = "9660c60f-eb47-4405-ae08-fcbb30c71e5f", department = "it", owner_role = "platform-admin", list_group = { code = "machine", label = "Machine activity" } }
+description = "Refresh both forge PXE allowlists from complete, protected open join-a-node packets. Refused reads install an empty list and leave their reason here. This timer neither authorizes a MAC nor applies node configuration."
+
+[[workflow.step]]
+title = "scheduled"
+kind = "trigger"
+ready_when = "true"
+title_template = "Netboot refresh timer fired"
+metadata_defaults = { trigger_kind = "periodic", trigger_name = "systemd-timer" }
+
+[[workflow.step]]
+title = "run"
+kind = "task"
+ready_when = "steps.scheduled.done"
+title_template = "Refresh both packet-backed allowlists"
+audience = { individual = "automation:boss-step" }
+fields = [{ name = "result", field_type = "string", required = true }]
+
+[[workflow.step]]
+title = "completed"
+kind = "outcome"
+ready_when = "steps.run.done AND steps.run.metadata.result = \"ok\""
+title_template = "Netboot allowlists refreshed"
+metadata_defaults = { outcome_kind = "completed" }
+terminal = { outcome = "completed" }
+
+[[workflow.step]]
+title = "failed"
+kind = "outcome"
+ready_when = "steps.run.done AND steps.run.metadata.result != \"ok\""
+title_template = "Netboot refresh refused or failed"
+metadata_defaults = { outcome_kind = "aborted" }
+terminal = { outcome = "failed" }

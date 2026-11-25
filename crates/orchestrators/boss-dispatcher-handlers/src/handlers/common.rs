@@ -775,7 +775,7 @@ pub(crate) async fn write_json(
     body: &Value,
     rule_name: &str,
 ) -> Result<(), HandlerError> {
-    send_json(client, method, url, body, rule_name, None)
+    send_json(client, method, url, body, rule_name, None, None)
         .await
         .map(|_| ())
 }
@@ -801,7 +801,7 @@ pub(crate) async fn write_json_expecting(
     expect: &serde_json::Map<String, Value>,
     rule_name: &str,
 ) -> Result<Judged, HandlerError> {
-    send_json(client, method, url, body, rule_name, Some(expect)).await
+    send_json(client, method, url, body, rule_name, Some(expect), None).await
 }
 
 async fn send_json(
@@ -811,6 +811,7 @@ async fn send_json(
     body: &Value,
     rule_name: &str,
     expect: Option<&serde_json::Map<String, Value>>,
+    while_open: Option<&str>,
 ) -> Result<Judged, HandlerError> {
     let verb = method.to_string();
     let request = client
@@ -823,6 +824,10 @@ async fn send_json(
             boss_jobs::step_metadata_write::EXPECT_HEADER,
             boss_jobs::step_metadata_write::expectation_header(expect),
         ),
+        None => request,
+    };
+    let request = match while_open {
+        Some(open) => request.header(boss_jobs::while_open::HEADER, open),
         None => request,
     };
     let resp = request
@@ -839,6 +844,14 @@ async fn send_json(
             && status == reqwest::StatusCode::CONFLICT
             && serde_json::from_str::<Value>(&text)
                 .is_ok_and(|b| boss_jobs::step_metadata_write::is_step_race(&b))
+        {
+            return Ok(Judged::Moved);
+        }
+        // Nor does an unwatched write read the watched step's refusal.
+        if while_open.is_some()
+            && status == reqwest::StatusCode::CONFLICT
+            && serde_json::from_str::<Value>(&text)
+                .is_ok_and(|b| boss_jobs::while_open::is_refusal(&b))
         {
             return Ok(Judged::Moved);
         }
@@ -937,6 +950,36 @@ pub(crate) async fn complete_read_step(
         write_json(client, method, &format!("{base}{path}"), &body, rule_name).await?;
     }
     Ok(())
+}
+
+/// [`complete_read_step`] whose status flip lands only while step `open`
+/// — another step of the same packet, by id — is still open, judged by
+/// the jobs API under the write's own lock (backlog 130ecb26;
+/// `boss_jobs::while_open`). [`Judged::Moved`] is that refusal: the
+/// fields were merged, the flip was not, and the caller decides what the
+/// merged fields now say.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn complete_read_step_while_open(
+    client: &boss_core::machine_token::Client,
+    base: &str,
+    jid: &str,
+    sid: &str,
+    step: &Value,
+    fields: serde_json::Map<String, Value>,
+    open: &str,
+    rule_name: &str,
+) -> Result<Judged, HandlerError> {
+    for (method, path, body) in step_completion_writes(jid, sid, fields) {
+        let url = format!("{base}{path}");
+        match method {
+            reqwest::Method::PUT => {
+                let body = boss_jobs::flow_resources::exiting(step, body);
+                return send_json(client, method, &url, &body, rule_name, None, Some(open)).await;
+            }
+            _ => write_json(client, method, &url, &body, rule_name).await?,
+        }
+    }
+    Ok(Judged::Written)
 }
 
 /// The step a machine completes to close a `backlog-item` alarm it
@@ -1117,12 +1160,11 @@ pub(crate) fn withdrawal_fields(
 /// The packet-metadata key a recovery is stamped under — the same key
 /// `estate.recover` has written onto the packets it closes since
 /// ef421cd3, so a reader asks one question of every alarm.
-pub const RECOVERED_AT: &str = "recovered_at";
+pub use boss_jobs::recovery_hold::RECOVERED_AT;
 
 /// The recovery's window and recorded ending (595e32f6). Neither is
 /// inferred from prose: old plain recovery notes remain readable.
-pub(crate) const HELD_DAYS: &str = "held_days";
-pub(crate) const HOLD_ENDED: &str = "hold_ended";
+pub(crate) use boss_jobs::recovery_hold::{HELD_DAYS, HOLD_ENDED};
 
 /// The merge that tells a person the condition is over when the machine
 /// may not close the packet itself ([`Retraction::Annotate`]).
@@ -1158,11 +1200,7 @@ pub(crate) fn relapse_patch() -> Value {
 
 /// A positively marked window, not a legacy recovery note (595e32f6).
 pub(crate) fn held_recovery(alarm: &Value) -> bool {
-    told_recovered(alarm)
-        && alarm
-            .pointer(&format!("/metadata/{HELD_DAYS}"))
-            .and_then(Value::as_i64)
-            .is_some_and(|days| days > 0)
+    boss_jobs::recovery_hold::marked(&alarm["metadata"])
 }
 
 /// End only the hold. Preserve its original recovery stamps and every
@@ -1313,17 +1351,15 @@ pub(crate) fn hold(
         .pointer(&format!("/metadata/{RECOVERED_AT}"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let at = chrono::DateTime::parse_from_rfc3339(told)
-        .ok()
-        .map(|t| t.with_timezone(&chrono::Utc));
-    match (retraction, at, now) {
-        (Retraction::Complete { slug, step_id }, Some(at), Some(now)) if now - at >= window => {
-            Hold::Withdraw {
-                slug,
-                step_id,
-                recovered_at: told.to_string(),
-            }
-        }
+    let elapsed = now.is_some_and(|now| {
+        boss_jobs::recovery_hold::deadline(told, window).is_ok_and(|until| now >= until)
+    });
+    match retraction {
+        Retraction::Complete { slug, step_id } if elapsed => Hold::Withdraw {
+            slug,
+            step_id,
+            recovered_at: told.to_string(),
+        },
         _ => Hold::Holding,
     }
 }
@@ -2016,6 +2052,36 @@ mod tests {
         );
         assert_eq!(note.get("held_days"), Some(&json!(7)));
         assert_eq!(relapse_patch().get("held_days"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn the_machine_and_cli_read_the_same_unclaimed_recovery_window() {
+        let mut a = alarm(vec![step("triage", "ready", json!({}))]);
+        let until = instant("2026-11-29T03:30:00.881332489Z");
+        for recovered in ["2026-11-22T03:30:00.881332489Z", "unread"] {
+            a["metadata"] = json!({RECOVERED_AT:recovered, HELD_DAYS:7});
+            for now in [
+                None,
+                Some(until - chrono::Duration::nanoseconds(1)),
+                Some(until),
+            ] {
+                let machine = hold(
+                    &a,
+                    Retraction::Complete {
+                        slug: "triage".into(),
+                        step_id: "s".into(),
+                    },
+                    now,
+                    chrono::Duration::days(7),
+                );
+                let reader = boss_jobs::recovery_hold::state(&a["metadata"], now);
+                assert_eq!(
+                    matches!(machine, Hold::Withdraw { .. }),
+                    matches!(reader, boss_jobs::recovery_hold::State::Elapsed),
+                    "{recovered} {now:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -98,6 +98,104 @@ fn build_router(pool: PgPool, client: Arc<dyn AssetsClient>) -> Router {
     router(state)
 }
 
+#[tokio::test]
+async fn read_backed_delete_forwards_its_caller_and_never_deletes_on_refusal() {
+    use boss_policy_client::{
+        AccessTier, Action, Decision, FakePolicyClient, PolicyClient, Resource, Scope, User,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for mode in ["allowed", "denied", "missing", "unreachable"] {
+        let db = TestDb::new().await;
+        seed_model(&db.pool, "caller-guard").await;
+        let caller = User {
+            id: "fixture-catalog-reader".into(),
+            role: "fixture-reader".into(),
+            access_tier: AccessTier::User,
+            territory_account_ids: vec!["fixture-territory".into()],
+            direct_report_ids: vec![],
+            department: Some("fixture-department".into()),
+        };
+        let expected = if mode == "missing" {
+            User::anonymous()
+        } else {
+            caller.clone()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = boss_assets_client::ReqwestAssetsClient::new(format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        ));
+        let served = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let mut buf = [0; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                assert_ne!(n, 0);
+                head.extend_from_slice(&buf[..n]);
+            }
+            let head = String::from_utf8(head).unwrap();
+            let raw = head
+                .lines()
+                .find_map(|l| l.strip_prefix("x-boss-user: "))
+                .expect("count request must carry the request caller");
+            let received: User = serde_json::from_str(raw).unwrap();
+            assert_eq!(
+                serde_json::to_value(&received).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+            let policy = if mode == "denied" {
+                FakePolicyClient::deny_all()
+            } else {
+                FakePolicyClient::builder()
+                    .allow(
+                        "fixture-reader",
+                        Action::Read,
+                        Resource::asset(),
+                        Scope::All,
+                    )
+                    .build()
+            };
+            let decision = policy
+                .ask(&received, boss_policy_client::controls::READ_ASSET)
+                .await
+                .unwrap();
+            let status = if mode == "unreachable" {
+                "503 Service Unavailable"
+            } else if !matches!(decision, Decision::Allow { scope: Scope::All }) {
+                "403 Forbidden"
+            } else {
+                "200 OK"
+            };
+            let body = if status == "200 OK" {
+                "{\"count\":0}"
+            } else {
+                "read refused"
+            };
+            socket.write_all(format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        });
+        let app = build_router(db.pool.clone(), Arc::new(client));
+        let request = TestRequest::delete("/api/catalog/models/caller-guard");
+        let request = if mode == "missing" {
+            request
+        } else {
+            request.header("x-boss-user", serde_json::to_string(&caller).unwrap())
+        };
+        let response = request.send(&app).await;
+        served.await.unwrap();
+        if mode == "allowed" {
+            response.assert_status(StatusCode::NO_CONTENT);
+        } else {
+            assert!(!response.status.is_success());
+        }
+        assert_eq!(
+            model_exists(&db.pool, "caller-guard").await,
+            mode != "allowed",
+            "{mode}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 
 #[tokio::test]

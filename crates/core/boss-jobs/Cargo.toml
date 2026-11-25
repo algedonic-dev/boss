@@ -47,6 +47,14 @@ test-support = ["boss-events/test-support"]
 # The declared-writer controls share the actual router between memory
 # and isolated Postgres race fixtures; both are required for this port.
 [[test]]
+name = "a_recovery_hold_fences_completion"
+required-features = ["postgres"]
+
+[[test]]
+name = "a_recovery_observation_is_projected"
+required-features = ["postgres"]
+
+[[test]]
 name = "a_passkey_guards_only_passkey_protocols"
 required-features = ["postgres"]
 
@@ -93,6 +101,10 @@ required-features = ["postgres"]
 
 [[test]]
 name = "a_packet_keeps_a_reserve_under_its_event_bound_pg"
+required-features = ["postgres"]
+
+[[test]]
+name = "a_jobs_scratch_is_purged_at_its_close"
 required-features = ["postgres"]
 
 [[test]]
@@ -181,6 +193,10 @@ required-features = ["postgres"]
 
 [[test]]
 name = "a_guarded_admission_is_one_jobs_transaction_pg"
+required-features = ["postgres"]
+
+[[test]]
+name = "a_packet_translation_is_one_jobs_transaction_pg"
 required-features = ["postgres"]
 
 [[test]]
@@ -428,11 +444,19 @@ name = "a_step_merge_lands_only_on_the_hold_its_writer_judged_pg"
 required-features = ["postgres"]
 
 [[test]]
+name = "a_runs_profile_is_written_once_pg"
+required-features = ["postgres"]
+
+[[test]]
 name = "an_active_step_keeps_its_holder_pg"
 required-features = ["postgres"]
 
 [[test]]
 name = "a_stale_step_write_is_judged_on_the_whole_row_pg"
+required-features = ["postgres"]
+
+[[test]]
+name = "a_write_judged_on_another_step_lands_only_while_it_is_open_pg"
 required-features = ["postgres"]
 
 [[test]]
@@ -612,6 +636,10 @@ name = "a_rebuild_recovers_the_admission_instant_from_the_log_pg"
 required-features = ["postgres"]
 
 [[test]]
+name = "a_rebuild_replays_the_retired_move_correction_kinds_pg"
+required-features = ["postgres"]
+
+[[test]]
 name = "the_health_reads_the_schema_ledger_pg"
 required-features = ["postgres"]
 
@@ -640,19 +668,11 @@ name = "workflow_publish_coverage"
 required-features = ["postgres"]
 
 [[test]]
+name = "a_station_audience_names_a_station"
+required-features = ["postgres"]
+
+[[test]]
 name = "station_claim_next_pg"
-required-features = ["postgres"]
-
-[[test]]
-name = "yard_move_corrections_pg"
-required-features = ["postgres"]
-
-[[test]]
-name = "move_admission_observation_pg"
-required-features = ["postgres"]
-
-[[test]]
-name = "historical_packet_receipts_pg"
 required-features = ["postgres"]
 
 [[test]]

@@ -116,6 +116,12 @@
             message: body,
             route,
             submitted_by: who,
+            // The lane, stamped at the door that knows it (backlog
+            // 4fd2fa99). The server reads a lane only off this key
+            // (`boss_jobs::channels::lane_of`), never off the kind, so
+            // 17 of the 19 feedback packets in the 2026-09-26 window
+            // read as unclassified on the receiving board.
+            input_channel: 'user-feedback',
             // The structured halves are kept alongside the composed
             // message, not instead of it. `message` stays the one
             // field every reader already knows; these let a future

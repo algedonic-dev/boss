@@ -45,11 +45,18 @@ use uuid::Uuid;
 
 use crate::regions::RegionInputs;
 
-// v2 hashes dispatch.rs verbatim, including its original tests. Keep that
-// versioned input immutable; the live production prefix is equality-pinned.
+// The file is `dispatch_live.rs` because a frozen `dispatch.rs` once sat
+// beside it as the retired move-diagnosis model's hashed input; that copy
+// was deleted with the model (backlog a9c424ee).
 #[path = "moves/dispatch_live.rs"]
 mod dispatch;
 pub use dispatch::{DispatchContext, dispatch_context};
+
+// The placement model a reading was made under, and the fold that keeps a
+// registry change apart from work (design e5cfd464, car 1; backlog
+// e8eed4ac). Not yet wired into the mover.
+#[path = "moves/model.rs"]
+pub mod model;
 
 pub type Instant = chrono::DateTime<chrono::Utc>;
 
@@ -433,12 +440,12 @@ pub struct Recorded {
     /// was recorded (backlog c8d22e63). `None` on every row written
     /// before the stamp existed: unknown, never guessed.
     ///
-    /// ABSENT, NOT NULL, WHEN UNSTAMPED. The correction ledger binds a
-    /// diagnosis to its original by `move_diagnosis::hash` of this
-    /// struct's JSON, and every original it holds was hashed before this
-    /// field existed; serialising `None` as a key would change every
-    /// such hash and orphan the ledger. Skipped, an unstamped row hashes
-    /// byte-for-byte as it always did.
+    /// ABSENT, NOT NULL, WHEN UNSTAMPED. The retired correction ledger
+    /// (deleted with its routes, backlog a9c424ee) bound each diagnosis
+    /// to a hash of its original's JSON, and the diagnoses the audit log
+    /// keeps still name hashes taken before this field existed.
+    /// Skipped, an unstamped row serialises byte-for-byte as it always
+    /// did, so those hashes stay reproducible from the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mover_version: Option<String>,
 }
@@ -460,76 +467,53 @@ impl Recorded {
 /// called it active, so the two disagreed after every deploy that
 /// touched the mover.
 ///
-/// LIVES HERE, NOT IN `move_diagnosis`. That file is an input of the
-/// diagnosis model's content address (`move_diagnosis::model`,
-/// `registered-agent-handoff-v2`), pinned byte-for-byte by
-/// `handoff_model_source.rs`; this changes no diagnosis answer — it
-/// reads [`crate::move_diagnosis::active`] as it was and only decides
-/// which rows the READ counts as what — so it must not move that
-/// identifier (car 50ded63d made the same call).
-///
-/// THE MOVER IS JUDGED FIRST: a row another mover wrote — superseded,
-/// or written before the stamp — is [`Disposition::SupersededMover`]
-/// whatever corrections it carries, because the band never counts it
-/// either way. Of the current mover's rows, the band counts
-/// [`Disposition::Active`] and [`Disposition::Unknown`] (unavailable
-/// proof leaves the original counted) and skips
-/// [`Disposition::Superseded`].
+/// The mover alone decides it: a row another mover wrote — superseded,
+/// or written before the stamp — is [`Disposition::SupersededMover`],
+/// held in the record and counted by no band. The correction ledger
+/// that could also supersede a current mover's row, and could leave
+/// one unjudged, is retired (backlog a9c424ee): it never recorded a
+/// correction, so neither of its two dispositions ever held a row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Disposition {
     Active,
-    /// An active correction supersedes the row; its id.
-    Superseded(Uuid),
     /// Written by a mover other than this build's, or before the stamp;
     /// the version it carries, `None` when unstamped.
     SupersededMover(Option<String>),
-    /// The correction ledger cannot be judged for this row; why.
-    Unknown(String),
 }
 
 impl Disposition {
-    pub fn of(entries: &[crate::move_diagnosis::Entry], original: &Recorded) -> Self {
-        if !original.by_current_mover() {
-            return Self::SupersededMover(original.mover_version.clone());
-        }
-        match crate::move_diagnosis::active(entries, original) {
-            Ok(Some(id)) => Self::Superseded(id),
-            Ok(None) => Self::Active,
-            Err(why) => Self::Unknown(why),
+    pub fn of(original: &Recorded) -> Self {
+        if original.by_current_mover() {
+            Self::Active
+        } else {
+            Self::SupersededMover(original.mover_version.clone())
         }
     }
 
     /// Whether the undeclared band counts the row.
     pub fn crossed(&self) -> bool {
-        matches!(self, Self::Active | Self::Unknown(_))
+        matches!(self, Self::Active)
     }
 }
 
 /// The moves read's `history`: every row in the window counted once by
-/// its [`Disposition`], so `raw` is conserved as active + superseded +
-/// unknown + superseded_mover, and the band's crossings are exactly
-/// active + unknown (backlog 3976779c). It replaces
-/// `move_diagnosis::Conservation` as what [`MovesStore::correction_conservation`]
-/// answers; that struct stays where it is, unchanged, because its file
-/// is hashed into the diagnosis model.
+/// its [`Disposition`], so `raw` is conserved as active +
+/// superseded_mover, and the band's crossings are exactly `active`
+/// (backlog 3976779c).
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct History {
     pub raw: i64,
     pub active: i64,
-    pub superseded: i64,
-    pub unknown: i64,
     /// Rows another mover wrote: held in the record and in `raw`,
     /// counted by no band.
     pub superseded_mover: i64,
 }
 
 impl History {
-    pub fn observe(&mut self, entries: &[crate::move_diagnosis::Entry], original: &Recorded) {
+    pub fn observe(&mut self, original: &Recorded) {
         self.raw += 1;
-        match Disposition::of(entries, original) {
-            Disposition::Superseded(_) => self.superseded += 1,
+        match Disposition::of(original) {
             Disposition::Active => self.active += 1,
-            Disposition::Unknown(_) => self.unknown += 1,
             Disposition::SupersededMover(_) => self.superseded_mover += 1,
         }
     }
@@ -538,8 +522,8 @@ impl History {
 /// THE MOVER'S READING VERSION (backlog c8d22e63): a content address of
 /// the source that decides where a move says a packet went — this file
 /// (the diff, the lineage, the record) and the partition it places by
-/// ([`crate::regions::members`]). Computed, never bumped by hand, the way
-/// `move_diagnosis::model` is, so no one has to remember it.
+/// ([`crate::regions::members`]). Computed, never bumped by hand, so no
+/// one has to remember it.
 ///
 /// WHY IT EXISTS. A recorded move keeps the from/to its mover read, and
 /// the undeclared band ([`crate::region_states::MOVES_UNDECLARED`])
@@ -975,24 +959,31 @@ pub fn advance(baseline: Option<&Baseline>, tick: Tick) -> (Baseline, Reading) {
         );
     }
     let found = moves(&prev.snapshot, &tick.snapshot, &tick.causes);
-    let mut next = tick.snapshot;
-    for (packet, region) in &prev.snapshot.places {
+    (
+        Baseline {
+            cursor: tick.head,
+            snapshot: carried(&prev.snapshot, tick.snapshot),
+        },
+        Reading::Moves(found),
+    )
+}
+
+/// `next`, with every packet it cannot place ([`Where::Unknown`]) kept
+/// where `prev` had it — shared by [`advance`] and the model fold
+/// ([`model::observe`]), so an unread region is never read as empty by
+/// either.
+fn carried(prev: &Snapshot, mut next: Snapshot) -> Snapshot {
+    for (packet, region) in &prev.places {
         if next.place(packet) == Where::Unknown {
             next.places.insert(packet.clone(), region);
-            if let Some(f) = prev.snapshot.facts.get(packet) {
+            if let Some(f) = prev.facts.get(packet) {
                 next.facts
                     .entry(packet.clone())
                     .or_insert_with(|| f.clone());
             }
         }
     }
-    (
-        Baseline {
-            cursor: tick.head,
-            snapshot: next,
-        },
-        Reading::Moves(found),
-    )
+    next
 }
 
 /// One route and how many moves took it in a window (design e765b3fc
@@ -1078,23 +1069,6 @@ fn validate_dispatch(m: &Move) -> Result<(), MovesError> {
 /// record (written once per move, read by seq).
 #[async_trait]
 pub trait MovesStore: Send + Sync {
-    async fn admission_observation(
-        &self,
-        _id: Uuid,
-    ) -> Result<Option<crate::move_admission::Observation>, MovesError> {
-        Err(MovesError::Storage(
-            "admission observations unavailable".into(),
-        ))
-    }
-    async fn append_admission_observation(
-        &self,
-        _o: &crate::move_admission::Observation,
-        _e: &boss_core::event::Event,
-    ) -> Result<bool, MovesError> {
-        Err(MovesError::Storage(
-            "admission observations unavailable".into(),
-        ))
-    }
     /// `MAX(audit_log.id)`, 0 on an empty log — the one read a quiet
     /// second costs.
     async fn log_head(&self) -> Result<i64, MovesError>;
@@ -1106,26 +1080,9 @@ pub trait MovesStore: Send + Sync {
     async fn record(&self, moves: &[Move]) -> Result<u64, MovesError>;
     /// The recorded moves after `seq`, oldest first, at most `limit`.
     async fn since(&self, seq: i64, limit: i64) -> Result<Vec<Recorded>, MovesError>;
-    /// Append-only diagnosis/correction ledger. Unwired adapters refuse.
-    async fn correction_entries(&self) -> Result<Vec<crate::move_diagnosis::Entry>, MovesError> {
-        Err(MovesError::Storage(
-            "move correction ledger unavailable".into(),
-        ))
-    }
-    async fn append_correction(
-        &self,
-        _entry: &crate::move_diagnosis::Entry,
-        _event: &boss_core::event::Event,
-    ) -> Result<bool, MovesError> {
-        Err(MovesError::Storage(
-            "move correction ledger unavailable".into(),
-        ))
-    }
-    async fn correction_conservation(&self, _since: Instant) -> Result<History, MovesError> {
-        Err(MovesError::Storage(
-            "move correction conservation unavailable".into(),
-        ))
-    }
+    /// Every row recorded at or after `since`, counted by its
+    /// [`Disposition`] — the moves read's `history`.
+    async fn history(&self, since: Instant) -> Result<History, MovesError>;
     /// The newest seq recorded, 0 when there is none.
     async fn latest_seq(&self) -> Result<i64, MovesError>;
     /// Every route a move took at or after `since` — drawn or not, onto
@@ -1140,32 +1097,20 @@ pub trait MovesStore: Send + Sync {
     /// fix stops its predecessor's misreadings troubling a region on the
     /// deploy that carries it. The rows counted are exactly those whose
     /// [`Disposition::crossed`] holds — the
-    /// definition [`Self::correction_conservation`] counts by (3976779c).
+    /// definition [`Self::history`] counts by (3976779c).
     async fn crossings(&self, since: Instant) -> Result<Vec<RouteCount>, MovesError>;
 }
 
 /// In-memory adapter: a log a test appends to, and the record.
 #[derive(Default)]
 pub struct InMemoryMoves {
-    admission_observations: std::sync::Mutex<BTreeMap<Uuid, crate::move_admission::Observation>>,
-    admission_events: std::sync::Mutex<Vec<boss_core::event::Event>>,
     log: std::sync::Mutex<Vec<Cause>>,
     rows: std::sync::Mutex<Vec<Recorded>>,
-    corrections: std::sync::Mutex<Vec<crate::move_diagnosis::Entry>>,
-    correction_events: std::sync::Mutex<Vec<boss_core::event::Event>>,
 }
 
 impl InMemoryMoves {
-    pub fn admission_events(&self) -> Result<Vec<boss_core::event::Event>, MovesError> {
-        Ok(self.admission_events.lock().map_err(poisoned)?.clone())
-    }
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Immutable events written atomically with the correction projection.
-    pub fn correction_events(&self) -> Result<Vec<boss_core::event::Event>, MovesError> {
-        Ok(self.correction_events.lock().map_err(poisoned)?.clone())
     }
 
     /// Append an event to the log this adapter reads.
@@ -1229,60 +1174,6 @@ fn page(limit: i64) -> Result<usize, MovesError> {
 
 #[async_trait]
 impl MovesStore for InMemoryMoves {
-    async fn admission_observation(
-        &self,
-        id: Uuid,
-    ) -> Result<Option<crate::move_admission::Observation>, MovesError> {
-        Ok(self
-            .admission_observations
-            .lock()
-            .map_err(poisoned)?
-            .get(&id)
-            .cloned())
-    }
-    async fn append_admission_observation(
-        &self,
-        o: &crate::move_admission::Observation,
-        e: &boss_core::event::Event,
-    ) -> Result<bool, MovesError> {
-        crate::move_admission::validate_event(o, e).map_err(MovesError::Storage)?;
-        let originals = self.rows.lock().map_err(poisoned)?;
-        let original = originals
-            .iter()
-            .find(|r| r.seq == o.diagnosis.original.seq)
-            .ok_or_else(|| MovesError::Storage("original missing".into()))?;
-        let entries = self.corrections.lock().map_err(poisoned)?;
-        crate::move_admission::validate_binding(o, original, &entries)
-            .map_err(MovesError::Storage)?;
-        let mut observations = self.admission_observations.lock().map_err(poisoned)?;
-        if let Some(old) = observations.get(&o.id) {
-            if !crate::move_admission::same_request(old, o) {
-                return Err(MovesError::Storage(
-                    "observation request identity conflict".into(),
-                ));
-            }
-            return Ok(false);
-        }
-        let mut events = self.admission_events.lock().map_err(poisoned)?;
-        if events.iter().any(|event| event.id == e.id) {
-            return Err(MovesError::Storage(
-                "observation event identity conflict".into(),
-            ));
-        }
-        #[cfg(feature = "postgres")]
-        if serde_json::to_vec(e)
-            .map_err(|e| MovesError::Storage(e.to_string()))?
-            .len()
-            > boss_events::outbox::MAX_STAGED_EVENT_BYTES
-        {
-            return Err(MovesError::Storage(
-                "whole observation event exceeds outbox transport bound".into(),
-            ));
-        }
-        observations.insert(o.id, o.clone());
-        events.push(e.clone());
-        Ok(true)
-    }
     async fn log_head(&self) -> Result<i64, MovesError> {
         Ok(self
             .log
@@ -1324,51 +1215,11 @@ impl MovesStore for InMemoryMoves {
             .collect())
     }
 
-    async fn correction_entries(&self) -> Result<Vec<crate::move_diagnosis::Entry>, MovesError> {
-        Ok(self.corrections.lock().map_err(poisoned)?.clone())
-    }
-    async fn append_correction(
-        &self,
-        entry: &crate::move_diagnosis::Entry,
-        event: &boss_core::event::Event,
-    ) -> Result<bool, MovesError> {
-        if event.kind != entry.event_kind()
-            || event.payload.get("entry")
-                != Some(
-                    &serde_json::to_value(entry).map_err(|e| MovesError::Storage(e.to_string()))?,
-                )
-        {
-            return Err(MovesError::Storage("correction event mismatch".into()));
-        }
+    async fn history(&self, since: Instant) -> Result<History, MovesError> {
         let rows = self.rows.lock().map_err(poisoned)?;
-        let original = rows
-            .iter()
-            .find(|r| r.seq == entry.original_seq())
-            .ok_or_else(|| MovesError::Storage("original missing".into()))?;
-        let mut entries = self.corrections.lock().map_err(poisoned)?;
-        let mut events = self.correction_events.lock().map_err(poisoned)?;
-        let added = crate::move_diagnosis::append(&entries, entry, original)
-            .map_err(MovesError::Storage)?;
-        if added {
-            let event = crate::move_diagnosis::conserved_event(
-                entry,
-                event,
-                original,
-                entries.len() as i64 + 1,
-            )
-            .map_err(MovesError::Storage)?;
-            entries.push(entry.clone());
-            events.push(event);
-        }
-        Ok(added)
-    }
-
-    async fn correction_conservation(&self, since: Instant) -> Result<History, MovesError> {
-        let rows = self.rows.lock().map_err(poisoned)?;
-        let entries = self.corrections.lock().map_err(poisoned)?;
         let mut counts = History::default();
         for row in rows.iter().filter(|r| r.r#move.at >= since) {
-            counts.observe(&entries, row);
+            counts.observe(row);
         }
         Ok(counts)
     }
@@ -1384,13 +1235,11 @@ impl MovesStore for InMemoryMoves {
     async fn crossings(&self, since: Instant) -> Result<Vec<RouteCount>, MovesError> {
         let rows = self.rows.lock().map_err(poisoned)?;
         let mut out = BTreeMap::new();
-        let entries = self.corrections.lock().map_err(poisoned)?;
         for row in rows.iter() {
             // The one definition of what a row counts as (3976779c): only
-            // the current mover's readings are judged (c8d22e63), and
-            // unavailable proof leaves the original counted. A row
+            // the current mover's readings are judged (c8d22e63). A row
             // skipped here stays in the record; raw range reads never change.
-            if !Disposition::of(&entries, row).crossed() {
+            if !Disposition::of(row).crossed() {
                 continue;
             }
             let m = &row.r#move;
@@ -1472,23 +1321,6 @@ pub(crate) mod pg {
 
     #[async_trait]
     impl MovesStore for PgMoves {
-        async fn admission_observation(
-            &self,
-            id: Uuid,
-        ) -> Result<Option<crate::move_admission::Observation>, MovesError> {
-            crate::move_admission_pg::get(&self.pool, id)
-                .await
-                .map_err(storage)
-        }
-        async fn append_admission_observation(
-            &self,
-            o: &crate::move_admission::Observation,
-            e: &boss_core::event::Event,
-        ) -> Result<bool, MovesError> {
-            crate::move_admission_pg::append(&self.pool, o, e)
-                .await
-                .map_err(storage)
-        }
         async fn log_head(&self) -> Result<i64, MovesError> {
             boss_events::tail_http::log_head(&self.pool)
                 .await
@@ -1570,121 +1402,26 @@ pub(crate) mod pg {
             rows.iter().map(recorded).collect()
         }
 
-        async fn correction_entries(
-            &self,
-        ) -> Result<Vec<crate::move_diagnosis::Entry>, MovesError> {
-            let rows: Vec<(String,)> =
-                sqlx::query_as("SELECT body FROM yard_move_corrections ORDER BY seq LIMIT 4097")
-                    .fetch_all(&self.pool)
-                    .await
-                    .map_err(storage)?;
-            if rows.len() > 4096 {
-                return Err(storage("move correction ledger bound exceeded"));
-            }
-            rows.into_iter()
-                .map(|(body,)| serde_json::from_str(&body).map_err(storage))
-                .collect()
-        }
-        async fn append_correction(
-            &self,
-            entry: &crate::move_diagnosis::Entry,
-            event: &boss_core::event::Event,
-        ) -> Result<bool, MovesError> {
-            if event.source != "jobs"
-                || event.kind != entry.event_kind()
-                || event.payload.get("entry")
-                    != Some(&serde_json::to_value(entry).map_err(storage)?)
-            {
-                return Err(storage("correction event mismatch"));
-            }
-            let mut tx = self.pool.begin().await.map_err(storage)?;
-            // One writer over the ledger, preserving global request identity and order.
-            sqlx::query("LOCK TABLE yard_move_corrections IN SHARE ROW EXCLUSIVE MODE")
-                .execute(&mut *tx)
-                .await
-                .map_err(storage)?;
-            let row = sqlx::query("SELECT * FROM yard_moves WHERE seq=$1 FOR SHARE")
-                .bind(entry.original_seq())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(storage)?
-                .ok_or_else(|| storage("original missing"))?;
-            let original = recorded(&row)?;
-            let rows: Vec<(String,)> =
-                sqlx::query_as("SELECT body FROM yard_move_corrections ORDER BY seq LIMIT 4097")
-                    .fetch_all(&mut *tx)
-                    .await
-                    .map_err(storage)?;
-            if rows.len() > 4096 {
-                return Err(storage("move correction ledger bound exceeded"));
-            }
-            let entries: Vec<crate::move_diagnosis::Entry> = rows
-                .into_iter()
-                .map(|(body,)| serde_json::from_str(&body).map_err(storage))
-                .collect::<Result<_, _>>()?;
-            let added =
-                crate::move_diagnosis::append(&entries, entry, &original).map_err(storage)?;
-            if added {
-                let event = crate::move_diagnosis::conserved_event(
-                    entry,
-                    event,
-                    &original,
-                    entries.len() as i64 + 1,
-                )
-                .map_err(storage)?;
-                sqlx::query("INSERT INTO yard_move_corrections(seq,id,original_seq,body,event_id) VALUES($5,$1,$2,$3,$4)")
-                    .bind(entry.id()).bind(entry.original_seq()).bind(serde_json::to_string(entry).map_err(storage)?).bind(event.id)
-                    .bind(entries.len() as i64 + 1)
-                    .execute(&mut *tx).await.map_err(storage)?;
-                boss_events::outbox::record_event_in_tx(&mut tx, &event)
-                    .await
-                    .map_err(storage)?;
-            }
-            tx.commit().await.map_err(storage)?;
-            Ok(added)
-        }
-
-        async fn correction_conservation(&self, since: Instant) -> Result<History, MovesError> {
-            let entries = self.correction_entries().await?;
-            let candidates: Vec<i64> = entries
-                .iter()
-                .filter_map(|e| match e {
-                    crate::move_diagnosis::Entry::Correction { original_seq, .. } => {
-                        Some(*original_seq)
-                    }
-                    _ => None,
-                })
-                .collect();
-            let rows = sqlx::query("SELECT * FROM yard_moves WHERE seq=ANY($1) AND at >= $2")
-                .bind(&candidates)
-                .bind(since)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(storage)?;
-            let mut counts = History::default();
-            for row in rows {
-                counts.observe(&entries, &recorded(&row)?);
-            }
-            // Every other row carries no correction, so its disposition
-            // is its mover's alone (`Disposition::of`, 3976779c): active
-            // when this build's mover wrote it, else superseded-mover.
-            // `IS DISTINCT FROM` counts an unstamped row as another
-            // mover's, as `by_current_mover` does.
-            let (rest, other_mover): (i64, i64) = sqlx::query_as(
+        async fn history(&self, since: Instant) -> Result<History, MovesError> {
+            // A row's disposition is its mover's alone (`Disposition::of`,
+            // 3976779c): active when this build's mover wrote it, else
+            // superseded-mover. `IS DISTINCT FROM` counts an unstamped row
+            // as another mover's, as `by_current_mover` does.
+            let (raw, other_mover): (i64, i64) = sqlx::query_as(
                 "SELECT COUNT(*)::BIGINT, \
-                 COUNT(*) FILTER (WHERE mover_version IS DISTINCT FROM $3)::BIGINT \
-                 FROM yard_moves WHERE at >= $1 AND NOT (seq = ANY($2))",
+                 COUNT(*) FILTER (WHERE mover_version IS DISTINCT FROM $2)::BIGINT \
+                 FROM yard_moves WHERE at >= $1",
             )
             .bind(since)
-            .bind(&candidates)
             .bind(mover_version())
             .fetch_one(&self.pool)
             .await
             .map_err(storage)?;
-            counts.raw += rest;
-            counts.active += rest - other_mover;
-            counts.superseded_mover += other_mover;
-            Ok(counts)
+            Ok(History {
+                raw,
+                active: raw - other_mover,
+                superseded_mover: other_mover,
+            })
         }
         async fn latest_seq(&self) -> Result<i64, MovesError> {
             sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM yard_moves")
@@ -1705,33 +1442,6 @@ pub(crate) mod pg {
             // case (backlog 2987fb2d) — and `with_undeclared` names a
             // troubled region's routes in this order, so the two adapters
             // wrote the same reading two ways.
-            let entries = self.correction_entries().await?;
-            let candidates: Vec<i64> = entries
-                .iter()
-                .filter_map(|e| match e {
-                    crate::move_diagnosis::Entry::Correction { original_seq, .. } => {
-                        Some(*original_seq)
-                    }
-                    _ => None,
-                })
-                .collect();
-            let originals = sqlx::query("SELECT * FROM yard_moves WHERE seq=ANY($1)")
-                .bind(&candidates)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(storage)?;
-            let mut excluded = Vec::new();
-            for row in originals {
-                let original = recorded(&row)?;
-                // A changed/unsupported proof cannot demote the raw finding.
-                if crate::move_diagnosis::active(&entries, &original)
-                    .ok()
-                    .flatten()
-                    .is_some()
-                {
-                    excluded.push(original.seq);
-                }
-            }
             let rows = sqlx::query(
                 "SELECT * FROM ( \
                  SELECT from_region, to_region, \
@@ -1740,7 +1450,7 @@ pub(crate) mod pg {
                  CASE WHEN kind = $2 AND lineage = 'packet' THEN lineage END AS dispatch_lineage, \
                  CASE WHEN kind = $2 AND lineage = 'packet' THEN dispatch_context END AS dispatch_context, \
                  COUNT(*)::BIGINT AS moves, MAX(at) AS last_at \
-                 FROM yard_moves WHERE at >= $1 AND NOT (seq = ANY($3)) AND mover_version = $4 \
+                 FROM yard_moves WHERE at >= $1 AND mover_version = $3 \
                  GROUP BY 1, 2, 3, 4, 5, 6) routes \
                  ORDER BY from_region COLLATE \"C\" NULLS FIRST, \
                  to_region COLLATE \"C\" NULLS FIRST, \
@@ -1751,7 +1461,6 @@ pub(crate) mod pg {
             )
             .bind(since)
             .bind(crate::agent_budget::RUN_KIND)
-            .bind(excluded)
             // Only the current mover's readings (c8d22e63): `=` never
             // matches a NULL, so an unstamped row is uncounted too.
             .bind(mover_version())

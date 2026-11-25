@@ -564,36 +564,53 @@ pub fn addressed_here(
                     StepStatus::Ready
                 }
         })
-        .any(|step| {
-            let defaults = protocol
-                .steps
-                .iter()
-                .find(|s| Some(s.title.as_str()) == step.spec_slug.as_deref())
-                .map(|s| &s.metadata_defaults);
-            let field = |key: &str| {
-                step.metadata
-                    .get(key)
-                    .or_else(|| defaults.and_then(|d| d.get(key)))
-            };
-            // Presence is deliberate: a malformed declaration must not
-            // fall through to the owner and invent a different address.
-            if let Some(at) = field("at") {
-                return at.as_str().is_some_and(|s| inside.contains(s));
-            }
-            if field("fulfilled_by").is_some() {
-                return false;
-            }
-            if let Some(executor) = field("executor")
-                .and_then(Value::as_str)
-                .and_then(|s| s.strip_prefix("equipment:"))
-            {
-                return inside.contains(executor);
-            }
-            if let Some(station) = field("audience").and_then(|a| a.get("station")) {
-                return station.as_str().is_some_and(|s| inside.contains(s));
-            }
-            crate::station_tree::protocol_owner(protocol).is_some_and(|s| inside.contains(s))
-        })
+        .any(|step| step_addressed_in(inside, Some(protocol), step))
+}
+
+/// Whether ONE step's declared address is inside: its `at`, else its
+/// equipment executor, else its station audience, else its protocol's
+/// owner — the step's own metadata first, then its protocol row's
+/// defaults. [`addressed_here`] asks it of a packet's current step; the
+/// flow read asks it of every step that moved in its window (backlog
+/// 42fed52a). `protocol` is `None` where no row is wired, and then only
+/// the step's own declaration speaks.
+pub fn step_addressed_in(
+    inside: &BTreeSet<String>,
+    protocol: Option<&crate::registry::WorkflowSpec>,
+    step: &Step,
+) -> bool {
+    let defaults = protocol.and_then(|protocol| {
+        protocol
+            .steps
+            .iter()
+            .find(|s| Some(s.title.as_str()) == step.spec_slug.as_deref())
+            .map(|s| &s.metadata_defaults)
+    });
+    let field = |key: &str| {
+        step.metadata
+            .get(key)
+            .or_else(|| defaults.and_then(|d| d.get(key)))
+    };
+    // Presence is deliberate: a malformed declaration must not
+    // fall through to the owner and invent a different address.
+    if let Some(at) = field("at") {
+        return at.as_str().is_some_and(|s| inside.contains(s));
+    }
+    if field("fulfilled_by").is_some() {
+        return false;
+    }
+    if let Some(executor) = field("executor")
+        .and_then(Value::as_str)
+        .and_then(|s| s.strip_prefix("equipment:"))
+    {
+        return inside.contains(executor);
+    }
+    if let Some(station) = field("audience").and_then(|a| a.get("station")) {
+        return station.as_str().is_some_and(|s| inside.contains(s));
+    }
+    protocol
+        .and_then(crate::station_tree::protocol_owner)
+        .is_some_and(|s| inside.contains(s))
 }
 
 /// Evaluate a station over a packet universe: keep what is inside the

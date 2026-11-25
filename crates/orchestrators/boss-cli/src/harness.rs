@@ -48,6 +48,14 @@ pub(crate) const IDENTITY_ENV: [&str; 3] = [
     crate::gate::AGENT_RUN_ENV,
 ];
 
+/// [`forbidden_env`]'s word for a name of another harness's session —
+/// the one refusal a `[session].env` is exempt from, because naming a
+/// session's variable is what that table is for ([`Session`]). It is
+/// the floor's LAST reason, so a name that gets it has cleared every
+/// other one: the exemption can never cover an identity, credential or
+/// loader name (review a7208df0).
+const ANOTHER_SESSION: &str = "belongs to another harness's session";
+
 /// A name a pass list may not carry, and why (review f7f0b689, B1). The
 /// three identity names; then anything that reads as a credential or as
 /// another harness's session, judged on the NAME, case-blind. Read over
@@ -75,9 +83,6 @@ pub(crate) fn forbidden_env(name: &str) -> Option<&'static str> {
     }
     if upper.starts_with("BOSS_MACHINE_TOKEN") {
         return Some("is the estate machine token's");
-    }
-    if ["ANTHROPIC", "CLAUDE"].iter().any(|p| upper.starts_with(p)) {
-        return Some("belongs to another harness's session");
     }
     // What the process could NOT get by reading the account's files
     // (review e9514316, N13): a live agent socket, and the variables
@@ -231,6 +236,16 @@ pub(crate) fn forbidden_env(name: &str) -> Option<&'static str> {
     {
         return Some("reads as a credential");
     }
+    // ANOTHER HARNESS'S SESSION, DECIDED LAST (review a7208df0,
+    // 2026-11-23). A `[session].env` is exempt from this reason alone
+    // ([`Session::check`]); decided before the credential words, it
+    // named ANTHROPIC_API_KEY and CLAUDE_CODE_OAUTH_TOKEN a session, and
+    // the production reader accepted each as a session variable whose
+    // value a later slice reads and records on a run. A pass list is
+    // refused either way; only the reason it is given moves.
+    if ["ANTHROPIC", "CLAUDE"].iter().any(|p| upper.starts_with(p)) {
+        return Some(ANOTHER_SESSION);
+    }
     None
 }
 
@@ -329,6 +344,94 @@ pub(crate) struct Harness {
     #[serde(default)]
     pub completed: Option<Event>,
     pub transcript: Transcript,
+    /// The native session a shell of this harness carries, when the
+    /// file says ([`Session`]).
+    #[serde(default)]
+    pub session: Option<Session>,
+}
+
+/// THE NATIVE SESSION A SHELL OF THIS HARNESS CARRIES (backlog 5c58d393,
+/// slice S1 of plan 4eeb127e). Data, not a branch: the CLI family's
+/// name, the variable a shell of that family holds its own session id
+/// in, and the work-session metadata key a writer of that family records
+/// the id under. Files of one CLI share a namespace — both Claude
+/// accounts run one CLI with one id space — and two families share
+/// neither a variable nor a key, so an id read in one family can never
+/// match a row the other wrote ([`parse_roster`] holds both).
+///
+/// The parser ships before any row declares one: [`Harness`] refuses an
+/// unknown table, so an older binary reading a row that carries it would
+/// refuse the whole roster (builder rule 21.4).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Session {
+    /// The family, `[a-z][a-z0-9-]*`, no trailing hyphen.
+    pub namespace: String,
+    /// The variable, `[A-Z][A-Z0-9_]*`.
+    pub env: String,
+    /// The work-session metadata key, `[a-z][a-z0-9_]*`, no trailing
+    /// underscore.
+    pub key: String,
+}
+
+/// The longest namespace or key, and the longest variable name.
+const SESSION_WORD_MAX: usize = 64;
+const SESSION_ENV_MAX: usize = 128;
+
+impl Session {
+    /// Each field held to its shape. The variable's VALUE is read and
+    /// recorded on a run, so its name also meets [`forbidden_env`] —
+    /// identity, credential, loader — but not its "another harness's
+    /// session" refusal, which is what a session variable is. That
+    /// refusal is the floor's last, so `ANTHROPIC_API_KEY` is refused
+    /// here as a credential and `CLAUDE_CODE_SESSION_ID` passes
+    /// ([`ANOTHER_SESSION`]; review a7208df0).
+    fn check(&self) -> std::result::Result<(), String> {
+        let word = |w: &str, joiner: char| {
+            w.len() <= SESSION_WORD_MAX
+                && w.starts_with(|c: char| c.is_ascii_lowercase())
+                && !w.ends_with(joiner)
+                && w.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == joiner)
+        };
+        if !word(&self.namespace, '-') {
+            return Err(format!(
+                "session.namespace {:?} is not a plain family name ([a-z][a-z0-9-]*, at most \
+                 {SESSION_WORD_MAX} bytes, no trailing hyphen)",
+                self.namespace
+            ));
+        }
+        if self.env.len() > SESSION_ENV_MAX
+            || !self.env.starts_with(|c: char| c.is_ascii_uppercase())
+            || !self
+                .env
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        {
+            return Err(format!(
+                "session.env {:?} is not a plain upper-case variable name ([A-Z][A-Z0-9_]*, at \
+                 most {SESSION_ENV_MAX} bytes)",
+                self.env
+            ));
+        }
+        match forbidden_env(&self.env) {
+            None | Some(ANOTHER_SESSION) => {}
+            Some(why) => {
+                return Err(format!(
+                    "session.env {:?} {why} — its value would be read and recorded on a run",
+                    self.env
+                ));
+            }
+        }
+        if !word(&self.key, '_') {
+            return Err(format!(
+                "session.key {:?} is not a plain metadata key ([a-z][a-z0-9_]*, at most \
+                 {SESSION_WORD_MAX} bytes, no trailing underscore)",
+                self.key
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// The placeholders an `argv` word may carry.
@@ -375,6 +478,26 @@ impl Harness {
             .find_map(|n| forbidden_env(n).map(|why| (n, why)))
         {
             return Err(format!("env passes {name:?}, which {why}"));
+        }
+        // A session variable is never handed on, the file's own included
+        // (plan 4eeb127e, pin c): the floor above refuses the Claude
+        // family's by prefix; a declared one is refused by the table. Judged
+        // case-blind, as the floor is. Another FILE's is [`parse_roster`]'s.
+        if let Some(session) = &h.session {
+            session.check()?;
+            if let Some(name) = h.env.iter().find(|n| n.eq_ignore_ascii_case(&session.env)) {
+                return Err(format!(
+                    "env passes {name:?}, which is its own [session] variable — a launched \
+                     process never inherits a session"
+                ));
+            }
+            if h.transcript.home_env.eq_ignore_ascii_case(&session.env) {
+                return Err(format!(
+                    "transcript.home_env names {:?}, which is its own [session] variable — the \
+                     launcher passes that variable's value on",
+                    h.transcript.home_env
+                ));
+            }
         }
         match h.launch {
             Launch::HostTool => {
@@ -687,33 +810,142 @@ fn read_all_in(dir: &Path) -> Result<Vec<Harness>> {
         .filter(|p| p.extension().is_some_and(|x| x == "toml"))
         .collect();
     files.sort();
-    let mut all = Vec::new();
+    let mut texts = Vec::new();
     for file in files {
         let stem = file
             .file_stem()
             .and_then(|s| s.to_str())
-            .with_context(|| format!("{} has no UTF-8 name", file.display()))?;
+            .with_context(|| format!("{} has no UTF-8 name", file.display()))?
+            .to_string();
         let text = std::fs::read_to_string(&file)
             .with_context(|| format!("reading {}", file.display()))?;
-        let h =
-            Harness::parse(stem, &text).map_err(|e| anyhow::anyhow!("{DIR}/{stem}.toml: {e}"))?;
-        all.push(h);
+        texts.push((stem, text));
     }
+    parse_roster(texts.iter().map(|(s, t)| (s.as_str(), t.as_str()))).map_err(anyhow::Error::msg)
+}
+
+/// The whole roster from its files' `(stem, text)` pairs, in the order
+/// given: each file [`Harness::parse`]d, then the facts no single file
+/// can see. This is the ONE roster parser (backlog 5c58d393, S1) — the
+/// tree read goes through it, and so must any roster compiled into the
+/// binary — so a conflict between two files is refused wherever the
+/// files are read.
+pub(crate) fn parse_roster<'a>(
+    files: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> std::result::Result<Vec<Harness>, String> {
+    let all = files
+        .into_iter()
+        .map(|(stem, text)| {
+            Harness::parse(stem, text).map_err(|e| format!("{DIR}/{stem}.toml: {e}"))
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     if all.is_empty() {
-        bail!("{DIR} declares no harness");
+        return Err(format!("{DIR} declares no harness"));
     }
     // One harness per actor: the actor is how a model reaches its file.
     for (i, h) in all.iter().enumerate() {
         if let Some(twin) = all[..i].iter().find(|o| o.actor == h.actor) {
-            bail!(
+            return Err(format!(
                 "{DIR}: {} and {} both sign as {} — an actor names one harness",
-                twin.id,
-                h.id,
-                h.actor
-            );
+                twin.id, h.id, h.actor
+            ));
+        }
+    }
+    // SESSIONS AGREE WITHIN A FAMILY AND DIFFER ACROSS (plan 4eeb127e,
+    // pins a and b). Each pair is named in id order, so the sentence does
+    // not depend on the order the files were read in.
+    let declared: Vec<(&str, &Session)> = all
+        .iter()
+        .filter_map(|h| h.session.as_ref().map(|s| (h.id.as_str(), s)))
+        .collect();
+    for (i, &(a, sa)) in declared.iter().enumerate() {
+        for &(b, sb) in &declared[..i] {
+            let ((x, sx), (y, sy)) = if a < b {
+                ((a, sa), (b, sb))
+            } else {
+                ((b, sb), (a, sa))
+            };
+            for (field, vx, vy) in [("env", &sx.env, &sy.env), ("key", &sx.key, &sy.key)] {
+                if sx.namespace == sy.namespace && vx != vy {
+                    return Err(format!(
+                        "{DIR}: {x} and {y} share [session] namespace {:?} but declare {field} \
+                         {vx:?} and {vy:?} — one native family has one variable and one key",
+                        sx.namespace
+                    ));
+                }
+                if sx.namespace != sy.namespace && vx == vy {
+                    return Err(format!(
+                        "{DIR}: {x} and {y} declare [session] namespaces {:?} and {:?} with one \
+                         {field} {vx:?} — two families sharing it could match an id one wrote \
+                         to a session of the other",
+                        sx.namespace, sy.namespace
+                    ));
+                }
+            }
+        }
+    }
+    // NO FILE HANDS ON A DECLARED SESSION VARIABLE (pin c, across files):
+    // the floor knows the Claude family by prefix; the roster knows every
+    // family that declares one. Case-blind, as the floor is.
+    for h in &all {
+        for &(owner, s) in &declared {
+            if let Some(name) = h.env.iter().find(|n| n.eq_ignore_ascii_case(&s.env)) {
+                return Err(format!(
+                    "{DIR}: {} passes {name:?}, which {owner} declares as its [session] variable \
+                     — a launched process never inherits a session",
+                    h.id
+                ));
+            }
+            if h.transcript.home_env.eq_ignore_ascii_case(&s.env) {
+                return Err(format!(
+                    "{DIR}: {}'s transcript.home_env names {:?}, which {owner} declares as its \
+                     [session] variable — the launcher passes that variable's value on",
+                    h.id, h.transcript.home_env
+                ));
+            }
         }
     }
     Ok(all)
+}
+
+// `PLATFORM_HARNESS_FILES` — every file under [`DIR`] as (file name,
+// text), generated by build.rs from the directory (backlog 5c58d393, S2).
+include!(concat!(env!("OUT_DIR"), "/platform_harness_files.rs"));
+
+/// The roster COMPILED INTO this binary, read through the one parser
+/// (backlog 5c58d393, S2 of plan 4eeb127e). What `boss dispatch` reads a
+/// shell's session variables from: under activated dev isolation the CLI
+/// is the published generation's `bin/boss`, that generation ships no
+/// copy of [`DIR`] (`infra/dev/control-files.txt`) and the checkout it
+/// was built from is not on the pod, so a tree read ([`read_for_the_verb`])
+/// from a scratch directory finds no roster at all. Compiled in, the
+/// roster and the door that hands the CLI those variables come from one
+/// commit. The launcher still reads the tree (`--launch` holds it to
+/// origin/main's copy); this is only the session table's reader.
+pub(crate) fn compiled() -> std::result::Result<Vec<Harness>, String> {
+    parse_roster(
+        PLATFORM_HARNESS_FILES
+            .iter()
+            .map(|(name, text)| (name.strip_suffix(".toml").unwrap_or(name), *text)),
+    )
+}
+
+/// Each native family's `[session]`, once, in roster order: the files of
+/// one family declare one table ([`parse_roster`] holds them equal), so
+/// the first stands for the rest.
+pub(crate) fn sessions(roster: &[Harness]) -> Vec<Session> {
+    roster
+        .iter()
+        .filter_map(|h| h.session.clone())
+        .fold(Vec::new(), |mut families, s| {
+            if !families
+                .iter()
+                .any(|f: &Session| f.namespace == s.namespace)
+            {
+                families.push(s);
+            }
+            families
+        })
 }
 
 /// [`read_all`] from the first tree that holds [`DIR`]: `repo` when the
@@ -1820,5 +2052,441 @@ mod tests {
             [CC_READ_FROM],
             "Cargo.lock's cc moved: re-read its env names, then move CC_READ_FROM"
         );
+    }
+
+    // THE [session] TABLE (backlog 5c58d393, slice S1 of plan 4eeb127e).
+    // The parser ships before any row declares one (builder rule 21.4):
+    // `Harness` is deny_unknown_fields, so a row read by an older binary
+    // would refuse the whole roster.
+
+    /// A shipped file's text WITHOUT its `[session]` table (S2 declares
+    /// one on each row), so the tests below can declare their own onto
+    /// it: a second `[session]` header would not parse at all.
+    fn shipped_text(stem: &str) -> String {
+        let text = std::fs::read_to_string(repo().join(DIR).join(format!("{stem}.toml"))).unwrap();
+        let mut in_session = false;
+        let bare: Vec<&str> = text
+            .lines()
+            .filter(|line| {
+                let header = line.trim();
+                if header.starts_with('[') {
+                    in_session = header == "[session]";
+                }
+                !in_session
+            })
+            .collect();
+        let bare = bare.join("\n") + "\n";
+        assert!(!bare.contains("[session]"), "{stem}: the table is gone");
+        bare
+    }
+
+    fn with_session(text: &str, namespace: &str, env: &str, key: &str) -> String {
+        format!(
+            "{text}\n[session]\nnamespace = \"{namespace}\"\nenv = \"{env}\"\nkey = \"{key}\"\n"
+        )
+    }
+
+    /// The rows plan 4eeb127e proposes for S2: both Claude accounts are
+    /// one CLI with one id space, so they share a namespace; Codex is
+    /// another family under another variable and another key.
+    fn proposed() -> Vec<(&'static str, String)> {
+        let claude = |stem: &str| {
+            with_session(
+                &shipped_text(stem),
+                "claude-code",
+                "CLAUDE_CODE_SESSION_ID",
+                "session_id",
+            )
+        };
+        vec![
+            ("claude-code", claude("claude-code")),
+            ("claude-code-b", claude("claude-code-b")),
+            (
+                "codex-exec",
+                with_session(
+                    &shipped_text("codex-exec"),
+                    "codex",
+                    "CODEX_THREAD_ID",
+                    "codex_thread_id",
+                ),
+            ),
+        ]
+    }
+
+    /// The roster read back from a scratch directory holding `files` —
+    /// the same read [`read_all`] makes of the tree.
+    fn roster_of(files: &[(&str, String)]) -> std::result::Result<Vec<Harness>, String> {
+        let dir = boss_testing::scratch_dir("harness-session-roster");
+        for (stem, text) in files {
+            std::fs::write(dir.join(format!("{stem}.toml")), text).unwrap();
+        }
+        read_all_in(&dir).map_err(|e| format!("{e:#}"))
+    }
+
+    /// `proposed()` with `stem`'s file replaced by `text`.
+    fn proposed_but(stem: &str, text: String) -> Vec<(&'static str, String)> {
+        proposed()
+            .into_iter()
+            .map(|(s, t)| if s == stem { (s, text.clone()) } else { (s, t) })
+            .collect()
+    }
+
+    #[test]
+    fn a_session_table_parses_and_an_unknown_session_key_is_refused() {
+        // Optional: a row with its table taken away still parses, and
+        // every shipped row (each declaring one since S2) parses too.
+        assert!(!shipped().is_empty());
+        for stem in ["claude-code", "claude-code-b", "codex-exec"] {
+            let bare = Harness::parse(stem, &shipped_text(stem))
+                .unwrap_or_else(|e| panic!("{stem} without a [session] table parses: {e}"));
+            assert_eq!(bare.session, None, "{stem}");
+        }
+        for (stem, text) in proposed() {
+            Harness::parse(stem, &text)
+                .unwrap_or_else(|e| panic!("{stem} with a [session] table parses: {e}"));
+        }
+        let (_, text) = proposed().pop().unwrap();
+        assert_eq!(
+            Harness::parse("codex-exec", &text).unwrap().session,
+            Some(Session {
+                namespace: "codex".into(),
+                env: "CODEX_THREAD_ID".into(),
+                key: "codex_thread_id".into(),
+            })
+        );
+        let codex = shipped_text("codex-exec");
+        let surprise = format!(
+            "{codex}\n[session]\nnamespace = \"codex\"\nenv = \"CODEX_THREAD_ID\"\n\
+             key = \"codex_thread_id\"\nsurprise = \"x\"\n"
+        );
+        let refused = Harness::parse("codex-exec", &surprise).unwrap_err();
+        assert!(refused.contains("unknown field `surprise`"), "{refused}");
+        let no_key =
+            format!("{codex}\n[session]\nnamespace = \"codex\"\nenv = \"CODEX_THREAD_ID\"\n");
+        let refused = Harness::parse("codex-exec", &no_key).unwrap_err();
+        assert!(refused.contains("missing field `key`"), "{refused}");
+        let not_a_string = format!(
+            "{codex}\n[session]\nnamespace = \"codex\"\nenv = 1\nkey = \"codex_thread_id\"\n"
+        );
+        assert!(Harness::parse("codex-exec", &not_a_string).is_err());
+    }
+
+    #[test]
+    fn a_malformed_session_table_is_refused_by_the_field_it_names() {
+        let codex = shipped_text("codex-exec");
+        // One past each bound: 64 for a word, 128 for a variable name.
+        let long_word = "n".repeat(65);
+        let long_name = "E".repeat(129);
+        let refused = |namespace: &str, env: &str, key: &str| {
+            Harness::parse("codex-exec", &with_session(&codex, namespace, env, key))
+                .expect_err(&format!("{namespace} / {env} / {key} is refused"))
+        };
+        for namespace in [
+            "",
+            "Codex",
+            "co dex",
+            "-codex",
+            "codex-",
+            long_word.as_str(),
+        ] {
+            let why = refused(namespace, "CODEX_THREAD_ID", "codex_thread_id");
+            assert!(why.contains("session.namespace"), "{namespace:?}: {why}");
+        }
+        for env in [
+            "",
+            "codex_thread_id",
+            "CODEX THREAD",
+            "1CODEX",
+            long_name.as_str(),
+        ] {
+            let why = refused("codex", env, "codex_thread_id");
+            assert!(why.contains("session.env"), "{env:?}: {why}");
+        }
+        // Its VALUE is read and recorded on a run, so it meets the floor's
+        // identity, credential and loader names — but not the "another
+        // harness's session" one, which is what a session variable IS.
+        for env in [
+            "BOSS_ACTOR",
+            "BOSS_AGENT_RUN",
+            "BOSS_ACTOR_FILE",
+            "BOSS_MACHINE_TOKEN",
+            "OPENAI_API_KEY",
+            "LD_PRELOAD",
+        ] {
+            let why = refused("codex", env, "codex_thread_id");
+            assert!(
+                why.contains("session.env") && why.contains(env),
+                "{env}: {why}"
+            );
+        }
+        for key in [
+            "",
+            "Session_Id",
+            "session-id",
+            "1id",
+            "a.b",
+            long_word.as_str(),
+        ] {
+            let why = refused("codex", "CODEX_THREAD_ID", key);
+            assert!(why.contains("session.key"), "{key:?}: {why}");
+        }
+    }
+
+    #[test]
+    fn a_pass_list_naming_a_declared_session_variable_is_refused() {
+        // Within one file: its own pass list, and its home variable.
+        let codex = with_session(
+            &shipped_text("codex-exec"),
+            "codex",
+            "CODEX_THREAD_ID",
+            "codex_thread_id",
+        );
+        let passes = codex.replace("\"PATH\",", "\"PATH\", \"codex_thread_id\",");
+        assert_ne!(passes, codex, "the plant landed");
+        let why = Harness::parse("codex-exec", &passes).unwrap_err();
+        assert!(
+            why.contains("its own [session] variable") && why.contains("codex_thread_id"),
+            "{why}"
+        );
+        let home = with_session(
+            &shipped_text("codex-exec"),
+            "codex",
+            "CODEX_HOME",
+            "codex_thread_id",
+        );
+        let why = Harness::parse("codex-exec", &home).unwrap_err();
+        assert!(
+            why.contains("its own [session] variable") && why.contains("home_env"),
+            "{why}"
+        );
+        // Across the roster: a variable ANOTHER file declares. The floor
+        // cannot see this name — the roster is what makes it a session's.
+        let other = with_session(
+            &shipped_text("claude-code"),
+            "other",
+            "OTHER_THREAD_ID",
+            "other_thread_id",
+        );
+        let mut files = proposed_but("claude-code", other.clone());
+        assert!(roster_of(&files).is_ok(), "declaring it alone is fine");
+        let codex_passes =
+            shipped_text("codex-exec").replace("\"PATH\",", "\"PATH\", \"Other_Thread_Id\",");
+        files = proposed_but("codex-exec", codex_passes);
+        files.retain(|(s, _)| *s != "claude-code");
+        files.push(("claude-code", other.clone()));
+        let why = roster_of(&files).unwrap_err();
+        assert!(
+            why.contains("codex-exec")
+                && why.contains("claude-code")
+                && why.contains("Other_Thread_Id")
+                && why.contains("declares as its [session] variable"),
+            "{why}"
+        );
+        // And another file's home variable.
+        let homes = with_session(
+            &shipped_text("claude-code"),
+            "other",
+            "CODEX_HOME",
+            "other_thread_id",
+        );
+        let why = roster_of(&proposed_but("claude-code", homes)).unwrap_err();
+        assert!(
+            why.contains("codex-exec")
+                && why.contains("home_env")
+                && why.contains("declares as its [session] variable"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn session_tables_agree_within_a_namespace_and_differ_across() {
+        let roster = roster_of(&proposed()).expect("the proposed rows agree");
+        assert_eq!(roster.len(), 3);
+        // Optional per file: a roster where only some files declare one.
+        let mut some = proposed();
+        some.retain(|(s, _)| *s != "claude-code-b");
+        some.push(("claude-code-b", shipped_text("claude-code-b")));
+        assert!(roster_of(&some).is_ok());
+
+        let b = |env: &str, key: &str| {
+            with_session(&shipped_text("claude-code-b"), "claude-code", env, key)
+        };
+        // One family, two variables or two keys.
+        for (env, key) in [
+            ("CLAUDE_B_SESSION_ID", "session_id"),
+            ("CLAUDE_CODE_SESSION_ID", "claude_b_session_id"),
+        ] {
+            let why = roster_of(&proposed_but("claude-code-b", b(env, key))).unwrap_err();
+            assert!(
+                why.contains("claude-code and claude-code-b share [session] namespace"),
+                "{env} / {key}: {why}"
+            );
+        }
+        // Two families, one variable or one key.
+        let codex =
+            |env: &str, key: &str| with_session(&shipped_text("codex-exec"), "codex", env, key);
+        for (env, key, shared) in [
+            ("CLAUDE_CODE_SESSION_ID", "codex_thread_id", "env"),
+            ("CODEX_THREAD_ID", "session_id", "key"),
+        ] {
+            let why = roster_of(&proposed_but("codex-exec", codex(env, key))).unwrap_err();
+            assert!(
+                why.contains("declare [session] namespaces")
+                    && why.contains(&format!("with one {shared}"))
+                    && why.contains("codex-exec"),
+                "{env} / {key}: {why}"
+            );
+        }
+    }
+
+    /// S2 OF PLAN 4eeb127e: THE ROWS DECLARE THEIR SESSIONS. Both Claude
+    /// files are one CLI with one id space, under the key every Claude
+    /// work-session already carries (`session_id`, hooks/lib.sh); Codex
+    /// is another family under its own variable and its own key, so an id
+    /// read in one can never match a row the other wrote.
+    #[test]
+    fn the_shipped_roster_declares_each_familys_session() {
+        let session = |namespace: &str, env: &str, key: &str| {
+            Some(Session {
+                namespace: namespace.into(),
+                env: env.into(),
+                key: key.into(),
+            })
+        };
+        let claude = session("claude-code", "CLAUDE_CODE_SESSION_ID", "session_id");
+        let mut declared: Vec<(String, Option<Session>)> =
+            shipped().into_iter().map(|h| (h.id, h.session)).collect();
+        declared.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            declared,
+            vec![
+                ("claude-code".to_string(), claude.clone()),
+                ("claude-code-b".to_string(), claude),
+                (
+                    "codex-exec".to_string(),
+                    session("codex", "CODEX_THREAD_ID", "codex_thread_id")
+                ),
+            ]
+        );
+    }
+
+    /// THE COMPILED ROSTER IS THE DIRECTORY (CLAUDE.md 9a). `boss
+    /// dispatch` reads the roster build.rs compiled in, and every other
+    /// reader the tree: the same files, byte for byte, read through the
+    /// same parser, or this fails naming the file — rebuild.
+    #[test]
+    fn the_compiled_roster_is_the_directory() {
+        let mut on_disk: Vec<(String, String)> = std::fs::read_dir(repo().join(DIR))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+            .map(|p| {
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                (name, std::fs::read_to_string(&p).unwrap())
+            })
+            .collect();
+        on_disk.sort();
+        let compiled_files: Vec<(String, String)> = PLATFORM_HARNESS_FILES
+            .iter()
+            .map(|(n, t)| (n.to_string(), t.to_string()))
+            .collect();
+        let names = |files: &[(String, String)]| -> Vec<String> {
+            files.iter().map(|(n, _)| n.clone()).collect()
+        };
+        assert_eq!(
+            names(&compiled_files),
+            names(&on_disk),
+            "PLATFORM_HARNESS_FILES is not {DIR}/*.toml — rebuild"
+        );
+        for ((name, compiled_text), (_, disk_text)) in compiled_files.iter().zip(&on_disk) {
+            assert_eq!(compiled_text, disk_text, "{name} changed since the build");
+        }
+        assert_eq!(compiled().expect("the compiled roster reads"), shipped());
+        // One table per family, not per file: the two Claude files are one.
+        let families: Vec<String> = sessions(&shipped())
+            .into_iter()
+            .map(|s| s.namespace)
+            .collect();
+        assert_eq!(families, ["claude-code", "codex"]);
+    }
+
+    /// THE SESSION EXEMPTION NEVER COVERS A CREDENTIAL (review a7208df0,
+    /// 2026-11-23). [`forbidden_env`] named every ANTHROPIC*/CLAUDE*
+    /// variable another harness's session BEFORE it looked for a
+    /// credential word, and a `[session].env` is exempt from that one
+    /// reason — so the production reader accepted `ANTHROPIC_API_KEY` as a
+    /// session variable, whose VALUE a later slice reads and records on a
+    /// run. Read here the way dispatch reads the roster: a tree, the files
+    /// under [`DIR`], [`read_all`].
+    #[test]
+    fn the_production_reader_refuses_a_credential_named_session_variable() {
+        let read = |files: &[(&str, String)]| {
+            let tree = boss_testing::scratch_dir("harness-session-read-all");
+            std::fs::create_dir_all(tree.join(DIR)).unwrap();
+            for (stem, text) in files {
+                std::fs::write(tree.join(DIR).join(format!("{stem}.toml")), text).unwrap();
+            }
+            read_all(&tree).map_err(|e| format!("{e:#}"))
+        };
+        // The declarations plan 4eeb127e proposes still read — Claude's
+        // own CLAUDE_CODE_SESSION_ID among them — and the name still may
+        // not ride a pass list, where it is another harness's session.
+        assert_eq!(read(&proposed()).expect("the proposed rows read").len(), 3);
+        assert_eq!(
+            forbidden_env("CLAUDE_CODE_SESSION_ID"),
+            Some(ANOTHER_SESSION)
+        );
+        let codex =
+            |env: &str| with_session(&shipped_text("codex-exec"), "codex", env, "codex_thread_id");
+        // A credential word is refused as one, whatever family's prefix
+        // it carries: the credential reason is decided first. Every name
+        // the reader accepts is collected before anything is asserted, so
+        // a failure names all of them, not the first.
+        let credentials = [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_MESSAGING_TOKEN",
+            "CLAUDE_SECRET",
+            "CLAUDE_PASSWORD",
+            "CLAUDE_CREDENTIAL",
+            "OPENAI_API_KEY",
+        ];
+        let accepted: Vec<&str> = credentials
+            .iter()
+            .copied()
+            .filter(|env| read(&proposed_but("codex-exec", codex(env))).is_ok())
+            .collect();
+        assert!(
+            accepted.is_empty(),
+            "read_all accepted a credential-named session variable: {accepted:?}"
+        );
+        for env in credentials {
+            assert_eq!(forbidden_env(env), Some("reads as a credential"), "{env}");
+            let why = read(&proposed_but("codex-exec", codex(env)))
+                .expect_err(&format!("{env} as a session variable is refused"));
+            assert!(
+                why.contains("codex-exec")
+                    && why.contains("session.env")
+                    && why.contains(env)
+                    && why.contains("reads as a credential"),
+                "{env}: {why}"
+            );
+        }
+        // And the rest of the floor, through the same reader.
+        for env in [
+            "BOSS_ACTOR",
+            "BOSS_AGENT_RUN",
+            "BOSS_MACHINE_TOKEN",
+            "LD_PRELOAD",
+            "CARGO_HOME",
+        ] {
+            let why = read(&proposed_but("codex-exec", codex(env)))
+                .expect_err(&format!("{env} as a session variable is refused"));
+            assert!(
+                why.contains("session.env") && why.contains(env),
+                "{env}: {why}"
+            );
+        }
     }
 }

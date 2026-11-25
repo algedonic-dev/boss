@@ -29,23 +29,21 @@
 //! given is `boss gate`'s own, shared rather than copied: see
 //! [`ItemAnswer::check`].
 //!
-//! WHAT `--park-*` DOES NOW. It confirms. Saying the same thing again at
-//! the gate is ACCEPTED SILENTLY — requiring a builder to repeat
-//! themselves would be friction with no safety gain, and the adopt
-//! rewrites the same value it finds. Saying something DIFFERENT still
-//! goes through `supersede` in the auto-park handler rather than being
-//! refused: a gate that refuses at green wastes the whole build, where
-//! superseding costs one warn line, and the gate's answer is the later
-//! one made with the finished diff. `supersede` therefore becomes dead
-//! code in the common case — the right direction for a guard that exists
-//! only because two verbs could state different things about one fact.
+//! Dispatched builders declare an early car with `--started --car-file`.
+//! Without that declaration their agent-run records the work, and the
+//! gate retains its normal car-filing path. An existing car is adopted.
+//!
+//! WHAT `--park-*` CONFIRMS. For an explicit early declaration, the item
+//! answer must agree before launch. A legacy car has no such record and
+//! keeps the existing auto-park `supersede` behavior: its finished diff
+//! may state a later answer. No completed legacy scope is rewritten.
 //!
 //! NOT THE BOARD. This is the fact a board needs, and nothing more
 //! (the item's own scope line: *"Not the board itself."*).
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use boss_jobs::car::{self, BUILD, BUILD_SLUG};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// WHICH ITEM THIS CAR IS FOR — exactly one of three answers, stated at
 /// BUILD START.
@@ -67,16 +65,144 @@ use serde_json::Value;
 /// the better fix: *not being able to disagree is stronger than a guard
 /// that resolves a disagreement.* So the answer is stated ONCE, here, at
 /// build start, and `--park-*` merely confirms it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ItemAnswer {
     /// This car IS that item's build — the one key the arrival rule
     /// follows, so the item CLOSES when the car lands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) backlog_item: Option<String>,
-    /// This car is ONE PIECE of that item: recorded as provenance under
-    /// a key no rule reads, so the item stays open for its other pieces.
+    /// This car is ONE PIECE of that item: repair readers retain the
+    /// provenance, while arrival completion leaves the item open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) partial_item: Option<String>,
     /// This car answers no item, and which kind of item-less car it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) no_item: Option<String>,
+}
+
+pub(crate) const BUILD_INTENT_KEY: &str = boss_jobs::car::BUILD_INTENT;
+pub(crate) const BUILD_INTENT_MAX_BYTES: usize = 65_536;
+
+/// An explicit early boundary, not a guess from the parent's prose
+/// (d083394b). The same ItemAnswer is used by open and confirmed at gate.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BuildIntent {
+    pub(crate) summary: String,
+    pub(crate) excludes: String,
+    pub(crate) item: ItemAnswer,
+}
+
+impl BuildIntent {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > BUILD_INTENT_MAX_BYTES {
+            bail!("--car-file exceeds {BUILD_INTENT_MAX_BYTES} bytes; no early car admitted");
+        }
+        let mut intent: Self = serde_json::from_slice(bytes).context("reading --car-file JSON")?;
+        intent.item.no_item = intent.item.no_item.map(|reason| reason.trim().to_string());
+        check_scope(&intent.summary, &intent.excludes).map_err(|_| {
+            anyhow::anyhow!("--car-file JSON requires nonblank summary and excludes values")
+        })?;
+        intent.item.check(&intent.summary, &intent.excludes).map_err(|_| anyhow::anyhow!(
+            "--car-file JSON item requires exactly one nonblank key: backlog_item, partial_item, or no_item"))?;
+        Ok(intent)
+    }
+
+    pub(crate) fn for_packet(&self, packet: &str) -> Result<()> {
+        for item in [&self.item.backlog_item, &self.item.partial_item]
+            .into_iter()
+            .flatten()
+        {
+            if item != packet {
+                bail!(
+                    "--car-file names item {item}, but this run builds {packet}; no early car admitted"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record(&self, packet: &str) -> Value {
+        json!({"packet":packet,"intent":self})
+    }
+}
+
+/// New explicit starts must agree at adoption and gate. Legacy cars
+/// carry no such record and retain their existing park/repair behavior.
+fn recorded_item_answer(car: &Value) -> ItemAnswer {
+    let metadata = car.get("metadata").unwrap_or(&Value::Null);
+    ItemAnswer {
+        backlog_item: metadata
+            .get(car::BACKLOG_ITEM)
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        partial_item: metadata
+            .get(car::PARTIAL_ITEM)
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        // Green preserves the operator's original prose. Compare the same
+        // trimmed reason the explicit declaration and gate already accept.
+        no_item: metadata
+            .get(car::NO_ITEM_REASON)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .map(str::to_owned),
+    }
+}
+
+pub(crate) fn require_build_answer(car: &Value, answer: &ItemAnswer) -> Result<()> {
+    let Some(record) = car.pointer(&format!("/metadata/{BUILD_INTENT_KEY}")) else {
+        return Ok(());
+    };
+    let bytes = serde_json::to_vec(&record["intent"])?;
+    let intent =
+        BuildIntent::from_bytes(&bytes).context("the car's explicit build intent is unreadable")?;
+    let packet = record
+        .get("packet")
+        .and_then(Value::as_str)
+        .filter(|p| boss_jobs::car_release::looks_like_uuid(p))
+        .context("the car's explicit build packet is unreadable")?;
+    intent.for_packet(packet)?;
+    let recorded = recorded_item_answer(car);
+    if &intent.item != answer || intent.item != recorded {
+        bail!(
+            "car {}: the explicit build item answer conflicts with the car or gate: declared {:?}, recorded {:?}, requested {:?}; no adoption or gate launch; re-read this car and use its recorded declaration",
+            car.get("id").and_then(Value::as_str).unwrap_or("?"),
+            intent.item,
+            recorded,
+            answer
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn check_adoption_answer(car: &Value, answer: Option<&ItemAnswer>) -> Result<()> {
+    let recorded = recorded_item_answer(car);
+    if answer.is_some_and(|a| a != &recorded) {
+        bail!(
+            "car {}: the explicit build item answer conflicts with the existing car: recorded {:?}, requested {:?}; no adoption; re-read this car and use its recorded declaration",
+            car.get("id").and_then(Value::as_str).unwrap_or("?"),
+            recorded,
+            answer
+        );
+    }
+    require_build_answer(car, answer.unwrap_or(&recorded))
+}
+
+pub(crate) fn check_build_origin(car: &Value, packet: &str) -> Result<()> {
+    if car
+        .pointer(&format!("/metadata/{BUILD_INTENT_KEY}"))
+        .is_some()
+        && car::build_packet(car) != Some(packet)
+    {
+        bail!(
+            "car {}: the explicit early car belongs to another or unreadable packet: recorded origin {:?}, requested {packet}; no adoption; re-read this car's originating packet",
+            car.get("id").and_then(Value::as_str).unwrap_or("?"),
+            car::build_packet(car)
+        );
+    }
+    Ok(())
 }
 
 impl ItemAnswer {
@@ -486,6 +612,30 @@ pub(crate) async fn admit(
         OpenAction::Refuse(why) => bail!("boss car: REFUSED — {why}"),
         OpenAction::Already(existing) => {
             let id = existing.get("id").and_then(Value::as_str).unwrap_or("?");
+            if let Some(record) = a.extra.get(BUILD_INTENT_KEY) {
+                let packet = record
+                    .get("packet")
+                    .and_then(Value::as_str)
+                    .context("the proposed explicit build records no originating packet")?;
+                check_build_origin(existing, packet)?;
+                let run = a
+                    .extra
+                    .get("agent_run")
+                    .and_then(Value::as_str)
+                    .filter(|r| !r.is_empty());
+                let own = run.is_some()
+                    && existing
+                        .pointer("/metadata/agent_run")
+                        .and_then(Value::as_str)
+                        == run;
+                if car::build_packet(existing) != Some(packet) && !own {
+                    bail!(
+                        "car {id} appeared during admission with a different or unknown origin: recorded {:?}, requested {packet}; no adoption; re-read this car's originating packet",
+                        car::build_packet(existing)
+                    );
+                }
+                check_adoption_answer(existing, Some(a.item))?;
+            }
             let state = if car::is_boarded(existing) {
                 "aboard a train"
             } else if car::is_parked(existing) {
@@ -904,7 +1054,7 @@ pub(crate) async fn live_car_is_this_change(
     let cars = open_cars_via(door).await?;
     Ok(car::open_car_for(&cars, branch).is_some_and(|c| {
         let md = |k: &str| c.pointer(&format!("/metadata/{k}")).and_then(Value::as_str);
-        md("agent_run") == Some(run) || md("backlog_item") == Some(item)
+        md("agent_run") == Some(run) || car::build_packet(c) == Some(item)
     }))
 }
 
@@ -920,6 +1070,7 @@ pub(crate) async fn resolve_run_car(
     run: &str,
     item: &str,
     branch: &str,
+    answer: Option<&ItemAnswer>,
 ) -> Result<Option<String>> {
     let cars = open_cars_via(door).await?;
     let id_of = |c: &Value| {
@@ -928,10 +1079,15 @@ pub(crate) async fn resolve_run_car(
             .unwrap_or("?")
             .to_string()
     };
+    let check = |c: &Value| -> Result<()> {
+        check_build_origin(c, item)?;
+        check_adoption_answer(c, answer)
+    };
     match car::run_car_for(&cars, Some(run), Some(item), branch)
         .map_err(|why| anyhow::anyhow!("REFUSED — {why}"))?
     {
         car::RunCar::Run(c) => {
+            check(c)?;
             let from = c
                 .pointer("/metadata/branch")
                 .and_then(Value::as_str)
@@ -945,6 +1101,7 @@ pub(crate) async fn resolve_run_car(
             )))
         }
         car::RunCar::Branch(c) => {
+            check(c)?;
             if c.pointer("/metadata/agent_run").and_then(Value::as_str) != Some(run) {
                 // THE ADOPTION IS FENCED FIRST, ON THE GATE STEP (backlog
                 // 366c9fb1). The run that admitted this car may be ending
@@ -1237,6 +1394,274 @@ pub(crate) fn waits_on_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_padded_no_item_reason_survives_its_own_green_and_regate() {
+        let packet = "88147400-0000-4000-8000-000000000001";
+        let branch = "fix/padded-itemless-answer";
+        let intent = BuildIntent::from_bytes(
+            &serde_json::to_vec(&json!({
+                "summary":"Source", "excludes":"Runtime", "item":{"no_item":"Standalone"}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        for reason in [" Standalone ", "\tStandalone\n"] {
+            let mut car = json!({"id":"88147400-0000-4000-8000-000000000002",
+                "kind":"ship-a-change","status":"open",
+                "metadata":{"branch":branch,"no_item_reason":"Standalone",
+                    (BUILD_INTENT_KEY):intent.record(packet)},
+                "steps":[{"spec_slug":"build","status":"active"},
+                    {"spec_slug":"gate","status":"pending"}]});
+            let park = crate::gate::ParkIntent {
+                no_item: Some(reason.into()),
+                summary: Some("Source".into()),
+                ..Default::default()
+            };
+            park.require_build_answer(std::slice::from_ref(&car), branch)
+                .unwrap();
+            // The actual green writer preserves park_no_item verbatim.
+            let provenance = boss_jobs::car::item_provenance(None, park.no_item.as_deref());
+            car["metadata"].as_object_mut().unwrap().extend(provenance);
+            assert_eq!(car["metadata"]["no_item_reason"], reason);
+            let regate = park.require_build_answer(std::slice::from_ref(&car), branch);
+            let adoption = check_adoption_answer(&car, None);
+            assert!(
+                regate.is_ok() && adoption.is_ok(),
+                "re-gate: {regate:?}; repair adoption: {adoption:?}"
+            );
+            check_adoption_answer(&car, Some(&intent.item)).unwrap();
+            assert!(
+                check_adoption_answer(
+                    &car,
+                    Some(&ItemAnswer {
+                        no_item: Some("A different change".into()),
+                        ..Default::default()
+                    })
+                )
+                .is_err(),
+                "a genuinely different reason still refuses"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_answer_refusals_name_the_car_and_competing_answers() {
+        let packet = "88147400-0000-4000-8000-000000000001";
+        let id = "88147400-0000-4000-8000-000000000002";
+        let other = "88147400-0000-4000-8000-000000000003";
+        let intent = BuildIntent {
+            summary: "Source".into(),
+            excludes: "Runtime".into(),
+            item: ItemAnswer {
+                partial_item: Some(packet.into()),
+                ..Default::default()
+            },
+        };
+        let car = json!({"id":id,"metadata":{"partial_item":packet,
+            (BUILD_INTENT_KEY):intent.record(packet)}});
+        let whole = ItemAnswer {
+            backlog_item: Some(packet.into()),
+            ..Default::default()
+        };
+        for result in [
+            require_build_answer(&car, &whole),
+            check_adoption_answer(&car, Some(&whole)),
+        ] {
+            let error = result.unwrap_err().to_string();
+            for value in [id, packet, "partial_item", "backlog_item"] {
+                assert!(error.contains(value), "missing {value}: {error}");
+            }
+        }
+        let error = check_build_origin(&car, other).unwrap_err().to_string();
+        for value in [id, packet, other] {
+            assert!(error.contains(value), "missing {value}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_landed_car_does_not_constrain_a_reused_branch_answer() {
+        let packet = "88147400-0000-4000-8000-000000000001";
+        let branch = "fix/reused-explicit-branch";
+        let intent = BuildIntent {
+            summary: "Source".into(),
+            excludes: "Runtime".into(),
+            item: ItemAnswer {
+                backlog_item: Some(packet.into()),
+                ..Default::default()
+            },
+        };
+        let mut car = json!({"id":"88147400-0000-4000-8000-000000000002",
+            "kind":"ship-a-change","status":"open",
+            "metadata":{"branch":branch,"backlog_item":packet,"merged":"true",
+                (BUILD_INTENT_KEY):intent.record(packet)},
+            "steps":[{"spec_slug":"build","status":"completed"},
+                {"spec_slug":"gate","status":"completed"},
+                {"spec_slug":"proven","status":"ready"}]});
+        let park = crate::gate::ParkIntent {
+            summary: Some("A new piece".into()),
+            partial_item: Some(packet.into()),
+            ..Default::default()
+        };
+        assert!(boss_jobs::car::is_landed(&car));
+        park.require_build_answer(std::slice::from_ref(&car), branch)
+            .expect("a landed predecessor is not this new build's declaration");
+        car["metadata"].as_object_mut().unwrap().remove("merged");
+        assert!(
+            park.require_build_answer(&[car], branch).is_err(),
+            "an unlanded declaration still constrains its live change"
+        );
+    }
+
+    #[test]
+    fn explicit_build_intent_errors_name_json_keys_not_car_open_flags() {
+        let item = "88147400-0000-4000-8000-000000000001";
+        for body in [
+            json!({"summary":"", "excludes":"Boundary", "item":{"partial_item":item}}),
+            json!({"summary":"Scope", "excludes":"", "item":{"partial_item":item}}),
+            json!({"summary":"Scope", "excludes":"Boundary", "item":{}}),
+            json!({"summary":"Scope", "excludes":"Boundary", "item":{"partial_item":item,"backlog_item":item}}),
+        ] {
+            let error = BuildIntent::from_bytes(&serde_json::to_vec(&body).unwrap())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("--car-file JSON"), "{error}");
+            for unsupported in [
+                "--backlog-item",
+                "--partial-item",
+                "--no-item",
+                "--summary",
+                "--excludes",
+            ] {
+                assert!(!error.contains(unsupported), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_gate_checks_every_matching_branch_record_and_normalizes_itemless_reason() {
+        let item = "88147400-0000-4000-8000-000000000001";
+        let branch = "fix/explicit-build";
+        let partial = BuildIntent {
+            summary: "Source".into(),
+            excludes: "Runtime".into(),
+            item: ItemAnswer {
+                partial_item: Some(item.into()),
+                ..Default::default()
+            },
+        };
+        let mut whole = partial.clone();
+        whole.item = ItemAnswer {
+            backlog_item: Some(item.into()),
+            ..Default::default()
+        };
+        let first = json!({"id":"first","kind":"ship-a-change","status":"open",
+            "metadata":{"branch":branch,"partial_item":item,(BUILD_INTENT_KEY):partial.record(item)},
+            "steps":[{"spec_slug":"build","status":"active"},{"spec_slug":"gate","status":"pending"}]});
+        let other = json!({"id":"other","kind":"ship-a-change","status":"open",
+            "metadata":{"branch":branch,"backlog_item":item,(BUILD_INTENT_KEY):whole.record(item)},
+            "steps":[{"spec_slug":"build","status":"active"},{"spec_slug":"gate","status":"pending"}]});
+        let park = crate::gate::ParkIntent {
+            partial_item: Some(item.into()),
+            summary: Some("Source".into()),
+            ..Default::default()
+        };
+        park.require_build_answer(std::slice::from_ref(&first), branch)
+            .unwrap();
+        assert!(
+            park.require_build_answer(&[first.clone(), other.clone()], branch)
+                .is_err()
+        );
+        assert!(park.require_build_answer(&[other, first], branch).is_err());
+        let no_item = BuildIntent {
+            summary: "Source".into(),
+            excludes: "Runtime".into(),
+            item: ItemAnswer {
+                no_item: Some("Standalone".into()),
+                ..Default::default()
+            },
+        };
+        let car = json!({"kind":"ship-a-change","status":"open","metadata":{
+            "branch":branch,"no_item_reason":"Standalone",(BUILD_INTENT_KEY):no_item.record(item)},
+            "steps":[{"spec_slug":"build","status":"active"},{"spec_slug":"gate","status":"pending"}]});
+        let park = crate::gate::ParkIntent {
+            no_item: Some(" Standalone ".into()),
+            summary: Some("Source".into()),
+            ..Default::default()
+        };
+        park.require_build_answer(&[car], branch).unwrap();
+    }
+
+    #[test]
+    fn explicit_build_intent_keeps_partial_whole_and_no_item_distinct() {
+        let item = "88147400-0000-4000-8000-000000000001";
+        for answer in [
+            json!({"partial_item": item}),
+            json!({"backlog_item": item}),
+            json!({"no_item": "A source-only diagnostic"}),
+        ] {
+            let bytes = serde_json::to_vec(&json!({"summary": "A bounded change",
+                "excludes": "No runtime activation", "item": answer}))
+            .unwrap();
+            let intent = BuildIntent::from_bytes(&bytes).unwrap();
+            intent.for_packet(item).unwrap();
+            assert_eq!(serde_json::to_value(&intent.item).unwrap(), answer);
+        }
+        assert!(BuildIntent::from_bytes(&vec![b' '; BUILD_INTENT_MAX_BYTES + 1]).is_err());
+        for bad in [
+            json!({}),
+            json!({"partial_item": item, "backlog_item": item}),
+            json!({"partial_item": " "}),
+            json!({"partial_item": item, "unexpected": true}),
+        ] {
+            let bytes = serde_json::to_vec(&json!({"summary": "Bounded",
+                "excludes": "No activation", "item": bad}))
+            .unwrap();
+            assert!(BuildIntent::from_bytes(&bytes).is_err());
+        }
+        let wrong = BuildIntent::from_bytes(
+            &serde_json::to_vec(&json!({
+                "summary": "Bounded", "excludes": "No activation", "item": {"partial_item": item}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            wrong
+                .for_packet("88147400-0000-4000-8000-000000000002")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn an_explicit_partial_build_cannot_be_adopted_or_gated_as_whole() {
+        let item = "88147400-0000-4000-8000-000000000001";
+        let intent = BuildIntent::from_bytes(
+            &serde_json::to_vec(&json!({
+                "summary": "A prerequisite", "excludes": "The parent acceptance remains owed",
+                "item": {"partial_item": item}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let car =
+            json!({"metadata": {"partial_item": item, (BUILD_INTENT_KEY): intent.record(item)}});
+        let partial = ItemAnswer {
+            partial_item: Some(item.into()),
+            ..Default::default()
+        };
+        let whole = ItemAnswer {
+            backlog_item: Some(item.into()),
+            ..Default::default()
+        };
+        require_build_answer(&car, &partial).unwrap();
+        assert!(require_build_answer(&car, &whole).is_err());
+        let mut contradictory = car.clone();
+        contradictory["metadata"]["backlog_item"] = json!(item);
+        assert!(require_build_answer(&contradictory, &partial).is_err());
+        // Legacy cars with no explicit record retain their existing gate semantics.
+        require_build_answer(&json!({"metadata": {"backlog_item": item}}), &whole).unwrap();
+    }
     use serde_json::json;
 
     /// THE DECLARATION IS WRITTEN IN THE SHAPE THE SHED READS

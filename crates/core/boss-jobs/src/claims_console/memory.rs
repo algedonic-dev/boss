@@ -102,7 +102,10 @@ pub(super) struct State {
     pub source: Option<SourceObservation>,
     pub source_failed: Option<DateTime<Utc>>,
     pub head: Option<(i64, DateTime<Utc>)>,
-    pub cuts: BTreeMap<i64, DateTime<Utc>>,
+    /// When each retained fact was recorded: the clock retention prunes
+    /// facts by. It was `cuts`, one entry per fact AND per batch head, the
+    /// time basis of the historical read retired in backlog 4bec011d.
+    pub fact_at: BTreeMap<i64, DateTime<Utc>>,
     pub fingerprints: BTreeMap<i64, String>,
     pub events: BTreeMap<uuid::Uuid, i64>,
     pub rows: Vec<Row>,
@@ -1430,7 +1433,7 @@ impl InMemoryClaimsHistory {
         for (seq, id, hash, at) in encoded {
             state.fingerprints.insert(seq, hash);
             state.events.insert(id, seq);
-            state.cuts.insert(seq, at);
+            state.fact_at.insert(seq, at);
         }
         for row in staged {
             state
@@ -1442,7 +1445,6 @@ impl InMemoryClaimsHistory {
             state.groups.insert(id, bounds);
             state.group_evidence.insert(id, evidence);
         }
-        state.cuts.insert(batch.through, batch.through_at);
         state.head = Some((batch.through, batch.through_at));
         state.source = source.or(state.source);
         if source.is_some() {
@@ -1491,20 +1493,14 @@ impl ClaimsHistory for InMemoryClaimsHistory {
                 .fingerprints
                 .keys()
                 .copied()
-                .find(|seq| state.cuts.get(seq).is_some_and(|at| *at < floor));
+                .find(|seq| state.fact_at.get(seq).is_some_and(|at| *at < floor));
+            // The newest pruned fact is the watermark a transaction group
+            // is reclaimed under; it was the newest pruned cut until the
+            // cuts went (backlog 4bec011d).
             if let Some(seq) = old_fact {
                 state.fingerprints.remove(&seq);
                 state.events.retain(|_, s| *s != seq);
-                deleted += 1;
-                continue;
-            }
-            let old_cut = state
-                .cuts
-                .iter()
-                .find(|(_, at)| **at < floor)
-                .map(|(s, _)| *s);
-            if let Some(seq) = old_cut {
-                state.cuts.remove(&seq);
+                state.fact_at.remove(&seq);
                 state.pruned_through = state.pruned_through.max(seq);
                 deleted += 1;
                 continue;
@@ -1667,12 +1663,7 @@ impl ClaimsHistory for InMemoryClaimsHistory {
     async fn materialize(&self, batch: &HistoryBatch) -> Result<(), ClaimsError> {
         self.apply_batch(None, batch, None)
     }
-    async fn read(
-        &self,
-        as_of: Option<i64>,
-        hours: i64,
-        now: DateTime<Utc>,
-    ) -> Result<ClaimsReading, ClaimsError> {
+    async fn read(&self, hours: i64, now: DateTime<Utc>) -> Result<ClaimsReading, ClaimsError> {
         if !(1..=crate::regions::MAX_WINDOW_HOURS).contains(&hours) {
             return Err(invalid("window must be1..168hours"));
         }
@@ -1683,64 +1674,30 @@ impl ClaimsHistory for InMemoryClaimsHistory {
         let (head, head_at) = state
             .head
             .ok_or_else(|| unread("no observed materialized horizon"))?;
-        if as_of.is_none() {
-            if let Some(at) = state.source_failed {
-                return Err(unread(format!(
-                    "native source unavailable at{at}; materialized through{head}"
-                )));
-            }
-            if let Some(source) = state.source.filter(|s| s.audit_head > head) {
-                return Err(unread(format!(
-                    "catch-up pending: materialized through{head}, observed audit head{}",
-                    source.audit_head
-                )));
-            }
+        if let Some(at) = state.source_failed {
+            return Err(unread(format!(
+                "native source unavailable at{at}; materialized through{head}"
+            )));
         }
-        let cut = as_of.unwrap_or(head);
-        if cut < 0 || cut > head {
-            return Err(invalid("requested sequence exceeds materialized horizon"));
-        }
-        if as_of.is_some() && cut <= state.pruned_through && cut != head {
-            return Err(ClaimsError::OutsideRetention(
-                "requested cut was pruned outside the supported window".into(),
-            ));
+        if let Some(source) = state.source.filter(|s| s.audit_head > head) {
+            return Err(unread(format!(
+                "catch-up pending: materialized through{head}, observed audit head{}",
+                source.audit_head
+            )));
         }
         if state
             .groups
             .values()
-            .any(|(lo, hi)| *lo <= cut && cut < *hi)
+            .any(|(lo, hi)| *lo <= head && head < *hi)
         {
             return Err(invalid(
-                "requested sequence bisects an original transaction",
+                "the materialized head bisects an original transaction",
             ));
         }
-        let at = if cut == head {
-            head_at
-        } else {
-            *state
-                .cuts
-                .get(&cut)
-                .ok_or_else(|| invalid("requested sequence has no recorded time basis"))?
-        };
-        if as_of.is_some() && at < now - chrono::Duration::hours(RETENTION_HOURS) {
-            return Err(ClaimsError::OutsideRetention(format!(
-                "supported history begins{}",
-                now - chrono::Duration::hours(RETENTION_HOURS)
-            )));
-        }
-        let rows = if cut == head {
-            state.current.values().collect()
-        } else {
-            let mut selected = BTreeMap::new();
-            for row in state.rows.iter().filter(|r| r.seq <= cut) {
-                selected.insert((row.kind.clone(), row.key.clone()), row);
-            }
-            selected.into_values().collect()
-        };
         reading(
-            reference_rows(rows, cut, at, hours)?,
-            cut,
-            at,
+            reference_rows(state.current.values().collect(), head, head_at, hours)?,
+            head,
+            head_at,
             hours,
             now,
             projection_basis(

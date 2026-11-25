@@ -1377,7 +1377,7 @@ async fn a_registered_robots_self_claim_through_its_login_records_robot() {
         })
         .await
         .unwrap();
-    let wire = serde_json::to_value(history.read(None, 24, at).await.unwrap()).unwrap();
+    let wire = serde_json::to_value(history.read(24, at).await.unwrap()).unwrap();
     let claim_of = |step: &Step| {
         wire["claims"]
             .as_array()

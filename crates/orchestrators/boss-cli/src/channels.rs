@@ -100,18 +100,22 @@ fn pre_field(job: &Value) -> bool {
 /// 58 and missed 252, and the miss rate CLIMBED (59% on 09-17, 83% on
 /// 09-18, 91% on 09-19) as more of the work came from one session whose
 /// vocabulary the classifier never held.
+///
+/// WHAT IS RECORDED IS THE SERVER'S RULE, READ FROM THE SERVER'S CODE
+/// (backlog 4fd2fa99). This function used to keep a rule of its own: a
+/// kind that named a lane (`user-feedback`, `maintenance-*`,
+/// `rotate-a-credential`) read as RECORDED with no field, while
+/// `boss_jobs::channels::lane_of` — the jobs list and the receiving
+/// board — read the same packets as unclassified. Two readers, two
+/// answers for one row. Now the recorded reading IS `lane_of`, and the
+/// kind survives only inside [`infer`], for the pre-field era, marked
+/// as the inference it is. The doors stamp the lane at filing instead.
 pub(crate) fn classify(job: &Value) -> (InputChannel, Provenance) {
-    if let Some(lane) = InputChannel::parse(field(job, RECORDED_KEY)) {
+    let read = boss_jobs::channels::lane_of(job.get("metadata").unwrap_or(&Value::Null));
+    if read.basis == boss_jobs::channels::LaneBasis::Recorded
+        && let Some(lane) = InputChannel::parse(read.lane)
+    {
         return (lane, Provenance::Recorded);
-    }
-    // A kind that names its own lane is a recorded fact too — structured
-    // data, not vocabulary overlap — so it needs no field.
-    let kind = job.get("kind").and_then(Value::as_str).unwrap_or("");
-    if kind == "user-feedback" {
-        return (InputChannel::UserFeedback, Provenance::Recorded);
-    }
-    if kind.starts_with("maintenance-") || kind == "rotate-a-credential" {
-        return (InputChannel::Scheduled, Provenance::Recorded);
     }
     if pre_field(job) {
         return (infer(job), Provenance::Inferred);
@@ -128,6 +132,17 @@ pub(crate) fn input_channel(job: &Value) -> InputChannel {
 /// Kept ONLY as the fallback for rows filed before the field existed —
 /// not extended. Better keywords were never the fix.
 fn infer(job: &Value) -> InputChannel {
+    // A kind that names its lane is the best pre-field evidence there is
+    // — structured data, not vocabulary overlap — so it is read first.
+    // It was read as RECORDED in every era until 4fd2fa99, which is the
+    // disagreement with the server that car retired.
+    let kind = job.get("kind").and_then(Value::as_str).unwrap_or("");
+    if kind == "user-feedback" {
+        return InputChannel::UserFeedback;
+    }
+    if kind.starts_with("maintenance-") || kind == "rotate-a-credential" {
+        return InputChannel::Scheduled;
+    }
     let title = job
         .get("title")
         .and_then(Value::as_str)
@@ -234,46 +249,94 @@ pub(crate) fn proactive_share(mix: &BTreeMap<InputChannel, usize>) -> Option<f64
     Some(proactive as f64 / total as f64)
 }
 
-/// A list read's rows and its `total`, or a refusal naming the read.
+/// Every packet of one kind, for the mix. `get` answers one jobs-API
+/// path.
 ///
-/// Both halves refuse (backlog 7b7e0529). This verb read `data` and
-/// `total` with a default each, so a body carrying neither — a proxy's
-/// login page, an error envelope — reported "0 work-originating job(s)
-/// (0 backlog + 0 feedback)", a clean mix of nothing, from a door that
-/// was never answered. The rows go through the one rows helper and the
-/// count through `list_total`, which refuses a missing `total` for the
-/// same reason.
-fn listed(body: Option<Value>, what: &str) -> Result<(Vec<Value>, usize)> {
-    let body = body.with_context(|| {
-        format!("{what} answered no JSON body, so its rows cannot be read as zero")
-    })?;
-    let total = crate::train::list_total(&body).with_context(|| what.to_string())?;
-    let rows = crate::train::rows(Some(body)).with_context(|| what.to_string())?;
-    Ok((rows, total))
-}
-
-/// Every backlog item, for the mix. `get` answers one jobs-API path.
+/// Packets are classified one by one, so they must all be read — a
+/// `limit` is a page, not a filter (a-limit-is-not-a-filter). The
+/// backlog was one `limit=1000` page, the server's cap, and past it the
+/// mix printed "backlog CAPPED, mix is a floor" rather than reading the
+/// rest: measured 2026-09-26, 226 of 1226 items unread (04e14848). Paged
+/// on `total` through the one pager, which refuses a body without
+/// `data` or `total` (backlog 7b7e0529: a body carrying neither once
+/// printed "0 work-originating job(s)", a clean mix of nothing, from a
+/// door that was never answered).
 ///
-/// Backlog items are classified one by one, so they must all be read —
-/// a `limit` is a page, not a filter (a-limit-is-not-a-filter). This was
-/// one `limit=1000` page, the server's cap, and past it the mix printed
-/// "backlog CAPPED, mix is a floor" rather than reading the rest:
-/// measured 2026-09-26, 226 of 1226 items unread (04e14848). Paged on
-/// `total` through the one pager, which refuses a body without `data`
-/// or `total` exactly as [`listed`] did.
-async fn read_backlog<F, Fut>(get: F) -> Result<Vec<Value>>
+/// User-feedback is read the same way since 4fd2fa99. It was a COUNT,
+/// every one credited as a recorded user-feedback lane off its kind,
+/// while the server's `lane_of` read 17 of the 19 in the 1eea4554 window
+/// as unclassified — so each row now goes through [`classify`] too.
+///
+/// COMPLETE OR REFUSED (review 0421ea4c on car a3d77770). This does not
+/// use the conductor's `list_all_pages`, which stops on the first empty
+/// page without asking `total` — right for a loop that must not spin on
+/// a dock shrinking under it, wrong for a census: `{"data":[],"total":3}`
+/// read as zero feedback and printed a complete mix of nothing. Here the
+/// rows must come to exactly `total`, with one `total` across every page
+/// (a total that moved means the offsets moved, so rows were skipped or
+/// read twice); anything else refuses, and the operator re-runs.
+///
+/// A COUNT IS NOT COVERAGE (review 0344ea28 on car a3d77770). A total
+/// that holds still does not hold the offsets still: a packet filed
+/// ahead of a page boundary and one gone behind it keep the count while
+/// the next page starts a row early, and `[a,b]` then `[b,c]` against a
+/// total of 4 read as a census of `[a,b,b,c]`, crediting `b` twice and
+/// never reading `d`. So every row is held to its `id`: a packet read
+/// twice proves the pages overlapped and refuses, naming it, and a row
+/// with no `id` refuses because it cannot be told from one already read.
+/// Dropping the repeat instead would still leave `d` unread. What this
+/// cannot see is a shift the other way with no repeat — a packet gone
+/// ahead of the boundary and one backdated behind it — which newest-first
+/// order (`opened_on DESC`) makes a backdated filing, not a new one.
+async fn read_every<F, Fut>(kind: &str, get: F) -> Result<Vec<Value>>
 where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = Result<Option<Value>>>,
 {
-    crate::train::list_all_pages(|offset| {
-        get(format!(
-            "/api/jobs?kind=backlog-item&limit={}&offset={offset}",
-            crate::train::PAGE_LIMIT
-        ))
-    })
-    .await
-    .context("the backlog read")
+    let census = async {
+        let mut out: Vec<Value> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut expected: Option<usize> = None;
+        loop {
+            let offset = out.len();
+            let body = get(format!(
+                "/api/jobs?kind={kind}&limit={}&offset={offset}",
+                crate::train::PAGE_LIMIT
+            ))
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no JSON body at offset {offset}"))?;
+            let total = crate::train::list_total(&body)?;
+            if let Some(first) = expected
+                && first != total
+            {
+                anyhow::bail!("total moved from {first} to {total} at offset {offset}");
+            }
+            expected = Some(total);
+            let page = crate::train::rows(Some(body))?;
+            if page.is_empty() && offset < total {
+                anyhow::bail!("an empty page at offset {offset} of {total}; rows left unread");
+            }
+            for row in &page {
+                let id = row
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("a row with no id at offset {offset}"))?;
+                if !seen.insert(id.to_string()) {
+                    anyhow::bail!(
+                        "packet {id} read twice at offset {offset} of {total}; the pages overlapped, so rows were left unread"
+                    );
+                }
+            }
+            out.extend(page);
+            if out.len() > total {
+                anyhow::bail!("{} rows read against a total of {total}", out.len());
+            }
+            if out.len() == total {
+                return anyhow::Ok(out);
+            }
+        }
+    };
+    census.await.with_context(|| format!("the {kind} read"))
 }
 
 /// `boss channels` — read recent work-originating jobs and report the
@@ -287,36 +350,21 @@ pub async fn run(
 ) -> Result<()> {
     let http = crate::sor_client::machine_client()?;
 
-    let backlog = read_backlog(|path| {
+    let get = |path: String| {
         let http = http.clone();
         async move { crate::sor_client::api(&http, reqwest::Method::GET, &path, None).await }
-    })
-    .await?;
+    };
+    let backlog = read_every("backlog-item", get).await?;
+    let feedback = read_every("user-feedback", get).await?;
+    let uf_total = feedback.len();
+    let work: Vec<Value> = backlog.iter().chain(&feedback).cloned().collect();
 
-    // Every user-feedback job is the user-feedback lane, so it needs a
-    // COUNT, not a full fetch — read `total` off a single-row page.
-    let uf = crate::sor_client::api(
-        &http,
-        reqwest::Method::GET,
-        "/api/jobs?kind=user-feedback&limit=1",
-        None,
-    )
-    .await?;
-    let (_, uf_total) = listed(uf, "the user-feedback count")?;
-
-    let mut mix = input_mix(&backlog);
+    let mix = input_mix(&work);
     // The same rows read a second way: how each lane was ARRIVED at.
     // Printed beside the mix because a lane guessed from a title's words
     // is not the same kind of fact as one its filer recorded (c5dc81a1).
-    let mut how = provenances(&backlog);
-    let mut rmix = recorded_mix(&backlog);
-    if uf_total > 0 {
-        *mix.entry(InputChannel::UserFeedback).or_insert(0) += uf_total;
-        // Counted without fetching the rows: the KIND is the lane, which
-        // is a recorded fact whatever the packet's words say.
-        *rmix.entry(InputChannel::UserFeedback).or_insert(0) += uf_total;
-        how.recorded += uf_total;
-    }
+    let how = provenances(&work);
+    let rmix = recorded_mix(&work);
     let total: usize = mix.values().sum();
     println!("boss channels — where the work comes from (input mix)");
     println!(
@@ -1103,8 +1151,11 @@ mod tests {
     /// NOTHING READ IS NOT ZERO (backlog 7b7e0529). The backlog read
     /// defaulted both `data` and `total`, so a body carrying neither
     /// printed "0 work-originating job(s)" as if the lanes were empty.
-    #[test]
-    fn a_read_with_no_rows_or_no_total_refuses_naming_the_read() {
+    /// Both reads go through the pager now (4fd2fa99 retired the
+    /// feedback COUNT and the helper only it used), and the refusal
+    /// names the read that was not answered.
+    #[tokio::test]
+    async fn a_read_with_no_rows_or_no_total_refuses_naming_the_read() {
         for body in [
             None,
             Some(json!({})),
@@ -1112,16 +1163,127 @@ mod tests {
             Some(json!({"data": []})),
             Some(json!({"total": 3})),
         ] {
-            let why = listed(body.clone(), "the backlog read")
-                .expect_err(&format!("{body:?} must refuse, not read as 0 of 0"));
-            assert!(format!("{why:#}").contains("the backlog read"), "{why:#}");
+            let why = read_every("user-feedback", |_| {
+                let body = body.clone();
+                async move { anyhow::Ok(body) }
+            })
+            .await
+            .expect_err(&format!("{body:?} must refuse, not read as 0 of 0"));
+            assert!(
+                format!("{why:#}").contains("the user-feedback read"),
+                "{why:#}"
+            );
         }
-        let (rows, total) =
-            listed(Some(json!({"data": [], "total": 0})), "the backlog read").expect("a real zero");
-        assert_eq!((rows.len(), total), (0, 0));
-        let (rows, total) = listed(Some(json!({"data": [{"id": "a"}], "total": 7})), "x")
-            .expect("a page of a larger set");
-        assert_eq!((rows.len(), total), (1, 7));
+        let rows = read_every("user-feedback", |_| async {
+            anyhow::Ok(Some(json!({"data": [], "total": 0})))
+        })
+        .await
+        .expect("a real zero");
+        assert!(rows.is_empty());
+    }
+
+    /// UNREAD ROWS ARE NOT ABSENT WORK (review 0421ea4c on car a3d77770).
+    /// The permissive conductor pager stops on the first empty page
+    /// without asking `total`, so `{"data":[],"total":3}` read as zero
+    /// feedback and printed a complete mix of nothing, and an empty page
+    /// after a nonempty one silently truncated the set. The mix classifies
+    /// rows one by one, so every page must be read until the rows equal
+    /// `total`, and a page that cannot get there refuses, naming the read.
+    #[tokio::test]
+    async fn a_page_that_falls_short_of_its_total_refuses_rather_than_reading_as_fewer() {
+        let short_first = read_every("user-feedback", |_| async {
+            anyhow::Ok(Some(json!({"data": [], "total": 3})))
+        })
+        .await
+        .expect_err("a positive total with no rows must refuse, not print zero feedback");
+        assert!(
+            format!("{short_first:#}").contains("the user-feedback read"),
+            "{short_first:#}"
+        );
+
+        // A prefix, then an empty page: two of three read is not three.
+        let truncated = read_every("backlog-item", |path| async move {
+            let data = if path.contains("offset=0") {
+                json!([{"id": "a"}, {"id": "b"}])
+            } else {
+                json!([])
+            };
+            anyhow::Ok(Some(json!({"data": data, "total": 3})))
+        })
+        .await
+        .expect_err("an empty page short of total must refuse, not keep the prefix");
+        assert!(
+            format!("{truncated:#}").contains("the backlog-item read"),
+            "{truncated:#}"
+        );
+
+        // More rows than the total claims: the count and the rows disagree.
+        let over = read_every("user-feedback", |_| async {
+            anyhow::Ok(Some(
+                json!({"data": [{"id": "a"}, {"id": "b"}], "total": 1}),
+            ))
+        })
+        .await
+        .expect_err("rows past total are not a census");
+        assert!(
+            format!("{over:#}").contains("the user-feedback read"),
+            "{over:#}"
+        );
+
+        // The total moving between pages means the offsets moved too.
+        let moved = read_every("backlog-item", |path| async move {
+            let (data, total) = if path.contains("offset=0") {
+                (json!([{"id": "a"}]), 2)
+            } else {
+                (json!([{"id": "b"}]), 3)
+            };
+            anyhow::Ok(Some(json!({"data": data, "total": total})))
+        })
+        .await
+        .expect_err("a total that moved mid-read is not a census");
+        assert!(
+            format!("{moved:#}").contains("the backlog-item read"),
+            "{moved:#}"
+        );
+    }
+
+    /// A COUNT IS NOT COVERAGE (review 0344ea28 on car a3d77770). A
+    /// total that holds still does not hold the offsets still: one packet
+    /// filed ahead of the boundary and one gone behind it keeps `total`
+    /// at 4 while page two starts a row early. Reading `[a,b]` then
+    /// `[b,c]` came to four rows, so the census answered `[a,b,b,c]` —
+    /// `b` credited twice and `d`, with its lane, never read. A packet
+    /// read twice proves the pages overlapped, so it refuses, naming the
+    /// packet; and a row with no `id` cannot be told apart from one
+    /// already read, so it refuses too.
+    #[tokio::test]
+    async fn a_packet_read_twice_refuses_rather_than_counting_as_coverage() {
+        let overlapped = read_every("user-feedback", |path| async move {
+            let data = if path.contains("offset=0") {
+                json!([{"id": "a"}, {"id": "b"}])
+            } else {
+                json!([{"id": "b"}, {"id": "c"}])
+            };
+            anyhow::Ok(Some(json!({"data": data, "total": 4})))
+        })
+        .await
+        .expect_err("[a,b] then [b,c] is three packets, not a census of four");
+        let why = format!("{overlapped:#}");
+        assert!(why.contains("the user-feedback read"), "{why}");
+        assert!(
+            why.contains("packet b"),
+            "the refusal names the packet: {why}"
+        );
+
+        let anonymous = read_every("backlog-item", |_| async {
+            anyhow::Ok(Some(json!({"data": [{"id": "a"}, {}], "total": 2})))
+        })
+        .await
+        .expect_err("a row without an id cannot prove it was not already read");
+        assert!(
+            format!("{anonymous:#}").contains("the backlog-item read"),
+            "{anonymous:#}"
+        );
     }
 
     /// A LIMIT IS NOT A FILTER (backlog 04e14848). The mix read the
@@ -1133,14 +1295,14 @@ mod tests {
     #[tokio::test]
     async fn the_backlog_read_reads_every_page_past_the_server_cap() {
         const SERVER_CAP: usize = 1000;
-        let all: Vec<Value> = (0..1226).map(|i| json!({ "id": i })).collect();
+        let all: Vec<Value> = (0..1226).map(|i| json!({ "id": format!("{i}") })).collect();
         let all_ref = &all;
         let param = |path: &str, key: &str| -> Option<usize> {
             path.split(['?', '&'])
                 .find_map(|kv| kv.strip_prefix(&format!("{key}=")))
                 .and_then(|v| v.parse().ok())
         };
-        let read = read_backlog(|path| async move {
+        let read = read_every("backlog-item", |path| async move {
             assert!(path.contains("kind=backlog-item"), "{path}");
             let limit = param(&path, "limit").unwrap_or(50).min(SERVER_CAP);
             let offset = param(&path, "offset").unwrap_or(0);
@@ -1404,23 +1566,59 @@ mod tests {
         assert_eq!(input_mix(&jobs).values().sum::<usize>(), 4);
     }
 
-    /// A packet whose KIND names its lane needs no field: the kind is
-    /// already a recorded fact, not vocabulary overlap.
+    /// ONE RULE (backlog 4fd2fa99). This test used to pin the opposite:
+    /// a kind that names a lane read as RECORDED with no field, so the
+    /// CLI called 17 of the 19 user-feedback packets in the 1eea4554
+    /// window recorded while the server's `lane_of` — the jobs list and
+    /// the receiving board — read the same rows as unclassified. Now a
+    /// packet filed after the field went live reads exactly what the
+    /// server reads, and the kind is only evidence for the pre-field era,
+    /// where it is marked inferred like every other guess.
     #[test]
-    fn a_kind_that_names_its_lane_is_recorded_by_the_kind() {
+    fn the_cli_draws_the_lane_the_server_draws_and_the_kind_is_only_a_pre_field_guess() {
+        for (kind, md) in [
+            ("user-feedback", json!({"opened_at":"2026-09-25T00:00:00Z"})),
+            (
+                "maintenance-backup",
+                json!({"opened_at":"2026-09-25T00:00:00Z"}),
+            ),
+            (
+                "user-feedback",
+                json!({"opened_at":"2026-09-25T00:00:00Z","input_channel":"user-feedback"}),
+            ),
+            (
+                "design-doc",
+                json!({"opened_at":"2026-09-25T00:00:00Z","input_channel":"design-resolution"}),
+            ),
+            (
+                "backlog-item",
+                json!({"opened_at":"2026-09-25T00:00:00Z","input_channel":"telemetry"}),
+            ),
+        ] {
+            let (lane, how) = classify(&job(kind, md.clone()));
+            let server = boss_jobs::channels::lane_of(&md);
+            assert_eq!(lane.label(), server.lane, "{kind} {md}");
+            assert_eq!(
+                how == Provenance::Recorded,
+                server.basis == boss_jobs::channels::LaneBasis::Recorded,
+                "{kind} {md}"
+            );
+        }
+        // Before the field existed the kind is still the best evidence
+        // there is — kept, and marked as the guess it is.
         assert_eq!(
             classify(&job(
                 "user-feedback",
-                json!({"opened_at":"2026-09-25T00:00:00Z"})
+                json!({"opened_at":"2026-09-19T00:00:00Z"})
             )),
-            (InputChannel::UserFeedback, Provenance::Recorded)
+            (InputChannel::UserFeedback, Provenance::Inferred)
         );
         assert_eq!(
             classify(&job(
-                "maintenance-backup",
-                json!({"opened_at":"2026-09-25T00:00:00Z"})
+                "rotate-a-credential",
+                json!({"opened_at":"2026-09-19T00:00:00Z"})
             )),
-            (InputChannel::Scheduled, Provenance::Recorded)
+            (InputChannel::Scheduled, Provenance::Inferred)
         );
     }
 

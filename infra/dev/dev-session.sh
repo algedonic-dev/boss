@@ -194,10 +194,11 @@ running() { tmux has-session -t "=$1" 2>/dev/null; }
 
 status() { if running "$1"; then echo running; else echo 'not running'; fi; }
 
-# The seats (infra/dev/seats.tsv, beside this file): `seat_field <seat>
+# The seats (infra/dev/seats.tsv, beside this file; BOSS_DEV_SEATS is
+# the hermetic fixture seam): `seat_field <seat>
 # <n>` prints column n of the seat's row, and fails when no row names it.
 # Plain bash: a login runs this with nothing else assumed on PATH.
-seats=$here/seats.tsv
+seats=${BOSS_DEV_SEATS:-$here/seats.tsv}
 # A seat stopped on purpose stays stopped across rolls only with its
 # own switch (review ce8970ce N3): a file here named after the seat,
 # on the PVC beside drain-on-boot, touched and removed by hand, no
@@ -326,21 +327,26 @@ offer_install() {
 # a --boot seat tells apart, since only the second is worth another
 # pass (backlog 4be9ef95).
 agent_identity() {
-  local alias=$1 who=$2 mode=$3 body actor='' unconfirmed=0
+  local alias=$1 who=$2 mode=$3 requested=${4:-$1} body actor='' unconfirmed=0
+  identity_names='[]'
   if [ "$mode" = check ]; then
     # The door's EXIT STATUS is its verdict (1 on a non-2xx; its
     # HTTP:<code> line goes to stderr — review 23f1c6fd B2), and the
-    # alias must be one of an agent's `aliases`, exactly: a substring
-    # of the whole body would count an address in any field.
+    # declared actor must name exactly one registered id or alias, and
+    # the login alias must belong to that same row. Keep the declaration
+    # as the signer; equivalence is only for checking membership and
+    # collisions, never a silent rewrite of the requested identity.
     # jq_doc_text first: on jq-1.6 `jq -e` over NO document exits 0, so
     # an empty answer would read as registered (backlog d96e38ab).
     if body=$(timeout 15 boss-api GET /api/agents 2>/dev/null) && jq_doc_text "$body" &&
       printf '%s' "$body" | jq -e 'has("data")' >/dev/null 2>&1; then
-      if printf '%s' "$body" | jq -e --arg a "$alias" \
-        'any(.data[]?; any(.aliases[]?; . == $a))' >/dev/null 2>&1; then
-        actor=$alias
+      identity_names=$(printf '%s' "$body" | jq -c --arg a "$requested" \
+        '[.data[]? | select(.id == $a or any(.aliases[]?; . == $a))]
+         | if length == 1 then .[0] | [.id] + (.aliases // []) else [] end')
+      if [ "$(jq -r --arg a "$alias" 'any(.[]; . == $a)' <<<"$identity_names" 2>/dev/null)" = true ]; then
+        actor=$requested
       else
-        echo "$alias is not a registered agent (GET /api/agents)."
+        echo "$requested is not a registered agent matching $alias (GET /api/agents)."
         unconfirmed=1
       fi
     else
@@ -359,6 +365,28 @@ agent_identity() {
     -e "GIT_COMMITTER_NAME=$who" -e "GIT_COMMITTER_EMAIL=$alias"
     -e "BOSS_ACTOR=$actor")
   return "$unconfirmed"
+}
+
+# Seats can change CLI without changing their place in the station tree
+# (5c58d393). Compare the registry's whole identity, not a model name or
+# only the selected twin: a conductor with twin '-' can still collide
+# with the factory's canonical id or an interactive alias. This guards
+# creation; joining an existing session keeps its original identity.
+identity_available() {
+  local name=$1 row other candidate
+  local -a fields
+  while IFS= read -r row; do
+    read -r -a fields <<<"$row"
+    other=${fields[0]}
+    [ "$(jq -r --arg a "${fields[2]:-}" 'any(.[]; . == $a)' <<<"$identity_names" 2>/dev/null)" = true ] || continue
+    for candidate in "$other" "${fields[5]:--}"; do
+      [ "$candidate" = - ] || [ "$candidate" = "$name" ] || ! running "$candidate" || {
+        echo "tmux \`$candidate\` is running and signs as the same agent - nothing started for \`$name\`."
+        return 1
+      }
+    done
+  done < <(seat_rows)
+  return 0
 }
 
 # A CLI's versioned config (infra/dev/cli/), placed on the PVC home only
@@ -401,7 +429,8 @@ claude_b_home() {
 # Join or create session $1 running the rest of argv. Returns only when
 # its CLI is missing and was not installed.
 join() {
-  local name=$1 cli mode=check identity=0 flag
+  local name=$1 cli mode=check identity=0 flag declared=''
+  local identity_names='[]'
   shift
   local -a flags=() cmd=("$@")
   if running "$name"; then
@@ -420,13 +449,14 @@ join() {
       offer_install "$cli" || return 1
     fi
   fi
+  declared=$(seat_field "$name" 3) || declared=''
   case $(twin_of "$name") in
     codex)
-      agent_identity codex@algedonic.dev 'Codex (engineering)' "$mode" || identity=$?
+      agent_identity codex@algedonic.dev 'Codex (engineering)' "$mode" "${declared:-codex@algedonic.dev}" || identity=$?
       [ "$mode" = check ] && place_config infra/dev/cli/codex-config.toml .codex/config.toml
       ;;
     claude-b)
-      agent_identity claude-b@algedonic.dev 'Claude (engineering, account B)' "$mode" || identity=$?
+      agent_identity claude-b@algedonic.dev 'Claude (engineering, account B)' "$mode" "${declared:-claude-b@algedonic.dev}" || identity=$?
       [ "$mode" = check ] && claude_b_home
       flags+=(-e "CLAUDE_CONFIG_DIR=$HOME/.claude-b")
       ;;
@@ -434,7 +464,15 @@ join() {
       agent_identity gemini@algedonic.dev 'Gemini (engineering)' "$mode" || identity=$?
       [ "$mode" = check ] && place_config infra/dev/cli/gemini-settings.json .gemini/settings.json
       ;;
+    *)
+      if [ -n "$declared" ]; then
+        agent_identity "$declared" "Seat $name" "$mode" || identity=$?
+      fi
+      ;;
   esac
+  if [ "$mode" = check ] && [ "$identity" -eq 0 ] && [ -n "${identity_names:-}" ]; then
+    identity_available "$name" || return 1
+  fi
   # A --boot seat never starts with BOSS_ACTOR blank (backlog 4be9ef95):
   # read off the flag it would start with, so no path into tmux below
   # can carry one. 75 (try again) when the registry could not be read,

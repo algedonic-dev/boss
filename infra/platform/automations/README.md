@@ -17,12 +17,16 @@ one until car 2's resolver.
 
 **Published by `boss-platform-workflow-seed`**, the same binary and the
 same start as the stations, step plugins, cadence and delivery policy —
-this directory is found as the sibling of `--seed-path`. INSERT-IF-ABSENT
-and nothing else: a row the deployment already holds is KEPT as it is
+this directory is found as the sibling of `--seed-path`. INSERT-IF-ABSENT,
+and one field placed: a row the deployment already holds is KEPT as it is
 (the instance is the truth, design e187198f), and the seed's report line
 names every declared field the live row differs on. So narrowing a role
 in a running instance survives every boot; changing one here changes only
-a fresh database.
+a fresh database. The exception is `station`, which is not authority but
+the tree's own data: a held row standing anywhere other than its file's
+`station` is PLACED there on the next start, with one `automation.placed`
+fact (backlog 096a4354; the rows that predate the column held none).
+Moving an automation to another station is an edit to its file here.
 
 ## Readers, and three rows narrower than they sign (2026-10-07)
 

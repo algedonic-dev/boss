@@ -218,6 +218,13 @@ repo="$(dirname "$(dirname "$here")")"
 # scratchpad, which is no worktree, while the image CLI's build path is
 # not on the pod (backlog a693cf9d). The checkout this shim lives in is
 # the one to name; a caller's own is kept.
+#
+# This line runs only where dev isolation is NOT on — no store, a held
+# selector, or a refused one. An activated generation is exec'd at the
+# top of this file, before it, and that door names the tree itself: the
+# generation, which ships the list, and never the caller's BOSS_TREE
+# (infra/dev/control-tools.py tool_plan; backlog 05e0bccd, where this
+# export was measured never running on the pod with isolation on).
 export BOSS_TREE="${BOSS_TREE:-$repo}"
 install="bash $repo/infra/cluster/dev-scratch-reclaim.sh --cli"
 rebuild="cargo build -p boss-cli"

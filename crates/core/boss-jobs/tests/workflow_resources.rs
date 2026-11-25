@@ -389,97 +389,98 @@ fn only_a_runs_building_may_bill_a_model_slot_and_a_backlog_build_bills_nothing(
     );
 }
 
-/// THE BUNDLE'S OWN NUMBERS, DERIVED (backlog 5608c1a2). The share the
-/// claim door bounds a builder's worker by is read off the station rows
-/// that decide it, and this holds the resolver to those same rows: the
-/// owner of agent-run floats exactly the host pools its row allocates;
-/// each share is that row's allocation less what the rows standing in it
-/// reserve of the same pool, conserved (floating plus reserved is the
-/// allocation) and positive, so a run has somewhere to float. No literal:
-/// review 593436d2 R2 struck the `16` this asserted at first, because an
-/// allocation edit on engineering.toml would then have needed a code edit
-/// to land — the number belongs to the row, and only the rule is pinned.
+/// THE BUNDLE'S OWN NUMBERS, DERIVED (backlogs 5608c1a2, 30c1efe8). A
+/// builder's claim stands at the station agent-run's `building` step
+/// declares (`at`), and its vCPU is judged on that station's LINE: its own
+/// reservation, then borrowing up the parents within each one's limit.
+/// This holds the bundle's rows to what that makes of every host the line
+/// may draw on: each host some station of the line below the root
+/// reserves, where nothing is running, admits exactly what the nearest
+/// station limited to borrowing none of it floats — its allocation less
+/// what the stations standing in it reserve — and that is positive, so a
+/// run has somewhere to stand. No literal: review 593436d2 R2 struck the
+/// `16` this asserted at first, because an allocation edit on
+/// engineering.toml would then have needed a code edit to land — the
+/// number belongs to the row, and only the rule is pinned. (Today's
+/// numbers are pinned where the rule is, in flow_resources.rs,
+/// `a_builders_vcpu_is_bounded_by_engineerings_floating_share`.)
 #[test]
 fn a_run_floats_in_its_owners_share_of_the_build_node() {
-    use boss_jobs::flow_resources::Amount;
-    use std::collections::BTreeMap;
+    use boss_jobs::flow_resources::{Amount, line_levels, room};
     let bundle =
         boss_jobs::seed_loader::load_workflows(boss_jobs::registry::platform_bundle_path())
             .expect("the platform bundle parses");
     let stations =
         boss_jobs::seed_loader::load_stations(boss_jobs::station_seed::platform_stations_path())
             .expect("the platform stations parse");
+    let pools = boss_jobs::pools::load_pools(boss_jobs::pools::platform_pools_path())
+        .expect("declared pools");
     let run = bundle
         .iter()
         .find(|w| w.kind == "agent-run")
         .expect("agent-run");
-    let owner = boss_jobs::station_tree::protocol_owner(run).expect("agent-run names its owner");
-    let rows = boss_jobs::station_tree::tree_rows(&stations);
-    let station = rows
+    let building = run
+        .steps
         .iter()
-        .find(|r| r.id.as_deref() == Some(owner))
-        .expect("agent-run's owner stands in the tree");
-    let hosts: Vec<&String> = station
-        .allocation
-        .keys()
+        .find(|s| s.title == "building")
+        .expect("agent-run has its building step");
+    let at = building
+        .metadata_defaults
+        .get(boss_jobs::station_tree::AT_KEY)
+        .and_then(|v| v.as_str())
+        .expect("agent-run's building step declares the station its claim stands at");
+    let line = boss_jobs::station_tree::line_of(&stations, Some(at));
+    assert!(
+        line.len() > 1 && line[0].id.as_deref() == Some(at),
+        "the station {at} stands in the tree, under the root"
+    );
+    let hosts: std::collections::BTreeSet<&String> = line[..line.len() - 1]
+        .iter()
+        .flat_map(|row| row.allocation.keys())
         .filter(|pool| boss_jobs::station_tree::host_of(pool).is_some())
         .collect();
     assert!(
         !hosts.is_empty(),
-        "{} allocates no host pool, so a run's vCPU has no box to float on",
-        station.name
+        "no station of {}'s line reserves a host pool, so a run's vCPU has no box to stand on",
+        line[0].name
     );
-    let shares = boss_jobs::flow_resources::floating_shares(&stations, owner).expect("shares");
-    assert_eq!(
-        shares.iter().map(|(pool, _)| pool).collect::<Vec<_>>(),
-        hosts,
-        "one share per host pool {} allocates, and no other",
-        station.name
-    );
-    for (pool, share) in &shares {
-        assert_eq!(
-            share.station, station.name,
-            "{pool}: the share is the owner's"
-        );
-        let allocated = station
-            .allocation
-            .get(pool)
-            .and_then(|q| q.amount().ok())
-            .expect("the owner's allocation parses");
-        assert_eq!(
-            share.allocated, allocated,
-            "{pool}: what the owner's row holds"
-        );
-        let reserved: BTreeMap<String, Amount> = rows
+    for pool in hosts {
+        let capacity = pools
             .iter()
-            .filter(|child| child.parent.as_deref() == Some(owner))
-            .filter_map(|child| {
-                child.allocation.get(pool).map(|q| {
-                    (
-                        child.name.clone(),
-                        q.amount().expect("a reservation parses"),
-                    )
-                })
+            .find(|p| p.name == *pool)
+            .and_then(|p| match &p.capacity {
+                boss_jobs::pools::PoolCapacity::Configured { amount } => amount.amount().ok(),
+                boss_jobs::pools::PoolCapacity::Unknown {} => None,
             })
-            .collect();
-        assert_eq!(
-            share.reserved, reserved,
-            "{pool}: what the stations standing in {} reserve of it",
-            station.name
-        );
-        let floating = share.floating().expect("the share floats");
-        let conserved = reserved
+            .unwrap_or_else(|| panic!("{pool} declares its capacity"));
+        let levels = line_levels(&stations, Some(at), pool, &capacity, &[]).expect("the books");
+        let bound = levels
+            .iter()
+            .find(|l| l.borrow_limit.as_ref().is_some_and(Amount::is_zero))
+            .unwrap_or_else(|| {
+                panic!("no station of the line limits its borrowing of {pool}: runs would draw the root's slack")
+            });
+        let floating = bound.floating().expect("the share floats");
+        let conserved = bound
+            .reserved
             .values()
             .try_fold(floating.clone(), |sum, q| sum.checked_add(q))
             .expect("the shares sum");
         assert_eq!(
-            conserved, allocated,
-            "{pool}: floating plus reserved is the allocation, nothing lost or made"
+            conserved, bound.holds,
+            "{pool}: floating plus reserved is {}'s allocation, nothing lost or made",
+            bound.station
+        );
+        assert_eq!(
+            room(&levels).expect("room"),
+            floating,
+            "{pool}: an idle line admits exactly {}'s floating share",
+            bound.station
         );
         assert!(
             floating > Amount::zero(),
             "{pool}: {} floats nothing of it ({floating}), so no run can be placed there",
-            station.name
+            bound.station
         );
     }
 }

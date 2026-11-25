@@ -22,6 +22,7 @@ function row(over: RowOverrides): AssignmentRow {
     subject_kind: 'asset',
     subject_id: 'SYS-1',
     priority: 'standard',
+    recovery_window: null,
     ...over,
     step: {
       id: Math.random().toString(36).slice(2),
@@ -36,6 +37,21 @@ function row(over: RowOverrides): AssignmentRow {
 }
 
 describe('splitQueues', () => {
+  test('legacy missing observation is unavailable without hiding claimable work', () => {
+    const legacy = row({ recovery_window: undefined, step: { assignee_id: null } });
+    expect(splitQueues([legacy], 'me').upForGrabs).toEqual([legacy]);
+    expect(assignmentPacket(legacy).branch).toContain('Recovery observation unavailable from this server');
+  });
+  test('a recovery observation stays visible without changing work ownership', () => {
+    const held = { ...row({ step: { assignee_id: 'me' } }), recovery_window: { state: 'waiting', until: '2099-01-08T00:00:00Z' } } as AssignmentRow;
+    const active = { ...held, step: { ...held.step, id: 'active', status: 'active' } };
+    const queues = splitQueues([held, active], 'me');
+    expect(queues.mine).toHaveLength(2);
+    expect(assignmentPacket(held).branch).toContain('Recovery observation until');
+    expect(assignmentPacket(held).branch).toContain('work-taking may end it');
+    expect(assignmentPacket(active).branch).toContain('Recovery observation until');
+  });
+
   test('partitions mine / up-for-grabs / in-flight-elsewhere', () => {
     const rows = [
       row({ step: { assignee_id: 'me' } }),
@@ -277,9 +293,15 @@ describe('fetchMyDay is explicit about failure', () => {
   });
 
   test('a 2xx answer carries the split queues', async () => {
-    globalThis.fetch = (async (_input: RequestInfo | URL) =>
+    globalThis.fetch = (async (input: RequestInfo | URL) =>
       new Response(
-        JSON.stringify({ data: [row({ step: { assignee_id: 'me' } })] }),
+        JSON.stringify({
+          data: [row({ step: { assignee_id: 'me' } })], total: 1,
+          offset: 0, limit: 1000, has_more: false, truncated: false,
+          snapshot: 'a'.repeat(64), for: { ids: ['me'],
+            roles: String(input).includes('held=own') ? [] : ['brewer'],
+            ...(String(input).includes('held=own') ? { held: 'own' } : {}) },
+        }),
         { status: 200 },
       )) as typeof fetch;
     const res = await fetchMyDay('me', 'brewer');

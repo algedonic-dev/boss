@@ -62,7 +62,17 @@ def observed_generation(generation):
 # unloaded-definitions refusal, without which that refusal passed every
 # call in silence; and BOSS_COMMIT_TRAILER, the attribution lines every
 # rendered brief carries. The same pin holds them to the CLI's
-# SESSION_DATA_ENV (door_env.rs). Neither reaches a worker plan.
+# session_data_env (door_env.rs). Neither reaches a worker plan. So
+# too CLAUDE_CODE_SESSION_ID (backlog 02654d45): `boss dispatch` records
+# the work-session that names it on every run it files, and without it
+# here every run filed under isolation read `session: null`. And
+# CODEX_THREAD_ID (backlog 5c58d393, S2): a Codex shell's own thread id,
+# which dispatch looks up under the work-session key `codex_thread_id`.
+# The session variables are the harness roster's `[session].env`
+# (infra/platform/harnesses/) and the pin derives them from it, so a
+# family that declares a variable fails it until this list carries it.
+# Neither grants anything: each is caller-asserted, and dispatch links a
+# work-session only when it is the signing actor's.
 SESSION_ENV = (
     "BOSS_ACTOR",
     "BOSS_ACTOR_FILE",
@@ -72,6 +82,8 @@ SESSION_ENV = (
     "BOSS_SESSION_AGENT_DEFINITIONS",
     "BOSS_SOR_SERVICE",
     "BOSS_SOR_WAIT_SECONDS",
+    "CLAUDE_CODE_SESSION_ID",
+    "CODEX_THREAD_ID",
 )
 
 
@@ -229,6 +241,21 @@ def tool_plan(generation, tool, args, inherited):
     # `the_published_door_hands_the_cli_the_kubectl_it_checked` holds
     # the two spellings equal.
     env["BOSS_DOOR_KUBECTL"] = str(generation / "bin/kubectl")
+    # Backlog 05e0bccd (measured 2026-11-20, run a718b1b3): the trust
+    # verbs (`boss triage --trust-boundary`, `boss mark`) read
+    # infra/platform/trust-areas.toml from the worktree they run in, else
+    # from the tree BOSS_TREE names (the CLI's TREE_ENV,
+    # trust_boundary.rs). An analyst runs them from its scratch run
+    # directory, which is no worktree, and every such triage was refused:
+    # the shim execs this door before its own BOSS_TREE export, and
+    # nothing here carried one. The generation ships the list
+    # (control-files.txt), hash-checked with the rest of it by
+    # observed_generation, and is named as the tree — SET, never taken
+    # from the caller, because a caller choosing which list judges its
+    # own trust mark is the hole the list exists to close. So BOSS_TREE
+    # is not on SESSION_ENV. Pinned end to end by boss-cli's
+    # tests/the_published_door_reads_its_own_trust_areas.rs.
+    env["BOSS_TREE"] = str(generation)
     return [str(generation / "bin/boss"), *args], env
 
 

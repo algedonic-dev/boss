@@ -65,7 +65,7 @@ import { isPageWrite } from './_smokeMocks';
 
 import { expect, test, type Locator, type Page, type Request, type Route } from './_test';
 import { mountPage, settledReads } from './_helpers';
-import { installSmokeMocks } from './_smokeMocks';
+import { installSmokeMocks, signInWithPolicy } from './_smokeMocks';
 import { FAILURE_MARKER } from './_routes';
 import { parseRoute as parseRouteAt } from '../../src/router';
 import { ADDRESSES } from '../fixtures/station-tree';
@@ -719,15 +719,19 @@ test.describe('/engineering/registry/dispatcher — links, reads and writes', ()
     expect(writes.map((w) => `${w.method()} ${w.url()}`)).toEqual([]);
   });
 
-  test('the registry tabs land on catalogued routes, Dispatcher lit, and back returns here', async ({ page }) => {
+  // The Engineering sidebar's registry rows: the IT tab strip's registry
+  // tabs until backlog 92bfcb04, rows of their host station since.
+  test('the registry rows land on catalogued routes, Dispatcher rules lit, and back returns here', async ({ page }) => {
     const writes = watchWrites(page);
     await install(page);
+    // The sidebar draws rows for a signed-in role (AppShell `visible`).
+    await signInWithPolicy(page);
     await mountGraph(page);
 
-    const tabs = page.locator('nav.it-tabs[aria-label="IT registry"] a');
-    await expect(tabs).toHaveText(['Workflows', 'Dispatcher', 'Rules', 'Step plugins', 'Subjects', 'Drift', 'Agents', 'Credentials']);
-    await expect(tabs.nth(1)).toHaveAttribute('aria-current', 'page');
-    await expect(tabs.nth(1)).toHaveAttribute('href', PAGE);
+    const tabs = page.locator('.shell-sidebar a.shell-nav-item[href^="/engineering/registry"]');
+    await expect(tabs).toHaveText(['Registry', 'Step plugins', 'Dispatcher rules', 'Subjects & Classes', 'Protocol drift', 'Agents', 'Rule authoring']);
+    await expect(tabs.nth(2)).toHaveAttribute('href', PAGE);
+    await expect(page.locator('.shell-sidebar a.shell-nav-item-active')).toHaveText('Dispatcher rules');
     expect(catalogued(PAGE)).toBe('system-dispatcher');
     const hrefs = await tabs.evaluateAll((as) => as.map((a) => a.getAttribute('href') ?? ''));
     for (const h of hrefs) {

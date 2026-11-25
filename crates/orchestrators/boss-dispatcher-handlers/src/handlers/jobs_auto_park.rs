@@ -608,6 +608,15 @@ fn gated_head(verdict_meta: &serde_json::Map<String, Value>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// PURE: the conditional command that pays the re-gate a red train owed
+/// `car` with this refresh's green (`car::regate_owed_payment`, backlog
+/// 316f50d4), as the body the conditional door takes — `None` when the
+/// car owes nothing or the green does not pay it.
+fn owed_payment(car: &Value, inputs: &AutoParkInputs) -> Option<Value> {
+    car::regate_owed_payment(car, &inputs.receipt, uuid::Uuid::new_v4())
+        .and_then(|c| serde_json::to_value(c).ok())
+}
+
 /// PURE: the metadata patch a re-gate writes onto the car already at
 /// the dock — everything the LATEST green stamped, so the car carries
 /// what it is now, not what its first build was.
@@ -1607,6 +1616,29 @@ impl Handler for JobsAutoPark {
                 &ctx.rule_name,
             )
             .await?;
+            // The re-gate a red train owed this car, paid by this green or
+            // not (backlog 316f50d4): decided on the car as read above and
+            // sent after the receipt it answers, to the conditional door,
+            // which lands it only while the car still carries the marker
+            // judged — a newer red's marker stamped since is not erased by
+            // a payment of the older one (review a1ae0317 of car
+            // a1a65381). A refusal leaves the marker for the dock's
+            // ordinary re-gate, which is what every refresh did before
+            // 316f50d4, so it is logged and the refresh goes on.
+            if let Some(payment) = owed_payment(parked, &inputs)
+                && let Err(e) = write_json(
+                    &self.client,
+                    reqwest::Method::POST,
+                    &format!("{}{}", self.base(), car::regate_owed_payment_path(id)),
+                    &payment,
+                    &ctx.rule_name,
+                )
+                .await
+            {
+                tracing::warn!(rule = %ctx.rule_name, car = %id,
+                    "the owed re-gate this green answers was NOT paid: {e} — the receipt \
+                     landed; the dock still judges the car for the marker it carries now");
+            }
             // A re-gate may also be the run where the builder first said
             // which car this one lands behind. Separate and best-effort
             // for the reason `boards_after_patch` documents: this packet
@@ -2054,6 +2086,54 @@ mod tests {
         let patch = refresh_patch(&car, &inputs, "n");
         assert_eq!(patch.get(car::BACKLOG_ITEM), Some(&Value::Null));
         assert_eq!(patch[car::PARTIAL_ITEM], "old-parent");
+    }
+
+    /// The auto-park refresh is one of the three roads a fresh green
+    /// takes onto a parked car, and it pays the re-gate a red train
+    /// owed that car the way `boss rerail --finish` and `boss park` do
+    /// — through the one builder, `car::regate_owed_payment` (backlog
+    /// 316f50d4), as a conditional command EXPECTING the marker it read,
+    /// never inside the refresh's plain merge (review a1ae0317).
+    ///
+    /// Only a green whose gate ran AFTER the red pays it (review c5d0ee82
+    /// P2): the same refresh with a green its own timeline dates before
+    /// the red leaves the marker for the dock.
+    #[test]
+    fn a_refresh_pays_the_regate_a_red_train_owed_the_car() {
+        let marker = json!({"train": "1042cc8a", "failing": [], "met": [],
+                            "at": "2026-10-17T23:00:00+00:00"});
+        let car = json!({"metadata": {"branch": "fix/x", car::REGATE_OWED: marker}});
+        let green_from = |at: &str| {
+            let mut meta = green_step_meta();
+            let raw = json!({"verdict": "green", "head": "deadbeef", "mode": "full",
+                             "fails": [], "timeline": {"phases": [{"at": at, "phase": "prepare"}]}});
+            meta.insert("receipt".to_string(), json!(raw.to_string()));
+            auto_park_inputs(&gate_run(json!({"park_summary": "repair"})), &meta).unwrap()
+        };
+        let after = green_from("2026-10-17T23:30:00.000Z");
+        let patch = refresh_patch(&car, &after, "re-gated in place");
+        assert!(
+            patch.get(car::REGATE_OWED).is_none() && patch.get(car::REGATE_OWED_PAID).is_none(),
+            "the plain merge pays nothing: {patch}"
+        );
+        let payment = owed_payment(&car, &after).expect("a green after the red pays");
+        assert_eq!(
+            payment["expected"][car::REGATE_OWED],
+            json!({"present": true, "value": marker}),
+            "{payment}"
+        );
+        assert_eq!(
+            payment["patch"].get(car::REGATE_OWED),
+            Some(&Value::Null),
+            "{payment}"
+        );
+        assert_eq!(
+            payment["patch"][car::REGATE_OWED_PAID]["owed"],
+            marker,
+            "{payment}"
+        );
+        let before = green_from("2026-10-17T22:00:00.000Z");
+        assert_eq!(owed_payment(&car, &before), None);
     }
 
     fn gate_run(extra_md: Value) -> Value {

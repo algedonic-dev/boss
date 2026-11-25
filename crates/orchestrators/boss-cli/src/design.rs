@@ -189,6 +189,13 @@ pub(crate) fn design_job_body(
             "questions": questions,
             // Always present, never omitted — see the module header.
             "no_open_questions": if no_open_questions { "true" } else { "false" },
+            // The lane, stamped by the one door that files designs
+            // (backlog 4fd2fa99): all 86 design-docs in the 2026-09-26
+            // window recorded none, so the server's `lane_of` read every
+            // one as unclassified. Spelled through the shared vocabulary,
+            // never as a literal.
+            (boss_jobs::channels::RECORDED_KEY):
+                boss_jobs::channels::InputChannel::DesignResolution.label(),
         },
     });
     // The feedback (or backlog item) this design answers, as the
@@ -1129,6 +1136,26 @@ mod tests {
         let job: boss_core::job::Job =
             serde_json::from_value(as_the_handler_sees_it(with)).expect("deserializes");
         assert_eq!(job.metadata["answers"], json!(FEEDBACK));
+    }
+
+    /// THE DESIGN DOOR STAMPS ITS LANE (backlog 4fd2fa99). Measured in
+    /// the 1eea4554 window (2026-09-26), all 86 design-docs recorded no
+    /// `input_channel`, so the server's one rule (`lane_of`) read every
+    /// one as unclassified though this door knows exactly what it files.
+    /// The stamp is read back through that same rule, so a label this
+    /// door spells and the server cannot read fails here, not on a board.
+    #[test]
+    fn a_design_is_filed_in_the_design_resolution_lane() {
+        for answers in [None, Some("61366e5a-d15f-472c-a667-f4cc007ef8f8")] {
+            let body = design_job_body("t", "m", &[], false, answers, "emp-owner");
+            let read = boss_jobs::channels::lane_of(&body["metadata"]);
+            assert_eq!(read.lane, "design-resolution", "{answers:?}");
+            assert_eq!(
+                read.basis,
+                boss_jobs::channels::LaneBasis::Recorded,
+                "{answers:?}"
+            );
+        }
     }
 
     /// The feedback's design-review step is an `answer-question` with

@@ -1492,7 +1492,8 @@ fn competitors_in_tree(
     let id = station.id.as_deref().ok_or_else(|| {
         JobsError::SelectionConflict("tree selection requires a declared station id".into())
     })?;
-    let inside = crate::station_tree::subtree(&inputs.stations, id)
+    // Membership only, so no automation rows (backlog 096a4354).
+    let inside = crate::station_tree::subtree(&inputs.stations, &[], id)
         .map_err(JobsError::SelectionConflict)?
         .into_iter()
         .flat_map(|node| node.station.id.into_iter().chain([node.station.name]))
@@ -1704,6 +1705,36 @@ pub fn same_definition(left: &StationSpec, right: &StationSpec) -> bool {
 pub const COMPETITOR_DIGEST_OF: &str = "v3: count is how many packets competed for the head, head included; admitted_by is the read scope every one of them passed when it was read. No digest of their ids, revisions or order is kept: no stored revision can be recomputed from the log";
 
 impl SelectionContext {
+    /// The id of the tree station this selection's claim stands at, where
+    /// its resources are judged (backlog 30c1efe8): the receipt's
+    /// `claim_station` on a tree selection, else the station pulled from
+    /// when it stands in the tree. None is no station: the claim door
+    /// refuses a billed claim with none (review 87c07f9c B1) rather than
+    /// let the adapters judge it at the root. The selection door builds a
+    /// tree selection for every station row with an id
+    /// (`http::stations`), so the `station.id` arm is reached only by a
+    /// context built without the door.
+    pub(crate) fn claim_station_id(&self) -> Option<String> {
+        let Some(tree) = &self.tree_selection else {
+            return self.station.id.clone();
+        };
+        let protocol = tree.inputs.protocols.iter().find(|row| {
+            row.kind == self.validated_job.kind
+                && row.version == self.validated_job.workflow_version
+        });
+        let resolved = crate::agent_spec::resolved(
+            &self.validated_step,
+            self.active_workflows.get(&self.validated_job.kind),
+        );
+        crate::station_tree::resolve_claim_station(
+            &tree.inputs.stations,
+            protocol,
+            &self.validated_job,
+            &resolved,
+        )
+        .and_then(|resolution| resolution.station.id.clone())
+    }
+
     pub fn revalidate(&self, packets: &[(Job, Vec<Step>)]) -> Result<(), JobsError> {
         self.revalidated_competitors(packets).map(|_| ())
     }

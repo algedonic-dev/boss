@@ -552,3 +552,51 @@ metadata_defaults = { outcome_kind = "completed", qualification_contract = "atte
 name = "attended_qualification"
 field_type = "object"
 required = true
+
+# SUPERSEDED (backlog 0029b5a6, class A, 2026-11-21). A car that LANDED
+# and whose code a LATER landed car REMOVED from main. Sixteen cars stood
+# at `proven` for ever, each probe answering exit 1 "<file> is not on
+# main": train #1638 (car e454e4f4, retire the transit map) and train
+# #1681 (car dc7a2a00, retire the membership replay) deleted their code
+# after they landed. `merged` needs a proof no probe can give again;
+# `disproved` says the claim was MEASURED FALSE, when it held until a
+# deliberate removal; `unlanded` says main lost the merge and a successor
+# rides again, when main carries the merge and nothing rides; `abandoned`
+# and `landed-twin` say it did not land, or landed elsewhere.
+#
+# `boss car unland <car> --merge-ref <sha> --removed-by <car|sha>` is the
+# one writer. It reads, itself, that main CARRIES the merge, that the
+# removal is on main and descends from it, and that it DELETED (a move is
+# not a deletion) more of the car's own paths than still stand — a path
+# main lacks that this removal did not delete, a tie, or a car whose code
+# mostly stands is refused, and its probe is re-recorded instead — and
+# records the merge, the removing commit and the reading in the three
+# REQUIRED fields before the marker readies this step. `completed`: the
+# delivery completed, and an aborted terminal completes from any open
+# state, which would let this one skip its own gate. Appended, as
+# `attended-qualified` is, so an open older car converts without
+# rewriting its completed steps. The item edge is not followed — the
+# arrival rule fires on `merged` only.
+[[workflow.step]]
+title = "superseded"
+kind = "outcome"
+ready_when = "steps.review.done AND job.metadata.merged = \"true\" AND job.metadata.superseded = \"true\""
+title_template = "Superseded — it landed, and a later car removed its code from main"
+terminal = { outcome = "superseded" }
+metadata_defaults = { outcome_kind = "completed" }
+[[workflow.step.fields]]
+name = "merge_ref"
+field_type = "string"
+required = true
+[[workflow.step.fields]]
+name = "removed_by"
+field_type = "string"
+required = true
+[[workflow.step.fields]]
+name = "evidence"
+field_type = "string"
+required = true
+[[workflow.step.fields]]
+name = "completed_at"
+field_type = "date-time"
+required = false

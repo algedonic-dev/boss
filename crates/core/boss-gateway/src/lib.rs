@@ -16,6 +16,7 @@ pub mod local_auth;
 pub(crate) mod login_doubles;
 pub mod machine_client;
 pub mod mail;
+pub mod native_auth;
 pub mod oidc;
 pub mod passkey;
 pub mod perf;

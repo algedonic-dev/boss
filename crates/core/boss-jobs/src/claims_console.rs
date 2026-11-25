@@ -238,11 +238,13 @@ pub struct OpenClaim {
     pub packet_opened_at: Option<DateTime<Utc>>,
     pub packet_opened_at_unavailable: Option<String>,
     pub resource_acquisition: Option<Claim>,
-    /// What the claim holds, exactly as its token recorded it. Every
-    /// installed CLI decodes this into main's three-field `Allocation`,
-    /// which refuses an unknown field, so no reserved/borrowed split is
-    /// stated here until the claim doors write version 3 and those
-    /// readers have gone first (review bf361c75 P2; item bf2310ed).
+    /// What the claim holds, exactly as its token recorded it: a
+    /// version-3 token's reserved/borrowed split, and nothing invented for
+    /// an older one. A CLI built before #1867 decodes this into a
+    /// three-field `Allocation` that refuses an unknown field, so it
+    /// cannot read a version-3 claim's split; every CLI that reads this
+    /// is at or after #1867, and enriching an older token waits for the
+    /// same proof (review bf361c75 P2; item bf2310ed).
     pub allocations: Vec<Allocation>,
     pub since: DateTime<Utc>,
     pub lease_remaining: Option<i64>,
@@ -353,24 +355,20 @@ pub enum ClaimsError {
     Unavailable(String),
     #[error("invalid claims history request: {0}")]
     Invalid(String),
-    #[error("claims history outside retention: {0}")]
-    OutsideRetention(String),
 }
 #[async_trait]
 pub trait ClaimsHistory: Send + Sync {
-    /// The head or historical read with a request-owned observer, so the
-    /// HTTP deadline names the statement it interrupted (backlog 81f8e468).
-    /// An adapter with no SQL stages keeps its read behavior and is one
-    /// `adapter` span.
+    /// The head read with a request-owned observer, so the HTTP deadline
+    /// names the statement it interrupted (backlog 81f8e468). An adapter
+    /// with no SQL stages keeps its read behavior and is one `adapter` span.
     async fn read_traced(
         &self,
-        as_of: Option<i64>,
         window_hours: i64,
         now: DateTime<Utc>,
         trace: ReadTrace,
     ) -> Result<ClaimsReading, ClaimsError> {
         trace.start("adapter");
-        let result = self.read(as_of, window_hours, now).await;
+        let result = self.read(window_hours, now).await;
         trace.finish();
         result
     }
@@ -431,9 +429,12 @@ pub trait ClaimsHistory: Send + Sync {
             "materialization not implemented".into(),
         ))
     }
+    /// The reading at the materialized head — the only one there is: the
+    /// historical read at an older sequence, and the cuts table that was
+    /// its time basis, went with the console's time travel (backlog
+    /// 4bec011d; its scrubber's last web reader went in 7381cde96).
     async fn read(
         &self,
-        _as_of: Option<i64>,
         _window_hours: i64,
         _now: DateTime<Utc>,
     ) -> Result<ClaimsReading, ClaimsError> {

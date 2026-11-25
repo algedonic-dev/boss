@@ -22,7 +22,6 @@ pub struct InMemoryJobs {
     selection_fixture: bool,
     inner: Mutex<State>,
     recorded: Mutex<Vec<boss_core::event::Event>>,
-    audit_created_at: Mutex<HashMap<uuid::Uuid, DateTime<Utc>>>,
     #[cfg(test)]
     before_step_events: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     refusals: Mutex<Vec<crate::refusals::RecordedRefusal>>,
@@ -41,14 +40,17 @@ pub struct InMemoryJobs {
     /// class, so every from-run bill reads the run's declared model.
     agent_classes: std::collections::BTreeMap<String, String>,
     /// The ACTIVE station rows — this adapter's `stations` table, read by
-    /// a from-run bill billing vCPU for its owner's floating host share
-    /// (backlog 5608c1a2). Empty is a tree where no station floats a
-    /// host, so such a bill is refused `owner-floats-no-host`.
+    /// every claim for its claim station's line (backlogs 5608c1a2,
+    /// 30c1efe8). Empty is no tree: a pool's capacity bounds a draw by
+    /// itself, and a from-run bill billing vCPU is refused
+    /// `line-holds-no-host`.
     station_rows: Vec<crate::stations::StationSpec>,
 }
 
 #[derive(Default)]
 struct State {
+    translation_receipts:
+        HashMap<(String, String, uuid::Uuid), crate::packet_translation::command::Receipt>,
     conditional_receipts:
         HashMap<(String, String, uuid::Uuid), crate::conditional_metadata::Receipt>,
     jobs: HashMap<String, Job>,
@@ -608,6 +610,7 @@ impl InMemoryJobs {
         let (mut step, mut invalidated) = prepare_claim_in_state(
             &state,
             &context.validated_step.id,
+            protocol,
             actor,
             displaceable,
             stamp,
@@ -629,6 +632,7 @@ impl InMemoryJobs {
             actor,
             self.agent_classes.get(actor).map(String::as_str),
             &self.station_rows,
+            context.claim_station_id().as_deref(),
             state.jobs.get(&job_key(&before.job_id)),
             stamp.timestamp,
         ) {
@@ -822,6 +826,7 @@ impl InMemoryJobs {
             let (mut step, mut invalidated) = prepare_claim_in_state(
                 &state,
                 &context.validated_step.id,
+                protocol,
                 actor,
                 displaceable,
                 stamp,
@@ -841,6 +846,7 @@ impl InMemoryJobs {
                 actor,
                 self.agent_classes.get(actor).map(String::as_str),
                 &self.station_rows,
+                context.claim_station_id().as_deref(),
                 state.jobs.get(&job_key(&before.job_id)),
                 stamp.timestamp,
             ) {
@@ -1028,49 +1034,6 @@ impl InMemoryJobs {
     /// in-memory analogue of the Pg adapter's in-tx recording).
     pub fn recorded_events(&self) -> Vec<boss_core::event::Event> {
         self.recorded.lock().map(|v| v.clone()).unwrap_or_default()
-    }
-
-    /// Append an owned audit envelope. Ordinary event recording has no original
-    /// insertion clock and remains unknown; existing events cannot be backfilled.
-    pub fn record_audit_event(
-        &self,
-        event: boss_core::event::Event,
-        created_at: DateTime<Utc>,
-    ) -> Result<(), JobsError> {
-        let mut events = self
-            .recorded
-            .lock()
-            .map_err(|e| JobsError::Storage(e.to_string()))?;
-        let mut instants = self
-            .audit_created_at
-            .lock()
-            .map_err(|e| JobsError::Storage(e.to_string()))?;
-        if events.iter().any(|recorded| recorded.id == event.id) {
-            return Err(JobsError::Storage("audit event already recorded".into()));
-        }
-        instants.insert(event.id, created_at);
-        events.push(event);
-        Ok(())
-    }
-
-    fn historical_records(&self) -> Result<Vec<crate::move_diagnosis::HistoricalEvent>, JobsError> {
-        let events = self
-            .recorded
-            .lock()
-            .map_err(|e| JobsError::Storage(e.to_string()))?;
-        let instants = self
-            .audit_created_at
-            .lock()
-            .map_err(|e| JobsError::Storage(e.to_string()))?;
-        Ok(events
-            .iter()
-            .enumerate()
-            .map(|(index, event)| crate::move_diagnosis::HistoricalEvent {
-                seq: index as i64 + 1,
-                created_at: instants.get(&event.id).copied(),
-                event: event.clone(),
-            })
-            .collect())
     }
 
     /// Make every later `list_steps` of this packet fail with a
@@ -1330,11 +1293,14 @@ impl InMemoryJobs {
     /// The one whole-row step write behind both `update_step_at` (`read`
     /// = `None`) and `update_step_if_unchanged_at` — the Pg adapter's
     /// `write_step`, judged under this adapter's lock as that one judges
-    /// under its row lock (backlogs e381689d, 6ec22d71).
+    /// under its row lock (backlogs e381689d, 6ec22d71). `while_open`
+    /// names a step of the same packet that must still be open, judged
+    /// under the same lock (backlog 130ecb26).
     fn write_step(
         &self,
         step: &Step,
         read: Option<StepVersion>,
+        while_open: Option<&StepId>,
         now: chrono::DateTime<chrono::Utc>,
         events: &[boss_core::event::Event],
         protocol: Option<&crate::registry::WorkflowSpec>,
@@ -1400,6 +1366,28 @@ impl InMemoryJobs {
                 }));
             }
         }
+        if !matches!(existing.status, StepStatus::Completed | StepStatus::Skipped)
+            && matches!(step.status, StepStatus::Completed | StepStatus::Skipped)
+        {
+            let job = state
+                .jobs
+                .get(&job_key(&existing.job_id))
+                .ok_or(JobsError::NotFound(existing.job_id))?;
+            if let Err(refused) = crate::recovery_hold::admit_completion(&job.metadata, now) {
+                let steps: Vec<_> = state
+                    .steps
+                    .values()
+                    .filter(|other| other.job_id == existing.job_id)
+                    .cloned()
+                    .collect();
+                if !crate::recovery_hold::routes_to_open_work(protocol, existing, step, &steps) {
+                    return Err(refused);
+                }
+            }
+        }
+        if read.is_some() {
+            crate::qualified_slice::preserve(&existing.metadata, &step.metadata)?;
+        }
         crate::first_record::preserve(
             state
                 .first_records
@@ -1420,6 +1408,15 @@ impl InMemoryJobs {
                     status: format!("{:?}", existing.status).to_lowercase(),
                 });
             }
+        }
+        // THE WATCHED STEP, UNDER THE SAME LOCK (backlog 130ecb26).
+        if let Some(open) = while_open {
+            let watched = state
+                .steps
+                .get(&step_key(open))
+                .filter(|s| s.job_id == existing.job_id)
+                .map(|s| s.status);
+            crate::while_open::judge(*open, watched)?;
         }
         // Mirror the SQL adapter: the generic update never writes the
         // stamp fields — stamps are append-only via append_sign_off,
@@ -1602,23 +1599,26 @@ fn admit_locked(
         });
     }
     let key = job_key(&job.id);
-    let inserted = match state.jobs.entry(key.clone()) {
-        std::collections::hash_map::Entry::Occupied(_) => false,
-        std::collections::hash_map::Entry::Vacant(v) => {
-            v.insert(job.clone());
-            true
-        }
+    // The job row decides for the whole graph BEFORE new birth checks:
+    // an existing id takes no step or event and keeps its old instant.
+    let vacant = match state.jobs.entry(key.clone()) {
+        std::collections::hash_map::Entry::Occupied(_) => return Ok(Admission::AlreadyAdmitted),
+        std::collections::hash_map::Entry::Vacant(vacant) => vacant,
     };
-    // The job row decides for the whole graph, as it does in the Pg
-    // adapter (backlog 9d2af748): the steps carry fresh ids, so an
-    // existing packet under this id takes no step and records nothing.
-    if !inserted {
-        return Ok(Admission::AlreadyAdmitted);
+    let (admitted, events) =
+        crate::port::admission_birth(job, stamped, now, job_events, step_events)?;
+    // Both birth normalization and the complete qualification check
+    // precede the envelope: a refused row must not leave a partial graph.
+    for step in stamped {
+        if !state.steps.contains_key(&step_key(&step.id)) {
+            crate::qualified_slice::admit_creation(&step.metadata)?;
+        }
     }
+    vacant.insert(admitted);
     state.job_created_at.insert(key, now);
-    recorded.extend_from_slice(job_events);
+    recorded.extend(events);
     for (step, event) in stamped.iter().zip(step_events) {
-        if insert_step_locked(state, step, now) {
+        if insert_step_locked(state, step, now)? {
             recorded.push(event.clone());
         }
     }
@@ -1786,11 +1786,16 @@ fn matches_filter(job: &Job, filter: &JobFilter) -> bool {
 /// this, as the Pg adapter's two paths share one INSERT. Mirrors the
 /// Pg replay guard — an existing id is a no-op that records nothing —
 /// and reports whether the row was inserted.
-fn insert_step_locked(state: &mut State, step: &Step, now: chrono::DateTime<chrono::Utc>) -> bool {
+fn insert_step_locked(
+    state: &mut State,
+    step: &Step,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<bool, JobsError> {
     let key = step_key(&step.id);
     let inserted = match state.steps.entry(key.clone()) {
         std::collections::hash_map::Entry::Occupied(_) => false,
         std::collections::hash_map::Entry::Vacant(v) => {
+            crate::qualified_slice::admit_creation(&step.metadata)?;
             v.insert(step.clone());
             true
         }
@@ -1803,7 +1808,7 @@ fn insert_step_locked(state: &mut State, step: &Step, now: chrono::DateTime<chro
         }
         touch_step(state, key, now);
     }
-    inserted
+    Ok(inserted)
 }
 
 /// Every packet pinned to `(kind, version)`, read under the lock the
@@ -1829,6 +1834,92 @@ fn pinned_to_workflow_locked(state: &State, kind: &str, version: i32) -> crate::
 
 #[async_trait]
 impl JobsRepository for InMemoryJobs {
+    async fn resource_occupancy(
+        &self,
+        station: Option<&str>,
+    ) -> Result<crate::resource_occupancy::Reading, JobsError> {
+        use crate::resource_occupancy::{self as occupancy, storage};
+        // Same lock order as the claim writer. Station rows are immutable
+        // adapter configuration, also used by prepare; no independent registry
+        // lock is pretended to make a cross-registry snapshot.
+        let jobs = self.inner.try_lock().map_err(storage)?;
+        let pools = self
+            .resource_pools
+            .try_resource_lock()?
+            .ok_or_else(|| storage("resource-pool owner busy"))?;
+        occupancy::check_rows(pools.claims.values().filter(|(_, active)| *active).count())?;
+        occupancy::check_rows(
+            pools
+                .obligations
+                .values()
+                .filter(|o| o.returned_by.is_none())
+                .count(),
+        )?;
+        occupancy::check_rows(
+            pools
+                .rows
+                .values()
+                .filter(|p| p.status == crate::registry::WorkflowStatus::Active)
+                .count(),
+        )?;
+        let active: Vec<_> = pools
+            .claims
+            .values()
+            .filter(|(_, active)| *active)
+            .map(|(c, _)| c)
+            .collect();
+        let obligations: Vec<_> = pools
+            .obligations
+            .values()
+            .filter(|o| o.returned_by.is_none())
+            .collect();
+        let declarations: Vec<_> = pools
+            .rows
+            .values()
+            .filter(|p| p.status == crate::registry::WorkflowStatus::Active)
+            .collect();
+        occupancy::bounded(&active)?;
+        occupancy::bounded(&obligations)?;
+        occupancy::bounded(&declarations)?;
+        let names: std::collections::BTreeSet<_> = declarations
+            .iter()
+            .map(|p| p.name.clone())
+            .chain(
+                active
+                    .iter()
+                    .flat_map(|c| c.allocations.iter().map(|a| a.pool.clone())),
+            )
+            .chain(obligations.iter().map(|o| o.allocation.pool.clone()))
+            .collect();
+        occupancy::check_rows(names.len())?;
+        let quantities = names
+            .into_iter()
+            .map(|name| {
+                let held = crate::flow_resources_memory::held(&pools, &name).map_err(storage)?;
+                let draws = crate::flow_resources_memory::draws(&pools, &name);
+                Ok((name, (held, draws)))
+            })
+            .collect::<Result<_, JobsError>>()?;
+        let claims = active
+            .into_iter()
+            .map(|c| {
+                occupancy::holder(
+                    c.clone(),
+                    jobs.steps.get(&step_key(&c.step_id)).map(|s| &s.metadata),
+                )
+            })
+            .collect();
+        occupancy::assemble(
+            "shared-jobs-and-pools-locks; immutable-claim-station-configuration",
+            boss_clock_client::wall_now(),
+            declarations.into_iter().cloned().collect(),
+            &self.station_rows,
+            station,
+            claims,
+            obligations.into_iter().cloned().collect(),
+            quantities,
+        )
+    }
     async fn resource_pool_version(
         &self,
         name: &str,
@@ -2296,6 +2387,57 @@ impl JobsRepository for InMemoryJobs {
         Ok(outcome)
     }
 
+    /// The whole translation under this adapter's ONE lock, which the
+    /// step write door and the close door also take: the read, the
+    /// decision and every write below cannot be separated by an
+    /// approval (design 429cf74a, backlog f375ae85).
+    async fn translate_packet_at(
+        &self,
+        request: &crate::packet_translation::Request,
+        stamp: &boss_core::publisher::EventStamp,
+        prepare_until: tokio::time::Instant,
+        markers: &(dyn for<'j> Fn(&'j Job) -> Vec<boss_core::event::Event> + Send + Sync),
+    ) -> Result<crate::packet_translation::Outcome, crate::packet_translation::Error> {
+        self.translate_packet_impl(request, None, stamp, prepare_until, markers)
+            .await
+            .map(|answer| answer.outcome)
+    }
+
+    async fn translate_packet_command_at(
+        &self,
+        command: &crate::packet_translation::command::Command,
+        stamp: &boss_core::publisher::EventStamp,
+        prepare_until: tokio::time::Instant,
+        markers: &(dyn for<'j> Fn(&'j Job) -> Vec<boss_core::event::Event> + Send + Sync),
+    ) -> Result<crate::packet_translation::command::CommandOutcome, crate::packet_translation::Error>
+    {
+        self.translate_packet_impl(
+            &command.request,
+            Some(command),
+            stamp,
+            prepare_until,
+            markers,
+        )
+        .await?
+        .into_command()
+    }
+
+    async fn packet_translation_receipt(
+        &self,
+        source: &JobId,
+        actor: &str,
+        command_id: uuid::Uuid,
+    ) -> Result<Option<crate::packet_translation::command::Receipt>, JobsError> {
+        let state = self
+            .inner
+            .lock()
+            .map_err(|_| JobsError::Storage("translation receipts unavailable".into()))?;
+        Ok(state
+            .translation_receipts
+            .get(&(source.to_string(), actor.to_owned(), command_id))
+            .cloned())
+    }
+
     async fn get_job(&self, id: &JobId) -> Result<Option<Job>, JobsError> {
         let mut state = self.inner.lock().expect("poisoned");
         *state.job_reads.entry(job_key(id)).or_default() += 1;
@@ -2354,7 +2496,7 @@ impl JobsRepository for InMemoryJobs {
         job: &Job,
         read: JobStatus,
         expect: Option<&serde_json::Map<String, serde_json::Value>>,
-        _now: chrono::DateTime<chrono::Utc>,
+        now: chrono::DateTime<chrono::Utc>,
         events: &[boss_core::event::Event],
     ) -> Result<(), JobsError> {
         let declaration = self.metadata_declaration(&job.id).await?;
@@ -2364,6 +2506,11 @@ impl JobsRepository for InMemoryJobs {
             let Some(existing) = state.jobs.get(&key) else {
                 return Err(JobsError::NotFound(job.id));
             };
+            if !matches!(existing.status, JobStatus::Closed | JobStatus::Cancelled)
+                && matches!(job.status, JobStatus::Closed | JobStatus::Cancelled)
+            {
+                crate::recovery_hold::admit_completion(&existing.metadata, now)?;
+            }
             // The writer's precondition, judged under the same lock as
             // the write (backlog 87fe090d) — the Pg adapter's FOR UPDATE.
             if let Some(expect) = expect
@@ -2658,6 +2805,16 @@ impl JobsRepository for InMemoryJobs {
             {
                 return Err(JobsError::JobChanged { id: *id });
             }
+            // A finished packet holds no scratch (backlog 4f8783fb):
+            // judged under the lock, so none lands after the close.
+            if matches!(job.status, JobStatus::Closed | JobStatus::Cancelled)
+                && crate::scratch::writes_scratch(patch)
+            {
+                return Err(JobsError::TerminalJob {
+                    id: *id,
+                    status: format!("{:?}", job.status).to_lowercase(),
+                });
+            }
             let mut md = match &job.metadata {
                 serde_json::Value::Object(m) => m.clone(),
                 _ => serde_json::Map::new(),
@@ -2795,6 +2952,7 @@ impl JobsRepository for InMemoryJobs {
             if job.status != JobStatus::Open {
                 return Ok(None);
             }
+            crate::recovery_hold::admit_completion(&job.metadata, stamp.timestamp)?;
             crate::metadata_immutability::patch(&job.metadata, owned)
                 .map_err(JobsError::ImmutableMetadata)?;
             let mut md = match &job.metadata {
@@ -2802,6 +2960,9 @@ impl JobsRepository for InMemoryJobs {
                 _ => serde_json::Map::new(),
             };
             md.extend(owned.iter().map(|(k, v)| (k.clone(), v.clone())));
+            // The close purges the packet's scratch area, as the Pg
+            // adapter's one UPDATE does (backlog 4f8783fb, 2026-11-24).
+            let (md, purged) = crate::scratch::purged(md);
             if let Some((kind, version, schema)) = declaration {
                 if job.kind != kind || job.workflow_version != version {
                     return Err(JobsError::JobChanged { id: *id });
@@ -2823,8 +2984,9 @@ impl JobsRepository for InMemoryJobs {
             // Never refused by the budget (backlog 4f8783fb); over the
             // bound, the bounded delta instead of the whole row, as the
             // Pg adapter stages (backlog b96df4f8).
-            let state_event = crate::packet_budget::close_event(stamp, &closed, owned)
-                .map_err(JobsError::OverBudget)?;
+            let state_event =
+                crate::packet_budget::close_event_purging(stamp, &closed, owned, &purged)
+                    .map_err(JobsError::OverBudget)?;
             *job = closed.clone();
             (closed, state_event)
         };
@@ -3191,112 +3353,6 @@ impl JobsRepository for InMemoryJobs {
         Ok(Some(ids))
     }
 
-    async fn historical_events(
-        &self,
-        job_id: &JobId,
-        upto: i64,
-        limit: i64,
-    ) -> Result<Vec<crate::move_diagnosis::HistoricalEvent>, JobsError> {
-        if !(0..=4096).contains(&limit) || upto < 0 {
-            return Err(JobsError::Storage("invalid historical bound".into()));
-        }
-        let want = job_id.to_string();
-        let rows: Vec<_> = self
-            .historical_records()?
-            .into_iter()
-            .filter(|row| {
-                row.seq <= upto
-                    && (row.event.payload.get("job_id").and_then(|v| v.as_str())
-                        == Some(want.as_str())
-                        || row.event.payload.get("id").and_then(|v| v.as_str())
-                            == Some(want.as_str()))
-            })
-            .collect();
-        if limit < 0 || rows.len() as i64 > limit {
-            return Err(JobsError::Storage("historical event bound exceeded".into()));
-        }
-        Ok(rows)
-    }
-
-    async fn move_admission_snapshot(
-        &self,
-        d: &crate::move_diagnosis::Diagnosis,
-    ) -> Result<crate::move_admission::Snapshot, JobsError> {
-        let (run, parent) = crate::move_admission::identities(d).map_err(JobsError::Storage)?;
-        let acquired_at = boss_clock_client::wall_now();
-        let rows = self.historical_records()?;
-        let max = rows.last().map_or(0, |r| r.seq);
-        let slice =
-            |id: uuid::Uuid| -> Result<Vec<crate::move_diagnosis::HistoricalEvent>, JobsError> {
-                let id = id.to_string();
-                let selected = rows
-                    .iter()
-                    .filter(|r| {
-                        r.seq <= d.original.r#move.cause_seq
-                            && r.event
-                                .payload
-                                .get("job_id")
-                                .or_else(|| r.event.payload.get("id"))
-                                .and_then(|v| v.as_str())
-                                == Some(id.as_str())
-                    })
-                    .take(crate::move_admission::MAX_ROWS + 1)
-                    .cloned()
-                    .collect::<Vec<_>>();
-                if selected.len() > crate::move_admission::MAX_ROWS {
-                    return Err(JobsError::Storage("historical event bound exceeded".into()));
-                }
-                Ok(selected)
-            };
-        let native_admissions = rows
-            .iter()
-            .filter(|r| {
-                r.event.source == "jobs"
-                    && r.event.kind == crate::events::JOB_CREATED
-                    && (r.event.payload.get("id").and_then(|v| v.as_str())
-                        == Some(run.to_string().as_str())
-                        || r.event.payload.get("job_id").and_then(|v| v.as_str())
-                            == Some(run.to_string().as_str()))
-            })
-            .take(2)
-            .cloned()
-            .collect();
-        Ok(crate::move_admission::Snapshot {
-            captured_max_seq: max,
-            acquired_at,
-            run: slice(run)?,
-            parent: slice(parent)?,
-            native_admissions,
-        })
-    }
-
-    async fn historical_station_events(
-        &self,
-        name: &str,
-        upto: i64,
-        limit: i64,
-    ) -> Result<Vec<crate::move_diagnosis::HistoricalEvent>, JobsError> {
-        if !(0..=4096).contains(&limit) || upto < 0 {
-            return Err(JobsError::Storage("invalid historical bound".into()));
-        }
-        let rows: Vec<_> = self
-            .historical_records()?
-            .into_iter()
-            .filter(|row| {
-                row.seq <= upto
-                    && row.event.source == "jobs"
-                    && matches!(
-                        row.event.kind.as_str(),
-                        crate::events::STATION_PUBLISHED | crate::events::STATION_RETIRED
-                    )
-                    && row.event.payload.get("name").and_then(|v| v.as_str()) == Some(name)
-            })
-            .collect();
-        if rows.len() as i64 > limit {
-            return Err(JobsError::Storage("historical event bound exceeded".into()));
-        }
-        Ok(rows)
-    }
     async fn events_for_job(
         &self,
         job_id: &JobId,
@@ -3364,6 +3420,10 @@ impl JobsRepository for InMemoryJobs {
                 if !matches!(stored.status, StepStatus::Completed | StepStatus::Skipped)
                     || r.unskipped
                 {
+                    crate::qualified_slice::preserve_qualification(
+                        &stored.metadata,
+                        &r.step.metadata,
+                    )?;
                     crate::first_record::preserve(
                         state
                             .first_records
@@ -3372,6 +3432,11 @@ impl JobsRepository for InMemoryJobs {
                             .map(|(_, record)| record),
                         &r.step.metadata,
                     )?;
+                }
+            }
+            for step in &plan.inserted {
+                if !state.steps.contains_key(&step_key(&step.id)) {
+                    crate::qualified_slice::admit_creation(&step.metadata)?;
                 }
             }
             let Some(job) = state.jobs.get_mut(&job_key(id)) else {
@@ -3435,12 +3500,12 @@ impl JobsRepository for InMemoryJobs {
                 state.steps.insert(key, next.clone());
                 rewritten.push(next);
             }
-            let inserted: Vec<Step> = plan
-                .inserted
-                .iter()
-                .filter(|s| insert_step_locked(&mut state, s, stamp.timestamp))
-                .cloned()
-                .collect();
+            let mut inserted = Vec::new();
+            for step in &plan.inserted {
+                if insert_step_locked(&mut state, step, stamp.timestamp)? {
+                    inserted.push(step.clone());
+                }
+            }
             (repinned, rewritten, inserted, invalidated, recorded)
         };
         let mut events = vec![stamp.event(
@@ -3542,7 +3607,7 @@ impl JobsRepository for InMemoryJobs {
                 .recorded
                 .lock()
                 .map_err(|_| JobsError::Storage("event log unavailable".into()))?;
-            (insert_step_locked(&mut state, &step, now), recorded)
+            (insert_step_locked(&mut state, &step, now)?, recorded)
         };
         if inserted {
             recorded.extend_from_slice(events);
@@ -3596,7 +3661,7 @@ impl JobsRepository for InMemoryJobs {
         events: &[boss_core::event::Event],
     ) -> Result<(), JobsError> {
         let protocol = self.resource_protocol(&step.id).await?;
-        self.write_step(step, None, now, events, protocol.as_ref())
+        self.write_step(step, None, None, now, events, protocol.as_ref())
     }
 
     async fn update_step_if_unchanged_at(
@@ -3607,7 +3672,19 @@ impl JobsRepository for InMemoryJobs {
         events: &[boss_core::event::Event],
     ) -> Result<(), JobsError> {
         let protocol = self.resource_protocol(&step.id).await?;
-        self.write_step(step, Some(read), now, events, protocol.as_ref())
+        self.write_step(step, Some(read), None, now, events, protocol.as_ref())
+    }
+
+    async fn update_step_while_open_at(
+        &self,
+        step: &Step,
+        read: StepVersion,
+        open: &StepId,
+        now: chrono::DateTime<chrono::Utc>,
+        events: &[boss_core::event::Event],
+    ) -> Result<(), JobsError> {
+        let protocol = self.resource_protocol(&step.id).await?;
+        self.write_step(step, Some(read), Some(open), now, events, protocol.as_ref())
     }
 
     async fn first_step_record(
@@ -3694,6 +3771,10 @@ impl JobsRepository for InMemoryJobs {
         let mut metadata = next.metadata.as_object().cloned().unwrap_or_default();
         metadata.insert(key.into(), value.clone());
         let shape = next.shape_hash();
+        crate::qualified_slice::preserve(
+            &step.metadata,
+            &serde_json::Value::Object(metadata.clone()),
+        )?;
         next.metadata = serde_json::Value::Object(metadata);
         let invalidated = crate::events::void_stamps_if_moved(stamp, &shape, &mut next);
         let record = FirstRecord::new(next.job_id, *id, key, value, stamp, uuid::Uuid::new_v4());
@@ -3808,6 +3889,10 @@ impl JobsRepository for InMemoryJobs {
                 }
             }
             crate::first_record::preserve(records.iter(), &serde_json::Value::Object(md.clone()))?;
+            crate::qualified_slice::preserve(
+                &step.metadata,
+                &serde_json::Value::Object(md.clone()),
+            )?;
             crate::flow_resources::preserve_token(
                 &step.metadata,
                 &serde_json::Value::Object(md.clone()),
@@ -3902,8 +3987,15 @@ impl JobsRepository for InMemoryJobs {
                 .recorded
                 .lock()
                 .map_err(|_| JobsError::Storage("event log unavailable".into()))?;
-            let (mut claimed, mut invalidated) =
-                prepare_claim_in_state(&state, step_id, actor, displaceable, stamp, events)?;
+            let (mut claimed, mut invalidated) = prepare_claim_in_state(
+                &state,
+                step_id,
+                protocol.as_ref(),
+                actor,
+                displaceable,
+                stamp,
+                events,
+            )?;
             take_bay_in_state(&state, step_id, actor, bay.as_ref())?;
             let before = state
                 .steps
@@ -3918,6 +4010,7 @@ impl JobsRepository for InMemoryJobs {
                 actor,
                 self.agent_classes.get(actor).map(String::as_str),
                 &self.station_rows,
+                crate::flow_resources::claim_station_of(events).as_deref(),
                 state.jobs.get(&job_key(&before.job_id)),
                 stamp.timestamp,
             ) {
@@ -4314,22 +4407,7 @@ pub fn blockers_satisfied(statuses: &[(StepId, StepStatus)]) -> bool {
 /// step reaches a terminal state (`Completed` / `Skipped`) with every
 /// sign-off it requires collected, at which point it's `Closed`.
 /// External pauses are a dispatcher concern, not a derived status here.
-pub fn compute_job_status(steps: &[Step]) -> JobStatus {
-    let all_terminal = steps
-        .iter()
-        .all(|s| matches!(s.status, StepStatus::Completed | StepStatus::Skipped));
-    // An outstanding sign-off keeps the Job `Open`, never `Closed`.
-    // Completion validation refuses to complete a step with
-    // unsatisfied stamps, so this arm is defensive; it answered
-    // `PendingSignOff` until that status was retired (backlog
-    // 3c3dc8f3), and open is the live status that says the same thing
-    // — the Job is not done.
-    let signed = steps.iter().all(|s| s.sign_offs_satisfied());
-    if !steps.is_empty() && all_terminal && signed {
-        return JobStatus::Closed;
-    }
-    JobStatus::Open
-}
+pub use crate::registry::compute_job_status;
 
 /// A claim's bay count, prepared by `InMemoryJobs::bay_count`: the
 /// station, its bays, and the pinned spec of each `(kind, version)` the
@@ -4402,6 +4480,7 @@ fn take_bay_in_state(
 fn prepare_claim_in_state(
     state: &State,
     step_id: &StepId,
+    protocol: Option<&crate::registry::WorkflowSpec>,
     actor: &str,
     displaceable: &[String],
     stamp: &boss_core::publisher::EventStamp,
@@ -4449,6 +4528,11 @@ fn prepare_claim_in_state(
             status: format!("{:?}", existing.status).to_lowercase(),
         });
     }
+    let job = state
+        .jobs
+        .get(&job_key(&existing.job_id))
+        .ok_or(JobsError::NotFound(existing.job_id))?;
+    crate::qualified_slice::admit(job, &existing, protocol)?;
     // A new holder does not inherit the previous run's edge
     // (9562f6df). No alias table here, so the holder is `actor`
     // exactly — the Pg adapter admits its aliases too.
@@ -4470,6 +4554,264 @@ fn prepare_claim_in_state(
     let invalidated = crate::events::void_stamps_if_moved(stamp, &shape_before, &mut existing);
     let claimed = existing.clone();
     Ok((claimed, invalidated))
+}
+
+impl InMemoryJobs {
+    async fn translate_packet_impl(
+        &self,
+        request: &crate::packet_translation::Request,
+        command: Option<&crate::packet_translation::command::Command>,
+        stamp: &boss_core::publisher::EventStamp,
+        prepare_until: tokio::time::Instant,
+        markers: &(dyn for<'j> Fn(&'j Job) -> Vec<boss_core::event::Event> + Send + Sync),
+    ) -> Result<crate::packet_translation::command::Execution, crate::packet_translation::Error>
+    {
+        if let Some(command) = command {
+            command
+                .validate()
+                .map_err(crate::packet_translation::Error::NotWritten)?;
+            if let Some(prior) = tokio::time::timeout_at(
+                prepare_until,
+                self.packet_translation_receipt(
+                    &command.request.translation.basis.source,
+                    &stamp.actor().to_string(),
+                    command.idempotency_key,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                crate::packet_translation::Error::NotWritten(JobsError::Storage(
+                    crate::packet_translation::PREPARATION_EXPIRED.into(),
+                ))
+            })?
+            .map_err(crate::packet_translation::Error::NotWritten)?
+            {
+                let same = prior
+                    .matches(command, &stamp.actor().to_string())
+                    .map_err(crate::packet_translation::Error::NotWritten)?;
+                return Ok(if same {
+                    crate::packet_translation::command::Execution {
+                        outcome: crate::packet_translation::Outcome::Replayed,
+                        receipt: Some(prior),
+                    }
+                } else {
+                    crate::packet_translation::Outcome::Refused(
+                        crate::packet_translation::Refusal::Changed,
+                    )
+                    .into()
+                });
+            }
+        }
+        async {
+            use crate::packet_translation::{self as pt, Decision, Outcome};
+            let check_deadline = || {
+                if tokio::time::Instant::now() >= prepare_until {
+                    Err(JobsError::Storage(pt::PREPARATION_EXPIRED.into()))
+                } else {
+                    Ok(())
+                }
+            };
+            check_deadline()?;
+            let t = &request.translation;
+            // The successor's lock-free checks and stamps, as admission
+            // takes them, and the source's pinned metadata declaration, as
+            // the close takes it; refused here, nothing is judged or written.
+            let (stamped, declaration) = tokio::time::timeout_at(prepare_until, async {
+                let stamped = self
+                    .prepare_admission(
+                        &t.successor,
+                        &t.successor_steps,
+                        &request.successor_step_events,
+                    )
+                    .await?;
+                let declaration = self.metadata_declaration(&t.basis.source).await?;
+                Ok::<_, JobsError>((stamped, declaration))
+            })
+            .await
+            .map_err(|_| JobsError::Storage(pt::PREPARATION_EXPIRED.into()))??;
+            let now = stamp.timestamp;
+            let mut recorded = Vec::new();
+            let (outcome, mut event_log) = {
+                let mut state = self.inner.lock().expect("poisoned");
+                let event_log = self
+                    .recorded
+                    .lock()
+                    .map_err(|_| JobsError::Storage("event log unavailable".into()))?;
+                let source_key = job_key(&t.basis.source);
+                if state.unreadable_jobs.contains(&source_key)
+                    || state.unreadable_steps.contains(&source_key)
+                {
+                    return Err(JobsError::Storage(format!(
+                        "packet {} unreadable (injected)",
+                        t.basis.source
+                    )));
+                }
+                if let Some(command) = command
+                    && let Some(prior) = state.translation_receipts.get(&(
+                        source_key.clone(),
+                        stamp.actor().to_string(),
+                        command.idempotency_key,
+                    ))
+                {
+                    return Ok(if prior.matches(command, &stamp.actor().to_string())? {
+                        crate::packet_translation::command::Execution {
+                            outcome: Outcome::Replayed,
+                            receipt: Some(prior.clone()),
+                        }
+                    } else {
+                        Outcome::Refused(pt::Refusal::Changed).into()
+                    });
+                }
+                let source = state.jobs.get(&source_key).cloned();
+                let steps: Vec<(Step, StepVersion)> = sorted_steps(
+                    state
+                        .steps
+                        .values()
+                        .filter(|s| s.job_id == t.basis.source)
+                        .cloned(),
+                )
+                .into_iter()
+                .map(|s| {
+                    let version = version_of(&state, &step_key(&s.id));
+                    (s, version)
+                })
+                .collect();
+                let standing = state.jobs.get(&job_key(&t.successor.id)).cloned();
+                check_deadline()?;
+                let writes = match pt::decide(
+                    t,
+                    source.as_ref(),
+                    &steps,
+                    standing.as_ref(),
+                    stamp.actor(),
+                    now,
+                ) {
+                    Decision::Translate(writes) => writes,
+                    Decision::Replayed => {
+                        return Ok(if command.is_some() {
+                            Outcome::Refused(pt::Refusal::Changed)
+                        } else {
+                            Outcome::Replayed
+                        }
+                        .into());
+                    }
+                    Decision::Refused(refusal) => return Ok(Outcome::Refused(refusal).into()),
+                };
+                let merged = writes.merged(t);
+                let before = &source
+                    .as_ref()
+                    .ok_or(JobsError::NotFound(t.basis.source))?
+                    .metadata;
+                crate::metadata_immutability::patch(before, &merged)
+                    .map_err(JobsError::ImmutableMetadata)?;
+                if let Some((kind, version, schema)) = declaration {
+                    if writes.source.kind != kind || writes.source.workflow_version != version {
+                        return Err(JobsError::JobChanged { id: t.basis.source });
+                    }
+                    crate::metadata_immutability::validate_protocol(
+                        &schema,
+                        before,
+                        &writes.source.metadata,
+                        None,
+                    )
+                    .map_err(JobsError::ImmutableMetadata)?;
+                }
+                // Every event is built before the first row moves, so a
+                // refused one leaves the state as it was read.
+                let close = crate::packet_budget::close_event(stamp, &writes.source, &merged)
+                    .map_err(JobsError::OverBudget)?;
+                if t.successor_steps
+                    .iter()
+                    .any(|step| state.steps.contains_key(&step_key(&step.id)))
+                {
+                    return Err(JobsError::Storage(pt::OCCUPIED_SUCCESSOR_STEP.into()));
+                }
+                let mut source_events: Vec<_> = writes
+                    .steps
+                    .iter()
+                    .map(|step| {
+                        stamp.event(
+                            crate::events::STEP_UPDATED,
+                            crate::events::step_state_payload(step),
+                        )
+                    })
+                    .collect();
+                source_events.push(close);
+                source_events.extend(markers(&writes.source));
+                let receipt = if let Some(command) = command {
+                    let (_, mut all) = crate::port::admission_birth(
+                        &t.successor,
+                        &stamped,
+                        now,
+                        &request.successor_job_events,
+                        &request.successor_step_events,
+                    )?;
+                    all.extend(request.successor_step_events.clone());
+                    all.extend(source_events.clone());
+                    Some(pt::command::record(
+                        command,
+                        stamp,
+                        &writes,
+                        source.as_ref().ok_or(JobsError::NotFound(t.basis.source))?,
+                        &steps,
+                        &all,
+                    )?)
+                } else {
+                    None
+                };
+                check_deadline()?;
+                let admission = admit_locked(
+                    &mut state,
+                    &t.successor,
+                    &stamped,
+                    now,
+                    &request.successor_job_events,
+                    &request.successor_step_events,
+                    &mut recorded,
+                )?;
+                // The existence read above was under this lock.
+                if admission != Admission::Admitted {
+                    return Err(JobsError::Storage(format!(
+                        "successor {} appeared under the translation lock",
+                        t.successor.id
+                    )));
+                }
+                for step in &writes.steps {
+                    let key = step_key(&step.id);
+                    state.steps.insert(key.clone(), step.clone());
+                    touch_step(&mut state, key, now);
+                }
+                state.jobs.insert(source_key.clone(), writes.source.clone());
+                recorded.extend(source_events);
+                let original = receipt.map(|(receipt, marker)| {
+                    recorded.extend(marker);
+                    state.translation_receipts.insert(
+                        (
+                            source_key.clone(),
+                            receipt.actor.clone(),
+                            receipt.command.idempotency_key,
+                        ),
+                        receipt.clone(),
+                    );
+                    receipt
+                });
+                (
+                    pt::command::Execution {
+                        outcome: Outcome::Translated {
+                            source: Box::new(writes.source.clone()),
+                            successor: t.successor.id,
+                        },
+                        receipt: original,
+                    },
+                    event_log,
+                )
+            };
+            event_log.extend(recorded);
+            Ok(outcome)
+        }
+        .await
+        .map_err(crate::packet_translation::Error::NotWritten)
+    }
 }
 
 #[cfg(test)]
@@ -4738,6 +5080,7 @@ mod tests {
             writer_repo.write_step(
                 &writer_step,
                 Some(version),
+                None,
                 stamp.timestamp,
                 &[writer_event],
                 None,

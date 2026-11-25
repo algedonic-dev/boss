@@ -1,3 +1,20 @@
+# `metadata.department` stays beside `metadata.owner` (the v2 word,
+# backlog 53abeb8d) because a live reader still reads it (backlog
+# 2663e1c8, the landed review of cdc8309d): the department join,
+# boss_jobs::department::kinds_declaring, whose kind set the jobs
+# listing's department_filter (crates/core/boss-jobs/src/http/jobs.rs)
+# hands to boss_jobs::port::DepartmentFilter for
+# GET /api/jobs?department=it, and which IT's readiness
+# (GET /api/departments/it/readiness) narrows to. A packet that names
+# its own department still wins over this row's word
+# (DepartmentFilter::keeps), which is how an audit-filed item lands in
+# the audited department. Deleting the key now drops every other
+# backlog item from IT's listing. Pinned by
+# crates/core/boss-jobs/tests/every_platform_protocol_names_its_department.rs.
+# Retire the key when that listing and that readiness read the owner
+# station's tier-1 ancestry instead, keeping the packet's own word as
+# the override, with parity proven on the existing department views.
+
 [[workflow]]
 kind = "backlog-item"
 label = "Backlog item"

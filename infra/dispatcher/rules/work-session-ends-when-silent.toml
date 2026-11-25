@@ -27,6 +27,15 @@
 # the session dispatched are left exactly as they are — a run outlives
 # its session by design, and its own died rule reads its own silence.
 #
+# SILENT IS NOT DEAD (backlog 75c13c8f). A session left at its prompt
+# overnight comes back, and on 2026-11-17 two did: their heartbeats
+# landed on packets this rule had closed, and readers saw them ended.
+# The ending stands — it is what the packet measured — and the first
+# heartbeat that finds its packet ended files a successor (`source =
+# successor`, `predecessor` set; infra/dev/hooks/prompt-submit.sh), so
+# an open work-session is one whose session has spoken since its last
+# close.
+#
 # HOURLY, NOT DAILY: a bound of hours judged once a day is the same
 # silence one level up.
 [[rule]]

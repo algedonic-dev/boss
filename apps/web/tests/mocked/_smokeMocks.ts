@@ -13,6 +13,7 @@
 
 import type { Page, Route } from '@playwright/test';
 import { CRAWL_VENDOR } from '../fixtures/vendor';
+import { assignmentPage } from './_assignmentPage';
 
 // The crawl's product rows (50ab513c) went with /ux/products in step 1
 // of design 01fa5bdf.
@@ -712,7 +713,7 @@ export async function installApiFloor(page: Page): Promise<void> {
     total_rows: 0, table_bytes: 0, oldest_at: null, newest_at: null,
     rows_last_24h: 0, rows_last_7d: 0, per_day: [], top_kinds: [],
   }));
-  await page.route(JOBS_ASSIGNMENTS, (r) => json(r, { data: [], total: 0 }));
+  await page.route(JOBS_ASSIGNMENTS, (r) => json(r, assignmentPage(r.request().url(), [], EMP)));
   await page.route(COMMERCE_SUMMARY, (r) => json(r, EMPTY_COMMERCE_SUMMARY));
   await page.route(AP_AGING, (r) => json(r, EMPTY_AP_AGING));
   await page.route(LEDGER_STATEMENTS, (r) => json(r, emptyLedgerStatement(r.request().url())));

@@ -113,6 +113,8 @@ pub fn is_step_race(body: &Value) -> bool {
 /// 211cbae4 B1), and one that could add it could close them on a step
 /// nobody claimed.
 pub const PROTOCOL_KEYS: &[&str] = &[
+    crate::qualified_slice::CONTRACT_KEY,
+    crate::qualified_slice::RECORD_KEY,
     "outcome_kind",
     "audience",
     crate::written_by::KEY,
@@ -122,8 +124,8 @@ pub const PROTOCOL_KEYS: &[&str] = &[
 ];
 
 /// The hint a refused protocol key carries, on both doors.
-pub const PROTOCOL_KEYS_HINT: &str = "these metadata keys are materialised from the step's \
-     protocol and are not a writer's to set, change or delete. Send the stored value back \
+pub const PROTOCOL_KEYS_HINT: &str = "these metadata keys belong to the pinned protocol or \
+     its reserved source writer, and ordinary writers may not set, change or delete them. Send the stored value back \
      unchanged, or leave the key out of a merge.";
 
 /// PURE: the [`PROTOCOL_KEYS`] whose value in `after` (the row as the
@@ -313,6 +315,16 @@ pub fn join_expectations(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn slice_qualification_is_reserved_even_before_a_writer_is_enabled() {
+        for key in ["claim_contract", "slice_qualification"] {
+            let stored = json!({key: {"generation": 1}});
+            assert_eq!(protocol_keys_changed(&json!({}), &stored), vec![key]);
+            assert_eq!(protocol_keys_changed(&stored, &json!({})), vec![key]);
+            assert!(protocol_keys_changed(&stored, &stored).is_empty());
+        }
+    }
 
     fn obj(v: Value) -> Map<String, Value> {
         v.as_object().cloned().unwrap_or_default()

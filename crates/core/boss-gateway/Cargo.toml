@@ -67,7 +67,7 @@ tempfile = "3"
 # scratch_dir for the tenant-site tests (site.rs): a per-uid, per-pid
 # directory, the shape infra/lint/a-fixture-path-cannot-be-a-literal.sh
 # accepts.
-boss-testing = { path = "../boss-testing" }
+boss-testing = { path = "../boss-testing", features = ["postgres"] }
 # oneshot() for the role-header middleware probe tests.
 tower = { version = "0.5", features = ["util"] }
 # The input-lane vocabulary, so the break-glass boot alarm's one spelling

@@ -366,7 +366,19 @@ async fn contract(backend: Backend) {
     use crate::claims_console::ClaimsHistory;
     let first = crate::claims_console::InMemoryClaimsHistory::default();
     first.materialize(&batch).await.unwrap();
-    let observed_unknown = first.read(Some(2), 24, now).await.unwrap();
+    // The second observation as the head it once was: a history folded
+    // only that far, since the read at an older sequence went in backlog
+    // 4bec011d.
+    let at_unknown = crate::claims_console::InMemoryClaimsHistory::default();
+    at_unknown
+        .materialize(&crate::claims_console::HistoryBatch {
+            through: 2,
+            through_at: now,
+            facts: batch.facts[..2].to_vec(),
+        })
+        .await
+        .unwrap();
+    let observed_unknown = at_unknown.read(24, now).await.unwrap();
     assert_eq!(
         observed_unknown.pools[0].state,
         crate::regions::RegionState::Attention
@@ -379,13 +391,13 @@ async fn contract(backend: Backend) {
         observed_unknown.pools[0].pool.as_ref().unwrap().capacity,
         PoolCapacity::Unknown {}
     );
-    let before_replay = first.read(None, 24, now).await.unwrap();
+    let before_replay = first.read(24, now).await.unwrap();
     first.materialize(&batch).await.unwrap();
-    assert_eq!(first.read(None, 24, now).await.unwrap(), before_replay);
+    assert_eq!(first.read(24, now).await.unwrap(), before_replay);
     let rebuilt = crate::claims_console::InMemoryClaimsHistory::default();
     rebuilt.materialize(&batch).await.unwrap();
     assert_eq!(
-        rebuilt.read(None, 24, now).await.unwrap(),
+        rebuilt.read(24, now).await.unwrap(),
         before_replay,
         "pool observation history rebuild is deterministic; fixture claims are deliberately not canonical claim replay"
     );

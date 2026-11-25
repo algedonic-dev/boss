@@ -774,9 +774,18 @@ fn no_factory_starts_the_loop_through_option_six() {
         )),
         "the command option 6 runs: {acts:?}"
     );
+    let seats = std::fs::read_to_string(repo_root().join("infra/dev/seats.tsv")).unwrap();
+    let actor = seats
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .find_map(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            (fields.first() == Some(&"codex-factory")).then(|| fields[2])
+        })
+        .expect("the factory seat declares its signer");
     assert!(
-        acts[0].contains("-e BOSS_ACTOR=codex@algedonic.dev"),
-        "it signs as codex, never as the pod's Claude: {acts:?}"
+        acts[0].contains(&format!("-e BOSS_ACTOR={actor} ")),
+        "option six signs as its exact declared actor, not the server's default: {acts:?}"
     );
     f.never_killed();
 }

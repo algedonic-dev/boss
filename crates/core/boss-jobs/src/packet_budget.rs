@@ -213,6 +213,12 @@ pub struct BoundedClose {
     /// merged over the row as it stood — the same merge the close's one
     /// UPDATE made.
     pub merged: Map<String, Value>,
+    /// The scratch keys the close purged from the row
+    /// ([`crate::scratch`]), which the rebuild removes after the merge.
+    /// Absent on a close that purged none, so every delta recorded before
+    /// the scratch area existed reads as one that purged nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub purged: Vec<String>,
     /// [`row_digest`] of the post-close row.
     pub row_sha256: String,
     pub row_bytes: usize,
@@ -251,6 +257,19 @@ pub fn close_event(
     closed: &Job,
     merged: &Map<String, Value>,
 ) -> Result<Event, Refusal> {
+    close_event_purging(stamp, closed, merged, &[])
+}
+
+/// [`close_event`] for a close that purged `purged`, the scratch keys
+/// ([`crate::scratch`]) it dropped from the row: `closed` is the row
+/// without them, and a bounded delta names them so the rebuild reaches
+/// the row its digest names.
+pub fn close_event_purging(
+    stamp: &EventStamp,
+    closed: &Job,
+    merged: &Map<String, Value>,
+    purged: &[String],
+) -> Result<Event, Refusal> {
     let row = serde_json::to_value(closed).unwrap_or_default();
     let whole = stamp.event(crate::events::JOB_UPDATED, row.clone());
     let whole_row_event_bytes = match admit(&whole, false) {
@@ -263,6 +282,7 @@ pub fn close_event(
         status: closed.status,
         closed_on: closed.closed_on,
         merged: merged.clone(),
+        purged: purged.to_vec(),
         row_sha256,
         row_bytes,
         whole_row_event_bytes,

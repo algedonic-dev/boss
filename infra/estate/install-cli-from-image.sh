@@ -480,6 +480,32 @@ digest_of() {
     printf 'sha256:%s\n' "$(sha256sum "$1" | cut -d' ' -f1)"
 }
 
+# Validation and staging are different verdicts (480a23c9, 2026-11-24).
+# Leave stderr on the caller's captured stream: another file on a failing
+# staging filesystem could lose the only copy of the actual error.
+stage_control_member() { # <label> <member> <destination> <unique|last>
+    local label="$1" member="$2" destination="$3" selection="$4" rc=0
+    python3 -I -c 'import sys,tarfile; archive=tarfile.open(sys.argv[1],"r:gz"); members=[m for m in archive if m.name==sys.argv[2]]; sys.exit(0 if members and members[-1].isfile() and (sys.argv[3]=="last" or len(members)==1) else 1)' \
+        "$blob" "$member" "$selection" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        refuse "refused: $label in layer $i is not a regular readable file (member validation exit $rc)" \
+            "$member; validation stderr is above; no controller artifact was installed or activated"
+    fi
+    rc=0
+    tar -xOzf "$blob" -- "$member" > "$destination" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        printf '%s: storage observation after staging failure (not a cause):\n' "$NAME" >&2
+        if command -v df >/dev/null 2>&1; then
+            df -Pk -- "$stage" >&2
+            df -Pi -- "$stage" >&2
+        else
+            printf '%s\n' 'df unavailable; no storage observation' >&2
+        fi
+        refuse "failed: staging extraction/write of $member from layer $i (tar/output exit $rc)" \
+            "complete extraction/output stderr is above; current stays at ${prev:-none}; no controller artifact was installed or activated"
+    fi
+}
+
 # --- the generation ---------------------------------------------------------
 # What `current` names before this run touches anything: the revert
 # target, and what every refusal below leaves in place.
@@ -574,13 +600,9 @@ else
         # Topmost mention wins, including directory whiteouts.
         if [ -z "$bootstrap" ]; then
             if grep -qx -- "$BOOTSTRAP_MEMBER" "$pull/layer.list"; then
-                if python3 -I -c 'import sys,tarfile; archive=tarfile.open(sys.argv[1],"r:gz"); members=[m for m in archive if m.name==sys.argv[2]]; sys.exit(0 if len(members)==1 and members[0].isfile() else 1)' "$blob" "$BOOTSTRAP_MEMBER" \
-                    && tar -xOzf "$blob" -- "$BOOTSTRAP_MEMBER" > "$stage/dev-control"; then
-                    bootstrap="installed"
-                    chmod 0755 "$stage/dev-control"
-                else
-                    refuse "refused: control bootstrap in layer $i is not a regular readable file" "no activation was attempted"
-                fi
+                stage_control_member 'control bootstrap' "$BOOTSTRAP_MEMBER" "$stage/dev-control" unique
+                bootstrap="installed"
+                chmod 0755 "$stage/dev-control"
             else
                 for deleted in opt/boss/.wh.dev-control opt/boss/.wh..wh.opq opt/.wh.boss opt/.wh..wh.opq .wh.opt .wh..wh.opq; do
                     if grep -qx -- "$deleted" "$pull/layer.list"; then
@@ -592,13 +614,9 @@ else
         fi
         if [ -z "$control" ]; then
             if grep -qx -- "$CONTROL_MEMBER" "$pull/layer.list"; then
-                if python3 -I -c 'import sys,tarfile; archive=tarfile.open(sys.argv[1],"r:gz"); member=archive.getmember(sys.argv[2]); sys.exit(0 if member.isfile() else 1)' "$blob" "$CONTROL_MEMBER" \
-                    && tar -xOzf "$blob" -- "$CONTROL_MEMBER" > "$stage/dev-control.tar"; then
-                    control="installed"
-                    chmod 0644 "$stage/dev-control.tar"
-                else
-                    refuse "refused: control artifact in layer $i is not a regular readable file" "no controller artifact was installed or activated"
-                fi
+                stage_control_member 'control artifact' "$CONTROL_MEMBER" "$stage/dev-control.tar" last
+                control="installed"
+                chmod 0644 "$stage/dev-control.tar"
             else
                 for deleted in opt/boss/.wh.dev-control.tar opt/boss/.wh..wh.opq opt/.wh.boss opt/.wh..wh.opq .wh.opt .wh..wh.opq; do
                     if grep -qx -- "$deleted" "$pull/layer.list"; then

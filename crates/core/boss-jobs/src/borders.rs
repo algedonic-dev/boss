@@ -865,11 +865,14 @@ fn flow_of(spec: &BorderSpec, r: &RegionInputs<'_>, w: &Windows, stuck: &BTreeSe
             // A parked car is in line for a train — behind a predecessor
             // still in flight too, which boards by itself when that one
             // lands. An edge that can never clear, and a car braked on
-            // the dock by hand, are the stuck block's; an edge nobody
-            // could read is unknown (the conductor boards it anyway).
-            let unjudged = |id: &str| {
+            // the dock by hand, are the stuck block's; a car held because
+            // its predecessor could not be read is unknown, never a
+            // machine wait (backlog c303aa90, design 87c7a624 D2).
+            let unread = |id: &str| {
                 edges.iter().any(|(d, o)| {
-                    d.id == id && matches!(o, crate::car::EdgeOutcome::BoardUnjudged(_))
+                    d.id == id
+                        && matches!(o, crate::car::EdgeOutcome::Hold(h)
+                            if h.kind == crate::car::EDGE_HOLD_UNREAD)
                 })
             };
             let classes = HoldsByClass::of(
@@ -880,7 +883,7 @@ fn flow_of(spec: &BorderSpec, r: &RegionInputs<'_>, w: &Windows, stuck: &BTreeSe
                     .chain(status.dock.iter().map(|c| {
                         class_of(
                             &c.id,
-                            if unjudged(&c.id) {
+                            if unread(&c.id) {
                                 HoldClass::Unknown
                             } else {
                                 HoldClass::Machine
@@ -1883,6 +1886,61 @@ mod tests {
             why_of("fix/first-half").contains("a train is due"),
             "the car that CAN board is still due"
         );
+    }
+
+    /// AN EDGE NOBODY COULD READ HOLDS ITS CAR (backlog c303aa90, design
+    /// 87c7a624 D1-D2): the car is listed with the conductor's own
+    /// refusal, cause and all, and counted UNKNOWN — not as a machine
+    /// wait, which is what a car in line for a train is. The car beside
+    /// it with no edge is still in line, and still due.
+    #[test]
+    fn a_car_held_on_an_unread_edge_is_listed_held_and_counted_unknown() {
+        let parked = |branch: &str, md: Value| {
+            let j = job("ship-a-change", branch, JobStatus::Open, md);
+            let s = vec![step(&j, crate::car::REVIEW_SLUG, StepStatus::Ready, None)];
+            (j, s)
+        };
+        let pred_id = "dddddddd-1111-2222-3333-444444444444".to_string();
+        let cars = vec![
+            parked(
+                "fix/after-a-blip",
+                json!({ "branch": "fix/after-a-blip", "boards_after": pred_id }),
+            ),
+            parked("fix/unrelated", json!({ "branch": "fix/unrelated" })),
+        ];
+        let mut status = empty_status();
+        status.dock = cars.iter().map(|(j, _)| crate::yard::dock_car(j)).collect();
+        status.boarding.threshold_met = Some(true);
+        let preds = vec![(
+            pred_id,
+            crate::car::Predecessor::Unreadable("HTTP 503 Service Unavailable".into()),
+        )];
+        let mut inputs = region_inputs(&status, &cars, &[], &[], Some(&[]), Some(&[]));
+        inputs.predecessors = &preds;
+        let out = borders(&BorderInputs {
+            regions: &inputs,
+            firings: Some(&[]),
+            dispatcher_firings: Some(&[]),
+            machines_withheld: None,
+        });
+        let b = only(&out, "dock", "track");
+        let why_of = |what: &str| {
+            b.holds
+                .iter()
+                .find(|h| h.what == what)
+                .map(|h| h.why.clone())
+                .unwrap_or_else(|| panic!("no hold for {what}: {:?}", b.holds))
+        };
+        let held = why_of("fix/after-a-blip");
+        assert!(
+            held.starts_with("cannot board — boards after car dddddddd")
+                && held.contains("HTTP 503 Service Unavailable"),
+            "{held}"
+        );
+        assert!(!held.contains("a train is due"), "{held}");
+        assert!(why_of("fix/unrelated").contains("a train is due"), "{held}");
+        let classes = b.holds_by_class.expect("the dock was read");
+        assert_eq!((classes.unknown, classes.machine), (1, 1), "{classes:?}");
     }
 
     #[test]

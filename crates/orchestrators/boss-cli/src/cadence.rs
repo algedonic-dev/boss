@@ -154,6 +154,25 @@ pub(crate) use boss_jobs::cadence::departs_a_train;
 /// "did no work" via the same `rc != 0` release the failed-firing case
 /// already takes.
 pub(crate) const IDLE_BOARD_RC: i32 = -2;
+/// A clean child explicitly refused boarding; it was not idle.
+pub(crate) const HELD_BOARD_RC: i32 = -3;
+
+#[cfg(test)]
+mod contention_regression {
+    use super::*;
+
+    #[test]
+    fn a_held_board_is_not_an_idle_firing_even_if_a_child_returns_zero() {
+        let held = BoardDecision::Held {
+            reason: "conductor lock held by refresh pid 42".into(),
+        };
+        assert_ne!(recorded_rc("board", 0, false, Some(&held)), IDLE_BOARD_RC);
+        let empty = BoardDecision::NoBoardableCar {
+            reason: "empty dock".into(),
+        };
+        assert_eq!(recorded_rc("board", 0, false, Some(&empty)), IDLE_BOARD_RC);
+    }
+}
 
 /// Queue movement is a fallback for a child without its board decision.
 /// A train removes ready cars, but so does a hold; concurrent admissions
@@ -207,18 +226,25 @@ pub(crate) fn firing_decision(
 }
 
 /// What the loop RECORDS as a firing's `rc`. The child's exit code
-/// verbatim in every case but one: a departing board that exited 0 yet
-/// boarded nothing is an idle firing (`IDLE_BOARD_RC`), so the
+/// verbatim except that a zero-exit explicit HELD is `HELD_BOARD_RC`,
+/// and a zero-exit board that had no boardable car is `IDLE_BOARD_RC`. The
 /// queue-depth cooldown does not hold it and a car that parks moments
 /// later boards at the next tick instead of waiting out the window. A
 /// board that DID board keeps `rc = 0` and starts the cooldown — the
-/// anti-thrash guard is untouched; only the zero-boarded case changes.
+/// anti-thrash guard is untouched.
 pub(crate) fn recorded_rc(
     verb: &str,
     process_rc: i32,
     boarded_a_car: bool,
     decision: Option<&BoardDecision>,
 ) -> i32 {
+    // A refusal is a decision, never an idle firing (30590b0d).
+    if departs_a_train(verb)
+        && process_rc == 0
+        && matches!(decision, Some(BoardDecision::Held { .. }))
+    {
+        return HELD_BOARD_RC;
+    }
     // 5b392fd4: the 2026-10-14 06:57 firing recorded no boardable car
     // beside rc=0. A queue fall or unreadable fallback can hide that
     // no-departure fact and burn the cooldown; the child's record wins.
@@ -3308,9 +3334,9 @@ mod tests {
     /// loop A's claim with no outcome: once A's train is on record the
     /// track holds B, and when it clears the cooldown runs from A's
     /// boarding. In the seconds before A's train is on record B may fire,
-    /// and its board leaves at once on the conductor's lock, which A
+    /// and its board waits a bounded turn on the conductor's lock, which A
     /// holds for the whole of its boarding (`lock_wait_budget` gives a
-    /// board no wait; `board()` re-reads the track under that lock).
+    /// board a bounded wait; `board()` re-reads the track under that lock).
     #[test]
     fn two_loops_racing_do_not_board_twice() {
         let rule = depth_rule(1, 30);
@@ -3375,7 +3401,7 @@ mod tests {
         // The backstop outside this loop, read from the code that keeps it.
         assert_eq!(
             train::lock_wait_budget(&train::Phase::Board),
-            std::time::Duration::ZERO
+            train::REFRESH_LOCK_WAIT
         );
     }
 
@@ -3422,7 +3448,7 @@ mod tests {
         };
         for verb in ["board", "run"] {
             assert_eq!(recorded_rc(verb, 0, false, Some(&boarded)), 0);
-            assert_eq!(recorded_rc(verb, 0, true, Some(&held)), IDLE_BOARD_RC);
+            assert_eq!(recorded_rc(verb, 0, true, Some(&held)), HELD_BOARD_RC);
             assert_eq!(recorded_rc(verb, 1, true, Some(&held)), 1);
             assert_eq!(recorded_rc(verb, 1, false, Some(&boarded)), 1);
         }

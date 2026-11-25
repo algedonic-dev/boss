@@ -107,7 +107,7 @@ fn app() -> (Router, Arc<InMemoryJobs>) {
     // reviewer by (backlog 8e97a4ec).
     let state = JobsApiState {
         kind_registry: Some(kinds),
-        release_actors: Some(Arc::new(
+        agents: Some(Arc::new(
             boss_jobs::agents::InMemoryAgents::new()
                 .with_agent("agent-claude-b", ["claude-b@algedonic.dev"])
                 .with_agent("agent-codex", ["codex@algedonic.dev"]),

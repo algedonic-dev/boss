@@ -2844,11 +2844,18 @@ mod tests {
                 "let bound = hold.is_some() || judged.is_finding();",
                 "let bound = hold.is_some();",
             ),
-            ("d2", "gate.rs", "Some(hold_stamp),", "None,"),
+            // Since the waiter was retired (7d9fdff2) the stamp rides the
+            // durable submission's patch: un-merging it is the dodge.
+            (
+                "d2",
+                "gate.rs",
+                "patch.extend(stamp.as_object().cloned().unwrap_or_default());",
+                "let _ = stamp;",
+            ),
             (
                 "d2b",
                 "gate.rs",
-                "hold_stamp(hold.as_deref(), hold_bound, dry)",
+                "hold_stamp(hold.as_deref(), hold_bound, false)",
                 "hold_stamp(hold.as_deref(), hold_bound, true)",
             ),
             (
@@ -3449,7 +3456,7 @@ mod tests {
             "pub async fn run(",
             "crate::mutating_verb::judge(Path::new(\".\"), &base_obs.base, &sha)",
             &[
-                "crate::mutating_verb::hold_stamp(hold.as_deref(), hold_bound, dry)",
+                "crate::mutating_verb::hold_stamp(hold.as_deref(), hold_bound, false)",
                 "reqwest::Method::POST, \"/api/jobs\", Some(body)",
             ],
         );

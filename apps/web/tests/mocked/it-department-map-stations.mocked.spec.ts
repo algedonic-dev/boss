@@ -15,7 +15,7 @@
 
 import { expect, test, type Page, type Route } from './_test';
 import { RETIRED_ROUTES } from './_routes';
-import { YARD_REGIONS, YARD_STATUS, installSmokeMocks } from './_smokeMocks';
+import { YARD_REGIONS, YARD_STATUS, installSmokeMocks, signInWithPolicy } from './_smokeMocks';
 import { notFoundBack } from '../../src/router';
 import { HELD_CARS_HREF } from '../../src/it/yard/human-needs';
 
@@ -147,12 +147,16 @@ test.describe('the retired pages', () => {
     });
   }
 
-  test('Operate keeps its desk work and Design its reviews — the station tabs are gone', async ({ page }) => {
+  test('Operations keeps its desk work and the design station its reviews — as sidebar rows, no tab strip', async ({ page }) => {
+    // The IT tab strip drew these as tabs until backlog 92bfcb04; each
+    // is a row of the station that hosts it now.
     await mocks(page);
+    // The sidebar draws rows for a signed-in role (AppShell `visible`).
+    await signInWithPolicy(page);
     await page.goto('/operations/perf');
-    await expect(page.locator('nav.it-tabs a')).toHaveText(['Audit Log', 'Performance']);
+    await expect(page.locator('.shell-sidebar a.shell-nav-item')).toHaveText(['Audit Log', 'Performance']);
     await page.goto('/engineering/design');
-    await expect(page.locator('nav.it-tabs a')).toHaveText(['Reviews']);
+    await expect(page.locator('.shell-sidebar a.shell-nav-item')).toHaveText(['Design']);
   });
 });
 

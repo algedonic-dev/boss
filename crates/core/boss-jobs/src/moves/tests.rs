@@ -1193,14 +1193,12 @@ async fn a_row_from_a_superseded_mover_does_not_trouble_a_region() {
     // ONE DEFINITION OF AN ACTIVE ROW (backlog 3976779c): the moves
     // read's conservation counts what the band counts. Both other
     // movers' rows are held, conserved in `raw`, and active in neither.
-    let history = store.correction_conservation(since).await.unwrap();
+    let history = store.history(since).await.unwrap();
     assert_eq!(
         history,
         History {
             raw: 3,
             active: 1,
-            superseded: 0,
-            unknown: 0,
             superseded_mover: 2,
         },
         "only the current mover's row is active, as the band reads it, and raw is conserved"
@@ -1213,9 +1211,8 @@ async fn a_row_from_a_superseded_mover_does_not_trouble_a_region() {
         .map(|r| r.moves)
         .sum();
     assert_eq!(
-        crossed,
-        history.active + history.unknown,
-        "the band counts exactly the active and unknown rows"
+        crossed, history.active,
+        "the band counts exactly the active rows"
     );
 
     let held: Vec<Option<String>> = store
@@ -1237,10 +1234,11 @@ async fn a_row_from_a_superseded_mover_does_not_trouble_a_region() {
 }
 
 /// THE STAMP IS A CONTENT ADDRESS, NOT A HAND-BUMPED NUMBER, and an
-/// UNSTAMPED ROW SERIALISES AS IT ALWAYS DID: the correction ledger
-/// binds a diagnosis to `move_diagnosis::hash` of its original's
-/// JSON, so a `mover_version: null` key would orphan every original
-/// recorded before the stamp (backlog c8d22e63).
+/// UNSTAMPED ROW SERIALISES AS IT ALWAYS DID: the retired correction
+/// ledger's diagnoses, kept in the audit log, name a hash of their
+/// original's JSON, so a `mover_version: null` key would make every
+/// original recorded before the stamp hash differently (backlog
+/// c8d22e63; ledger retired by a9c424ee).
 #[test]
 fn the_mover_version_is_content_addressed_and_an_unstamped_row_hashes_as_before() {
     let v = mover_version();

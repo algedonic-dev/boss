@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::files::error::FileError;
 use crate::files::port::FileStorage;
-use crate::files::types::FileRef;
+use crate::files::types::{FilePin, FileRef};
 
 /// Distinct from the bulletins lock key (line 20 of rebuild.rs) so the
 /// two rebuilds can run concurrently. Same well-known-constant pattern.
@@ -45,6 +45,9 @@ pub struct RebuildReport {
     pub events_skipped: u64,
     pub refs_inserted: u64,
     pub refs_soft_deleted: u64,
+    /// Rows whose pin a `content.file.pinned` event set (design
+    /// 6ab85352 car 3).
+    pub refs_pinned: u64,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -69,6 +72,16 @@ struct DetachedPayload {
     deleted_at: DateTime<Utc>,
 }
 
+/// `content.file.pinned`, as `PgFileRepository::pin` records it.
+#[derive(Debug, Deserialize)]
+struct PinnedPayload {
+    file_id: Uuid,
+    packet: String,
+    key: String,
+    pinned_by: String,
+    pinned_at: DateTime<Utc>,
+}
+
 pub async fn rebuild_file_refs(pool: &PgPool) -> Result<RebuildReport, RebuildError> {
     let mut report = RebuildReport::default();
 
@@ -76,7 +89,7 @@ pub async fn rebuild_file_refs(pool: &PgPool) -> Result<RebuildReport, RebuildEr
         pool,
         REBUILD_LOCK_KEY,
         &["DELETE FROM file_refs"],
-        "kind IN ('content.file.attached', 'content.file.detached')",
+        "kind IN ('content.file.attached', 'content.file.detached', 'content.file.pinned')",
         async |conn, ev| {
             match ev.kind.as_str() {
                 "content.file.attached" => {
@@ -118,6 +131,39 @@ pub async fn rebuild_file_refs(pool: &PgPool) -> Result<RebuildReport, RebuildEr
                         // arrive in audit_log id order, so this means a
                         // bug or a manual data-load. Skip; the projection
                         // wouldn't have a row to flip anyway.
+                        Ok(Applied::Skipped)
+                    }
+                }
+                // A pin sets the row's pin once; the first pin stands,
+                // as at the door (design 6ab85352 car 3).
+                "content.file.pinned" => {
+                    let p: PinnedPayload = match serde_json::from_value(ev.payload.clone()) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            warn!(event_id = ev.audit_id, error = %e, "skipping bad pin payload");
+                            return Ok(Applied::Skipped);
+                        }
+                    };
+                    let pin = serde_json::to_value(FilePin {
+                        packet: p.packet,
+                        key: p.key,
+                        pinned_by: p.pinned_by,
+                        pinned_at: p.pinned_at,
+                    })
+                    .map_err(|e| e.to_string())?;
+                    let n = sqlx::query(
+                        "UPDATE file_refs SET pin = $2 WHERE id = $1 AND pin IS NULL",
+                    )
+                    .bind(p.file_id)
+                    .bind(pin)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .rows_affected();
+                    if n > 0 {
+                        report.refs_pinned += 1;
+                        Ok(Applied::Yes)
+                    } else {
                         Ok(Applied::Skipped)
                     }
                 }
@@ -177,10 +223,11 @@ pub async fn gc_orphan_objects(
 
     // Soft-deleted candidates past the grace window. Group by the
     // bytes pointer so two refs sharing the same sha each get one
-    // delete attempt rather than N.
+    // delete attempt rather than N. A pinned row is never a candidate
+    // (design 6ab85352 car 3): its bytes are evidence a packet names.
     let candidates: Vec<(Uuid, String, String, String)> = sqlx::query_as(
         "SELECT id, sha256, bucket, object_key FROM file_refs \
-         WHERE deleted_at IS NOT NULL AND deleted_at <= $1",
+         WHERE deleted_at IS NOT NULL AND deleted_at <= $1 AND pin IS NULL",
     )
     .bind(cutoff)
     .fetch_all(pool)
@@ -205,9 +252,10 @@ pub async fn gc_orphan_objects(
         if !seen.insert(key) {
             continue;
         }
+        // A pinned row holds its bytes whatever its deleted_at says.
         let live: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM file_refs \
-             WHERE sha256 = $1 AND deleted_at IS NULL",
+             WHERE sha256 = $1 AND (deleted_at IS NULL OR pin IS NOT NULL)",
         )
         .bind(&sha)
         .fetch_one(pool)

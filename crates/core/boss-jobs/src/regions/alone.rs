@@ -138,11 +138,11 @@ pub fn place_alone(
 /// from there; [`place_alone`] asked the stations only of the inbound
 /// and stationed families and placed that car nowhere.
 ///
-/// WHY A SIBLING, NOT AN EDIT TO [`place_alone`]: the frozen derivation
-/// (`crate::routes`) is the move-diagnosis model's content, and an
-/// answer changed under it would change the model under the same
-/// identifier (see `crate::routes_every_stand`'s module note). The
-/// live readers' dispatch origins take this one.
+/// WHY A SIBLING, NOT AN EDIT TO [`place_alone`]: when this was written
+/// the derivation (`crate::routes`) was the move-diagnosis model's
+/// frozen content (see `crate::routes_every_stand`'s module note); that
+/// model is retired (backlog a9c424ee). The live readers' dispatch
+/// origins take this one.
 pub fn place_alone_at_every_station(
     packet: &(Job, Vec<Step>),
     family: Family,

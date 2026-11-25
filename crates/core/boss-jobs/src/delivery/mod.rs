@@ -36,6 +36,6 @@ pub use port::{DeliveryPolicyError, DeliveryPolicyRegistry, DeliveryPolicyReposi
 #[cfg(feature = "postgres")]
 pub use postgres::PgDeliveryPolicy;
 pub use types::{
-    DeliveryPolicyRow, DeliveryPolicySpec, check_policy, legacy_gate_queue_owner,
-    resident_gate_queue,
+    DEFAULT_CAR_GATE_AGE_BOUND_MINS, DeliveryPolicyRow, DeliveryPolicySpec, check_policy,
+    default_car_gate_age_bound_mins, legacy_gate_queue_owner, resident_gate_queue,
 };

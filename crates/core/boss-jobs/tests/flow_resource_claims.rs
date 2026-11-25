@@ -56,6 +56,7 @@ boss_testing::adapters_agree! {
         },
     }
     cases {
+        current_ledger_room_tracks_atomic_claims_releases_and_unavailable_stations,
         acquisition_freezes_its_claim_clock_and_resolved_lease,
         stock_completion_keeps_the_physical_obligation_charged,
         identity_binding_is_once_and_a_swept_lease_still_lets_its_step_exit,
@@ -93,9 +94,11 @@ boss_testing::adapters_agree! {
         a_nomination_and_a_backlog_build_claim_hold_no_model_slot,
         a_run_bill_takes_the_claimants_class_before_the_runs_model,
         a_run_draws_its_vcpu_from_its_owners_floating_host_share,
+        a_billed_claim_whose_station_was_not_resolved_is_refused_not_judged_at_the_root,
         a_run_handed_to_its_gate_frees_its_model_slot_for_the_next_dispatch,
         a_run_whose_profile_binds_no_worker_draws_no_host_vcpu,
-        a_claim_the_door_writes_is_read_by_the_reader_before_version_three,
+        a_claim_the_door_writes_is_version_three_which_the_reader_before_it_refuses,
+        conservation_holds_at_every_station_for_any_claim_sequence,
     }
 }
 
@@ -109,6 +112,169 @@ boss_testing::adapters_agree! {
 // ---------------------------------------------------------------------------
 
 const SWEEP_DOOR: &str = "/api/jobs/resource-leases/sweep";
+
+// The actual 2026-11-22 refusal: three Sol claims and one Opus claim fill
+// engineering's ten floating host units; a fourth Sol slot remains unused.
+fn current_room_stations() -> Vec<boss_jobs::stations::StationSpec> {
+    let mut rows = run_stations();
+    rows.iter_mut()
+        .find(|s| s.name == "engineering")
+        .unwrap()
+        .allocation
+        .insert(
+            "host:w-1".into(),
+            serde_json::from_value(json!("23")).unwrap(),
+        );
+    rows.iter_mut()
+        .find(|s| s.name == "gates")
+        .unwrap()
+        .allocation
+        .insert(
+            "host:w-1".into(),
+            serde_json::from_value(json!("13")).unwrap(),
+        );
+    rows
+}
+
+boss_testing::adapters_agree! {
+    adapters {
+        in_memory => {
+            let pools = Arc::new(boss_jobs::pools::InMemoryPools::default());
+            let workflows = Arc::new(boss_jobs::registry::InMemoryWorkflows::for_fixture());
+            let jobs = Arc::new(boss_jobs::InMemoryJobs::new().with_workflows(workflows.clone()).with_resource_pools(pools.clone()).with_agent_classes(CLAIMANTS.iter().filter_map(|(id,class)|class.map(|c|(id.to_string(),c.to_string())))).with_station_rows(current_room_stations()));
+            (Fixture { jobs,pools,workflows,log:None }, ())
+        },
+        postgres => {
+            let db = TestDb::new().await;
+            for (id,class) in CLAIMANTS {
+                sqlx::query("INSERT INTO agents (id,display_name,default_model,model_class) VALUES ($1,$1,'opus-5',$2) ON CONFLICT (id) DO UPDATE SET model_class=EXCLUDED.model_class").bind(id).bind(class).execute(&db.pool).await.unwrap();
+            }
+            for row in current_room_stations() {
+                boss_jobs::stations::StationRegistry::publish_declared(&boss_jobs::stations::PgStations::new(db.pool.clone()),row,&ActorId::automation("capacity-fixture"),Utc::now()).await.unwrap();
+            }
+            (Fixture { jobs:Arc::new(PgJobs::for_fixture(db.pool.clone())),pools:Arc::new(PgPools::new(db.pool.clone())),workflows:Arc::new(PgWorkflows::for_fixture(db.pool.clone())),log:Some(db.pool.clone()) },db)
+        },
+    }
+    cases { allocation_room_exposes_the_same_host_refusal_despite_one_unreserved_sol_slot, }
+}
+
+async fn allocation_room_exposes_the_same_host_refusal_despite_one_unreserved_sol_slot<
+    J: JobsRepository + 'static,
+>(
+    f: &Fixture<J>,
+    _: &str,
+) {
+    use boss_jobs::stations::{InMemoryStations, StationRegistry};
+    let stamp =
+        boss_core::publisher::EventStamp::new("jobs", ActorId::automation("capacity-fixture"));
+    let spec: WorkflowSpec = serde_json::from_value(json!({"kind":"agent-run","label":"run","category":"test","version":1,"status":"active","subject_kinds":["custom"],"owning_team":"platform","created_at":stamp.timestamp,"metadata":{"owner":ENGINEERING},
+        "steps":[{"title":"start","kind":"trigger","ready_when":"true"},{"title":"building","kind":"task","duration_hours":2,"ready_when":"steps.start.done","resources":{"model":"from-run","vcpu":"2.5"},"metadata_defaults":{"at":BUILD}},{"title":"done","kind":"outcome","ready_when":"steps.building.done","terminal":{"outcome":"done"}}]})).unwrap();
+    f.workflows
+        .publish_authored(spec, JobId::new(), stamp.actor(), stamp.timestamp)
+        .await
+        .unwrap();
+    for (name, capacity, unit) in [
+        ("robots:sol", "4", "slot"),
+        ("robots:opus", "6", "slot"),
+        ("host:w-1", "32", "vCPU"),
+    ] {
+        f.pools.publish_declared(serde_json::from_value(json!({"name":name,"version":1,"status":"active","unit":unit,"kind":"flow","capacity":{"state":"configured","amount":capacity},"created_at":stamp.timestamp})).unwrap(),stamp.actor(),stamp.timestamp).await.unwrap();
+    }
+    let stations = Arc::new(InMemoryStations::new());
+    for row in current_room_stations() {
+        stations
+            .publish_declared(row, stamp.actor(), stamp.timestamp)
+            .await
+            .unwrap();
+    }
+    let app = router_with_stations(f, Some(stations));
+    let mut held = Vec::new();
+    for actor in ["agent-codex", "agent-codex", "agent-codex", "agent-claude"] {
+        let step = nominated(
+            f,
+            &stamp,
+            "agent-run",
+            "building",
+            json!({"model":"gpt-6.1-sol"}),
+            None,
+        )
+        .await;
+        claim_as(&app, &step, actor)
+            .await
+            .assert_status(StatusCode::OK);
+        held.push(step);
+    }
+    let response = TestRequest::get(format!("/api/claims/capacity?station={BUILD}"))
+        .as_user("emp-reader", "platform-admin")
+        .send(&app)
+        .await;
+    response.assert_status(StatusCode::OK);
+    let read: serde_json::Value = response.assert_json();
+    println!("CAPACITY_NATIVE_FIXTURE={read}");
+    assert_eq!(read["total_claims"], 4, "{read}");
+    let pools = read["pools"].as_array().unwrap();
+    let sol = pools
+        .iter()
+        .find(|p| p["pool_key"] == "robots:sol")
+        .unwrap();
+    assert_eq!(sol["held"], "3");
+    assert_eq!(sol["unreserved"], "1");
+    let host = pools.iter().find(|p| p["pool_key"] == "host:w-1").unwrap();
+    assert_eq!(host["held"], "10");
+    assert_eq!(
+        host["unreserved"], "22",
+        "global unreserved is not the station's room"
+    );
+    assert_eq!(host["line_room"], "0");
+    let engineering = host["line"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["station"] == "engineering")
+        .unwrap();
+    assert_eq!(engineering["holds"], "23");
+    assert_eq!(engineering["reserved"]["gates"], "13");
+    assert_eq!(engineering["drawn"], "10");
+    for holder in read["claims"].as_array().unwrap() {
+        assert_eq!(holder["run"], holder["claim"]["job_id"]);
+        assert_eq!(holder["run_basis"], "claim-packet");
+    }
+    let next = nominated(
+        f,
+        &stamp,
+        "agent-run",
+        "building",
+        json!({"model":"gpt-6.1-sol"}),
+        None,
+    )
+    .await;
+    let refused = claim_as(&app, &next, "agent-codex").await;
+    refused.assert_status(StatusCode::CONFLICT);
+    let reason: serde_json::Value = refused.assert_json();
+    assert_eq!(reason["waiting_on"]["pool"], "host:w-1");
+    assert_eq!(
+        reason["why"],
+        "host:w-1 exhausted: 23 allocated to engineering, 13 to gates, 10 floating; 10 held by running claims, this claim asks 2.5"
+    );
+    let released = f.jobs.get_step(&held[0].id).await.unwrap().unwrap();
+    TestRequest::put(format!("/api/jobs/{}/steps/{}",released.job_id,released.id)).as_user("agent-codex","platform-admin").json(&json!({"status":"completed","resource_claim_id":released.metadata["resource_claim"]["id"]})).send(&app).await.assert_status(StatusCode::NO_CONTENT);
+    let read = f.jobs.resource_occupancy(Some(BUILD)).await.unwrap();
+    assert_eq!(read.total_claims, 3);
+    assert_eq!(
+        read.pools
+            .iter()
+            .find(|p| p.pool_key == "host:w-1")
+            .unwrap()
+            .line_room
+            .as_ref()
+            .unwrap()
+            .to_string(),
+        "2.5"
+    );
+    claim_as(&app, &next, "agent-codex")
+        .await
+        .assert_status(StatusCode::OK);
+}
 const SWEEP_RULE: &str = "rule:resource-leases-are-swept-every-five-minutes";
 
 /// The door's grant as production holds it: platform-admin reads and
@@ -451,6 +617,176 @@ async fn the_lease_sweep_door_holds_its_cap<J: JobsRepository + 'static>(f: &Fix
     assert_eq!(rest["saturated"], false);
 }
 
+async fn current_ledger_room_tracks_atomic_claims_releases_and_unavailable_stations<
+    J: JobsRepository,
+>(
+    f: &Fixture<J>,
+    _: &str,
+) {
+    let stamp = seed_fixture(f, json!({"state":"configured","amount":"2"})).await;
+    let first = packet(f, &stamp).await;
+    let second = packet(f, &stamp).await;
+    let read = || f.jobs.resource_occupancy(None);
+    // The read races real writers. A busy memory adapter may refuse; an answer
+    // must have a complete ledger, never a total from one instant and holders
+    // from another. PostgreSQL uses its own repeatable read, without blocking
+    // either writer with row locks.
+    let (one, two, racing) = tokio::join!(
+        f.jobs
+            .claim_step_displacing_at(&first.id, "emp-one", &[], &stamp, &[]),
+        f.jobs
+            .claim_step_displacing_at(&second.id, "emp-two", &[], &stamp, &[]),
+        read(),
+    );
+    let one = one.unwrap();
+    two.unwrap();
+    if let Ok(snapshot) = racing {
+        let held = snapshot
+            .pools
+            .iter()
+            .find(|p| p.pool_key == "vcpu")
+            .unwrap();
+        assert_eq!(held.held.to_string(), snapshot.total_claims.to_string());
+        assert_eq!(snapshot.claims.len(), snapshot.total_claims);
+        assert!(snapshot.complete);
+    }
+    let snapshot = read().await.unwrap();
+    assert_eq!(snapshot.total_claims, 2);
+    let pool = snapshot
+        .pools
+        .iter()
+        .find(|p| p.pool_key == "vcpu")
+        .unwrap();
+    assert_eq!(pool.held.to_string(), "2");
+    assert_eq!(pool.unreserved.as_ref().unwrap().to_string(), "0");
+    assert!(
+        snapshot
+            .claims
+            .iter()
+            .all(|h| h.run.is_none() && h.run_basis == "not-recorded")
+    );
+    assert!(
+        f.jobs
+            .resource_occupancy(Some("missing-station"))
+            .await
+            .is_err(),
+        "unknown station must not silently become root room"
+    );
+    let mut exited = one;
+    exited.status = StepStatus::Completed;
+    f.jobs
+        .update_step_at(
+            &exited,
+            stamp.timestamp,
+            &[stamp.event(boss_jobs::events::STEP_UPDATED, json!(exited))],
+        )
+        .await
+        .unwrap();
+    let snapshot = read().await.unwrap();
+    assert_eq!(snapshot.total_claims, 1);
+    let pool = snapshot
+        .pools
+        .iter()
+        .find(|p| p.pool_key == "vcpu")
+        .unwrap();
+    assert_eq!(pool.held.to_string(), "1");
+    assert_eq!(pool.unreserved.as_ref().unwrap().to_string(), "1");
+    assert_eq!(snapshot.claims[0].claim.step_id, second.id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn postgres_current_room_keeps_its_original_snapshot_across_a_measured_mid_read_exit() {
+    let db = TestDb::new().await;
+    let f = Fixture {
+        jobs: Arc::new(PgJobs::for_fixture(db.pool.clone())),
+        pools: Arc::new(PgPools::new(db.pool.clone())) as Arc<dyn PoolRegistry>,
+        workflows: Arc::new(PgWorkflows::for_fixture(db.pool.clone())) as Arc<dyn WorkflowRegistry>,
+        log: Some(db.pool.clone()),
+    };
+    let stamp = seed_fixture(&f, json!({"state":"configured","amount":"1"})).await;
+    let step = packet(&f, &stamp).await;
+    let mut claimed = f
+        .jobs
+        .claim_step_displacing_at(&step.id, "emp-one", &[], &stamp, &[])
+        .await
+        .unwrap();
+    let mut blocker = db.pool.begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query("LOCK TABLE stations IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let reader_jobs = f.jobs.clone();
+    let reader = tokio::spawn(async move { reader_jobs.resource_occupancy(None).await });
+    let limit = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        // This is the arrival proof: the native reader is blocked on OUR table
+        // lock, after its first snapshot statements. No sleep claims arrival.
+        let arrived: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%FROM stations%')").bind(blocker_pid).fetch_one(&db.pool).await.unwrap();
+        if arrived {
+            break;
+        }
+        if tokio::time::Instant::now() >= limit {
+            reader.abort();
+            blocker.rollback().await.unwrap();
+            panic!("native reservation reader never reached the controlled station-table lock");
+        }
+        tokio::task::yield_now().await;
+    }
+    claimed.status = StepStatus::Completed;
+    f.jobs
+        .update_step_at(
+            &claimed,
+            stamp.timestamp,
+            &[stamp.event(boss_jobs::events::STEP_UPDATED, json!(claimed))],
+        )
+        .await
+        .unwrap();
+    blocker.rollback().await.unwrap();
+    let frozen = reader.await.unwrap().unwrap();
+    assert_eq!(
+        frozen.total_claims, 1,
+        "the reader must retain its original snapshot after the measured exit"
+    );
+    let vcpu = frozen.pools.iter().find(|p| p.pool_key == "vcpu").unwrap();
+    assert_eq!(vcpu.held.to_string(), "1");
+    assert_eq!(vcpu.unreserved.as_ref().unwrap().to_string(), "0");
+    let current = f.jobs.resource_occupancy(None).await.unwrap();
+    assert_eq!(
+        current.total_claims, 0,
+        "a fresh read sees the committed exit"
+    );
+    assert_eq!(
+        current
+            .pools
+            .iter()
+            .find(|p| p.pool_key == "vcpu")
+            .unwrap()
+            .unreserved
+            .as_ref()
+            .unwrap()
+            .to_string(),
+        "1"
+    );
+}
+
+#[tokio::test]
+async fn postgres_current_room_refuses_over_budget_registry_rows_before_fetching_a_partial_ledger()
+{
+    let db = TestDb::new().await;
+    sqlx::query("INSERT INTO resource_pools(name,version,status,spec,created_at) SELECT 'meter-'||i,1,'active',jsonb_build_object('name','meter-'||i,'version',1,'status','active','unit','slot','kind','flow','capacity',jsonb_build_object('state','configured','amount','1'),'created_at',now()),now() FROM generate_series(1,4097) i").execute(&db.pool).await.unwrap();
+    let refused = PgJobs::for_fixture(db.pool.clone())
+        .resource_occupancy(None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("4097 rows"), "{refused}");
+    assert!(refused.contains("no partial total"), "{refused}");
+}
+
 async fn seed_fixture<J: JobsRepository>(
     f: &Fixture<J>,
     capacity: serde_json::Value,
@@ -624,6 +960,16 @@ async fn stock_completion_keeps_the_physical_obligation_charged<J: JobsRepositor
     let obligations = f.jobs.stock_obligations(acquisition).await.unwrap();
     assert_eq!(obligations.len(), 1);
     assert!(obligations[0].returned_by.is_none());
+    let room = f.jobs.resource_occupancy(None).await.unwrap();
+    assert_eq!(room.total_claims, 0);
+    assert_eq!(room.total_stock_obligations, 1);
+    let stock = room.pools.iter().find(|p| p.pool_key == "vcpu").unwrap();
+    assert_eq!(stock.held.to_string(), "1");
+    assert_eq!(
+        stock.unreserved.as_ref().unwrap().to_string(),
+        "0",
+        "an exited step still holds its physical stock"
+    );
     let next = packet(f, &stamp).await;
     assert!(
         f.jobs
@@ -1695,8 +2041,8 @@ async fn lease_history_reading(
         );
     }
     let now = Utc::now();
-    let one = memory.read(None, 24, now).await.unwrap();
-    let two = pg.read(None, 24, now).await.unwrap();
+    let one = memory.read(24, now).await.unwrap();
+    let two = pg.read(24, now).await.unwrap();
     assert_eq!(one.claims, two.claims);
     assert_eq!(one.pools, two.pools);
     assert_eq!(one.as_of, two.as_of);
@@ -1740,7 +2086,7 @@ async fn emitted_lease_history(phase: u8) {
         serde_json::from_value(claimed.metadata["resource_claim"].clone()).unwrap();
     let memory = InMemoryClaimsHistory::default();
     let pg = fixture_history(&db);
-    let before = lease_history_reading(&db, &memory, &pg).await;
+    lease_history_reading(&db, &memory, &pg).await;
     let binding = identity_binding(&claim);
     f.jobs
         .bind_resource_identity_at(&step.id, "emp-one", &binding, &stamp)
@@ -1766,11 +2112,6 @@ async fn emitted_lease_history(phase: u8) {
         assert!(bound.claims[0].lease_remaining.is_some_and(|n| n > 0));
         assert!(bound.claims[0].lease_unavailable.is_empty());
         assert!(bound.projection.unknown_kinds.is_empty());
-        let old = pg.read(Some(before.as_of), 24, Utc::now()).await.unwrap();
-        assert_eq!(
-            old.claims, before.claims,
-            "binding does not rewrite an earlier cut"
-        );
         return;
     }
     if phase == 4 {
@@ -1817,7 +2158,7 @@ async fn emitted_lease_history(phase: u8) {
             let cursor = history.cursor().await.unwrap();
             while history.prune(cursor, later, 1024).await.unwrap() == 1024 {}
             assert_eq!(
-                reserved(&history.read(None, 24, later).await.unwrap(), "vcpu"),
+                reserved(&history.read(24, later).await.unwrap(), "vcpu"),
                 "1",
                 "retention never drops a still-charged STOCK obligation"
             );
@@ -1841,13 +2182,6 @@ async fn emitted_lease_history(phase: u8) {
             serde_json::Value::Null
         );
         assert!(expired.projection.unknown_kinds.is_empty());
-        assert_eq!(
-            pg.read(Some(bound.as_of), 24, Utc::now())
-                .await
-                .unwrap()
-                .claims,
-            bound.claims
-        );
         return;
     }
     let evidence = uuid::Uuid::new_v4();
@@ -1903,15 +2237,6 @@ async fn emitted_lease_history(phase: u8) {
             json!(evidence)
         );
     }
-    if phase != 4 {
-        assert_eq!(
-            pg.read(Some(expired.as_of), 24, Utc::now())
-                .await
-                .unwrap()
-                .pools,
-            expired.pools
-        );
-    }
     f.jobs
         .discharge_stock_at(
             claim.id,
@@ -1929,7 +2254,7 @@ async fn emitted_lease_history(phase: u8) {
     boss_jobs::claims_console::source::rebuild_native_with(&pg, &db.pool)
         .await
         .unwrap();
-    let rebuilt = pg.read(None, 24, Utc::now()).await.unwrap();
+    let rebuilt = pg.read(24, Utc::now()).await.unwrap();
     assert_eq!(rebuilt.claims, returned.claims);
     assert_eq!(rebuilt.pools, returned.pools);
     let kinds: Vec<String> =
@@ -2105,8 +2430,8 @@ async fn motion_clock_reading(
         .await
         .unwrap();
     }
-    let one = memory.read(None, 1, now).await.unwrap();
-    let two = pg.read(None, 1, now).await.unwrap();
+    let one = memory.read(1, now).await.unwrap();
+    let two = pg.read(1, now).await.unwrap();
     assert_eq!(one.claims, two.claims);
     assert_eq!(one.pools, two.pools);
     assert_eq!(one.as_of, two.as_of);
@@ -2219,7 +2544,7 @@ async fn reservation_motion_clock(phase: u8) {
         // FULL, rather than falling back to the older declaration clock.
         use boss_jobs::claims_console::ClaimsHistory;
         for h in [&memory as &dyn ClaimsHistory, &pg as &dyn ClaimsHistory] {
-            let r = h.read(None, 1, at(5)).await.unwrap();
+            let r = h.read(1, at(5)).await.unwrap();
             assert_eq!(
                 band(&r, "vcpu").as_deref(),
                 Some(boss_jobs::region_states::FULL.id),
@@ -3283,6 +3608,9 @@ async fn the_actual_claim_door_refuses_a_pinned_bill_against_unknown_capacity() 
     );
     let app = router(JobsApiState {
         kind_registry: Some(workflows),
+        // A registry holding no tree: a billed claim is refused when the
+        // door has none to resolve its station from (review 87c07f9c B1).
+        stations: Some(Arc::new(boss_jobs::PgStations::new(db.pool.clone()))),
         ..JobsApiState::minimal(
             jobs.clone(),
             bus,
@@ -3391,7 +3719,40 @@ async fn nominated<J: JobsRepository>(
     step
 }
 
+/// The claim router with NO station registry: the state a registry the
+/// door could not read leaves it in. A billed claim through it is refused
+/// (review 87c07f9c B1); an unbilled one is claimed recording no station.
 fn claim_router<J: JobsRepository + 'static>(f: &Fixture<J>) -> axum::Router {
+    router_with_stations(f, None)
+}
+
+/// The claim router with the station registry the claim door resolves a
+/// claim's station from (backlog 30c1efe8: admission is judged at that
+/// station): the fixture's own tree, `run_stations`, in the adapter's
+/// store — the PostgreSQL fixture published it, the in-memory one is
+/// given it here.
+async fn station_claim_router<J: JobsRepository + 'static>(f: &Fixture<J>) -> axum::Router {
+    use boss_jobs::stations::{InMemoryStations, PgStations, StationRegistry};
+    let stations: Arc<dyn StationRegistry> = match &f.log {
+        Some(pool) => Arc::new(PgStations::new(pool.clone())),
+        None => {
+            let stations = InMemoryStations::new();
+            for row in run_stations() {
+                stations
+                    .publish_declared(row, &ActorId::automation("flow-contract"), Utc::now())
+                    .await
+                    .unwrap();
+            }
+            Arc::new(stations)
+        }
+    };
+    router_with_stations(f, Some(stations))
+}
+
+fn router_with_stations<J: JobsRepository + 'static>(
+    f: &Fixture<J>,
+    stations: Option<Arc<dyn boss_jobs::stations::StationRegistry>>,
+) -> axum::Router {
     let bus = RecordingEventBus::new();
     let bus_dyn: Arc<dyn EventBus> = bus.clone();
     let policy: Arc<dyn PolicyClient> = Arc::new(
@@ -3407,6 +3768,7 @@ fn claim_router<J: JobsRepository + 'static>(f: &Fixture<J>) -> axum::Router {
     );
     router(JobsApiState {
         kind_registry: Some(f.workflows.clone()),
+        stations,
         ..JobsApiState::minimal(
             f.jobs.clone(),
             bus,
@@ -3429,7 +3791,7 @@ async fn a_run_bill_takes_its_model_slot_from_the_runs_own_model<J: JobsReposito
     _: &str,
 ) {
     let stamp = seed_run_fixture(f).await;
-    let app = claim_router(f);
+    let app = station_claim_router(f).await;
     // One row, two models: each run takes the slot its OWN model names.
     for (model, pool) in [("opus-5-5", "robots:opus"), ("gpt-6.1-sol", "robots:sol")] {
         let run = nominated(
@@ -3449,7 +3811,7 @@ async fn a_run_bill_takes_its_model_slot_from_the_runs_own_model<J: JobsReposito
         let token = &active.metadata["resource_claim"];
         assert_eq!(
             token["allocations"],
-            json!([{"pool": pool, "version": 1, "amount": "1"}]),
+            json!([{"pool": pool, "version": 1, "amount": "1", "reserved": "0", "borrowed": "1"}]),
             "a {model} run holds one slot of the class its pool declares: {token}"
         );
         assert_eq!(
@@ -3488,7 +3850,7 @@ async fn a_run_that_declares_no_model_is_refused_by_name_and_reserves_nothing<
     _: &str,
 ) {
     let stamp = seed_run_fixture(f).await;
-    let app = claim_router(f);
+    let app = station_claim_router(f).await;
     for metadata in [json!({}), json!({"model": ""}), json!({"model": 5})] {
         let run = nominated(f, &stamp, "run-fixture", "building", metadata, None).await;
         let refused = claim_as(&app, &run, "emp-runner").await;
@@ -3532,7 +3894,7 @@ async fn a_robot_pool_whose_class_no_bill_carries_never_publishes<J: JobsReposit
     _: &str,
 ) {
     let stamp = seed_run_fixture(f).await;
-    let app = claim_router(f);
+    let app = station_claim_router(f).await;
     let pool = |class: &str| -> PoolSpec {
         serde_json::from_value(json!({"name":format!("robots:{class}"),"version":1,"status":"active","unit":"slot","kind":"flow","capacity":{"state":"configured","amount":"1"},"models":["fixture-exact-model"],"created_at":stamp.timestamp})).unwrap()
     };
@@ -3590,7 +3952,7 @@ async fn a_nomination_and_a_backlog_build_claim_hold_no_model_slot<J: JobsReposi
     _: &str,
 ) {
     let stamp = seed_run_fixture(f).await;
-    let app = claim_router(f);
+    let app = station_claim_router(f).await;
     // An item's build, CLAIMED and active — the shape that stays active
     // until its car closes and is proven — carries no bill and no token.
     let build = nominated(f, &stamp, "item-fixture", "build", json!({}), None).await;
@@ -3660,7 +4022,7 @@ async fn a_run_bill_takes_the_claimants_class_before_the_runs_model<J: JobsRepos
     _: &str,
 ) {
     let stamp = seed_run_fixture(f).await;
-    let app = claim_router(f);
+    let app = station_claim_router(f).await;
     // Both runs declare opus-5-5; each holds the slot of its claimant's class.
     for (claimant, pool) in [
         ("agent-codex", "robots:sol"),
@@ -3682,7 +4044,7 @@ async fn a_run_bill_takes_the_claimants_class_before_the_runs_model<J: JobsRepos
         let token = &active.metadata["resource_claim"];
         assert_eq!(
             token["allocations"],
-            json!([{"pool": pool, "version": 1, "amount": "1"}]),
+            json!([{"pool": pool, "version": 1, "amount": "1", "reserved": "0", "borrowed": "1"}]),
             "{claimant} holds a slot of its own class, not the declared model's: {token}"
         );
         assert_eq!(
@@ -3717,19 +4079,32 @@ async fn a_run_bill_takes_the_claimants_class_before_the_runs_model<J: JobsRepos
 // 2026-11-08 10:05-10:42Z: a Codex reviewer's worker waited 300 s on the
 // scheduler for w-1 while robots:opus held 4 of 6 — the slot admitted a
 // run no box had room for. The fixture tree is Algedonic's numbers:
-// engineering holds 28 of host:w-1 and its gates reserve 12, so 16 float
-// for the runs of a protocol engineering owns, at 2.5 a worker.
+// engineering holds 28 of host:w-1 and borrows none of the root's rest,
+// its gates reserve 12, and a run's claim stands at build, which reserves
+// none: so 16 float for the runs, at 2.5 a worker (backlog 30c1efe8: the
+// claim is judged at its station, and borrows up its line).
+const ROOT: &str = "00b04483-90c6-46b9-b911-8e19d2a0b410";
 const ENGINEERING: &str = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5";
+const BUILD: &str = "0409a62b-1022-4b1a-8507-a1522171d71b";
+const GATES: &str = "a426acd5-4c77-4ec9-9686-c96cd59b53d7";
+const OPERATIONS: &str = "8d0f3c3e-0000-4000-8000-00000000000a";
 
 fn run_stations() -> Vec<boss_jobs::stations::StationSpec> {
-    let row = |name: &str, id: &str, parent: Option<&str>, allocation: serde_json::Value| {
+    let limited = |name: &str,
+                   id: &str,
+                   parent: Option<&str>,
+                   allocation: serde_json::Value,
+                   borrow_limit: serde_json::Value| {
         serde_json::from_value(
             json!({"name":name,"version":1,"status":"active","title":name,
             "kind":"group","predicate":{"tags_any":[format!("station:{name}")]},"id":id,
             "parent":parent,"mode":"standing","allocation":allocation,
-            "created_at":"2026-11-08T00:00:00Z"}),
+            "borrow_limit":borrow_limit,"created_at":"2026-11-08T00:00:00Z"}),
         )
         .unwrap()
+    };
+    let row = |name: &str, id: &str, parent: Option<&str>, allocation: serde_json::Value| {
+        limited(name, id, parent, allocation, json!({}))
     };
     vec![
         row(
@@ -3738,17 +4113,30 @@ fn run_stations() -> Vec<boss_jobs::stations::StationSpec> {
             None,
             json!({}),
         ),
-        row(
+        limited(
             "engineering",
             ENGINEERING,
             Some("00b04483-90c6-46b9-b911-8e19d2a0b410"),
-            json!({"host:w-1":"28"}),
+            json!({"host:w-1":"28","robots:prop":"6"}),
+            json!({"host:w-1":"0","robots:prop":"2"}),
+        ),
+        row(
+            "build",
+            BUILD,
+            Some(ENGINEERING),
+            json!({"robots:prop":"2"}),
         ),
         row(
             "gates",
-            "a426acd5-4c77-4ec9-9686-c96cd59b53d7",
+            GATES,
             Some(ENGINEERING),
-            json!({"host:w-1":"12"}),
+            json!({"host:w-1":"12","robots:prop":"1"}),
+        ),
+        row(
+            "operations",
+            OPERATIONS,
+            Some("00b04483-90c6-46b9-b911-8e19d2a0b410"),
+            json!({"robots:prop":"1"}),
         ),
     ]
 }
@@ -3761,7 +4149,7 @@ async fn a_run_draws_its_vcpu_from_its_owners_floating_host_share<J: JobsReposit
     let spec: WorkflowSpec = serde_json::from_value(json!({"kind":"host-run","label":"host-run","category":"test","version":1,"status":"active","subject_kinds":["custom"],"owning_team":"platform","created_at":stamp.timestamp,
         "metadata":{"owner":ENGINEERING},
         "steps":[{"title":"start","kind":"trigger","ready_when":"true"},
-            {"title":"building","kind":"task","duration_hours":2,"ready_when":"steps.start.done","resources":{"model":"from-run","vcpu":"2.5"}},
+            {"title":"building","kind":"task","duration_hours":2,"ready_when":"steps.start.done","resources":{"model":"from-run","vcpu":"2.5"},"metadata_defaults":{"at":BUILD}},
             {"title":"done","kind":"outcome","ready_when":"steps.building.done","terminal":{"outcome":"done"}}]})).unwrap();
     f.workflows
         .publish_authored(spec, JobId::new(), stamp.actor(), stamp.timestamp)
@@ -3780,7 +4168,7 @@ async fn a_run_draws_its_vcpu_from_its_owners_floating_host_share<J: JobsReposit
             .await
             .unwrap();
     }
-    let app = claim_router(f);
+    let app = station_claim_router(f).await;
     let run = || {
         nominated(
             f,
@@ -3803,13 +4191,14 @@ async fn a_run_draws_its_vcpu_from_its_owners_floating_host_share<J: JobsReposit
     let token = &held[0].metadata["resource_claim"];
     assert_eq!(
         token["allocations"],
-        json!([{"pool":"host:w-1","version":1,"amount":"2.5"},{"pool":"robots:opus","version":1,"amount":"1"}]),
+        json!([{"pool":"host:w-1","version":1,"amount":"2.5","reserved":"0","borrowed":"2.5"},
+            {"pool":"robots:opus","version":1,"amount":"1","reserved":"0","borrowed":"1"}]),
         "the slot and the host vCPU are one claim: {token}"
     );
     assert_eq!(
         token["bill"]["host"],
-        json!({"node":"w-1","station":"engineering"}),
-        "the record names the box and the station whose share it drew: {token}"
+        json!({"node":"w-1","station":"build"}),
+        "the record names the box and the claim station whose line it drew on: {token}"
     );
     // The seventh is refused at the claim door, on the HOST pool, by name,
     // though robots:opus has four slots free.
@@ -3840,6 +4229,120 @@ async fn a_run_draws_its_vcpu_from_its_owners_floating_host_share<J: JobsReposit
         .await
         .assert_status(StatusCode::NO_CONTENT);
     claim_as(&app, &seventh, "emp-runner")
+        .await
+        .assert_status(StatusCode::OK);
+}
+
+// A BILLED CLAIM WHOSE STATION WAS NOT RESOLVED IS REFUSED, NEVER JUDGED AT
+// THE ROOT (review 87c07f9c B1, item bf2310ed). Measured by that review on
+// both adapters at a4055efd: the claim door records the claim station
+// best-effort, and a registry it could not read (a failed list_active, or
+// none wired) recorded none, so the adapters judged the claim on the line
+// [algedonic] and placed a build step's vCPU on host:forge, the box with
+// the most ROOT room, which no station of its line reserves — answering
+// 200. "Stands at the root" is a recorded station (the root fallback names
+// the root); "no station recorded" now refuses a claim whose bill needs a
+// line, by name, before anything is written. A step with no bill is still
+// claimed: there is nothing to place.
+async fn a_billed_claim_whose_station_was_not_resolved_is_refused_not_judged_at_the_root<
+    J: JobsRepository + 'static,
+>(
+    f: &Fixture<J>,
+    _: &str,
+) {
+    let stamp = boss_core::publisher::EventStamp::new("jobs", ActorId::automation("flow-contract"));
+    let spec: WorkflowSpec = serde_json::from_value(json!({"kind":"host-run","label":"host-run","category":"test","version":1,"status":"active","subject_kinds":["custom"],"owning_team":"platform","created_at":stamp.timestamp,
+        "metadata":{"owner":ENGINEERING},
+        "steps":[{"title":"start","kind":"trigger","ready_when":"true"},
+            {"title":"building","kind":"task","duration_hours":2,"ready_when":"steps.start.done","resources":{"model":"from-run","vcpu":"2.5"},"metadata_defaults":{"at":BUILD}},
+            {"title":"astray","kind":"task","duration_hours":2,"ready_when":"steps.start.done","resources":{"model":"from-run"},"metadata_defaults":{"at":"00000000-0000-4000-8000-0000000000ff"}},
+            {"title":"notes","kind":"task","ready_when":"steps.start.done"},
+            {"title":"done","kind":"outcome","ready_when":"steps.building.done AND steps.astray.done AND steps.notes.done","terminal":{"outcome":"done"}}]})).unwrap();
+    f.workflows
+        .publish_authored(spec, JobId::new(), stamp.actor(), stamp.timestamp)
+        .await
+        .unwrap();
+    for pool in [
+        json!({"name":"robots:opus","version":1,"status":"active","unit":"slot","kind":"flow","capacity":{"state":"configured","amount":"10"},"models":["opus-5-5"],"created_at":stamp.timestamp}),
+        json!({"name":"host:w-1","version":1,"status":"active","unit":"vCPU","kind":"flow","shape":"capacity","capacity":{"state":"configured","amount":"32"},"created_at":stamp.timestamp}),
+        // The review's bait: a box no station reserves, with more root room
+        // than w-1 leaves the root (32 - 28 = 4).
+        json!({"name":"host:forge","version":1,"status":"active","unit":"vCPU","kind":"flow","shape":"capacity","capacity":{"state":"configured","amount":"16"},"created_at":stamp.timestamp}),
+    ] {
+        f.pools
+            .publish_declared(
+                serde_json::from_value(pool).unwrap(),
+                stamp.actor(),
+                stamp.timestamp,
+            )
+            .await
+            .unwrap();
+    }
+    let step = |slug: &'static str| {
+        nominated(
+            f,
+            &stamp,
+            "host-run",
+            slug,
+            json!({"model": "opus-5-5"}),
+            None,
+        )
+    };
+    let untouched = |after: &Step, why: &str| {
+        assert_eq!(after.status, StepStatus::Ready, "{why}");
+        assert_eq!(after.assignee_id, None, "{why}");
+        assert!(
+            after.metadata.get("resource_claim").is_none()
+                && after.metadata.get("waiting_on").is_none(),
+            "{why}: nothing is written to the step: {}",
+            after.metadata
+        );
+    };
+    // The control: the door resolves build, and the vCPU goes on the box
+    // build's line reserves.
+    let resolving = station_claim_router(f).await;
+    let control = step("building").await;
+    claim_as(&resolving, &control, "emp-runner")
+        .await
+        .assert_status(StatusCode::OK);
+    let held = f.jobs.get_step(&control.id).await.unwrap().unwrap();
+    assert_eq!(
+        held.metadata["resource_claim"]["bill"]["host"],
+        json!({"node":"w-1","station":"build"}),
+        "{}",
+        held.metadata
+    );
+    // No registry: the state a failed list_active leaves the door in.
+    let blind = claim_router(f);
+    let unresolved = step("building").await;
+    let refused = claim_as(&blind, &unresolved, "emp-runner").await;
+    refused.assert_status(StatusCode::SERVICE_UNAVAILABLE);
+    let text = refused.body_text();
+    assert!(
+        text.contains("claim station") && text.contains("not claimed"),
+        "the refusal names what it could not resolve: {text}"
+    );
+    untouched(
+        &f.jobs.get_step(&unresolved.id).await.unwrap().unwrap(),
+        "an unresolved claim station",
+    );
+    // A registry that answers, and a declaration naming no tree station:
+    // refused by name too, never read as the root.
+    let astray = step("astray").await;
+    let refused = claim_as(&resolving, &astray, "emp-runner").await;
+    refused.assert_status(StatusCode::CONFLICT);
+    let text = refused.body_text();
+    assert!(
+        text.contains("claim station") && text.contains("not claimed"),
+        "the refusal names what it could not resolve: {text}"
+    );
+    untouched(
+        &f.jobs.get_step(&astray.id).await.unwrap().unwrap(),
+        "a declaration naming no tree station",
+    );
+    // A step with no bill needs no line: still claimed, station or none.
+    let notes = step("notes").await;
+    claim_as(&blind, &notes, "emp-runner")
         .await
         .assert_status(StatusCode::OK);
 }
@@ -3895,7 +4398,7 @@ async fn a_run_handed_to_its_gate_frees_its_model_slot_for_the_next_dispatch<
             .await
             .unwrap();
     }
-    let app = claim_router(f);
+    let app = station_claim_router(f).await;
     let run = json!({"packet": "5b1d2c3e-0000-4000-8000-0000000000aa", "step": "build",
         "agent": "emp-runner", "model": "opus-5-5", "budget_usd": 5.0, "effort": "high"});
     let mut a = nominated(f, &stamp, "agent-run", "building", run.clone(), None).await;
@@ -3916,8 +4419,8 @@ async fn a_run_handed_to_its_gate_frees_its_model_slot_for_the_next_dispatch<
     let claimed = f.jobs.get_step(&a.id).await.unwrap().unwrap();
     let claim_id = claimed.metadata["resource_claim"]["id"].clone();
     assert!(claim_id.is_string(), "{}", claimed.metadata);
-    let both = json!([{"pool": "host:w-1", "version": 1, "amount": "2.5"},
-        {"pool": "robots:opus", "version": 1, "amount": "1"}]);
+    let both = json!([{"pool": "host:w-1", "version": 1, "amount": "2.5", "reserved": "0", "borrowed": "2.5"},
+        {"pool": "robots:opus", "version": 1, "amount": "1", "reserved": "0", "borrowed": "1"}]);
     assert_eq!(
         claimed.metadata["resource_claim"]["allocations"], both,
         "A's one claim holds the slot and the host vCPU: {}",
@@ -4008,7 +4511,7 @@ async fn a_run_whose_profile_binds_no_worker_draws_no_host_vcpu<J: JobsRepositor
             .await
             .unwrap();
     }
-    let app = claim_router(f);
+    let app = station_claim_router(f).await;
     let run = |profile: &str| {
         nominated(
             f,
@@ -4048,7 +4551,7 @@ async fn a_run_whose_profile_binds_no_worker_draws_no_host_vcpu<J: JobsRepositor
     let token = &held.metadata["resource_claim"];
     assert_eq!(
         token["allocations"],
-        json!([{"pool":"robots:opus","version":1,"amount":"1"}]),
+        json!([{"pool":"robots:opus","version":1,"amount":"1","reserved":"0","borrowed":"1"}]),
         "an analyst holds its slot and no host vCPU: {token}"
     );
     assert_eq!(
@@ -4058,17 +4561,181 @@ async fn a_run_whose_profile_binds_no_worker_draws_no_host_vcpu<J: JobsRepositor
     );
 }
 
-// READERS GO FIRST (backlog 30c1efe8; review 6fdc1391 P1). A claim token
-// is durable: release, identity binding, expiry and replay each decode it
-// from the record, so a token one replica writes must be readable by
-// every replica still running during a rolling deploy, and after a
-// rollback. The reader before version 3 is frozen here exactly as main
-// declared it at e11ff0d9 (crates/core/boss-jobs/src/flow_resources.rs):
-// `Claim`, `Demand`, `Share` and `Allocation`, each refusing an unknown
-// field, behind the version guard `1 | 2`. The token the claim door
-// persists — the richest shape it writes, a robot slot beside a host
-// vCPU drawn on its owner's share — must decode under that reader and
-// re-serialize to the same JSON, so nothing it carries was dropped.
+// CONSERVATION, OVER BOTH ADAPTERS (backlog 30c1efe8; David 2026-11-19:
+// "reserved + lent + free = capacity at every instant"). A seeded walk
+// of claims and exits through the real claim door, each claim standing at
+// a station of the fixture tree — or at none, which draws at the root —
+// on robots:prop (capacity 12: engineering reserves 6 and borrows at most
+// 2, build 2 and gates 1 under it, operations 1). Before every claim the
+// one rule is asked of the books the adapter's own running tokens imply,
+// and the door must agree with it: admit exactly then, recording the
+// same reserved/borrowed split, else refuse on the pool. After every
+// step, at every station: its children's reservations + lent + free =
+// what it holds, nothing borrows past its limit, and the root borrows
+// nothing.
+async fn conservation_holds_at_every_station_for_any_claim_sequence<J: JobsRepository + 'static>(
+    f: &Fixture<J>,
+    _: &str,
+) {
+    use boss_jobs::flow_resources::{
+        Amount, Capacity, Claim, Demand, Draw, books, line_levels, plan,
+    };
+    const POOL: &str = "robots:prop";
+    let stamp = boss_core::publisher::EventStamp::new("jobs", ActorId::automation("flow-contract"));
+    let spec: WorkflowSpec = serde_json::from_value(json!({"kind":"prop-run","label":"prop-run","category":"test","version":1,"status":"active","subject_kinds":["custom"],"owning_team":"platform","created_at":stamp.timestamp,
+        // No owner: a claim whose step declares no station stands at the
+        // root (the door's root fallback), so the walk draws there too.
+        "metadata":{},
+        "steps":[{"title":"start","kind":"trigger","ready_when":"true"},
+            {"title":"work","kind":"task","duration_hours":2,"ready_when":"steps.start.done","resources":{"model":"prop"}},
+            {"title":"done","kind":"outcome","ready_when":"steps.work.done","terminal":{"outcome":"done"}}]})).unwrap();
+    f.workflows
+        .publish_authored(spec, JobId::new(), stamp.actor(), stamp.timestamp)
+        .await
+        .unwrap();
+    f.pools
+        .publish_declared(
+            serde_json::from_value(json!({"name":POOL,"version":1,"status":"active","unit":"slot","kind":"flow","capacity":{"state":"configured","amount":"12"},"models":["prop-1"],"created_at":stamp.timestamp})).unwrap(),
+            stamp.actor(),
+            stamp.timestamp,
+        )
+        .await
+        .unwrap();
+    let app = station_claim_router(f).await;
+    let stations = run_stations();
+    let capacity = Amount::parse("12").unwrap();
+    let one = Amount::parse("1").unwrap();
+    let total = |amounts: &mut dyn Iterator<Item = &Amount>| -> Amount {
+        amounts.fold(Amount::zero(), |sum, a| sum.checked_add(a).unwrap())
+    };
+    let places = [
+        None,
+        Some(ENGINEERING),
+        Some(BUILD),
+        Some(GATES),
+        Some(OPERATIONS),
+    ];
+    let name_of = |place: Option<&str>| -> String {
+        let id = place.unwrap_or("00b04483-90c6-46b9-b911-8e19d2a0b410");
+        stations
+            .iter()
+            .find(|row| row.id.as_deref() == Some(id))
+            .map(|row| row.name.clone())
+            .unwrap()
+    };
+    let mut seed: u64 = 0x30c1_efe8;
+    let mut next = |n: usize| -> usize {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(seed >> 33).unwrap() % n
+    };
+    let mut running: Vec<(Step, Claim)> = Vec::new();
+    let (mut admitted, mut refused) = (0, 0);
+    for _ in 0..40 {
+        let draws: Vec<Draw> = running
+            .iter()
+            .map(|(_, c)| (c.drawn_at(POOL).map(str::to_owned), one.clone()))
+            .collect();
+        if !running.is_empty() && next(3) == 0 {
+            let (step, claim) = running.remove(next(running.len()));
+            TestRequest::put(format!("/api/jobs/{}/steps/{}", step.job_id, step.id))
+                .as_user("emp-runner", "platform-admin")
+                .json(&json!({"status":"completed","resource_claim_id":claim.id}))
+                .send(&app)
+                .await
+                .assert_status(StatusCode::NO_CONTENT);
+        } else {
+            let place = places[next(places.len())];
+            let mut step = nominated(f, &stamp, "prop-run", "work", json!({}), None).await;
+            if let Some(id) = place {
+                step.metadata = json!({"at": id});
+                f.jobs
+                    .update_step_at(
+                        &step,
+                        stamp.timestamp,
+                        &[stamp.event(boss_jobs::events::STEP_UPDATED, json!(step))],
+                    )
+                    .await
+                    .unwrap();
+            }
+            let decision = Demand {
+                levels: line_levels(&stations, place, POOL, &capacity, &draws).unwrap(),
+                ..Demand::flow(
+                    POOL,
+                    1,
+                    one.clone(),
+                    Capacity::Known(capacity.clone()),
+                    total(&mut draws.iter().map(|(_, a)| a)),
+                )
+            };
+            let response = claim_as(&app, &step, "emp-runner").await;
+            match plan(&[decision]) {
+                Ok(expected) => {
+                    response.assert_status(StatusCode::OK);
+                    let held = f.jobs.get_step(&step.id).await.unwrap().unwrap();
+                    let token = held.metadata["resource_claim"].clone();
+                    assert_eq!(token["version"], 3, "{token}");
+                    assert_eq!(
+                        token["allocations"],
+                        json!(expected),
+                        "the door records the split the rule makes: {token}"
+                    );
+                    let claim: Claim = serde_json::from_value(token).unwrap();
+                    assert_eq!(claim.drawn_at(POOL), Some(name_of(place).as_str()));
+                    running.push((held, claim));
+                    admitted += 1;
+                }
+                Err(why) => {
+                    response.assert_status(StatusCode::CONFLICT);
+                    let waiting = f.jobs.get_step(&step.id).await.unwrap().unwrap();
+                    assert_eq!(waiting.metadata["waiting_on"]["resource"], POOL, "{why}");
+                    refused += 1;
+                }
+            }
+        }
+        let draws: Vec<Draw> = running
+            .iter()
+            .map(|(_, c)| (c.drawn_at(POOL).map(str::to_owned), one.clone()))
+            .collect();
+        for (i, level) in books(&stations, POOL, &capacity, &draws)
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            let reserved = total(&mut level.reserved.values());
+            let conserved = reserved
+                .checked_add(&level.lent().unwrap())
+                .and_then(|t| t.checked_add(&level.free().unwrap()))
+                .unwrap();
+            assert_eq!(conserved, level.holds, "{} conserves", level.station);
+            let borrowed = level.borrowed().unwrap();
+            if i == 0 {
+                assert!(borrowed.is_zero(), "the root borrows nothing");
+            } else if let Some(limit) = &level.borrow_limit {
+                assert!(borrowed <= *limit, "{} within its limit", level.station);
+            }
+        }
+    }
+    assert!(
+        admitted > 0 && refused > 0,
+        "the walk admits and refuses: {admitted} admitted, {refused} refused"
+    );
+}
+
+// READERS WENT FIRST (backlog 30c1efe8; review 6fdc1391 P1; item
+// bf2310ed). A claim token is durable: release, identity binding, expiry
+// and replay each decode it from the record, so a token one replica writes
+// must be readable by every replica still running. The reader before
+// version 3 is frozen here exactly as main declared it at e11ff0d9
+// (crates/core/boss-jobs/src/flow_resources.rs): `Claim`, `Demand`,
+// `Share` and `Allocation`, each refusing an unknown field, behind the
+// version guard `1 | 2`. It REFUSES what the claim door now writes, by
+// design: the door writes version 3 only because the reader car f980fe46
+// (#1867, proven in prod 2026-11-20T13:03:59Z) put the version-3 reader on
+// every replica first. So this pin states the order the two cars had to
+// land in: a rollback past #1867 is a rollback past the reader of every
+// open claim, and must not be done while one is open.
 mod before_version_three {
     use boss_jobs::flow_resources::{Amount, Capacity};
     use serde::{Deserialize, Serialize};
@@ -4133,7 +4800,7 @@ mod before_version_three {
     }
 }
 
-async fn a_claim_the_door_writes_is_read_by_the_reader_before_version_three<
+async fn a_claim_the_door_writes_is_version_three_which_the_reader_before_it_refuses<
     J: JobsRepository + 'static,
 >(
     f: &Fixture<J>,
@@ -4162,7 +4829,7 @@ async fn a_claim_the_door_writes_is_read_by_the_reader_before_version_three<
             .await
             .unwrap();
     }
-    let app = claim_router(f);
+    let app = station_claim_router(f).await;
     let step = nominated(
         f,
         &stamp,
@@ -4178,17 +4845,401 @@ async fn a_claim_the_door_writes_is_read_by_the_reader_before_version_three<
     let held = f.jobs.get_step(&step.id).await.unwrap().unwrap();
     let token = &held.metadata["resource_claim"];
     assert_eq!(
-        before_version_three::reads(token).as_ref(),
-        Ok(token),
-        "the reader before version 3 reads the token the door wrote, whole"
+        token["version"],
+        json!(3),
+        "the door writes version 3: {token}"
     );
     assert!(
         token["observed"]
             .as_array()
-            .is_some_and(|d| d.iter().any(|d| d.get("share").is_some())),
-        "the token carries the richest shape the door writes, a share: {token}"
+            .is_some_and(|d| d.iter().all(|d| d.get("share").is_none())),
+        "a version-3 token records a line, never a version-2 share: {token}"
     );
-    // The reader this car ships reads it too.
+    assert!(
+        token["allocations"].as_array().is_some_and(|a| a
+            .iter()
+            .all(|a| a.get("reserved").is_some() && a.get("borrowed").is_some())),
+        "every allocation states its reserved/borrowed split: {token}"
+    );
+    let refused = before_version_three::reads(token);
+    assert!(
+        refused.is_err(),
+        "the reader before version 3 cannot read a version-3 token, which is why it went first: {refused:?}"
+    );
+    // The reader every replica runs since #1867 reads it, whole.
     let claim: boss_jobs::flow_resources::Claim = serde_json::from_value(token.clone()).unwrap();
     claim.validate().unwrap();
+    assert_eq!(serde_json::to_value(&claim).unwrap(), *token);
+}
+
+// ---------------------------------------------------------------------------
+// A CLAIM'S RECORD STAYS UNDER THE PACKET BUDGET (review 7f932036 P2, item
+// bf2310ed). Measured by that review on the in-memory adapter, through this
+// router: 4,000 sibling rows under the root, each with a ~250-byte name and a
+// ZERO reservation of robots:opus — every one passing station_lint — made the
+// claim door store a 1,037,460-byte step (packet budget 737,280, event bound
+// 983,040) and record a 2,074,986-byte fact, because every level of a v3
+// claim's line carried every child's reservation by name. The PostgreSQL leg
+// was not measured there; it runs here. A deep line, which no witness can
+// shorten, is refused before anything is written.
+// ---------------------------------------------------------------------------
+
+const WIDE_SIBLINGS: usize = 4000;
+const DEEP_LINE: usize = 400;
+
+fn fixture_station_id(group: u32, i: usize) -> String {
+    format!("00000000-0000-4000-{group:04x}-{i:012}")
+}
+
+/// `run_stations`, plus the review's 4,000 zero-reservation siblings under
+/// the root, plus a line [`DEEP_LINE`] stations deep under the root, each
+/// with a 1,000-byte name and no reservation.
+fn wide_stations() -> Vec<boss_jobs::stations::StationSpec> {
+    let mut rows = run_stations();
+    let root = rows[0].id.clone();
+    let template = rows[3].clone();
+    let zero = boss_jobs::resources::Quantity::parse("0").unwrap();
+    for i in 0..WIDE_SIBLINGS {
+        let mut row = template.clone();
+        row.name = format!("budget-{i:04}-{}", "x".repeat(240));
+        row.id = Some(fixture_station_id(0x8001, i));
+        row.parent = root.clone();
+        row.allocation.clear();
+        row.allocation.insert("robots:opus".into(), zero.clone());
+        row.borrow_limit.clear();
+        boss_jobs::station_lint::gate_active(&row).unwrap();
+        rows.push(row);
+    }
+    let mut parent = root;
+    for i in 0..DEEP_LINE {
+        let mut row = template.clone();
+        row.name = format!("deep-{i:03}-{}", "y".repeat(1000));
+        row.id = Some(fixture_station_id(0x8002, i));
+        row.parent = parent;
+        row.allocation.clear();
+        row.borrow_limit.clear();
+        boss_jobs::station_lint::gate_active(&row).unwrap();
+        parent = row.id.clone();
+        rows.push(row);
+    }
+    rows
+}
+
+boss_testing::adapters_agree! {
+    adapters {
+        in_memory => {
+            let pools=Arc::new(boss_jobs::pools::InMemoryPools::default());
+            let workflows=Arc::new(boss_jobs::registry::InMemoryWorkflows::for_fixture());
+            let jobs=Arc::new(boss_jobs::InMemoryJobs::new().with_workflows(workflows.clone()).with_resource_pools(pools.clone()).with_station_rows(wide_stations()));
+            (Fixture{jobs,pools,workflows,log:None},())
+        },
+        postgres => {
+            let db=TestDb::new().await;
+            let stations=boss_jobs::stations::PgStations::new(db.pool.clone());
+            for row in wide_stations() {
+                boss_jobs::stations::StationRegistry::publish_declared(&stations, row, &ActorId::automation("flow-contract"), Utc::now()).await.unwrap();
+            }
+            (Fixture{jobs:Arc::new(PgJobs::for_fixture(db.pool.clone())),pools:Arc::new(PgPools::new(db.pool.clone())),workflows:Arc::new(PgWorkflows::for_fixture(db.pool.clone())),log:Some(db.pool.clone())},db)
+        },
+    }
+    cases {
+        a_claim_on_a_wide_tree_records_a_bounded_witness_under_the_packet_budget,
+        a_claim_whose_record_would_pass_the_packet_budget_is_refused_and_writes_nothing,
+    }
+}
+
+/// The committed log, drained WHOLE: the wide fixture's 4,400 station
+/// publishes stand in the outbox ahead of any claim, past one batch of
+/// [`committed_log`].
+async fn whole_committed_log<J>(f: &Fixture<J>) {
+    if let Some(pool) = &f.log {
+        let bus: Arc<dyn EventBus> = RecordingEventBus::new();
+        while boss_events::outbox::drain_outbox_once(pool, &bus, 500)
+            .await
+            .unwrap()
+            .delivered
+            > 0
+        {}
+    }
+}
+
+/// The claim router with [`wide_stations`] in the station registry, so a
+/// step's declared `at` resolves to a station of the deep line.
+async fn wide_station_claim_router<J: JobsRepository + 'static>(f: &Fixture<J>) -> axum::Router {
+    use boss_jobs::stations::{InMemoryStations, PgStations, StationRegistry};
+    let stations: Arc<dyn StationRegistry> = match &f.log {
+        Some(pool) => Arc::new(PgStations::new(pool.clone())),
+        None => {
+            let stations = InMemoryStations::new();
+            for row in wide_stations() {
+                stations
+                    .publish_declared(row, &ActorId::automation("flow-contract"), Utc::now())
+                    .await
+                    .unwrap();
+            }
+            Arc::new(stations)
+        }
+    };
+    router_with_stations(f, Some(stations))
+}
+
+async fn publish_wide_fixture<J: JobsRepository + 'static>(
+    f: &Fixture<J>,
+    stamp: &boss_core::publisher::EventStamp,
+) {
+    // `building` stands at the root, declared: the witness test reads the
+    // root's book, and a billed claim is judged only at a station the door
+    // resolved (review 87c07f9c B1).
+    let spec: WorkflowSpec = serde_json::from_value(json!({"kind":"host-run","label":"host-run","category":"test","version":1,"status":"active","subject_kinds":["custom"],"owning_team":"platform","created_at":stamp.timestamp,
+        "metadata":{"owner":ENGINEERING},
+        "steps":[{"title":"start","kind":"trigger","ready_when":"true"},
+            {"title":"building","kind":"task","duration_hours":2,"ready_when":"steps.start.done","resources":{"model":"from-run","vcpu":"2.5"},"metadata_defaults":{"at":ROOT}},
+            {"title":"deep","kind":"task","duration_hours":2,"ready_when":"steps.start.done","resources":{"model":"from-run"},"metadata_defaults":{"at":fixture_station_id(0x8002, DEEP_LINE - 1)}},
+            {"title":"done","kind":"outcome","ready_when":"steps.building.done AND steps.deep.done","terminal":{"outcome":"done"}}]})).unwrap();
+    f.workflows
+        .publish_authored(spec, JobId::new(), stamp.actor(), stamp.timestamp)
+        .await
+        .unwrap();
+    for pool in [
+        json!({"name":"robots:opus","version":1,"status":"active","unit":"slot","kind":"flow","capacity":{"state":"configured","amount":"10"},"models":["opus-5-5"],"created_at":stamp.timestamp}),
+        json!({"name":"host:w-1","version":1,"status":"active","unit":"vCPU","kind":"flow","shape":"capacity","capacity":{"state":"configured","amount":"32"},"created_at":stamp.timestamp}),
+    ] {
+        f.pools
+            .publish_declared(
+                serde_json::from_value(pool).unwrap(),
+                stamp.actor(),
+                stamp.timestamp,
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// The review's reproducer, ported: the claim is admitted exactly as on
+/// the narrow tree (zero reservations change no capacity), its stored step
+/// is under the packet budget, and every fact its claim and its completion
+/// record is under the event bound, measured by the outbox's own encoder.
+async fn a_claim_on_a_wide_tree_records_a_bounded_witness_under_the_packet_budget<
+    J: JobsRepository + 'static,
+>(
+    f: &Fixture<J>,
+    _: &str,
+) {
+    let stamp = boss_core::publisher::EventStamp::new("jobs", ActorId::automation("flow-contract"));
+    publish_wide_fixture(f, &stamp).await;
+    let app = wide_station_claim_router(f).await;
+    let step = nominated(
+        f,
+        &stamp,
+        "host-run",
+        "building",
+        json!({"model": "opus-5-5"}),
+        None,
+    )
+    .await;
+    claim_as(&app, &step, "emp-runner")
+        .await
+        .assert_status(StatusCode::OK);
+    let held = f.jobs.get_step(&step.id).await.unwrap().unwrap();
+    let stored_bytes = serde_json::to_vec(&held).unwrap().len();
+    assert!(
+        stored_bytes < boss_jobs::packet_budget::BUDGET,
+        "the claim door stored {stored_bytes} bytes, past the packet budget {}",
+        boss_jobs::packet_budget::BUDGET
+    );
+    let token = &held.metadata["resource_claim"];
+    let claim: boss_jobs::flow_resources::Claim = serde_json::from_value(token.clone()).unwrap();
+    // The token re-decides itself from its own record on validation, so
+    // the witness is the decision's whole evidence.
+    claim.validate().unwrap();
+    assert_eq!(claim.version, 3);
+    let slot = claim
+        .observed
+        .iter()
+        .find(|d| d.pool == "robots:opus")
+        .unwrap();
+    let root = slot.levels.last().unwrap();
+    assert_eq!(root.station, "algedonic");
+    assert!(
+        root.reserved.len() <= boss_jobs::flow_resources::NAMED_RESERVATIONS,
+        "the root's book names {} reservations",
+        root.reserved.len()
+    );
+    assert_eq!(
+        root.floating().unwrap().to_string(),
+        "10",
+        "4,000 zero reservations float the whole pool, recorded or not"
+    );
+    assert_eq!(
+        token["allocations"],
+        json!([{"pool":"host:w-1","version":1,"amount":"2.5","reserved":"0","borrowed":"2.5"},
+            {"pool":"robots:opus","version":1,"amount":"1","reserved":"0","borrowed":"1"}]),
+        "{token}"
+    );
+    TestRequest::put(format!("/api/jobs/{}/steps/{}", held.job_id, held.id))
+        .as_user("emp-runner", "platform-admin")
+        .json(&json!({"status":"completed", "resource_claim_id": token["id"]}))
+        .send(&app)
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+    whole_committed_log(f).await;
+    let facts = f.jobs.events_for_job(&held.job_id, 100).await.unwrap();
+    assert!(
+        facts
+            .iter()
+            .any(|e| e.kind == boss_jobs::flow_resources::RESERVED),
+        "the claim's fact is in the log"
+    );
+    let biggest = facts
+        .iter()
+        .map(|e| boss_events::outbox::encoded_len(e).unwrap())
+        .max()
+        .unwrap();
+    assert!(
+        biggest < boss_jobs::packet_budget::BUDGET,
+        "the claim and its completion recorded a {biggest}-byte fact, past the packet budget {} \
+         (event bound {}; stored step {stored_bytes})",
+        boss_jobs::packet_budget::BUDGET,
+        boss_jobs::packet_budget::BOUND
+    );
+}
+
+/// A line no witness can shorten: the claim stands 400 stations deep, each
+/// level a 1,000-byte name, so its `jobs.step.reserved` fact — the claim
+/// and the step carrying it — would encode past the packet budget. It is
+/// refused at the claim door, 413, naming the budget, and NOTHING is
+/// written: no token on the step, no held allocation, no fact.
+async fn a_claim_whose_record_would_pass_the_packet_budget_is_refused_and_writes_nothing<
+    J: JobsRepository + 'static,
+>(
+    f: &Fixture<J>,
+    _: &str,
+) {
+    let stamp = boss_core::publisher::EventStamp::new("jobs", ActorId::automation("flow-contract"));
+    publish_wide_fixture(f, &stamp).await;
+    let app = wide_station_claim_router(f).await;
+    let step = nominated(
+        f,
+        &stamp,
+        "host-run",
+        "deep",
+        json!({"model": "opus-5-5"}),
+        None,
+    )
+    .await;
+    let refused = claim_as(&app, &step, "emp-runner").await;
+    refused.assert_status(StatusCode::PAYLOAD_TOO_LARGE);
+    let text = refused.body_text();
+    assert!(
+        text.starts_with(boss_jobs::packet_budget::REFUSAL_PREFIX)
+            && text.contains(boss_jobs::flow_resources::RESERVED),
+        "the refusal names the budget and the claim's fact: {text}"
+    );
+    let after = f.jobs.get_step(&step.id).await.unwrap().unwrap();
+    assert_eq!(after.status, StepStatus::Ready);
+    assert_eq!(after.assignee_id, None);
+    assert!(
+        after.metadata.get("resource_claim").is_none()
+            && after.metadata.get("waiting_on").is_none(),
+        "nothing was written to the step: {}",
+        after.metadata
+    );
+    if let Some(pool) = &f.log {
+        let rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM step_resource_claims WHERE step_id=$1")
+                .bind(*step.id.inner().as_uuid())
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, 0, "no claim row survives the refusal");
+    }
+    whole_committed_log(f).await;
+    let facts = f.jobs.events_for_job(&step.job_id, 100).await.unwrap();
+    assert!(
+        facts
+            .iter()
+            .any(|e| e.kind == boss_jobs::events::JOB_CREATED),
+        "control: the log read answers this packet's facts"
+    );
+    assert!(
+        !facts.iter().any(|e| {
+            e.kind == boss_jobs::flow_resources::RESERVED
+                || e.kind == boss_jobs::flow_resources::REFUSED
+                || (e.kind == boss_jobs::events::STEP_UPDATED
+                    && e.payload["assignee_id"] == json!("emp-runner"))
+        }),
+        "no claim fact was recorded: {:?}",
+        facts.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>()
+    );
+    // The pool is untouched: a claim on the short line still takes a slot.
+    let short = nominated(
+        f,
+        &stamp,
+        "host-run",
+        "building",
+        json!({"model": "opus-5-5"}),
+        None,
+    )
+    .await;
+    claim_as(&app, &short, "emp-runner")
+        .await
+        .assert_status(StatusCode::OK);
+}
+
+/// Review 167ef7c8: an unbilled legacy claim must still read a D1/2a
+/// numeric resource amount on another step of its immutable protocol pin.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_legacy_claim_reads_a_historical_numeric_pin() {
+    let db = TestDb::new().await;
+    let f = Fixture {
+        log: Some(db.pool.clone()),
+        jobs: Arc::new(PgJobs::for_fixture(db.pool.clone())),
+        pools: Arc::new(PgPools::new(db.pool.clone())),
+        workflows: Arc::new(PgWorkflows::for_fixture(db.pool.clone())),
+    };
+    let stamp = seed_fixture_with_bill(
+        &f,
+        json!({"state":"configured","amount":"2"}),
+        json!({"vcpu":"1"}),
+    )
+    .await;
+    sqlx::query("UPDATE workflows SET steps=jsonb_set(steps,'{1,resources,vcpu}','1'::jsonb) WHERE kind='flow-contract'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let mut job = Job::new(
+        "flow-contract",
+        Subject::new("custom", "flow-contract"),
+        "Historical pin",
+        "emp-owner",
+        Priority::Standard,
+        stamp.timestamp.date_naive(),
+    );
+    job.workflow_version = 1;
+    f.jobs
+        .create_job_at(
+            &job,
+            stamp.timestamp,
+            &[stamp.event(boss_jobs::events::JOB_CREATED, json!(job))],
+        )
+        .await
+        .unwrap();
+    let mut step = Step::new(job.id, "task", "Start", 0);
+    step.spec_slug = Some("start".into());
+    step.status = StepStatus::Ready;
+    f.jobs
+        .add_step_at(
+            &step,
+            stamp.timestamp,
+            &[stamp.event(boss_jobs::events::STEP_CREATED, json!(step))],
+        )
+        .await
+        .unwrap();
+    let claimed = f
+        .jobs
+        .claim_step_displacing_at(&step.id, "emp-two", &[], &stamp, &[])
+        .await
+        .expect("a legacy unbilled claim on a historical numeric pin");
+    assert_eq!(claimed.status, StepStatus::Active);
+    assert_eq!(claimed.assignee_id.as_deref(), Some("emp-two"));
 }

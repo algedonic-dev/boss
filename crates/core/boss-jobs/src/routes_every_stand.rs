@@ -25,16 +25,13 @@
 //!    walked for its dispatch origins only — it draws no protocol line,
 //!    because the map is today's protocols.
 //!
-//! WHY A SEPARATE MODULE, NOT AN EDIT TO `routes.rs`. That file and
-//! `infra/platform/yard/handoffs.toml` are inputs of the move-diagnosis
-//! model's content address (`move_diagnosis::model`,
-//! `registered-agent-handoff-v3` since backlog f9cbf891), pinned byte-for-byte by
-//! `tests/handoff_model_source.rs` and
-//! `tests/move_admission_observation_http.rs`. The diagnosis keeps the
-//! derivation it was deployed with, so its identifier and its answers
-//! stay one fact; the live readers (`http/routes.rs::derived` — the
-//! routes, regions and moves reads and the mover's judge) take this one.
-//! Cars 50ded63d and 3976779c made the same call.
+//! WHY A SEPARATE MODULE, NOT AN EDIT TO `routes.rs`. When this was
+//! written, that file and `infra/platform/yard/handoffs.toml` were
+//! inputs of the move-diagnosis model's content address, pinned
+//! byte-for-byte, so the live readers (`http/routes.rs::derived` — the
+//! routes, regions and moves reads and the mover's judge) took this
+//! module instead. That model was deleted with the correction ledger
+//! (backlog a9c424ee); nothing holds `routes.rs` fixed any longer.
 //!
 //! No second walk: the protocol walk is `routes::walk` itself, and the
 //! regions a step is ready in are read off the placements it asks for —

@@ -99,8 +99,13 @@ async fn a_new_step_is_stamped_with_the_version_that_serves_its_kind<R: JobsRepo
         .iter()
         .map(|s| stamp.event(STEP_CREATED, step_state_payload(s)))
         .collect();
+    let job = job(job_id);
+    let birth = stamp.event(
+        boss_jobs::events::JOB_CREATED,
+        serde_json::to_value(&job).expect("job birth"),
+    );
     let admission = repo
-        .create_job_with_steps_at(&job(job_id), &steps, Utc::now(), &[], &step_events)
+        .create_job_with_steps_at(&job, &steps, Utc::now(), &[birth], &step_events)
         .await
         .expect("admit the packet");
     assert_eq!(admission, boss_jobs::Admission::Admitted);

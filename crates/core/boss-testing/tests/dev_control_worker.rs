@@ -10,6 +10,8 @@ fn the_dev_controller_preserves_its_worker_and_receipt_contract() {
         "dev-build_test.py",
         "dev-declaration_test.py",
         "dev-lifecycle_test.py",
+        "worker-observation-retention_test.py",
+        "receipt-archive_test.py",
         "control-artifact_test.py",
         "activate-control_test.py",
         "control-tools_test.py",

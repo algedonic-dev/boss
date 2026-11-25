@@ -52,9 +52,10 @@
 //! `PgFileRepository` records are not the port's to answer — the double
 //! records none — and are not judged here.
 
+use boss_content::files::types::{detached_pin_refusal, pinned_refusal};
 use boss_content::files::{
-    FileError, FileRef, FileRefDraft, FileRepository, InMemoryFileRepository, PgFileRepository,
-    ResourceKind, ResourceRef,
+    FileError, FilePin, FileRef, FileRefDraft, FileRepository, InMemoryFileRepository,
+    PgFileRepository, PinOutcome, ResourceKind, ResourceRef,
 };
 use boss_core::actor::ActorId;
 use boss_core::publisher::EventStamp;
@@ -78,6 +79,9 @@ boss_testing::adapters_agree! {
         a_taken_object_key_is_refused_naming_the_sha256_even_after_a_detach,
         a_taken_id_is_refused_and_changes_nothing,
         a_negative_size_is_refused_and_writes_nothing,
+        a_pinned_file_refuses_its_detach_naming_the_packet_and_key,
+        a_second_pin_keeps_the_first_and_writes_nothing,
+        a_pin_is_refused_on_a_detached_or_missing_file_or_without_its_reference,
     }
 }
 
@@ -185,6 +189,7 @@ async fn a_file_reads_back_as_written_on_every_target_kind<R: FileRepository>(
             uploaded_by: "emp-uploader".into(),
             uploaded_at: at(9, n as u32),
             deleted_at: None,
+            pin: None,
         };
         assert_eq!(put(r, d).await, want, "{adapter}: insert on {kind:?}");
         assert_eq!(
@@ -392,6 +397,126 @@ async fn a_negative_size_is_refused_and_writes_nothing<R: FileRepository>(r: &R,
             .await
             .expect("list_for")
             .is_empty(),
+        "{adapter}"
+    );
+}
+
+// ----- evidence pins (design 6ab85352 car 3, backlog 4f8783fb) -------------
+//
+// A hash in a packet's metadata naming bytes a detach and a 30-day
+// sweep may delete is a mutable attachment posing as evidence. So a
+// file a packet references as `$evidence` is pinned: the pin refuses
+// its detach and is never released.
+
+fn pin_for(packet: &str, key: &str, when: DateTime<Utc>) -> FilePin {
+    FilePin {
+        packet: packet.into(),
+        key: key.into(),
+        pinned_by: "emp-pinner".into(),
+        pinned_at: when,
+    }
+}
+
+/// A pin answers the row carrying it; a detach of the pinned row is
+/// refused as `Conflict` naming the packet and key that hold it, and
+/// the row stays live on its target's list.
+async fn a_pinned_file_refuses_its_detach_naming_the_packet_and_key<R: FileRepository>(
+    r: &R,
+    adapter: &str,
+) {
+    let row = put(r, draft(1, job("job-1"), "ev", at(9, 0))).await;
+    let pin = pin_for("6cd6c935", "receipt", at(9, 30));
+    let pinned = FileRef {
+        pin: Some(pin.clone()),
+        ..row
+    };
+    assert_eq!(
+        r.pin(id(1), pin.clone(), &stamp()).await.expect("pin"),
+        PinOutcome::Pinned(pinned.clone()),
+        "{adapter}"
+    );
+    assert_eq!(
+        r.get(id(1)).await.expect("get"),
+        Some(pinned.clone()),
+        "{adapter}"
+    );
+    match r.soft_delete(id(1), at(10, 0), "emp-x", &stamp()).await {
+        Err(FileError::Conflict(msg)) => {
+            assert_eq!(msg, pinned_refusal(id(1), &pin), "{adapter}");
+            assert!(
+                msg.contains("6cd6c935") && msg.contains("receipt"),
+                "{adapter}: {msg}"
+            );
+        }
+        other => panic!("{adapter}: detach of a pinned file answered {other:?}"),
+    }
+    assert_eq!(
+        r.list_for(&job("job-1")).await.expect("list_for"),
+        vec![pinned],
+        "{adapter}"
+    );
+}
+
+/// A pin is permanent and the first one is kept: pinning again — the
+/// same reference retried, or another packet's — answers
+/// `AlreadyPinned` with the FIRST pin and changes nothing.
+async fn a_second_pin_keeps_the_first_and_writes_nothing<R: FileRepository>(r: &R, adapter: &str) {
+    put(r, draft(1, job("job-1"), "ev", at(9, 0))).await;
+    let first = pin_for("p-1", "k-1", at(9, 30));
+    r.pin(id(1), first.clone(), &stamp()).await.expect("pin");
+    let held = r.get(id(1)).await.expect("get").expect("row");
+    for again in [first.clone(), pin_for("p-2", "k-2", at(11, 0))] {
+        assert_eq!(
+            r.pin(id(1), again, &stamp()).await.expect("re-pin"),
+            PinOutcome::AlreadyPinned(held.clone()),
+            "{adapter}"
+        );
+    }
+    assert_eq!(held.pin, Some(first), "{adapter}");
+    assert_eq!(r.get(id(1)).await.expect("get"), Some(held), "{adapter}");
+}
+
+/// A pin is refused, writing nothing: on a detached row (its bytes are
+/// already on their way to the sweep), on an unknown id, and when it
+/// names no packet or no key.
+async fn a_pin_is_refused_on_a_detached_or_missing_file_or_without_its_reference<
+    R: FileRepository,
+>(
+    r: &R,
+    adapter: &str,
+) {
+    put(r, draft(1, job("job-1"), "gone", at(9, 0))).await;
+    detach(r, 1, at(10, 0)).await;
+    match r.pin(id(1), pin_for("p", "k", at(11, 0)), &stamp()).await {
+        Err(FileError::Conflict(msg)) => {
+            assert_eq!(msg, detached_pin_refusal(id(1)), "{adapter}")
+        }
+        other => panic!("{adapter}: pin of a detached file answered {other:?}"),
+    }
+    assert_eq!(
+        r.get(id(1)).await.expect("get").expect("row").pin,
+        None,
+        "{adapter}"
+    );
+
+    match r.pin(id(9), pin_for("p", "k", at(11, 0)), &stamp()).await {
+        Err(FileError::NotFound(msg)) => assert_eq!(msg, id(9).to_string(), "{adapter}"),
+        other => panic!("{adapter}: pin of a missing id answered {other:?}"),
+    }
+
+    put(r, draft(2, job("job-1"), "live", at(9, 0))).await;
+    for (packet, key) in [("", "k"), ("p", " ")] {
+        match r
+            .pin(id(2), pin_for(packet, key, at(11, 0)), &stamp())
+            .await
+        {
+            Err(FileError::Validation(_)) => {}
+            other => panic!("{adapter}: pin ({packet:?}, {key:?}) answered {other:?}"),
+        }
+    }
+    assert_eq!(
+        r.get(id(2)).await.expect("get").expect("row").pin,
+        None,
         "{adapter}"
     );
 }

@@ -79,6 +79,20 @@ cycle; it grants no authority and supplies no timer, daemon or wake path.
    native capacity with eligible work is an explicit finding with a next
    action; quiet is not evidence that the queues are healthy.
 
+   Select by registered executor capability and claimant class, not by
+   the coordinator's CLI. Read the supported native adapter and actual
+   account availability before admission; register the run before native
+   execution and preserve its exact START, worker binding and terminal
+   result. An existing seated executor receives work through its ready
+   step nomination or work-session order, never its pane. Reconcile all
+   resource constraints, including station ancestors, host CPU/RAM and
+   bays; free robot units alone do not prove an admissible host. A queued
+   capacity refusal retains its owner, full bounded receipt and next
+   release event before a retry. An unknown constraint is not free, and
+   unchanged constraints do not justify repeatedly pushing a refusal.
+   Source preparation of a new adapter or seat is not activation,
+   credential placement, account recovery or unattended wake evidence.
+
 5. **Keep gate submissions ready.** Builders retain useful targeted
    TDD and mandatory preflight; comprehensive validation belongs in the
    gates. Require a coherent frozen source checkpoint before

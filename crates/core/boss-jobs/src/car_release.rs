@@ -170,6 +170,7 @@ pub fn builder_actor<'a>(car: &'a Value, builder: Option<&'a Value>) -> Option<&
 pub struct BuilderActor {
     actor: Option<String>,
     spellings: Vec<String>,
+    registered_ids: Vec<String>,
 }
 
 impl BuilderActor {
@@ -184,9 +185,13 @@ impl BuilderActor {
                 .is_some_and(|s| s.trim().eq_ignore_ascii_case(actor))
         };
         let mut spellings = vec![actor.to_string()];
+        let mut registered_ids = Vec::new();
         for row in rows {
             let aliases = row["aliases"].as_array().map(Vec::as_slice).unwrap_or(&[]);
             if same(&row["id"]) || aliases.iter().any(same) {
+                if let Some(id) = row["id"].as_str() {
+                    registered_ids.push(id.to_string());
+                }
                 spellings.extend(
                     std::iter::once(&row["id"])
                         .chain(aliases)
@@ -199,6 +204,7 @@ impl BuilderActor {
         Self {
             actor: Some(actor.to_string()),
             spellings,
+            registered_ids,
         }
     }
 
@@ -256,6 +262,65 @@ impl BuilderActor {
             None => Ok(()),
         }
     }
+}
+
+/// Explanatory data only (design d0c1d10f, PARTIAL 6faa8274). Its actor
+/// result comes from the SAME reader and predicate as the review door;
+/// it neither supplies nor replaces a claim, exact-head verdict or native
+/// executor judgement. No packet's arbitrary metadata is copied here.
+/// Values are bounded before a caller prints or retains this view.
+pub fn review_identity_diagnostic(
+    car: &Value,
+    reviewer: Option<&Value>,
+    builder: Result<&BuilderActor, &str>,
+) -> Value {
+    fn text(value: &str) -> Value {
+        if value.is_empty() {
+            Value::Null
+        } else if value.len() > 256 {
+            json!("unavailable: exceeds diagnostic bound")
+        } else {
+            json!(value)
+        }
+    }
+    let mut out = json!({
+        "basis": "recorded identity evidence; explanatory only",
+        "builder_asserted_actor": text(builder_actor(car, None).unwrap_or_default()),
+        "builder_registered_ids": null,
+        "builder_run": text(builder_run(car).unwrap_or_default()),
+        "reviewer_run": reviewer.map(|r| text(str_at(r, "/id"))).unwrap_or(Value::Null),
+        "reviewer_asserted_actor": reviewer.map(|r| text(str_at(r, "/metadata/agent"))).unwrap_or(Value::Null),
+        "reviewer_recorded_filer": reviewer.map(|r| text(str_at(r, &format!("/metadata/{}", crate::opened_by::OPENED_BY_KEY)))).unwrap_or(Value::Null),
+        "authenticated_principal": "unknown",
+        "native_binding": "unavailable: not read by this diagnostic",
+        "complete_review_eligibility": "not judged by this diagnostic",
+        "actor_check": "unknown",
+        "reason": null
+    });
+    match builder {
+        Err(why) => out["reason"] = text(why),
+        Ok(builder) => {
+            out["builder_asserted_actor"] = text(builder.actor.as_deref().unwrap_or_default());
+            out["builder_registered_ids"] = if builder.actor.is_none() {
+                Value::Null
+            } else if builder.registered_ids.len() > 8 {
+                json!("unavailable: exceeds diagnostic bound")
+            } else {
+                Value::Array(builder.registered_ids.iter().map(|id| text(id)).collect())
+            };
+            match reviewer {
+                None => out["actor_check"] = json!("not-judged: no reviewer run supplied"),
+                Some(run) => match builder.independent(run) {
+                    Ok(()) => out["actor_check"] = json!("passes-actor-check-only"),
+                    Err(why) => {
+                        out["actor_check"] = json!("refused");
+                        out["reason"] = text(&why);
+                    }
+                },
+            }
+        }
+    }
+    out
 }
 
 /// The car's builder, read ([`BuilderActor`]): [`builder_actor`] of the
@@ -2773,6 +2838,135 @@ mod tests {
             json!({"id": BUILDER_AGENT, "aliases": [BUILDER_LOGIN]}),
             json!({"id": REVIEWER_AGENT, "aliases": ["reviewer@login.example"]}),
         ]
+    }
+
+    #[tokio::test]
+    async fn review_identity_diagnostic_uses_the_actual_actor_reader_and_marks_unknowns() {
+        let car = built_by(BUILDER_LOGIN);
+        let reader = ReleaseActors(Some(registry()));
+        let builder = read_builder_actor(&reader, &car).await.unwrap();
+        for (actor, expected) in [
+            (BUILDER_AGENT, "refused"),
+            (BUILDER_LOGIN, "refused"),
+            (REVIEWER_AGENT, "passes-actor-check-only"),
+        ] {
+            let run = run_as(json!({"agent": actor}));
+            let evidence = review_identity_diagnostic(&car, Some(&run), Ok(&builder));
+            assert_eq!(evidence["actor_check"], expected);
+            assert_eq!(builder.independent(&run).is_ok(), expected != "refused");
+            assert_eq!(evidence["builder_asserted_actor"], BUILDER_LOGIN);
+            assert_eq!(evidence["builder_registered_ids"], json!([BUILDER_AGENT]));
+            assert_eq!(evidence["authenticated_principal"], "unknown");
+            assert_eq!(
+                evidence["native_binding"],
+                "unavailable: not read by this diagnostic"
+            );
+        }
+        let absent = review_identity_diagnostic(&car, None, Ok(&builder));
+        assert_eq!(
+            absent["actor_check"],
+            "not-judged: no reviewer run supplied"
+        );
+        let unknown = review_identity_diagnostic(&car, None, Err("registry unavailable"));
+        assert_eq!(unknown["actor_check"], "unknown");
+        assert_eq!(unknown["builder_registered_ids"], Value::Null);
+        assert_eq!(unknown["reason"], "registry unavailable");
+    }
+
+    #[tokio::test]
+    async fn review_identity_diagnostic_is_bounded_and_never_turns_actor_separation_into_release() {
+        let car = built_by(BUILDER_LOGIN);
+        let mut rows = registry();
+        rows.push(json!({"id":"ambiguous-builder", "aliases":[BUILDER_LOGIN]}));
+        let builder = read_builder_actor(&ReleaseActors(Some(rows)), &car)
+            .await
+            .unwrap();
+        let mut run = run_as(json!({"agent":REVIEWER_AGENT, "credential":"never copy this"}));
+        run["metadata"]["review"] = review_at(H1, RELEASE, "");
+        let evidence = review_identity_diagnostic(&car, Some(&run), Ok(&builder));
+        assert_eq!(
+            evidence["builder_registered_ids"],
+            json!([BUILDER_AGENT, "ambiguous-builder"])
+        );
+        assert_eq!(evidence["actor_check"], "passes-actor-check-only");
+        assert_eq!(
+            evidence["complete_review_eligibility"],
+            "not judged by this diagnostic"
+        );
+        assert!(
+            vouches_inner(&run, &car, H2, &builder)
+                .unwrap_err()
+                .contains("head")
+        );
+        assert!(!evidence.to_string().contains("never copy this"));
+        let long = "x".repeat(100_000);
+        let evidence = review_identity_diagnostic(&car, Some(&run), Err(&long));
+        assert!(evidence.to_string().len() < 4096);
+        assert_eq!(evidence["reason"], "unavailable: exceeds diagnostic bound");
+        let missing = json!({"metadata":{"agent_run":BUILDER}});
+        let error = read_builder_actor(&ReleaseActors(None), &missing)
+            .await
+            .unwrap_err();
+        let evidence = review_identity_diagnostic(&missing, Some(&run), Err(&error.to_string()));
+        assert_eq!(evidence["actor_check"], "unknown");
+    }
+
+    #[tokio::test]
+    async fn review_identity_diagnostic_names_manual_filers() {
+        let car = built_by(BUILDER_LOGIN);
+        let builder = read_builder_actor(&ReleaseActors(Some(registry())), &car)
+            .await
+            .unwrap();
+        for (filer, expected) in [
+            (BUILDER_LOGIN, "refused"),
+            ("reviewer@login.example", "passes-actor-check-only"),
+        ] {
+            let run = run_as(json!({"agent":REVIEWER_AGENT,"opened_by":filer}));
+            let evidence = review_identity_diagnostic(&car, Some(&run), Ok(&builder));
+            assert_eq!(evidence["actor_check"], expected);
+            assert_eq!(builder.independent(&run).is_ok(), expected != "refused");
+            assert_eq!(evidence["reviewer_recorded_filer"], filer);
+        }
+    }
+
+    #[tokio::test]
+    async fn review_identity_diagnostic_marks_an_unread_registry_unavailable() {
+        let manual_car = json!({"kind":"ship-a-change", "metadata":{}});
+        let builder = read_builder_actor(&ReleaseActors(None), &manual_car)
+            .await
+            .unwrap();
+        let evidence = review_identity_diagnostic(&manual_car, None, Ok(&builder));
+        assert_eq!(evidence["builder_registered_ids"], Value::Null);
+        let car = built_by(BUILDER_LOGIN);
+        let builder = read_builder_actor(&ReleaseActors(Some(vec![])), &car)
+            .await
+            .unwrap();
+        let evidence = review_identity_diagnostic(&car, None, Ok(&builder));
+        assert_eq!(evidence["builder_registered_ids"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn review_identity_diagnostic_does_not_claim_an_unread_registry_snapshot() {
+        let manual_car = json!({"kind":"ship-a-change", "metadata":{}});
+        let builder = read_builder_actor(&ReleaseActors(None), &manual_car)
+            .await
+            .unwrap();
+        let evidence = review_identity_diagnostic(&manual_car, None, Ok(&builder));
+        assert!(
+            !evidence["basis"]
+                .as_str()
+                .unwrap()
+                .contains("one registry snapshot")
+        );
+        let car = built_by(BUILDER_LOGIN);
+        let unavailable =
+            review_identity_diagnostic(&car, None, Err("read stopped before registry"));
+        assert!(
+            !unavailable["basis"]
+                .as_str()
+                .unwrap()
+                .contains("one registry snapshot")
+        );
     }
 
     fn built_by(by: &str) -> Value {

@@ -53,6 +53,8 @@ fn build_output(existing_trigger: bool) -> (String, String, bool) {
     for path in [
         "infra/ops/verbs",
         "infra/platform/workflows",
+        "infra/platform/stations",
+        "infra/platform/harnesses",
         "crates/orchestrators/boss-cli/src",
     ] {
         std::fs::create_dir_all(root.join(path)).unwrap();
@@ -61,6 +63,21 @@ fn build_output(existing_trigger: bool) -> (String, String, bool) {
     write_file(
         &root.join("infra/platform/workflows/fixture.toml"),
         "kind='fixture'",
+    );
+    // build.rs compiles the platform station bundle in for `boss tenant
+    // check` (backlog e9bb77b3) and refuses an empty directory.
+    write_file(
+        &root.join("infra/platform/stations/fixture.toml"),
+        "name='fixture'",
+    );
+    // And the harness roster, which `boss dispatch` reads each CLI
+    // family's session variable from (backlog 5c58d393, S2): build.rs
+    // compiles it in and refuses a missing or empty directory, the same
+    // refusal a real build without it must keep (gate 1722e7b6 went red
+    // here when the fixture lacked it).
+    write_file(
+        &root.join("infra/platform/harnesses/fixture.toml"),
+        "name='fixture'",
     );
     for name in ["build.rs", "workflow_roster.rs"] {
         let source =

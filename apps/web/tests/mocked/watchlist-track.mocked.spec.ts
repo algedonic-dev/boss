@@ -7,6 +7,7 @@
 
 import { expect, test, type Page, type Route } from './_test';
 import { servePeopleRows } from './_smokeMocks';
+import { assignmentPage } from './_assignmentPage';
 
 const EMP = { id: 'emp-david', name: 'David', email: 'd@a', role: 'platform-admin',
   department: 'it', hire_date: '2023-01-01', status: 'active', location: 'loc-hq',
@@ -41,7 +42,7 @@ async function mocks(page: Page) {
   await page.route(/\/api\/session$/, (r) =>
     json(r, { username: 'david', employee_id: 'emp-david', role: 'platform-admin' }));
   await page.route(/\/api\/jobs\/live$/, (r) => json(r, { counts: {}, open_total: 0, recent: [], sim_clock: {} }));
-  await page.route(/\/api\/jobs\/assignments/, (r) => json(r, { mine: [], group: [], data: [] }));
+  await page.route(/\/api\/jobs\/assignments/, (r) => json(r, assignmentPage(r.request().url(), [])));
   await page.route(/\/api\/stations\/my-watchlist\/queue/, (r) => json(r, {
     station: 'my-watchlist', kind: 'actor', discipline: ['recency'], terminal_window_days: 14, total: DATA.length, data: DATA, steps: STEPS,
     lens: { title: 'My watchlist', subtitle: 'What you sent, and where it got to', with_steps: true },
@@ -50,7 +51,7 @@ async function mocks(page: Page) {
 
 test('packets stand at the stop their steps say they reached', async ({ page }) => {
   await mocks(page);
-  await page.goto('/');
+  await page.goto('/me');
 
   const track = page.locator('.watch-track');
   await expect(track).toBeVisible();
@@ -80,7 +81,7 @@ test('an envelope without steps falls back to the list rather than blanking', as
   await page.route(/\/api\/stations\/my-watchlist\/queue/, (r) => json(r, {
     station: 'my-watchlist', kind: 'actor', discipline: ['recency'], terminal_window_days: 14, total: DATA.length, data: DATA,
   }));
-  await page.goto('/');
+  await page.goto('/me');
 
   await expect(page.locator('.watch-track')).toHaveCount(0);
   // Same packets, just not placed.

@@ -33,7 +33,7 @@ import { isPageWrite, pageWrites } from './_smokeMocks';
 import { expect, test, type Page, type Request, type Route } from './_test';
 import { mountPage, openedRequests, recordPageRequests } from './_helpers';
 import { FAILURE_MARKER } from './_routes';
-import { AUDIT_STATS, installSmokeMocks } from './_smokeMocks';
+import { AUDIT_STATS, installSmokeMocks, signInWithPolicy } from './_smokeMocks';
 import { parseRoute as parseRouteAt } from '../../src/router';
 import { pagePath } from '../../src/shell/page-address';
 import type { NavItem } from '../../src/shell/nav-catalog';
@@ -142,7 +142,8 @@ function route(path: string): ReturnType<typeof parseRoute> {
 
 const CATALOGUED = new Set(Object.values(ROUTE_CATALOG).map((i) => pagePath(i as NavItem, ADDRESSES) ?? `unplaced:${i.id}`));
 
-/// The operate tab strip, in order, as ItTabs.svelte declares it — and
+/// The Operations sidebar, in order — the IT tab strip's Operate group
+/// until backlog 92bfcb04, rows of their host station since — and
 /// whether the nav catalog (the ONE list, never a second one) carries
 /// each path. Every served tab belongs to the page-audit catalog
 /// (e52e3017). Car N3 of design e765b3fc
@@ -175,26 +176,30 @@ test.describe('/operations/audit — the page and its names', () => {
   });
 });
 
-test.describe('/operations/audit — the tab links', () => {
-  test('two tabs, each served by the router and catalogued', async ({ page }) => {
+test.describe('/operations/audit — the sidebar rows', () => {
+  test('two rows, each served by the router and catalogued', async ({ page }) => {
     await installAuditReads(page);
+    // The sidebar draws rows for a signed-in role (AppShell `visible`).
+    await signInWithPolicy(page);
     await mountPage(page, PATH, { titleMatch: /Audit Log/ });
-    const tabs = page.locator('nav.it-tabs a');
+    const tabs = page.locator('.shell-sidebar a.shell-nav-item');
     await expect(tabs).toHaveText(TABS.map((t) => t.label));
     for (const t of TABS) {
-      await expect(page.locator('nav.it-tabs').getByRole('link', { name: t.label, exact: true })).toHaveAttribute('href', t.path);
+      await expect(page.locator('.shell-sidebar').getByRole('link', { name: t.label, exact: true })).toHaveAttribute('href', t.path);
       const r = route(t.path);
       expect(r.kind, `${t.path} must not fall to the router's catch-all`).not.toBe('notFound');
       expect(CATALOGUED.has(t.path), `${t.label} catalogued`).toBe(t.catalogued);
     }
-    await expect(page.locator('nav.it-tabs a[aria-current="page"]')).toHaveText('Audit Log');
+    await expect(page.locator('.shell-sidebar a.shell-nav-item-active')).toHaveText('Audit Log');
   });
 
   for (const t of TABS.filter((x) => x.path !== PATH)) {
     test(`"${t.label}" lands on ${t.path} and back returns to the audit log`, async ({ page }) => {
       await installAuditReads(page);
+      // The sidebar draws rows for a signed-in role (AppShell `visible`).
+      await signInWithPolicy(page);
       await mountPage(page, PATH, { titleMatch: /Audit Log/ });
-      await page.locator('nav.it-tabs').getByRole('link', { name: t.label, exact: true }).click();
+      await page.locator('.shell-sidebar').getByRole('link', { name: t.label, exact: true }).click();
       await expect(page).toHaveURL(new RegExp(`${t.path}$`));
       await page.goBack();
       await expect(page).toHaveURL(new RegExp(`${PATH}$`));

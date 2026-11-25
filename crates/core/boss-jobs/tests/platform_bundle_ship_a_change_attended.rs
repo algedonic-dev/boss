@@ -53,12 +53,26 @@ fn the_proven_step_names_the_build_not_a_retired_releases_store() {
     }
 }
 
+/// Each APPENDED terminal, newest last — `attended-qualified` (ec6fc29a)
+/// and `superseded` (backlog 0029b5a6) — leaves a landed packet pinned
+/// to the version before it convertible without a hand: popping one
+/// terminal, or both, is a prior version the conversion admits.
 #[test]
 fn appending_the_terminal_does_not_strand_an_old_landed_packet() {
     let current = ship_a_change();
-    assert_eq!(current.steps.last().unwrap().title, "attended-qualified");
+    let tail: Vec<&str> = current.steps[current.steps.len() - 2..]
+        .iter()
+        .map(|step| step.title.as_str())
+        .collect();
+    assert_eq!(tail, ["attended-qualified", "superseded"]);
+    for appended in 1..=2 {
+        a_prior_without_the_last_converts(&current, appended);
+    }
+}
+
+fn a_prior_without_the_last_converts(current: &boss_jobs::WorkflowSpec, appended: usize) {
     let mut prior = current.clone();
-    prior.steps.pop();
+    prior.steps.truncate(current.steps.len() - appended);
     let at = prior
         .steps
         .iter()
@@ -78,7 +92,7 @@ fn appending_the_terminal_does_not_strand_an_old_landed_packet() {
             )
         })
         .collect();
-    let result = boss_jobs::protocol_conversion::convertibility_for_packet(&prior, &current, &at);
+    let result = boss_jobs::protocol_conversion::convertibility_for_packet(&prior, current, &at);
     assert!(result.is_automatic(), "{result:?}");
     assert_eq!(
         prior.steps.iter().find(|step| step.title == "proven"),

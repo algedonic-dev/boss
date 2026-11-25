@@ -24,6 +24,437 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
+fn scheduling_inventory() -> Value {
+    let pod = |name: &str, assigned: bool| {
+        json!({
+            "metadata": {"namespace": "boss-dev", "name": name, "uid": format!("pod-{name}"),
+                "creationTimestamp": "2026-11-23T11:00:00Z",
+                "labels": {"app.kubernetes.io/part-of": "boss", "boss.dev/purpose": "isolated-build", "boss.dev/session": name},
+                "ownerReferences": [{"kind": "Job", "name": name, "uid": format!("job-{name}"), "controller": true}]},
+            "spec": {"nodeName": if assigned { "w-1" } else { "" },
+                "affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {
+                    "nodeSelectorTerms": [{"matchExpressions": [{"key": "kubernetes.io/hostname", "operator": "In", "values": ["w-1"]}]}]}}}},
+            "status": {"phase": "Pending", "conditions": [{"type": "PodScheduled", "status": if assigned { "True" } else { "False" },
+                "reason": if assigned { "Scheduled" } else { "Unschedulable" },
+                "lastTransitionTime": "2026-11-23T11:30:00Z", "message": "0/6 nodes: 1 Insufficient cpu, 1 Insufficient memory, 5 did not match node affinity"}]}
+        })
+    };
+    json!({
+        "node": {"kind": "Node", "metadata": {"name": "w-1", "uid": "node-w-1"}},
+        "pods": {"kind": "PodList", "metadata": {"resourceVersion": "123"}, "items": [pod("dev-build-wait", false), pod("dev-build-init", true)]},
+        "jobs": {"kind": "JobList", "metadata": {"resourceVersion": "124"}, "items": (["dev-build-wait", "dev-build-init"].map(|name| json!({
+            "metadata": {"namespace": "boss-dev", "name": name, "uid": format!("job-{name}"),
+                "labels": {"app.kubernetes.io/part-of": "boss", "boss.dev/purpose": "isolated-build", "boss.dev/session": name}}
+        })))},
+        "pvcs": {"kind": "PersistentVolumeClaimList", "metadata": {"resourceVersion": "125"}, "items": []},
+        "pvs": {"kind": "PersistentVolumeList", "metadata": {"resourceVersion": "126"}, "items": []}
+    })
+}
+
+fn scheduling_read(inventory: &Value, minutes: &str, end: &str) -> Output {
+    use std::process::Stdio;
+    let mut child = Command::new("python3")
+        .arg(repo_root().join("infra/forge/pod-scheduling.py"))
+        .args(["w-1", minutes, "2026-11-23T12:00:00Z", end])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start scheduling reader");
+    boss_testing::feed_stdin(&mut child, inventory.to_string().as_bytes());
+    child.wait_with_output().expect("reader exits")
+}
+
+/// Scheduling is a current Pod condition, not a retained Event or the
+/// Pending phase of a gate whose init container is already running.
+#[test]
+fn pod_scheduling_observation_separates_current_capacity_from_running_init() {
+    let output = scheduling_read(&scheduling_inventory(), "10", "2026-11-23T12:00:01Z");
+    assert!(output.status.success(), "{}", text(&output));
+    let observation: Value = serde_json::from_slice(&output.stdout).expect("typed observation");
+    assert_eq!(
+        observation["findings"].as_array().expect("findings").len(),
+        1
+    );
+    assert_eq!(observation["findings"][0]["pod_uid"], "pod-dev-build-wait");
+    assert_eq!(
+        observation["findings"][0]["owner_uid"],
+        "job-dev-build-wait"
+    );
+    assert_eq!(observation["findings"][0]["unscheduled_seconds"], 1800);
+    assert_eq!(observation["placed"].as_array().unwrap().len(), 1);
+    assert_eq!(observation["clock_source"], "forge-host-wall-clock");
+    assert_eq!(observation["node_uid"], "node-w-1");
+}
+
+#[test]
+fn pod_scheduling_observation_refuses_unread_ambiguous_or_contradictory_evidence() {
+    let cases = [
+        ("/pods/items", Value::Null),
+        ("/pods/kind", json!("List")),
+        ("/pods/metadata/resourceVersion", json!("")),
+        ("/pods/metadata/continue", json!("more")),
+        ("/pods/metadata/continue", json!(false)),
+        ("/jobs/metadata/resourceVersion", Value::Null),
+        ("/node/metadata/name", json!("foreign")),
+        ("/pods/items/0/metadata/uid", Value::Null),
+        (
+            "/pods/items/0/metadata/ownerReferences/0/uid",
+            json!("reused-name-new-uid"),
+        ),
+        (
+            "/pods/items/0/metadata/labels/boss.dev~1session",
+            json!("other"),
+        ),
+        (
+            "/jobs/items/0/metadata/labels/boss.dev~1purpose",
+            json!("other"),
+        ),
+        (
+            "/pods/items/0/spec/affinity/nodeAffinity/requiredDuringSchedulingIgnoredDuringExecution/nodeSelectorTerms",
+            json!([{}]),
+        ),
+        ("/pods/items/0/status/conditions", json!([])),
+        ("/pods/items/0/status/conditions/0/status", json!("Unknown")),
+        ("/pods/items/0/status/conditions/0/reason", Value::Null),
+        ("/pods/items/0/status/conditions/0/message", Value::Null),
+        (
+            "/pods/items/0/status/conditions/0/lastTransitionTime",
+            json!("2026-11-23T12:01:00Z"),
+        ),
+        (
+            "/pods/items/0/status/conditions/0/lastTransitionTime",
+            json!("2026-11-23T10:00:00Z"),
+        ),
+        ("/pods/items/0/spec/nodeName", json!("w-1")),
+    ];
+    for (path, bad) in cases {
+        let mut inventory = scheduling_inventory();
+        // The continue field is omitted on a complete Kubernetes list.
+        if path == "/pods/metadata/continue" {
+            inventory["pods"]["metadata"]["continue"] = bad;
+        } else {
+            *inventory.pointer_mut(path).expect(path) = bad;
+        }
+        let out = scheduling_read(&inventory, "10", "2026-11-23T12:00:01Z");
+        assert_eq!(out.status.code(), Some(1), "{path}: {}", text(&out));
+        let unknown: Value = serde_json::from_slice(&out.stdout).expect("typed unknown");
+        assert_eq!(unknown["status"], "unknown", "{path}: {unknown}");
+        assert!(
+            unknown.get("findings").is_none(),
+            "not a zero finding verdict: {unknown}"
+        );
+    }
+    let mut inventory = scheduling_inventory();
+    let duplicate = inventory["pods"]["items"][0].clone();
+    inventory["pods"]["items"]
+        .as_array_mut()
+        .unwrap()
+        .push(duplicate);
+    assert_eq!(
+        scheduling_read(&inventory, "10", "2026-11-23T12:00:01Z")
+            .status
+            .code(),
+        Some(1)
+    );
+    let mut inventory = scheduling_inventory();
+    let duplicate = inventory["pods"]["items"][0]["status"]["conditions"][0].clone();
+    inventory["pods"]["items"][0]["status"]["conditions"]
+        .as_array_mut()
+        .unwrap()
+        .push(duplicate);
+    assert_eq!(
+        scheduling_read(&inventory, "10", "2026-11-23T12:00:01Z")
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(
+        scheduling_read(&scheduling_inventory(), "10", "2026-11-23T11:59:59Z")
+            .status
+            .code(),
+        Some(1)
+    );
+}
+
+#[test]
+fn pod_scheduling_observation_reads_current_cause_threshold_and_disappearance() {
+    let mut inventory = scheduling_inventory();
+    inventory["pods"]["items"][0]["status"]["conditions"][0]["lastTransitionTime"] =
+        json!("2026-11-23T11:50:00Z");
+    let at_bound = scheduling_read(&inventory, "10", "2026-11-23T12:00:01Z");
+    let row: Value = serde_json::from_slice(&at_bound.stdout).unwrap();
+    assert!(at_bound.status.success(), "{}", text(&at_bound));
+    assert!(
+        row["findings"].as_array().unwrap().is_empty(),
+        "strictly beyond N: {row}"
+    );
+    let shorter = scheduling_read(&inventory, "5", "2026-11-23T12:00:01Z");
+    let row: Value = serde_json::from_slice(&shorter.stdout).unwrap();
+    assert!(shorter.status.success(), "{}", text(&shorter));
+    assert_eq!(
+        row["findings"].as_array().unwrap().len(),
+        1,
+        "N is caller data"
+    );
+    for message in [
+        "node(s) didn't match Pod's node affinity/selector",
+        "pod has unbound immediate PersistentVolumeClaims",
+        "node(s) had untolerated taint",
+        "preemption: No preemption victims found",
+    ] {
+        inventory["pods"]["items"][0]["status"]["conditions"][0]["message"] = json!(message);
+        let out = scheduling_read(&inventory, "5", "2026-11-23T12:00:01Z");
+        let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(out.status.success(), "{message}: {}", text(&out));
+        assert!(row["findings"].as_array().unwrap().is_empty(), "{row}");
+        assert_eq!(
+            row["waiting"].as_array().unwrap().len(),
+            1,
+            "non-capacity wait remains visible"
+        );
+    }
+    inventory["pods"]["items"] = json!([]);
+    let out = scheduling_read(&inventory, "10", "2026-11-23T12:00:01Z");
+    let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        row["findings"].as_array().unwrap().is_empty(),
+        "a vanished Pod leaves no current finding"
+    );
+}
+
+#[test]
+fn pod_scheduling_observation_does_not_report_a_finished_controllers_retained_pod() {
+    for terminal in ["Complete", "Failed"] {
+        let mut inventory = scheduling_inventory();
+        inventory["jobs"]["items"][0]["status"] =
+            json!({"conditions": [{"type": terminal, "status": "True"}]});
+        let out = scheduling_read(&inventory, "10", "2026-11-23T12:00:01Z");
+        assert!(out.status.success(), "{terminal}: {}", text(&out));
+        let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(
+            row["findings"].as_array().unwrap().is_empty(),
+            "{terminal}: terminal Job leaves no ongoing capacity finding: {row}"
+        );
+    }
+    let mut inventory = scheduling_inventory();
+    inventory["jobs"]["items"][0]["metadata"]["deletionTimestamp"] = json!("2026-11-23T11:59:00Z");
+    let out = scheduling_read(&inventory, "10", "2026-11-23T12:00:01Z");
+    assert!(out.status.success(), "{}", text(&out));
+    let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(row["findings"].as_array().unwrap().is_empty());
+    for terminal in ["Complete", "Failed"] {
+        let mut retry = scheduling_inventory();
+        retry["jobs"]["items"][0]["status"] =
+            json!({"failed": 1, "conditions": [{"type": terminal, "status": "False"}]});
+        let out = scheduling_read(&retry, "10", "2026-11-23T12:00:01Z");
+        assert!(out.status.success(), "{}", text(&out));
+        let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            row["findings"].as_array().unwrap().len(),
+            1,
+            "failed-pod count and {terminal}=False are not a Job terminal"
+        );
+    }
+    for path in ["/pods/items/0/metadata", "/jobs/items/0/metadata"] {
+        let mut bad = scheduling_inventory();
+        bad["jobs"]["items"][0]["status"] =
+            json!({"conditions":[{"type":"Complete","status":"True"}]});
+        bad.pointer_mut(path).unwrap()["deletionTimestamp"] = json!("unread");
+        let out = scheduling_read(&bad, "10", "2026-11-23T12:00:01Z");
+        assert_eq!(out.status.code(), Some(1), "{path}: {}", text(&out));
+    }
+    for (path, value) in [
+        (
+            "/jobs/items/0/status/conditions",
+            json!([{"type":"Complete","status":"True"},{"type":"Complete","status":"True"}]),
+        ),
+        (
+            "/jobs/items/0/status/conditions",
+            json!([{"type":"Complete","status":"True"},{"type":"Failed","status":"True"}]),
+        ),
+        (
+            "/jobs/items/0/status/conditions",
+            json!([{"type":"Complete","status":"Unknown"}]),
+        ),
+        (
+            "/jobs/items/0/status/conditions",
+            json!([{"type":"Complete","status":"True","lastTransitionTime":"2026-11-23T12:01:00Z"}]),
+        ),
+        ("/pods/items/0/spec/nodeName", json!("w-1")),
+        (
+            "/pods/items/0/metadata/ownerReferences/0/uid",
+            json!("other-controller"),
+        ),
+        (
+            "/pods/items/0/status/conditions/0/lastTransitionTime",
+            json!("2026-11-23T12:01:00Z"),
+        ),
+    ] {
+        let mut bad = scheduling_inventory();
+        bad["jobs"]["items"][0]["status"] =
+            json!({"conditions":[{"type":"Complete","status":"True"}]});
+        *bad.pointer_mut(path).unwrap() = value;
+        let out = scheduling_read(&bad, "10", "2026-11-23T12:00:01Z");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "terminal must not bypass {path}: {}",
+            text(&out)
+        );
+    }
+}
+
+#[test]
+fn pod_scheduling_observation_binds_gate_intent_to_the_actual_volume_claim_uid() {
+    let mut inventory = scheduling_inventory();
+    inventory["pods"]["items"][0]["metadata"]["labels"] = json!({"app": "gate-runner"});
+    inventory["jobs"]["items"][0]["metadata"]["labels"] =
+        json!({"app": "gate-runner", "boss.dev/packet": "38f51d29-1c2d-4de9-8cdc-088a89411a84"});
+    inventory["pods"]["items"][0]["spec"]["volumes"] =
+        json!([{"name": "gate-disk", "persistentVolumeClaim": {"claimName": "gate"}}]);
+    inventory["pvcs"]["items"] = json!([{"metadata": {"name": "gate", "namespace": "boss-dev", "uid": "pvc-gate"}, "spec": {"volumeName": "gate-pv"}, "status": {"phase": "Bound"}}]);
+    inventory["pvs"]["items"] = json!([{"metadata": {"name": "gate-pv", "uid": "pv-gate"}, "status": {"phase": "Bound"}, "spec": {
+        "claimRef": {"namespace": "boss-dev", "name": "gate", "uid": "pvc-gate"},
+        "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [{"key": "kubernetes.io/hostname", "operator": "In", "values": ["w-1"]}]}]}}
+    }}]);
+    let out = scheduling_read(&inventory, "10", "2026-11-23T12:00:01Z");
+    assert!(out.status.success(), "{}", text(&out));
+    let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(row["findings"][0]["pvc_uid"], "pvc-gate");
+    assert_eq!(row["findings"][0]["pv_uid"], "pv-gate");
+    // The live read had this shape: phase Pending while the
+    // judged gate init was running, PodScheduled=True and nodeName=w-1.
+    let mut running = inventory.clone();
+    running["pods"]["items"][0]["spec"]["nodeName"] = json!("w-1");
+    running["pods"]["items"][0]["status"]["conditions"][0]["status"] = json!("True");
+    running["pods"]["items"][0]["status"]["conditions"][0]["reason"] = json!("Scheduled");
+    running["pods"]["items"][0]["status"]["initContainerStatuses"] =
+        json!([{"name": "gate", "state": {"running": {"startedAt": "2026-11-23T11:40:19Z"}}}]);
+    let out = scheduling_read(&running, "10", "2026-11-23T12:00:01Z");
+    assert!(out.status.success(), "{}", text(&out));
+    let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(row["findings"].as_array().unwrap().is_empty());
+    assert_eq!(row["placed"].as_array().unwrap().len(), 2);
+    for (path, value) in [
+        ("/pvs/items/0/spec/claimRef/uid", json!("old-pvc")),
+        ("/pvcs/items/0/status/phase", json!("Pending")),
+        (
+            "/pvs/items/0/spec/nodeAffinity/required/nodeSelectorTerms",
+            json!([{}]),
+        ),
+    ] {
+        let mut bad = inventory.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        let out = scheduling_read(&bad, "10", "2026-11-23T12:00:01Z");
+        assert_eq!(out.status.code(), Some(1), "{path}: {}", text(&out));
+    }
+}
+
+#[test]
+fn pod_scheduling_observation_door_reads_unassigned_pods_without_writing() {
+    let c = Cluster::new("scheduling-read");
+    // Actual ordinary kubectl get reassembles List with an empty RV;
+    // --raw preserves the API server's typed collection and cursor.
+    c.state("kubectl-reassembles-lists", "");
+    let mut inventory = scheduling_inventory();
+    for pod in inventory["pods"]["items"].as_array_mut().unwrap() {
+        pod["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+            ["nodeSelectorTerms"][0]["matchExpressions"][0]["values"] = json!(["w-3"]);
+        if pod["spec"]["nodeName"] == "w-1" {
+            pod["spec"]["nodeName"] = json!("w-3");
+        }
+    }
+    for (resource, key) in [
+        ("pods", "pods"),
+        ("jobs", "jobs"),
+        ("persistentvolumeclaims", "pvcs"),
+        ("persistentvolumes", "pvs"),
+    ] {
+        c.state(
+            &format!("inventory-{resource}.json"),
+            &inventory[key].to_string(),
+        );
+    }
+    write_exec(
+        &c.dir.join("bin/date"),
+        "#!/bin/sh\nprintf '2026-11-23T12:00:00Z\\n'\n",
+    );
+    let out = c.run("infra/forge/check-pod-scheduling.sh", &["w-3", "10"], &[]);
+    assert!(out.status.success(), "{}", text(&out));
+    let row: Value = serde_json::from_slice(&out.stdout).expect("typed observation stdout");
+    assert_eq!(row["findings"][0]["pod_uid"], "pod-dev-build-wait");
+    assert_eq!(row["node_uid"], "node-w-3");
+    for path in [
+        "/api/v1/namespaces/boss-dev/pods",
+        "/apis/batch/v1/namespaces/boss-dev/jobs",
+        "/api/v1/namespaces/boss-dev/persistentvolumeclaims",
+        "/api/v1/persistentvolumes",
+    ] {
+        assert!(
+            c.calls()
+                .iter()
+                .any(|call| call.starts_with(&format!("get --raw {path} "))),
+            "canonical server collection {path}: {:?}",
+            c.calls()
+        );
+    }
+    assert!(
+        !c.calls().iter().any(|call| call.contains("field-selector")),
+        "unassigned Pods must remain visible"
+    );
+    assert!(c.writes().is_empty(), "GET-only: {:?}", c.calls());
+    c.state("inventory-jobs.json", "{malformed");
+    let out = c.run("infra/forge/check-pod-scheduling.sh", &["w-3", "10"], &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("\"status\": \"observed\""));
+    c.state(
+        "inventory-jobs.json",
+        r#"{"kind":"JobList","metadata":{"resourceVersion":"1","resourceVersion":"2"},"items":[]}"#,
+    );
+    let out = c.run("infra/forge/check-pod-scheduling.sh", &["w-3", "10"], &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "duplicate original keys: {}",
+        text(&out)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("duplicate JSON object key"));
+    std::fs::remove_file(c.dir.join("state/inventory-jobs.json")).unwrap();
+    let out = c.run("infra/forge/check-pod-scheduling.sh", &["w-3", "10"], &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "unread is not none: {}",
+        text(&out)
+    );
+    let spec: Value = serde_json::from_str(
+        &std::fs::read_to_string(repo_root().join("infra/ops/verbs/check-pod-scheduling.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        spec["argv"],
+        json!(["infra/forge/check-pod-scheduling.sh", "{1}", "{2}"])
+    );
+    assert_eq!(spec["hosts"], json!(["forge"]));
+    // The ops door, shell precheck and parser share this bounded input
+    // contract. Pin the unavoidable three readers to its registry row.
+    let minutes = spec["params"][1]["pattern"].as_str().unwrap();
+    let shell =
+        std::fs::read_to_string(repo_root().join("infra/forge/check-pod-scheduling.sh")).unwrap();
+    assert!(shell.contains(&format!("[[ \"$MINUTES\" =~ {minutes} ]]")));
+    let body = minutes
+        .strip_prefix('^')
+        .unwrap()
+        .strip_suffix('$')
+        .unwrap();
+    let parser =
+        std::fs::read_to_string(repo_root().join("infra/forge/pod-scheduling.py")).unwrap();
+    assert!(parser.contains(&format!("re.fullmatch(r\"{body}\", threshold)")));
+}
+
 const LABELS: &str = "infra/forge/node-labels.sh";
 const PODS: &str = "infra/forge/node-pods.sh";
 const PROBE: &str = "infra/forge/registry-probe.sh";
@@ -54,6 +485,13 @@ scenario="${STUB_SCENARIO:-ok}"
 polls=0
 [ -f "$S/polls" ] && polls=$(cat "$S/polls")
 finished() { [ "$polls" -gt 1 ]; }
+collection() {
+    if [ -f "$S/kubectl-reassembles-lists" ]; then
+        jq '.apiVersion = "v1" | .kind = "List" | .metadata = {"resourceVersion":""}' "$S/inventory-$1.json"
+    else
+        cat "$S/inventory-$1.json"
+    fi
+}
 DIGEST=sha256:cdeda0da2cd6896023cc5f96505bc94a699a989dff2bfc3e2008ab92eab1e93a
 node_json() {
     n="$1"
@@ -66,7 +504,7 @@ node_json() {
     [ -f "$S/taints-$n" ] && spec=$(printf '%s' "$spec" | jq -c --argjson t "$(cat "$S/taints-$n")" '.taints = $t')
     alloc='{"cpu":"8","memory":"65240244Ki","pods":"110"}'
     [ -f "$S/alloc-$n" ] && alloc=$(cat "$S/alloc-$n")
-    jq -n -c --arg n "$n" --argjson l "$labels" --argjson s "$spec" --arg ip "$(cat "$S/ip-$n")" --argjson a "$alloc" '{kind:"Node",metadata:{name:$n,labels:$l},spec:$s,
+    jq -n -c --arg n "$n" --argjson l "$labels" --argjson s "$spec" --arg ip "$(cat "$S/ip-$n")" --argjson a "$alloc" '{kind:"Node",metadata:{name:$n,uid:("node-"+$n),labels:$l},spec:$s,
         status:{addresses:[{type:"InternalIP",address:$ip}],allocatable:$a,
             conditions:[{type:"Ready",status:"True",reason:"KubeletReady"}],
             nodeInfo:{kubeletVersion:"v1.36.2",osImage:"Talos (v1.13.8)",kernelVersion:"6.18.42-talos",containerRuntimeVersion:"containerd://2.1.4"}}}'
@@ -75,6 +513,16 @@ case "$1" in
 get)
     case "$2" in
     node) node_json "$3"; exit 0 ;;
+    --raw)
+        case "$3" in
+        /api/v1/namespaces/boss-dev/pods) cat "$S/inventory-pods.json" ;;
+        /apis/batch/v1/namespaces/boss-dev/jobs) cat "$S/inventory-jobs.json" ;;
+        /api/v1/namespaces/boss-dev/persistentvolumeclaims) cat "$S/inventory-persistentvolumeclaims.json" ;;
+        /api/v1/persistentvolumes) cat "$S/inventory-persistentvolumes.json" ;;
+        *) echo "stub: unsupported raw collection $3" >&2; exit 2 ;;
+        esac; exit $? ;;
+    jobs|persistentvolumeclaims|persistentvolumes)
+        collection "$2"; exit $? ;;
     job)
         [ "$3" = registry-probe ] || { echo "stub: get job $3" >&2; exit 2; }
         [ -f "$S/job.json" ] || exit 0
@@ -95,6 +543,7 @@ get)
         exit 0 ;;
     pods)
         case "$*" in
+        "get pods -n boss-dev -o json "*) collection pods; exit $? ;;
         *"--field-selector spec.nodeName="*)
             [ -f "$S/podsfail" ] && { echo 'Error from server (Forbidden): pods is forbidden' >&2; exit 1; }
             n=$(printf '%s\n' "$*" | sed -n 's/.*spec\.nodeName=\([^ ]*\).*/\1/p')

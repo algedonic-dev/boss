@@ -10,7 +10,7 @@ mod attempt;
 pub(super) mod bay;
 #[cfg(test)]
 mod identity_tests;
-mod line_order;
+pub(super) mod line_order;
 mod settlement;
 mod source_claim;
 mod staging;
@@ -147,27 +147,6 @@ pub(super) async fn ownership_policy(http: &crate::machine_http::MachineClient) 
     staging::policy_on(&Doors::live(http)?).await
 }
 
-pub(super) async fn launch(
-    http: &crate::machine_http::MachineClient,
-    packet: &str,
-    namespace: &str,
-    head: &str,
-    mode: &str,
-    manifest: &str,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<String> {
-    launch_legacy_on(
-        &Doors::live(http)?,
-        packet,
-        namespace,
-        head,
-        mode,
-        manifest,
-        now,
-    )
-    .await
-}
-
 pub(super) async fn submit(
     http: &crate::machine_http::MachineClient,
     intent: &LaunchIntent,
@@ -207,13 +186,13 @@ pub(super) async fn observe(http: &crate::machine_http::MachineClient, packet: &
 
 /// The resident places still waiting for a bay in `namespace`, each at
 /// its ORIGINAL ACCEPTANCE — the server receipt's instant, the one the
-/// resident supervisor orders by (backlog b56bfc29). A legacy waiter
-/// merges these into its line ([`super::mixed_line`]) so a resident
-/// place taken before its own is ahead of it, and one taken after is
-/// not; the supervisor counts legacy places against the same instant.
-/// Read from the receipt and never from the packet's client stamps,
-/// because two owners reading two instants for one place can each
-/// count the other ahead and hold a free bay between them.
+/// resident supervisor orders by (backlog b56bfc29). The dock counts the
+/// ones past the car gate age bound ahead of its own re-gate
+/// ([`line_order::places_past_the_bound_now`], backlog 7c2ad89b), so it
+/// reads the same instant the supervisor sorts by; never the packet's
+/// client stamps, because two readers of two instants for one place can
+/// each count the other ahead and hold a free bay between them. Its first
+/// reader, the legacy waiter's merged line, was retired (7d9fdff2).
 ///
 /// A resident whose original acceptance cannot be read is not counted:
 /// the supervisor retains it unlaunched on the same read, so it holds
@@ -221,9 +200,9 @@ pub(super) async fn observe(http: &crate::machine_http::MachineClient, packet: &
 /// refuses ([`off_packet`]), for the same reason (backlog 48b1b7b4). A
 /// read that fails in transit is uncounted for that one poll too; the
 /// bay taken at the create (backlog ac8d3157) still bounds every launch,
-/// so the worst it costs is one waiter taking a bay a pass early, never
-/// a bay over the bound. An UNKNOWN forge answer IS counted: the next
-/// pass may launch it.
+/// so the worst it costs is one dock re-gate taking a bay a pass early,
+/// never a bay over the bound. An UNKNOWN forge answer IS counted: the
+/// next pass may launch it.
 pub(super) async fn resident_places(
     http: &crate::machine_http::MachineClient,
     open: &[Value],
@@ -274,12 +253,12 @@ pub(super) enum OffPacket {
 /// request accepted at `head`, or `None` while it says nothing.
 ///
 /// ONE QUESTION, TWO READERS (backlog 48b1b7b4). The supervisor refuses
-/// on it, and a legacy waiter ([`resident_places`]) counts a resident
-/// ahead of itself only while it answers `None`. Before this the waiter
-/// counted every waiting resident whose acceptance it could read, so one
-/// the supervisor refused on every pass held a bay from legacy gates
-/// until someone withdrew it by hand. An unreadable source is an error,
-/// which the supervisor retains and the waiter does not count.
+/// on it, and [`resident_places`] counts a resident only while it
+/// answers `None` — so a request the supervisor will never launch holds
+/// no place the dock yields to. Until 7d9fdff2 retired it, the second
+/// reader was the legacy waiter's count of residents ahead of itself. An
+/// unreadable source is an error, which the supervisor retains and
+/// [`resident_places`] does not count.
 pub(super) fn off_packet(packet: &str, current: &Value, head: &str) -> Result<Option<OffPacket>> {
     if let Some(why) = launch_target_refusal(packet, current) {
         return Ok(Some(OffPacket::Refused(why)));

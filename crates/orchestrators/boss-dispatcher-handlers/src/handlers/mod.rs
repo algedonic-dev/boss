@@ -16,6 +16,7 @@
 pub mod alarm_item;
 mod backstop_read;
 pub mod bill_payment_batch;
+pub mod board_lock_alarm;
 pub mod broker_transport_key;
 pub mod cadence_roster;
 pub mod cadence_silence;

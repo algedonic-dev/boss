@@ -126,8 +126,12 @@ secrets stay under `/etc/boss-ops` on the cluster-operator host
 `netboot.toml` declares ONE Talos schematic and version, with the
 sha256 of its netboot kernel and initramfs and the Image Factory's metal
 kernel args (backlog `ee31ab73`, 2026-10-19). The forge serves it ONLY to
-the NICs listed in its `netboot_macs` — every other PXE client gets no
-answer, and an empty list answers nobody, so an installed node that tries
+the NICs authorized by completed, verified platform-admin sign-offs on
+open `join-a-node` packets. The one-minute refresh reads the packet-backed
+allowlist for both DHCP and iPXE; an empty list or a source refusal answers
+nobody. Claim `apply`, then retain the actual served script showing the
+MAC retired before configuring or rebooting the node. Every other PXE
+client gets no answer, so an installed node that tries
 the network first still boots its disk (review `bcff47dd` N1, backlog
 `8cf6faf7`) — proxy-DHCP (no leases, no DNS), TFTP for iPXE,
 HTTP for the script and the pair — through `infra/forge/netboot.sh`,
@@ -343,7 +347,12 @@ it does and refuses, in order:
   files' comments, is text. The check prints every value as JSON, so no
   live value can start a line of its own.
 
-Reboot, upgrade, reset and etcd membership never become verbs.
+Reboot, upgrade, reset and etcd membership are never THIS verb. Design
+`1bc4b4ed` said they never become verbs at all; David reopened that on
+2026-10-18 for reboot and upgrade (backlog `1695feb6`), and a reboot is
+now `reboot-node` under a signed `plan-a-node-reboot`
+(`infra/forge/reboot-node.sh`), which refuses a control plane whose
+reboot would break etcd's quorum.
 
 **When the append rule bites, the live entries are not the problem.**
 Applying a whole declaration file is not idempotent for a list Talos's

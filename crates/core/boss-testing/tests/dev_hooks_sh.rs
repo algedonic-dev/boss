@@ -16,7 +16,9 @@
 //!   sentence and asserting it reaches nothing. Then it prints the
 //!   session's working window, read off the packet by `boss session
 //!   window` (backlog 37e3295c) — the one line it puts on the model's
-//!   context, so the session's end comes from the record.
+//!   context, so the session's end comes from the record. A packet the
+//!   clock has already ended gets a successor first, and the beat goes
+//!   there (backlog 75c13c8f).
 //! - `agent-start.sh` pipes a PreToolUse payload into `boss dispatch
 //!   <session> --from-hook`, prints the verb's stdout (the updatedInput
 //!   answer) and nothing else, and stores the run id the verb names
@@ -74,6 +76,14 @@ impl Fixture {
     /// the real confirmation line, and `dispatch --from-hook` with an
     /// updatedInput answer on stdout and the run line on stderr. With
     /// `fails`, every call exits 1 after recording.
+    ///
+    /// Each call claims its record directory with `mkdir`, which is
+    /// atomic, so two hooks running at once never share a slot: the
+    /// count a `ls | wc -l` took could hand both the same number, and
+    /// the concurrent-prompt pin below would then read one filing where
+    /// two were made. With a `filed-distinct` file present, `job file`
+    /// answers an id of its own per call — the real verb never hands
+    /// two filings one id (review of car 8e841219).
     fn stub_boss(&self, fails: bool) {
         let log = self.root.join("boss-calls");
         let exit = if fails { "exit 1" } else { "exit 0" };
@@ -81,15 +91,18 @@ impl Fixture {
             &self.bin.join("boss"),
             &format!(
                 "#!/usr/bin/env bash\n\
-                 n=$(ls \"{log}\" 2>/dev/null | wc -l)\n\
-                 d=\"{log}/$n\"; mkdir -p \"$d\"\n\
+                 mkdir -p \"{log}\"; n=0\n\
+                 until mkdir \"{log}/$n\" 2>/dev/null; do n=$((n + 1)); done\n\
+                 d=\"{log}/$n\"\n\
                  for a in \"$@\"; do printf '%s\\0' \"$a\"; done > \"$d/argv\"\n\
                  printf '%s' \"${{BOSS_SESSION_AGENT_DEFINITIONS:-}}\" > \"$d/definitions_env\"\n\
                  cat > \"$d/stdin\"\n\
                  [ \"$2\" = patch ] && cp \"$4\" \"$d/body\"\n\
                  {exit_early}\n\
+                 filed=$(cat \"{filed}\" 2>/dev/null || echo {SESSION})\n\
+                 [ -e \"{distinct}\" ] && filed=$(printf '9c0d1e2f-0000-4000-8000-%012d' \"$n\")\n\
                  case \"$1 $2\" in\n\
-                   'job file') echo 'boss job: filed {SESSION}  \"Session: emp-david on boss-dev-0\" — confirmed by reading it back' ;;\n\
+                   'job file') echo \"boss job: filed $filed  \\\"Session: emp-david on boss-dev-0\\\" — confirmed by reading it back\" ;;\n\
                    'session window') echo '{WINDOW_LINE}' ;;\n\
                    'dispatch {SESSION}'|'dispatch -') \n\
                       if grep -q Packet: \"$d/stdin\"; then\n\
@@ -101,26 +114,47 @@ impl Fixture {
                  esac\n\
                  exit 0\n",
                 log = log.display(),
+                filed = self.root.join("filed-id").display(),
+                distinct = self.root.join("filed-distinct").display(),
                 exit_early = if fails { exit } else { ":" },
             ),
         );
+        // `get-answer.<id>` answers a GET of that one packet, ahead of
+        // `get-answer` for any. With `get-barrier` present, a GET of a
+        // packet answered by its own file waits — up to two seconds —
+        // until a second hook's GET of the same packet has arrived: the
+        // interleaving the review of car 8e841219 reproduced, two
+        // prompts each reading the one ended packet before either
+        // remembers a successor.
         let api_log = self.root.join("api-calls");
         write_exec(
             &self.bin.join("boss-api"),
             &format!(
                 "#!/usr/bin/env bash\n\
-                 n=$(ls \"{log}\" 2>/dev/null | wc -l)\n\
-                 d=\"{log}/$n\"; mkdir -p \"$d\"\n\
+                 mkdir -p \"{log}\"; n=0\n\
+                 until mkdir \"{log}/$n\" 2>/dev/null; do n=$((n + 1)); done\n\
+                 d=\"{log}/$n\"\n\
                  for a in \"$@\"; do printf '%s\\0' \"$a\"; done > \"$d/argv\"\n\
                  [ -n \"$3\" ] && cp \"$3\" \"$d/body\"\n\
                  printf '%s' \"${{BOSS_DOOR_FRESHNESS:-}}\" > \"$d/freshness\"\n\
                  {exit_early}\n\
                  case \"$1\" in\n\
-                   GET) printf '%s' '{{\"id\":\"{SESSION}\",\"kind\":\"work-session\",\"steps\":[{{\"id\":\"st-opened\",\"spec_slug\":\"opened\",\"status\":\"completed\"}},{{\"id\":\"st-active\",\"spec_slug\":\"active\",\"status\":\"ready\",\"metadata\":{{\"authority_role\":\"platform-admin\"}}}}]}}' ;;\n\
+                   GET) if [ -e \"{get_fails}\" ]; then echo 'HTTP:503' >&2; exit 1; fi\n\
+                        one=\"{get_answer}.${{2##*/}}\"\n\
+                        if [ -s \"$one\" ] && [ -e \"{barrier}\" ]; then\n\
+                          : > \"{barrier}.$$\"; i=0\n\
+                          while [ \"$(ls \"{barrier}\".* | wc -l)\" -lt 2 ] && [ $i -lt 20 ]; do sleep 0.1; i=$((i + 1)); done\n\
+                        fi\n\
+                        if [ -s \"$one\" ]; then cat \"$one\"\n\
+                        elif [ -s \"{get_answer}\" ]; then cat \"{get_answer}\"; else\n\
+                        printf '%s' '{{\"id\":\"{SESSION}\",\"kind\":\"work-session\",\"status\":\"open\",\"steps\":[{{\"id\":\"st-opened\",\"spec_slug\":\"opened\",\"status\":\"completed\"}},{{\"id\":\"st-active\",\"spec_slug\":\"active\",\"status\":\"ready\",\"metadata\":{{\"authority_role\":\"platform-admin\"}}}}]}}'; fi ;;\n\
                  esac\n\
                  echo 'HTTP:200' >&2\n\
                  exit 0\n",
                 log = api_log.display(),
+                get_fails = self.root.join("get-fails").display(),
+                get_answer = self.root.join("get-answer").display(),
+                barrier = self.root.join("get-barrier").display(),
                 exit_early = if fails { exit } else { ":" },
             ),
         );
@@ -477,6 +511,221 @@ fn prompt_submit_heartbeats_without_the_prompt_text() {
             entry.display()
         );
     }
+}
+
+/// A LIVE SESSION ON AN ENDED PACKET OPENS ITS SUCCESSOR (backlog
+/// 75c13c8f). Measured 2026-11-17: the clock rule ended work-session
+/// 48c007cc at 14:02Z after 6.9 h without a prompt, and from 14:45Z
+/// the same session's heartbeats landed on the closed packet — 18 by
+/// 15:58Z — while every reader saw a session that had ended; 19d78f83
+/// the same from 01:06Z. A closed packet is never reopened, so the
+/// heartbeat that finds its packet's `active` step no longer open files
+/// a successor (the same filing SessionStart does, `source =
+/// successor`, `predecessor` naming the old packet), points the old
+/// packet at it, remembers it, and beats THERE; the next prompt beats
+/// the successor and files nothing.
+#[test]
+fn a_heartbeat_on_an_ended_packet_opens_its_successor() {
+    const SUCCESSOR: &str = "9c0d1e2f-0000-4000-8000-00000000beef";
+    let f = Fixture::new("successor");
+    f.stub_boss(false);
+    let s = f.state.join("s-1");
+    std::fs::create_dir_all(&s).unwrap();
+    std::fs::write(s.join("packet"), format!("{SESSION}\n")).unwrap();
+    std::fs::write(s.join("prompts"), "253\n").unwrap();
+    // The packet as the clock left it: closed, `active` completed silent.
+    std::fs::write(
+        f.root.join("get-answer"),
+        format!(
+            r#"{{"id":"{SESSION}","kind":"work-session","status":"closed","steps":[{{"id":"st-opened","spec_slug":"opened","status":"completed"}},{{"id":"st-active","spec_slug":"active","status":"completed","metadata":{{"ended":"silent"}}}},{{"id":"st-ended","spec_slug":"ended","status":"completed"}}]}}"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(f.root.join("filed-id"), SUCCESSOR).unwrap();
+    let payload = r#"{"session_id":"s-1","cwd":"/work/boss","hook_event_name":"UserPromptSubmit","prompt":"hi"}"#;
+    let (code, out, err) = f.run("prompt-submit.sh", payload, true);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out,
+        format!("{WINDOW_LINE}\n"),
+        "stdout is the window line only"
+    );
+    assert!(
+        err.contains(SESSION) && err.contains(SUCCESSOR),
+        "the journal names both packets: {err}"
+    );
+
+    let calls = f.calls("boss-calls");
+    let argvs: Vec<&[String]> = calls.iter().map(|(a, _)| a.as_slice()).collect();
+    assert_eq!(argvs.len(), 4, "file, point, beat, window: {argvs:?}");
+    assert_eq!(&argvs[0][..4], ["job", "file", "--kind", "work-session"]);
+    let title = argvs[0]
+        .iter()
+        .position(|a| a == "--title")
+        .map(|i| argvs[0][i + 1].clone())
+        .expect("--title");
+    assert!(
+        title.ends_with(&format!("(successor of {})", &SESSION[..8])),
+        "{title}"
+    );
+    let md_path = argvs[0]
+        .iter()
+        .position(|a| a == "--metadata")
+        .map(|i| argvs[0][i + 1].clone())
+        .expect("--metadata <file>");
+    let md: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(md_path).expect("metadata file"))
+            .expect("metadata is JSON");
+    assert_eq!(md["predecessor"], SESSION);
+    assert_eq!(md["source"], "successor");
+    assert_eq!(md["session_id"], "s-1");
+    assert_eq!(md["actor"], "emp-david");
+    assert_eq!(md["prompt_count"], 0);
+
+    assert_eq!(
+        &argvs[1][..3],
+        ["job", "patch", SESSION],
+        "the old packet points on"
+    );
+    let pointer: serde_json::Value = serde_json::from_str(&calls[1].1).expect("JSON");
+    assert_eq!(pointer, serde_json::json!({ "successor": SUCCESSOR }));
+
+    assert_eq!(
+        &argvs[2][..3],
+        ["job", "patch", SUCCESSOR],
+        "the beat lands on the successor"
+    );
+    let beat: serde_json::Value = serde_json::from_str(&calls[2].1).expect("JSON");
+    assert_eq!(
+        beat["prompt_count"], 1,
+        "the successor counts from its own start"
+    );
+    assert_eq!(argvs[3], ["session", "window", SUCCESSOR]);
+    assert_eq!(
+        std::fs::read_to_string(s.join("packet")).unwrap().trim(),
+        SUCCESSOR,
+        "the session remembers its successor, so SessionEnd and dispatch find it"
+    );
+
+    // The successor is live: the next prompt beats it and files nothing.
+    std::fs::remove_file(f.root.join("get-answer")).unwrap();
+    let (code, _, err) = f.run("prompt-submit.sh", payload, true);
+    assert_eq!(code, 0, "{err}");
+    let calls = f.calls("boss-calls");
+    assert_eq!(calls.len(), 6, "{calls:?}");
+    assert_eq!(&calls[4].0[..3], ["job", "patch", SUCCESSOR]);
+    let beat: serde_json::Value = serde_json::from_str(&calls[4].1).expect("JSON");
+    assert_eq!(beat["prompt_count"], 2);
+}
+
+/// A packet the door cannot read is not judged ended: the heartbeat
+/// goes to the packet the session remembers and nothing is filed — an
+/// unreadable answer is not a licence to open a second session.
+#[test]
+fn a_heartbeat_that_cannot_read_its_packet_files_no_successor() {
+    let f = Fixture::new("unread");
+    f.stub_boss(false);
+    let s = f.state.join("s-1");
+    std::fs::create_dir_all(&s).unwrap();
+    std::fs::write(s.join("packet"), format!("{SESSION}\n")).unwrap();
+    std::fs::write(f.root.join("get-fails"), "").unwrap();
+    let payload = r#"{"session_id":"s-1","cwd":"/work/boss","hook_event_name":"UserPromptSubmit","prompt":"hi"}"#;
+    let (code, _, err) = f.run("prompt-submit.sh", payload, true);
+    assert_eq!(code, 0, "{err}");
+    let calls = f.calls("boss-calls");
+    assert_eq!(
+        calls.len(),
+        2,
+        "a beat and a window, nothing filed: {calls:?}"
+    );
+    assert_eq!(&calls[0].0[..3], ["job", "patch", SESSION]);
+    assert!(
+        f.calls("api-calls").iter().any(|(a, _)| a[0] == "GET"),
+        "the packet was asked for"
+    );
+}
+
+/// TWO PROMPTS AT ONCE ON AN ENDED PACKET OPEN ONE SUCCESSOR (review of
+/// car 8e841219, run 0789f632, 2026-11-18). Reproduced against the car
+/// at 6a95ad46: two prompt hooks each read the one ended packet, each
+/// filed a successor and beat it, and the session remembered only the
+/// last — so the other stood open on the record with nothing that would
+/// ever end it but the clock, and SessionEnd and dispatch could not see
+/// it. The read, the filing and the remembering are one transition the
+/// session owns: the second hook waits for the first, reads the packet
+/// the session remembers NOW, finds the successor open, and beats it.
+/// The stub holds the first GET of the ended packet until a second one
+/// arrives (two seconds at most), so the interleaving the review
+/// measured is what this test runs whenever the hook permits it.
+#[test]
+fn two_prompts_at_once_on_an_ended_packet_open_one_successor() {
+    let f = Fixture::new("successor-race");
+    f.stub_boss(false);
+    let s = f.state.join("s-1");
+    std::fs::create_dir_all(&s).unwrap();
+    std::fs::write(s.join("packet"), format!("{SESSION}\n")).unwrap();
+    std::fs::write(
+        f.root.join(format!("get-answer.{SESSION}")),
+        format!(
+            r#"{{"id":"{SESSION}","kind":"work-session","status":"closed","steps":[{{"id":"st-opened","spec_slug":"opened","status":"completed"}},{{"id":"st-active","spec_slug":"active","status":"completed","metadata":{{"ended":"silent"}}}},{{"id":"st-ended","spec_slug":"ended","status":"completed"}}]}}"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(f.root.join("filed-distinct"), "").unwrap();
+    std::fs::write(f.root.join("get-barrier"), "").unwrap();
+    let payload = r#"{"session_id":"s-1","cwd":"/work/boss","hook_event_name":"UserPromptSubmit","prompt":"hi"}"#;
+    let results = std::thread::scope(|t| {
+        let a = t.spawn(|| f.run("prompt-submit.sh", payload, true));
+        let b = t.spawn(|| f.run("prompt-submit.sh", payload, true));
+        [a.join().expect("hook a"), b.join().expect("hook b")]
+    });
+    for (code, _, err) in &results {
+        assert_eq!(*code, 0, "{err}");
+    }
+
+    let calls = f.calls("boss-calls");
+    let filings: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, (argv, _))| argv.len() > 1 && argv[..2] == ["job", "file"])
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        filings.len(),
+        1,
+        "one ended packet, one successor — every filing is a session on the record: {calls:?}"
+    );
+    let successor = format!("9c0d1e2f-0000-4000-8000-{:012}", filings[0]);
+    assert_eq!(
+        std::fs::read_to_string(s.join("packet")).unwrap().trim(),
+        successor,
+        "the session remembers the one successor it filed"
+    );
+    let pointers: Vec<&str> = calls
+        .iter()
+        .filter(|(argv, body)| argv.len() > 2 && argv[1] == "patch" && body.contains("successor"))
+        .map(|(argv, _)| argv[2].as_str())
+        .collect();
+    assert_eq!(pointers, [SESSION], "the ended packet points on once");
+    let mut beats: Vec<(String, u64)> = calls
+        .iter()
+        .filter(|(argv, body)| {
+            argv.len() > 2 && argv[1] == "patch" && body.contains("last_active_at")
+        })
+        .map(|(argv, body)| {
+            let v: serde_json::Value = serde_json::from_str(body).expect("JSON");
+            (
+                argv[2].clone(),
+                v["prompt_count"].as_u64().expect("prompt_count"),
+            )
+        })
+        .collect();
+    beats.sort_by_key(|(_, n)| *n);
+    assert_eq!(
+        beats,
+        [(successor.clone(), 1), (successor.clone(), 2)],
+        "both prompts beat the one successor, counted in turn"
+    );
 }
 
 fn walkdir(dir: &Path) -> Vec<PathBuf> {

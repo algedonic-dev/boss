@@ -362,7 +362,8 @@ forge_role_roster="$(env -u UNITS -u HOST_ID -u JOBS_API OBSERVE_UNITS_INSTALLER
     BOSS_NODE_ROLES="cluster-operator" bash "$observer" --roster 2>&1)" \
     || fail "observe-units.sh --roster with the forge's installer under roles 'cluster-operator' exited non-zero:
 $forge_role_roster"
-for u in boss-ops-runner-wake.service forge-netboot-dhcp.service forge-netboot-http.service; do
+for u in boss-ops-runner-wake.service forge-netboot-dhcp.service forge-netboot-http.service \
+    forge-netboot-allow.service forge-netboot-allow.timer; do
     grep -qx "$u" <<<"$forge_roster" \
         || fail "$u is installed on the forge and its observer does not watch it — on 2026-10-20
     the waker rode the forge's reading as undeclared_units, judged by nothing (backlog 2eae38d4):

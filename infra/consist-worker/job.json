@@ -57,7 +57,7 @@
           {
             "name": "clone",
             "image": "$IMAGE",
-            "imagePullPolicy": "Always",
+            "imagePullPolicy": "IfNotPresent",
             "securityContext": {
               "allowPrivilegeEscalation": false,
               "readOnlyRootFilesystem": true,
@@ -118,7 +118,7 @@
           {
             "name": "consist",
             "image": "$IMAGE",
-            "imagePullPolicy": "Always",
+            "imagePullPolicy": "IfNotPresent",
             "securityContext": {
               "allowPrivilegeEscalation": false,
               "readOnlyRootFilesystem": true,

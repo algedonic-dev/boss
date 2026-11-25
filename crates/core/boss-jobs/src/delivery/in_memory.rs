@@ -147,6 +147,7 @@ mod tests {
             ci_host_floor_gb: 40,
             gate_queue_owner: crate::delivery::legacy_gate_queue_owner(),
             channels: serde_json::Value::Null,
+            car_gate_age_bound_mins: crate::delivery::DEFAULT_CAR_GATE_AGE_BOUND_MINS,
         }
     }
 

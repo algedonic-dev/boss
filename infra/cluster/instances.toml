@@ -202,7 +202,24 @@ guest = false
 [playground]
 namespace = "boss-playground"
 # No control-plane fallback if this worker or its storage is unavailable.
-stack_node = "w-1"
+#
+# w-3, OFF THE BUILD NODE (backlog 2b7c78f8, David 2026-11-21: tune
+# resource allocations for throughput). On w-1 this stack requested 2 vCPU
+# / 4Gi for 0.15 cores / 1.28Gi of use, beside three gate pods, the build
+# workers and the dev pod: `node-pods w-1` at 21:39Z read 27.98 of 31.95
+# vCPU and 55.57Gi of 62.22Gi allocated, so a fourth builder beside three
+# gates waited in the scheduler. Candidates read live the same minute:
+#   w-3   1.9 of 7.95 vCPU, 3.76Gi of 62Gi allocated (ops-request b4370d20)
+#         -> 3.9 vCPU (49%) and 7.76Gi with this stack;
+#   cp-3  3.48 of 7.95 vCPU, 4.98Gi of 30.36Gi (ops-request 8e740ab5),
+#         already the production stack's node and an etcd member.
+# w-3 is the data node (the SoR postgres) and "never a build node or a
+# control plane" (estate.toml); an application stack is neither, it has no
+# taint, and its Longhorn claims attach wherever the pod lands. Its
+# boss-files-gc and backup Jobs follow by podAffinity. The stack memory
+# reader's fixed target moves with it (infra/forge/stack-memory.py,
+# STACK_INSTANCES, pinned equal to this row).
+stack_node = "w-3"
 stack_control_plane = false
 # The playground database is not part of the system-of-record move.
 postgres_control_plane = true

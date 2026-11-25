@@ -65,12 +65,11 @@ pub enum StationKind {
     /// spelled it before item 0a78f8f8, kept so the record still reads
     /// and still hashes. Every station publication of the dock, the
     /// review queues and repair before 2026-11-03 says `batch`, and so
-    /// does every move-diagnosis receipt (its `inputs.stations`), whose
-    /// verification re-serializes the receipt and compares its hash —
-    /// read as any other kind it would re-serialize differently and
-    /// fail, and the registered-agent-handoff-v2 model that produced
-    /// those receipts is pinned byte for byte and may not change to
-    /// translate it. So the spelling round-trips here and nowhere else:
+    /// does every move-diagnosis receipt the log keeps (its
+    /// `inputs.stations`; the model that wrote them was retired with
+    /// the correction ledger, backlog a9c424ee) — read as any other
+    /// kind it would re-serialize differently and no longer hash as
+    /// recorded. So the spelling round-trips here and nowhere else:
     /// the viability lint refuses it at every publish (seed bundle,
     /// authoring door, `publish_declared`), the stored column's CHECK
     /// refuses it, and [`std::str::FromStr`] — the stored row's parse —
@@ -450,11 +449,13 @@ pub struct StationSpec {
     /// (additive only, `bundle_decision_20261106_1944Z` on 4b27a65a).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity: Option<i32>,
-    /// The software provisioned into this station, serving it and
-    /// everything beneath it, by the automation id each signs with
-    /// (`automation:gate-runner`). A machine never claims a step.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub machines: Vec<String>,
+    // NO `machines` (backlog 096a4354). A station's machines are the
+    // automation rows whose `station` is its `id`, read from them
+    // ([`crate::station_tree::machines_at`]); the list this row carried
+    // was a second, partial copy. The `stations.machines` column stays
+    // (DEFAULT '{}'), unread and unwritten, because the build before this
+    // one names it in its SELECT and INSERT: dropping it would brick a
+    // rollback.
     /// What this station holds from its parent, per pool name — reserved
     /// capacity. A child's allocations, summed per pool, never exceed what
     /// its parent holds; the root holds every pool whole, so a child of the
@@ -538,7 +539,6 @@ impl StationSpec {
             parent: None,
             mode: None,
             capacity: None,
-            machines: Vec::new(),
             allocation: BTreeMap::new(),
             borrow_limit: BTreeMap::new(),
             line: None,
@@ -1346,7 +1346,6 @@ mod pg {
         parent: Option<String>,
         mode: Option<String>,
         capacity: Option<i32>,
-        machines: Vec<String>,
         allocation: serde_json::Value,
         borrow_limit: serde_json::Value,
         line: Option<String>,
@@ -1408,7 +1407,6 @@ mod pg {
                 .transpose()
                 .map_err(StationError::Storage)?,
             capacity: r.capacity,
-            machines: r.machines,
             allocation: serde_json::from_value(r.allocation)
                 .map_err(|e| StationError::Storage(format!("stations.allocation: {e}")))?,
             borrow_limit: serde_json::from_value(r.borrow_limit)
@@ -1427,7 +1425,7 @@ mod pg {
     const SELECT: &str = "SELECT name, version, status, title, kind, predicate, discipline, \
                           terminal_window_days, capability, rollup_parent, \
                           lens, created_at, floor, automaton, bays, \
-                          edges, id, parent, mode, capacity, machines, allocation, line, \
+                          edges, id, parent, mode, capacity, allocation, line, \
                           placement, borrow_limit FROM stations";
 
     /// `placement` as its JSONB column holds it: `{x, y, w, h}`, or NULL
@@ -1537,10 +1535,10 @@ mod pg {
                     (name, version, status, title, kind, predicate, discipline,
                      terminal_window_days, capability, rollup_parent,
                      lens, created_at, floor, automaton, bays, edges,
-                     id, parent, mode, capacity, machines, allocation, line, placement,
+                     id, parent, mode, capacity, allocation, line, placement,
                      borrow_limit)
                  VALUES ($1, $2, 'draft', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-                         $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)",
+                         $15, $16, $17, $18, $19, $20, $21, $22, $23)",
             )
             .bind(&spec.name)
             .bind(spec.version)
@@ -1573,7 +1571,6 @@ mod pg {
             .bind(&spec.parent)
             .bind(spec.mode.map(|m| m.as_str()))
             .bind(spec.capacity)
-            .bind(&spec.machines)
             .bind(allocation_column(&spec))
             .bind(&spec.line)
             .bind(placement_column(&spec))
@@ -1781,10 +1778,10 @@ mod pg {
                     (name, version, status, title, kind, predicate, discipline,
                      terminal_window_days, capability, rollup_parent,
                      lens, created_at, floor, automaton, bays, edges,
-                     id, parent, mode, capacity, machines, allocation, line, placement,
+                     id, parent, mode, capacity, allocation, line, placement,
                      borrow_limit)
                  VALUES ($1, $2, 'active', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-                         $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)",
+                         $15, $16, $17, $18, $19, $20, $21, $22, $23)",
             )
             .bind(&spec.name)
             .bind(spec.version)
@@ -1817,7 +1814,6 @@ mod pg {
             .bind(&spec.parent)
             .bind(spec.mode.map(|m| m.as_str()))
             .bind(spec.capacity)
-            .bind(&spec.machines)
             .bind(allocation_column(&spec))
             .bind(&spec.line)
             .bind(placement_column(&spec))

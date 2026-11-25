@@ -44,7 +44,7 @@ pub(super) async fn write_stamp<R: JobsRepository, B: EventBus>(
 
 pub(super) fn kind_err_response(err: WorkflowError) -> Response {
     match err {
-        WorkflowError::CoverageUnavailable(msg) => {
+        WorkflowError::CoverageUnavailable(msg) | WorkflowError::StationsUnavailable(msg) => {
             (StatusCode::SERVICE_UNAVAILABLE, msg).into_response()
         }
         WorkflowError::NotFound(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
@@ -309,11 +309,14 @@ pub(super) struct DraftLintRequest {
     #[serde(default)]
     pub kind: String,
     pub steps: Vec<crate::registry::StepSpec>,
+    #[serde(default)]
+    pub metadata: serde_json::Value,
 }
 
 /// Author-time dry run — lint a draft's steps WITHOUT persisting.
-/// Calls `workflow_lint::gate_active`, the same function the publish
-/// path enforces, so an editor showing "no problems" will publish
+/// Calls the publish gate (`StationRoster::gate`, over
+/// `workflow_lint::gate_active_at` when it holds the station rows), the
+/// same function the publish path enforces, so an editor showing "no problems" will publish
 /// cleanly and a refused publish shows the same problem list.
 /// Always returns 200 with a structured result; lint failures are
 /// data, not an HTTP error — the editor renders them on the graph.
@@ -332,10 +335,31 @@ pub(super) async fn validate_kind<R: JobsRepository + 'static, B: EventBus + 'st
     } else {
         req.kind.as_str()
     };
-    let spec = WorkflowSpec::platform_seed(kind, "draft", "draft", Vec::new(), req.steps);
-    let errs = match crate::workflow_lint::gate_active(&spec) {
+    let mut spec = WorkflowSpec::platform_seed(kind, "draft", "draft", Vec::new(), req.steps);
+    spec.metadata = req.metadata;
+    // The station half of the gate, judged as the publish judges it
+    // (backlog e9bb77b3): a station audience against the registry's
+    // active rows, and with no registry wired, a 503 for a draft that
+    // names a station rather than a "no problems" the publish would
+    // then contradict.
+    use crate::registry::StationRoster;
+    let roster = match (
+        &state.stations,
+        crate::workflow_lint::names_a_station(&spec),
+    ) {
+        (_, false) => StationRoster::Unjudged,
+        (Some(registry), true) => match registry.list_active().await {
+            Ok(rows) => StationRoster::Rows(rows),
+            Err(e) => StationRoster::Unavailable(e.to_string()),
+        },
+        (None, true) => {
+            StationRoster::Unavailable("no station registry is wired to this jobs API".into())
+        }
+    };
+    let errs = match roster.gate(&spec) {
         Ok(()) => Vec::new(),
-        Err(problems) => problems,
+        Err(WorkflowError::Unviable(problems)) => problems,
+        Err(other) => return kind_err_response(other),
     };
     (StatusCode::OK, Json(lint_result_json(&errs))).into_response()
 }

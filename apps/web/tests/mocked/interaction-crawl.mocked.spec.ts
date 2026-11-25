@@ -9,7 +9,8 @@ import { isPageWrite, isShellWrite } from './_smokeMocks';
 //
 //   (a) every in-app a[href] is a path the router serves — an href
 //       nothing serves is a red naming the page and the link; one that
-//       lands on / (/, /#) must name Home, and a bare # is a red too
+//       lands on the company root or personal Home must name that
+//       destination, and a bare # is a red too
 //       (backlog 7c69a45f: the Subject links that were all /#);
 //   (b) every button / [role=button] that is not destructive by label
 //       (DESTRUCTIVE below) is clicked, and the page must not throw
@@ -123,7 +124,8 @@ import {
   DISPATCHER_RULES, EMPTY_INBOX, EMPTY_PAGE, INBOX_READ, OBJECT_ENDPOINTS, PAGED_ENDPOINTS, SHELL_ENDPOINTS, VIEW_RESULTS, installSmokeMocks,
 } from './_smokeMocks';
 import { FAILURE_MARKER, NOT_FOUND_ROW, ROUTES } from './_routes';
-import { parseRoute, routable } from '../../src/router';
+import { parseRoute } from '../../src/router';
+import { ROUTE_CATALOG } from '../../src/shell/nav-catalog';
 import { ADDRESSES } from '../fixtures/station-tree';
 import { scaled } from '../../src/dev-load';
 import { pageRequests, readsSettled, recordPageRequests } from './_helpers';
@@ -160,21 +162,27 @@ function servedBySpa(href: string): boolean {
   return parseRoute(path, query ? `?${query}` : '', ADDRESSES).kind !== 'notFound';
 }
 
-/// Does this href land on / — My Day, the landing? `/`, `/#`, `/?x`
-/// and the /dashboard mount's `/dashboard/` all do, by the router's own
-/// normalisation (routable). / is SERVED, so servedBySpa alone passes
-/// every one of them: every live /ux/jobs Subject link rendered as /#
-/// for weeks (subjectPath answered '#', backlog 4af37dd8) and this
-/// crawl counted each as a link that lands (backlog 7c69a45f).
-function landsHome(href: string): boolean {
-  return routable(href.split('#')[0]!.split('?')[0]!) === '/';
+/// The router defines the destination, including mount/query/hash
+/// spellings: / is the registry company station, /me the person's
+/// Home (474e2c1c). Both are served, so a lost Subject target falling
+/// back to either still needs the label check (7c69a45f).
+function landingName(href: string): string | null {
+  const route = parseRoute(href.split('#')[0]!.split('?')[0]!, '', ADDRESSES);
+  if (route.kind === 'me') return 'Home';
+  const root = ADDRESSES.kind === 'ready' ? ADDRESSES.stations.find((s) => s.parent === null) : undefined;
+  return root !== undefined && route.kind === 'systemStation' && route.station === root.name ? root.name : null;
 }
 
-/// A link or control that lands on / is honest only when it says it
-/// goes Home — its text or aria-label names Home, as the KB's
-/// "← Home" breadcrumb does. Anything else pointing at / is a link
-/// that lost its target and fell back to the landing.
-const HOME_LINK = /\bhome\b/i;
+function namesLanding(label: string, destination: string): boolean {
+  // The personal station's page is named by its catalog row: a
+  // not-found page's "Back to My Day" is as honest as "Home".
+  // Reuse that name only for the personal destination, never the root.
+  const names = destination === 'Home' ? [destination, ROUTE_CATALOG.me.label] : [destination];
+  return names.some((name) => {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`\\b${escaped}\\b`, 'i').test(label);
+  });
+}
 
 // ---------------------------------------------------------------------------
 // (b)/(e) controls
@@ -471,8 +479,7 @@ async function clickLeg(
     if (errors.length) findings.push({ route, control: 'page (load)', what: `pageerror: ${errors.join(' | ')}` });
   }
 
-  // (a) every in-app href is served — and one that lands on / says
-  // Home (HOME_LINK above).
+  // (a) every in-app href is served and names its landing truthfully.
   if (leg === 'main' && scope === 'page') {
     const anchors = await page.locator('a[href]').evaluateAll((els) =>
       els.map((a) => ({
@@ -491,9 +498,10 @@ async function clickLeg(
       tally.links += 1;
       if (OFF_SPA.some((re) => re.test(href.split(/[?#]/)[0]!))) continue;
       if (!servedBySpa(href)) findings.push({ route, control: `link ${href}`, what: 'no route serves it (the router falls through to its landing)' });
-      else if (landsHome(href)) {
-        const unnamed = labels.filter((l) => !HOME_LINK.test(l));
-        if (unnamed.length) findings.push({ route, control: `link ${href}`, what: `lands on / (Home), and ${unnamed.map((l) => JSON.stringify(l)).join(', ')} does not name Home` });
+      else if (landingName(href) !== null) {
+        const destination = landingName(href)!;
+        const unnamed = labels.filter((l) => !namesLanding(l, destination));
+        if (unnamed.length) findings.push({ route, control: `link ${href}`, what: `lands on ${destination}, and ${unnamed.map((l) => JSON.stringify(l)).join(', ')} does not name ${destination}` });
       }
     }
   }
@@ -661,8 +669,9 @@ async function clickLeg(
       if (process.env['CRAWL_VERBOSE']) console.log(`[click:${leg}] ${route} ${next.key} -> navigated ${landed}`);
       if (leg === 'main' && !OFF_SPA.some((re) => re.test(now)) && !servedBySpa(landed)) {
         findings.push({ route, control: next.label, what: `navigated to ${landed}, which no route serves` });
-      } else if (leg === 'main' && landsHome(landed) && !HOME_LINK.test(next.label)) {
-        findings.push({ route, control: next.label, what: `navigated to ${landed}, which is Home, and the control does not name Home` });
+      } else if (leg === 'main' && landingName(landed) !== null && !namesLanding(next.label, landingName(landed)!)) {
+        const destination = landingName(landed)!;
+        findings.push({ route, control: next.label, what: `navigated to ${landed}, which is ${destination}, and the control does not name ${destination}` });
       }
       if (leg === 'refused' && writes.length) {
         findings.push({ route, control: next.label, what: `write refused (${writes.join(', ')}) and the page navigated to ${landed} as if it had succeeded` });
@@ -783,6 +792,20 @@ const SHARDS = 4;
 
 test.describe('the interaction crawl — every rendered link lands, every control answers, back returns', () => {
   test.describe.configure({ mode: 'parallel' });
+
+  test('landing labels follow router semantics, including mounts, queries and fragments', () => {
+    for (const href of ['/', '/#', '/?q=1', '/dashboard/']) expect(landingName(href)).toBe('company');
+    for (const href of ['/me', '/me#', '/me?q=1', '/dashboard/me', '/ux']) expect(landingName(href)).toBe('Home');
+    expect(landingName('/engineering')).toBeNull();
+    expect(namesLanding('COMPANY', 'company')).toBe(true);
+    expect(namesLanding('← Home', 'Home')).toBe(true);
+    expect(namesLanding(`← Back to ${ROUTE_CATALOG.me.label}`, 'Home')).toBe(true);
+    expect(namesLanding(`← Back to ${ROUTE_CATALOG.me.label}`, 'company')).toBe(false);
+    expect(namesLanding(`${ROUTE_CATALOG.me.label}dream`, 'Home')).toBe(false);
+    expect(namesLanding('Home', 'company')).toBe(false);
+    expect(namesLanding('Company', 'Home')).toBe(false);
+    expect(namesLanding('homework', 'Home')).toBe(false);
+  });
 
   test('the control census respects closed details and inherited disabled fieldsets', async ({ page }) => {
     await page.setContent(`<main class="shell-content">
@@ -955,19 +978,17 @@ test.describe('the interaction crawl — every rendered link lands, every contro
     );
   });
 
-  test('a link or click that lands on / is a finding unless it names Home', async ({ page }) => {
+  for (const [target, destination] of [['/', 'company'], ['/me', 'Home']] as const) {
+  test(`a link or click that lands on ${target} is a finding unless it names ${destination}`, async ({ page }) => {
     // Backlog 7c69a45f. Every live /ux/jobs Subject link rendered as
-    // /# for weeks (subjectPath answered '#', href('#') is '/#', which
-    // the router parses as / — My Day), and leg (a) counted each one as
-    // served, because / IS served. A link that lands on Home is honest
-    // only when it says so, so the pin plants both: a Subject-style
-    // anchor to /# and a bare #, which must red, beside a "← Home"
-    // anchor to / (the KB breadcrumb's shape), which must not; and a
-    // button that navigates to / without naming Home, for the click leg.
+    // /# for weeks, and leg (a) counted each as served. Keep the causal
+    // controls for BOTH current destinations: a false Subject anchor,
+    // a bare # and a false navigation button must fail; a truthful
+    // landing link and the real company crumb must pass.
     test.setTimeout(scaled(120_000));
     const mode: Mode = { refuse: false, empty: false };
     await installLegs(page, mode);
-    await page.addInitScript(([route, label]) => {
+    await page.addInitScript(([route, label, target, destination]) => {
       if (location.pathname !== route) return;
       // Planted the moment the content slot exists, not on a timer, so
       // leg (a) — which reads the links as soon as the route settles —
@@ -987,24 +1008,26 @@ test.describe('the interaction crawl — every rendered link lands, every contro
         b.type = 'button';
         b.textContent = label;
         b.addEventListener('click', () => {
-          window.history.pushState({}, '', '/');
+          window.history.pushState({}, '', target);
           window.dispatchEvent(new PopStateEvent('popstate'));
         });
-        box.append(a('/#', 'acct-7 (a Subject)'), a('#', 'a dead row link'), a('/', '← Home'), b);
+        box.append(a(`${target}#`, 'acct-7 (a Subject)'), a('#', 'a dead row link'), a(target, `← ${destination}`), b);
         slot.appendChild(box);
         plant.disconnect();
       });
       plant.observe(document, { childList: true, subtree: true });
-    }, [HOME_PIN_ROUTE, HOME_PIN_BUTTON] as const);
+    }, [HOME_PIN_ROUTE, HOME_PIN_BUTTON, target, destination] as const);
     const errors: string[] = [];
     page.on('pageerror', (e) => errors.push(e.message));
     const tally: Tally = { routes: 0, links: 0, clicks: 0, refusedClicks: 0, writes: 0 };
     const found = (await clickLeg(page, HOME_PIN_ROUTE, 'main', 'page', tally, errors)).map((f) => `[${f.route}] ${f.control}: ${f.what}`);
-    expect(found).toContain(`[${HOME_PIN_ROUTE}] link /#: lands on / (Home), and "acct-7 (a Subject)" does not name Home`);
+    expect(found).toContain(`[${HOME_PIN_ROUTE}] link ${target}#: lands on ${destination}, and "acct-7 (a Subject)" does not name ${destination}`);
     expect(found).toContain(`[${HOME_PIN_ROUTE}] link #: a bare # goes nowhere ("a dead row link")`);
-    expect(found).toContain(`[${HOME_PIN_ROUTE}] ${HOME_PIN_BUTTON}: navigated to /, which is Home, and the control does not name Home`);
-    expect(found.filter((f) => f.includes('link /:')), 'a link to / that says Home is honest').toEqual([]);
+    expect(found).toContain(`[${HOME_PIN_ROUTE}] ${HOME_PIN_BUTTON}: navigated to ${target}, which is ${destination}, and the control does not name ${destination}`);
+    expect(found.filter((f) => f.includes(`link ${target}:`)), `a truthful ${destination} link is honest`).toEqual([]);
+    expect(found.filter((f) => f.includes('link /:')), 'the real company-root breadcrumb is honest').toEqual([]);
   });
+  }
 
   test('every crawled route is one the router serves', () => {
     // A roster row nothing serves crawls the catch-all under a false

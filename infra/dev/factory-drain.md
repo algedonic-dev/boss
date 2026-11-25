@@ -89,7 +89,50 @@ packets, read and written through the jobs API.
    as in flight. A subagent this turn dispatches is the same: the turn
    waits for its report, writing `progress` while it builds, because
    ending the turn stops it (fold run 570fa370 on the claude-b-factory
-   seat, 2026-11-18, stopped mid-build when turn 1 ended).
+   seat, 2026-11-18, stopped mid-build when turn 1 ended). The turn
+   waits for its REPORT, never for its gate: a builder past its gate
+   launch stops waiting and reports within about 12 minutes (builder
+   rule 8), and its run lands on that report, not on the green — a run
+   with no report closes `unreported` two hours after its green
+   (agent-run-ends-unreported-when-the-handback-never-arrives). So
+   record the report at once with `boss dispatch <run> --report`; a
+   report sent before the green lands on it
+   (agent-run-lands-a-report-sent-before-green). Then write its run,
+   car and gate-run in the `handoff`, and stop waiting on it. You cannot
+   see a subagent's output before it returns, so a launch is read from
+   the builder's own `gate.log` in its run directory (builder rule 7
+   sends the launch line there) or from the gate-run packet that names
+   its run. So the turn never waits on a gate, on a builder that has
+   reported, or on a step that is not yet open: an order whose review
+   waits on a gate is not workable yet, and it goes in the `handoff`
+   and the turn ends. Measured 2026-11-22 (backlog ba40cad5)
+   on the claude-b-factory seat: turn 111 waited four hours on two
+   builders that were each waiting on their own gate, until the loop's
+   timeout killed the turn and both builders; turn 112 then re-armed
+   waits for 1h40m on gate e508cb19 for a review that could not open
+   before it went green, while four green cars waited for review and an
+   order rewritten at 01:02Z went unread.
+7. Before you re-arm any wait, re-read your order keys (rule 2) and
+   `boss orient` MY WORK, because the order is read once at the turn's
+   start and the conductor rewrites it while you wait: a ready review
+   or order beats the wait. End the wait and take it, or end the turn
+   so the loop relaunches you on the new order. And about 20 minutes of
+   waiting on anything else — a gate, a step not yet open, another
+   seat — with nothing else done ends the turn, with a `handoff` that
+   names what you were waiting on. A subagent this turn dispatched that
+   has not reported is exempt from that clock and from every exit in
+   this rule, because ending the turn kills it (rule 6): while you hold
+   one, take the new order in this turn rather than ending it, and
+   before the turn ends for any reason, wait for its report and
+   record its report first with `boss dispatch <run> --report`. Its
+   wait is already bounded — the build, then about 12 minutes past its
+   gate launch (builder rule 8) — and the backstop below covers one
+   that never returns. Measured on this rule's own car (review
+   e63edc08, B2): its build ran 34 minutes to the gate launch, so a
+   20-minute clock would have killed nearly every builder. The loop's
+   own kill bound (`FACTORY_TURN_TIMEOUT`) is a backstop for a turn
+   that never returns, not a budget to spend: a turn it kills takes
+   every subagent it holds with it.
 
 ## The conductor's, not yours
 
@@ -121,8 +164,8 @@ opus slots and 0 of 2 sol slots were held). The `queued` field is the
 test, never the text: every other reason the claim door refuses
 answers the same 409 "resource claim refused" with
 no `queued` field, and its `waiting_on.reason` names which
-(duration-unknown, claimant-class-has-no-pool, host-share-unknown,
-owner-floats-no-host and resource-vector-too-wide are examples, not
+(duration-unknown, claimant-class-has-no-pool, line-unreadable,
+line-holds-no-host and resource-vector-too-wide are examples, not
 the whole list). A worker that cannot schedule for affinity or taints
 is a placement defect. Waiting clears none of these, so each is a
 refusal to file like any other (backlog dfc9884e).

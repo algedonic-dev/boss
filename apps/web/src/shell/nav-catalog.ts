@@ -119,7 +119,11 @@ export type NavItem = Readonly<{
   /// A disabled module normally has a notice. A surface declared absent
   /// instead resolves to NotFound, only after the manifest answers.
   whenDisabled?: 'absent';
-  /// Who owns this surface: `home`, or a department's registry code.
+  /// Who owns this surface: `home`, a department's registry code, or —
+  /// since IT retired as a department (backlog 92bfcb04, design
+  /// df0ecd8b) — the name of the tier-1 station it is hosted at or
+  /// beneath (`engineering`, `operations`), a department being a tier-1
+  /// station of the tree (docs/design/factory-taxonomy-v2.md).
   /// Required on every catalog entry — an unowned surface is how a page
   /// ends up rendering under the wrong tab. Plain rows declared inline
   /// in a sidebar group (My Day, a department's Jobs) carry none; they
@@ -139,14 +143,20 @@ export type NavItem = Readonly<{
   /// owners, which mount one surface under several departments, arrive
   /// with car 9.
   owner?: AppId;
-  /// The department's landing: what /<code> renders (design 8c3e9599
-  /// §5). Absent everywhere, the landing is the department's first
-  /// sidebar entry in catalog order, else its jobs view. At most one per
-  /// owner — the catalog's test holds that.
-  landing?: true;
-  /// Reachable, never a sidebar row: a tab on a row's page (ItTabs), or
-  /// a door reached from one. A station's sidebar is every OTHER entry
-  /// it hosts, in catalog order (shell/station-trail.ts `sidebarOf`).
+  /// The department code whose address, /<code>, renders this entry in
+  /// place (design 8c3e9599 §5): a code with no entry naming it lands on
+  /// its jobs view. At most one entry per code — the catalog's test
+  /// holds that. It was a flag on the owner's entry, with the owner's
+  /// first sidebar entry as the fallback, until backlog 92bfcb04: once
+  /// the tier-1 stations owned pages, that fallback would have rendered
+  /// the Registry at /engineering and the audit log at /operations in
+  /// place of the stations' own pages, and the alarms board, owned by
+  /// Home now, still answers /it, which this car does not retire (car 2
+  /// of design df0ecd8b keeps the departments row and its landing).
+  landing?: string;
+  /// Reachable, never a sidebar row: a door reached from a row's page.
+  /// A station's sidebar is every OTHER entry it hosts, in catalog order
+  /// (shell/station-trail.ts `sidebarOf`).
   unlisted?: true;
 }> &
   Placement;
@@ -224,9 +234,10 @@ export const ROUTE_CATALOG: Readonly<Record<RouteName | UngatedSurfaceId, NavIte
   // address in the tree plus the `slug` here (shell/page-address.ts), so
   // no entry below spells a prefix, and the /it and /ux spellings of a
   // hosted page retired with no alias (David, 2026-09-25: no shims
-  // before 1.0.0). The one address kept is a department's own: /it still
-  // renders IT's landing, because the IT tab links there.
-  finance:   { id: 'finance',   label: 'Finance',          slug: '',              permKey: 'finance',   module: 'finance', owner: 'finance', host: STATION.finance },
+  // before 1.0.0). The addresses kept are departments' own, each the
+  // entry whose `landing` names it: /finance, and /it, which still
+  // renders the alarms board until car 2 of design df0ecd8b.
+  finance:   { id: 'finance',   label: 'Finance',          slug: '',              permKey: 'finance',   module: 'finance', owner: 'finance', landing: 'finance', host: STATION.finance },
   // THE PERSON'S OWN STATION, /me (backlog 5cb56bb3): My Day is its page
   // — the person's queue and watchlist — and the calendar and the inbox
   // sit below it. Each read is the signed-in person's own, as it was at
@@ -255,49 +266,49 @@ export const ROUTE_CATALOG: Readonly<Record<RouteName | UngatedSurfaceId, NavIte
   // company's view of itself"), so the root hosts it and Home owns it.
   'system-tree':             { id: 'system-tree',             label: 'Station tree',        slug: 'tree',             permKey: 'system-yard',             owner: 'home', unlisted: true, host: STATION.algedonic },
 
-  // The IT department (the 2026-08-31 consolidation, packet 1f6d55e0).
-  // The catalog keeps non-sidebar entries only where a RouteName still
-  // exists (tab pages, unlisted doors) so appForSection() can answer
-  // for them. Its pages move into stations in steps 2-4 of design
-  // 01fa5bdf; step 1 removed the map, /it/operate (incidents), Atlas,
-  // Bottlenecks, Experiments and Policy.
-  // The IT app's landing, AT /it itself, flagged `landing` since car 2
-  // of design 8c3e9599. It was the DEPARTMENT MAP (design e765b3fc);
-  // since step 1 of design 01fa5bdf it is only what the map held that
-  // nothing else does yet: the alarms board, and the board with the
-  // release and cancel controls, until the station page takes them.
-  // Hosted at the ROOT: every station's alarms on one board is the
+  // The pages IT owned (the 2026-08-31 consolidation, packet 1f6d55e0),
+  // each owned since backlog 92bfcb04 (car 3 of design df0ecd8b: IT
+  // retires as a department) by the tier-1 station it is hosted at or
+  // beneath: Engineering for the registry, design, codebase and KB,
+  // Operations for the audit log, estate and vault, and Home for the
+  // alarms board the root hosts. No host moved. The tabs the IT tab
+  // strip drew over the Registry and Operate rows are rows of their
+  // host station's sidebar now, so they are no longer `unlisted`; only
+  // the rule editor and Auth admin stay doors.
+  // The alarms board: every station's alarms on one board is the
   // company's view, not any one station's (design deba3000 §1:
-  // company-level pages sit at the root). At the root its path is its
-  // slug alone, /alarms; /it renders it too, as IT's landing.
-  'system-yard':              { id: 'system-yard',              label: 'Alarms',              slug: 'alarms',           permKey: 'system-yard',             owner: 'it', landing: true, host: STATION.algedonic },
-  // The Operate row: the audit log leads, its performance tab behind it.
-  // It was the incidents surface's (/it/operate) until design 01fa5bdf.
-  'system-monitoring':       { id: 'system-monitoring',       label: 'Audit Log',          slug: 'audit',            permKey: 'system-monitoring',      owner: 'it', host: STATION.operations },
-  // This served Operate tab must reach the page-audit march too
-  // (e52e3017). Catalog membership adds no permission or sidebar row.
-  'system-performance':     { id: 'system-performance',      label: 'Performance',         slug: 'perf',             owner: 'it', unlisted: true, host: STATION.operations },
-  workflows:                 { id: 'workflows',               label: 'Registry',            slug: 'registry',         permKey: 'workflows',               owner: 'it', host: STATION.engineering },
-  'system-step-plugins':     { id: 'system-step-plugins',     label: 'Step plugins',        slug: 'registry/step-plugins', permKey: 'system-step-plugins', owner: 'it', unlisted: true, host: STATION.engineering },
-  'system-dispatcher':       { id: 'system-dispatcher',       label: 'Dispatcher rules',    slug: 'registry/dispatcher', permKey: 'system-dispatcher', owner: 'it', unlisted: true, host: STATION.engineering },
-  'system-subjects':         { id: 'system-subjects',         label: 'Subjects & Classes',  slug: 'registry/subjects', permKey: 'system-subjects',    owner: 'it', unlisted: true, host: STATION.engineering },
-  'system-registry-drift':   { id: 'system-registry-drift',   label: 'Protocol drift',      slug: 'registry/drift',   permKey: 'workflows',             owner: 'it', unlisted: true, host: STATION.engineering },
+  // company-level pages sit at the root), so the root hosts it at its
+  // slug alone, /alarms. It was IT's landing, rendered at /it, until IT
+  // owned no page; /it is the department landing the departments row
+  // still keeps (aaf4ca88, car 2 of design df0ecd8b).
+  'system-yard':              { id: 'system-yard',              label: 'Alarms',              slug: 'alarms',           permKey: 'system-yard',             owner: 'home', landing: 'it', host: STATION.algedonic },
+  // The audit log, Operations' row. It was the incidents surface's
+  // (/it/operate) until design 01fa5bdf.
+  'system-monitoring':       { id: 'system-monitoring',       label: 'Audit Log',          slug: 'audit',            permKey: 'system-monitoring',      owner: 'operations', host: STATION.operations },
+  // Performance: an Operate tab until backlog 92bfcb04, a row of the
+  // Operations sidebar since. permKey-less (UngatedSurfaceId).
+  'system-performance':     { id: 'system-performance',      label: 'Performance',         slug: 'perf',             owner: 'operations', host: STATION.operations },
+  workflows:                 { id: 'workflows',               label: 'Registry',            slug: 'registry',         permKey: 'workflows',               owner: 'engineering', host: STATION.engineering },
+  'system-step-plugins':     { id: 'system-step-plugins',     label: 'Step plugins',        slug: 'registry/step-plugins', permKey: 'system-step-plugins', owner: 'engineering', host: STATION.engineering },
+  'system-dispatcher':       { id: 'system-dispatcher',       label: 'Dispatcher rules',    slug: 'registry/dispatcher', permKey: 'system-dispatcher', owner: 'engineering', host: STATION.engineering },
+  'system-subjects':         { id: 'system-subjects',         label: 'Subjects & Classes',  slug: 'registry/subjects', permKey: 'system-subjects',    owner: 'engineering', host: STATION.engineering },
+  'system-registry-drift':   { id: 'system-registry-drift',   label: 'Protocol drift',      slug: 'registry/drift',   permKey: 'workflows',             owner: 'engineering', host: STATION.engineering },
   // Agents live here and never on the People roster (David, 2026-09-26,
   // answering 6a123f1f; backlog 62988516).
-  'system-agents':           { id: 'system-agents',           label: 'Agents',              slug: 'registry/agents',  permKey: 'workflows',            owner: 'it', unlisted: true, host: STATION.engineering },
+  'system-agents':           { id: 'system-agents',           label: 'Agents',              slug: 'registry/agents',  permKey: 'workflows',            owner: 'engineering', host: STATION.engineering },
   // What the estate holds access with — declared, rotated and retired as
   // packets, never a value on the page (David 2026-09-27, design
   // 76155676 step 3; backlog 851259b9). Hosted at the vault, the
   // station whose machines are the credential automations.
-  'system-credentials':      { id: 'system-credentials',      label: 'Credentials',         slug: 'credentials',      permKey: 'workflows',       owner: 'it', unlisted: true, host: STATION.vault },
-  'system-dispatcher-rules': { id: 'system-dispatcher-rules', label: 'Rule authoring', slug: 'registry/rules', permKey: 'system-dispatcher-rules', owner: 'it', unlisted: true, host: STATION.engineering },
+  'system-credentials':      { id: 'system-credentials',      label: 'Credentials',         slug: 'credentials',      permKey: 'workflows',       owner: 'operations', host: STATION.vault },
+  'system-dispatcher-rules': { id: 'system-dispatcher-rules', label: 'Rule authoring', slug: 'registry/rules', permKey: 'system-dispatcher-rules', owner: 'engineering', host: STATION.engineering },
   // The editor's path is a PATTERN, spelled the way surface-opens records
   // every open of it (routePattern). It shared the list's path until
   // backlog 3071e235 (2026-09-24), so the page march — one audit per
   // catalog path — never reached the page carrying all four rule writes.
-  'system-dispatcher-rule':  { id: 'system-dispatcher-rule',  label: 'Dispatcher rule — editor',     slug: 'registry/rules/:ruleName', permKey: 'system-dispatcher-rule',  owner: 'it', unlisted: true, host: STATION.engineering },
+  'system-dispatcher-rule':  { id: 'system-dispatcher-rule',  label: 'Dispatcher rule — editor',     slug: 'registry/rules/:ruleName', permKey: 'system-dispatcher-rule',  owner: 'engineering', unlisted: true, host: STATION.engineering },
   // The design station's own page: its address, /engineering/design.
-  'system-design':           { id: 'system-design',           label: 'Design',              slug: '',                 permKey: 'system-design',           owner: 'it', host: STATION.design },
+  'system-design':           { id: 'system-design',           label: 'Design',              slug: '',                 permKey: 'system-design',           owner: 'engineering', host: STATION.design },
   // 'system-feedback' (Feedback triage, /it/design/feedback) and
   // 'system-backlog' (IT backlog, /it/design/backlog) were Design tabs
   // until car N3 of design e765b3fc (2026-09-25) made each a station's
@@ -307,16 +318,16 @@ export const ROUTE_CATALOG: Readonly<Record<RouteName | UngatedSurfaceId, NavIte
   // feedback 9827c699 (2026-09-14) asked for "a page to the IT department
   // showing the Code base stats" while the trend sat one tab in. permKey-
   // less: the department's own numbers, readable by any operator.
-  'system-codebase':         { id: 'system-codebase',         label: 'Codebase',            slug: 'codebase',         owner: 'it', host: STATION.engineering },
+  'system-codebase':         { id: 'system-codebase',         label: 'Codebase',            slug: 'codebase',         owner: 'engineering', host: STATION.engineering },
   // The hardware registry — declared beside observed beside the
   // difference, plus the dev-workspace door (59ef456a). The estate
   // station's own page: its address, /operations/estate.
-  'system-estate':          { id: 'system-estate',           label: 'Estate',              slug: '',                 permKey: 'system-estate',           owner: 'it', host: STATION.estate },
-  'system-kb':               { id: 'system-kb',               label: 'Knowledge Base',      slug: 'kb',               permKey: 'system-kb',               owner: 'it', host: STATION.engineering },
+  'system-estate':          { id: 'system-estate',           label: 'Estate',              slug: '',                 permKey: 'system-estate',           owner: 'operations', host: STATION.estate },
+  'system-kb':               { id: 'system-kb',               label: 'Knowledge Base',      slug: 'kb',               permKey: 'system-kb',               owner: 'engineering', host: STATION.engineering },
   // Unlisted door: reachable, never a sidebar row. It onboards users and
   // issues reset tokens on the credential store, so it is hosted at the
   // vault beside Credentials.
-  'auth-admin':              { id: 'auth-admin',              label: 'Auth admin',          slug: 'auth-admin',       permKey: 'auth-admin',              owner: 'it', unlisted: true, host: STATION.vault },
+  'auth-admin':              { id: 'auth-admin',              label: 'Auth admin',          slug: 'auth-admin',       permKey: 'auth-admin',              owner: 'operations', unlisted: true, host: STATION.vault },
 };
 
 /// The migration's progress report (design deba3000 §Shape): every
@@ -350,21 +361,12 @@ export function departmentJobsPath(code: string): string {
   return `${departmentPath(code)}/jobs`;
 }
 
-/// Every catalog entry a department owns, in catalog order.
-function ownedBy(code: string): ReadonlyArray<NavItem> {
-  return Object.values(ROUTE_CATALOG).filter((e) => e.owner === code);
-}
-
-/// What `/<code>` renders (design 8c3e9599 §5): the entry the
-/// department flags `landing`, else its first sidebar entry in catalog
-/// order — so the tab opens on the row the sidebar shows first — else
-/// nothing, and the caller renders the jobs view. IT is the flagged
-/// one: its landing is the alarms board at /it, which until car 2 rested
-/// on happening to come first in the catalog, beside a sidebar
-/// order that was AppShell's own IT_GROUPS list.
+/// What `/<code>` renders (design 8c3e9599 §5): the entry whose
+/// `landing` names the code, else nothing, and the caller renders the
+/// jobs view. Found without the tree, so /finance is Finance's page and
+/// /it the alarms board whether or not the tree has answered.
 export function departmentLanding(code: string): NavItem | undefined {
-  const owned = ownedBy(code);
-  return owned.find((e) => e.landing === true) ?? owned.find((e) => e.unlisted !== true);
+  return Object.values(ROUTE_CATALOG).find((e) => e.landing === code);
 }
 
 /// Which app a surface belongs to, looked up by the `activeSection`
@@ -410,9 +412,10 @@ export const APP_SUBJECT_KINDS: Readonly<Partial<Record<AppId, ReadonlyArray<str
   home: ['message'],
   simulator: [],
   // `custom` is the escape hatch for Jobs about things that are not
-  // domain Subjects — a design doc is the shipped example, and
-  // /it/design is an IT surface.
-  it: ['workflow', 'company', 'custom'],
+  // domain Subjects — a design doc is the shipped example, and the
+  // design station's page is Engineering's (it was IT's until backlog
+  // 92bfcb04).
+  engineering: ['workflow', 'company', 'custom'],
   // Was one `crm` bucket. Split along the departments that actually do
   // the work: Sales owns the accounts and the shop, Marketing owns the
   // campaigns and their assets.

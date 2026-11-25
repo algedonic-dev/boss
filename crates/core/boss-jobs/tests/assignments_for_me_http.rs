@@ -48,6 +48,183 @@ use tower::ServiceExt;
 const AGENT: &str = "agent-claude";
 const ALIAS: &str = "claude@algedonic.dev";
 
+struct UnreadClock;
+
+#[tokio::test]
+async fn recovery_snapshot_changes_at_exact_observation_expiry() {
+    let clock = Arc::new(boss_clock_client::InMemoryClockClient::new(
+        boss_clock_client::ClockNow {
+            now: t("2026-11-28T23:59:59.999999999Z"),
+            simulated: false,
+            epoch_start: None,
+            epoch_end: None,
+            paused: false,
+            restart_in_progress: false,
+            warp_factor: None,
+        },
+    ));
+    let (app, jobs) = app_with_clock(registry(), None, clock.clone());
+    let job = Job {
+        status: JobStatus::Open,
+        metadata: json!({"held_days":7,"recovered_at":"2026-11-22T00:00:00Z"}),
+        ..Job::new(
+            "backlog-item",
+            Subject::new("custom", "boundary"),
+            "Exact boundary",
+            AGENT,
+            Priority::Scheduled,
+            NaiveDate::from_ymd_opt(2026, 11, 23).unwrap(),
+        )
+    };
+    jobs.create_job(&job).await.unwrap();
+    let mut step = Step::new(job.id, "task", "Triage", 0).with_assignee(AGENT);
+    step.status = StepStatus::Ready;
+    jobs.add_step(&step).await.unwrap();
+    let uri = "/api/jobs/assignments?for=me&held=own&offset=0&limit=20";
+    let (_, before) = get(&app, uri, Some(user_header(ALIAS, "platform-admin"))).await;
+    use boss_clock_client::ClockClient;
+    let mut reading = clock.now().await;
+    reading.now = t("2026-11-29T00:00:00Z");
+    clock.set(reading);
+    let (_, after) = get(&app, uri, Some(user_header(ALIAS, "platform-admin"))).await;
+    assert_eq!(before["data"][0]["recovery_window"]["state"], "waiting");
+    assert_eq!(after["data"][0]["recovery_window"]["state"], "elapsed");
+    assert_ne!(
+        before["snapshot"], after["snapshot"],
+        "pages must not silently mix different explanations"
+    );
+    assert_eq!(before["data"][0]["step"], after["data"][0]["step"]);
+}
+
+#[async_trait]
+impl boss_clock_client::ClockClient for UnreadClock {
+    async fn now(&self) -> boss_clock_client::ClockNow {
+        panic!("recovery observation must use the fallible clock read")
+    }
+    async fn try_now(
+        &self,
+    ) -> Result<boss_clock_client::ClockNow, boss_clock_client::ClockClientError> {
+        Err(boss_clock_client::ClockClientError::Transport(
+            "fixture clock unavailable".into(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn unread_recovery_clock_keeps_the_row_and_reports_unknown() {
+    let (app, jobs) = app_with_clock(registry(), None, Arc::new(UnreadClock));
+    let job = Job {
+        status: JobStatus::Open,
+        metadata: json!({"held_days":7,"recovered_at":"2000-01-01T00:00:00Z"}),
+        ..Job::new(
+            "backlog-item",
+            Subject::new("custom", "clock"),
+            "Unread clock",
+            AGENT,
+            Priority::Scheduled,
+            NaiveDate::from_ymd_opt(2026, 11, 23).unwrap(),
+        )
+    };
+    jobs.create_job(&job).await.unwrap();
+    let mut step = Step::new(job.id, "task", "Triage", 0).with_assignee(AGENT);
+    step.status = StepStatus::Ready;
+    jobs.add_step(&step).await.unwrap();
+    for uri in [
+        "/api/jobs/assignments?for=me&held=own&offset=0&limit=20",
+        "/api/jobs/assignments?all_assigned=true",
+    ] {
+        let (status, body) = get(&app, uri, Some(user_header(ALIAS, "platform-admin"))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["data"][0]["recovery_window"]["state"], "unknown");
+        assert_eq!(body["data"][0]["step"]["status"], "ready");
+    }
+}
+
+#[tokio::test]
+async fn assignments_preserve_work_and_explain_the_recovery_observation() {
+    let (app, jobs) = app(registry());
+    for (title, metadata, status) in [
+        (
+            "waiting",
+            json!({"recovered_at":"2099-01-01T00:00:00Z","held_days":7,"private_brief":"do not project"}),
+            StepStatus::Ready,
+        ),
+        (
+            "taken",
+            json!({"recovered_at":"2099-01-01T00:00:00Z","held_days":7}),
+            StepStatus::Active,
+        ),
+        (
+            "unknown",
+            json!({"recovered_at":"bad","held_days":7}),
+            StepStatus::Ready,
+        ),
+        ("ordinary", Value::Null, StepStatus::Ready),
+        (
+            "elapsed",
+            json!({"recovered_at":"2000-01-01T00:00:00Z","held_days":7}),
+            StepStatus::Ready,
+        ),
+    ] {
+        let job = Job {
+            status: JobStatus::Open,
+            metadata,
+            ..Job::new(
+                "backlog-item",
+                Subject::new("custom", "recovery"),
+                title,
+                AGENT,
+                Priority::Scheduled,
+                NaiveDate::from_ymd_opt(2026, 11, 23).unwrap(),
+            )
+        };
+        jobs.create_job(&job).await.unwrap();
+        let mut step = Step::new(job.id, "task", "Triage", 0).with_assignee(AGENT);
+        step.status = status;
+        jobs.add_step(&step).await.unwrap();
+    }
+    let uri = "/api/jobs/assignments?for=me&held=own&offset=0&limit=20";
+    let (status, body) = get(&app, uri, Some(user_header(ALIAS, "platform-admin"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total"], 5);
+    let rows = body["data"].as_array().unwrap();
+    let row = |title| rows.iter().find(|row| row["job_title"] == title).unwrap();
+    assert_eq!(row("waiting")["recovery_window"]["state"], "waiting");
+    assert_eq!(
+        row("waiting")["recovery_window"]["until"],
+        "2099-01-08T00:00:00Z"
+    );
+    assert_eq!(row("taken")["step"]["status"], "active");
+    assert_eq!(row("taken")["step"]["assignee_id"], AGENT);
+    assert_eq!(row("unknown")["recovery_window"]["state"], "unknown");
+    assert!(row("ordinary")["recovery_window"].is_null());
+    assert_eq!(row("elapsed")["recovery_window"]["state"], "elapsed");
+    assert!(!body.to_string().contains("do not project"));
+    let (_, again) = get(&app, uri, Some(user_header(ALIAS, "platform-admin"))).await;
+    assert_eq!(
+        body["snapshot"], again["snapshot"],
+        "clock sampling must not churn queue identity"
+    );
+    let (_, bulk) = get(
+        &app,
+        "/api/jobs/assignments?all_assigned=true",
+        Some(user_header(ALIAS, "platform-admin")),
+    )
+    .await;
+    assert_eq!(bulk["data"].as_array().unwrap().len(), 5);
+    let waiting = bulk["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["job_title"] == "waiting")
+        .unwrap();
+    assert_eq!(
+        waiting["recovery_window"]["state"], "waiting",
+        "bulk read must use the same explanation"
+    );
+}
+
 fn t(rfc3339: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(rfc3339).unwrap().into()
 }
@@ -105,6 +282,18 @@ fn app_with_reporter(
     agents: Arc<dyn AgentsRegistry>,
     reporter: Option<Arc<boss_policy_client::role_guard::RoleGuardReporter>>,
 ) -> (axum::Router, Arc<InMemoryJobs>) {
+    app_with_clock(
+        agents,
+        reporter,
+        Arc::new(boss_clock_client::WallClockClient),
+    )
+}
+
+fn app_with_clock(
+    agents: Arc<dyn AgentsRegistry>,
+    reporter: Option<Arc<boss_policy_client::role_guard::RoleGuardReporter>>,
+    clock: Arc<dyn boss_clock_client::ClockClient>,
+) -> (axum::Router, Arc<InMemoryJobs>) {
     let jobs = Arc::new(InMemoryJobs::new());
     let policy: Arc<dyn PolicyClient> = Arc::new(
         FakePolicyClient::builder()
@@ -128,7 +317,7 @@ fn app_with_reporter(
             bus,
             DomainPublisher::new(bus_dyn, "jobs"),
             policy,
-            Arc::new(boss_clock_client::WallClockClient),
+            clock,
         )
     };
     (router(state), jobs)
@@ -774,5 +963,81 @@ async fn a_for_me_answer_cut_at_its_limit_says_it_was_cut() {
         assert_eq!(whole["data"].as_array().map(Vec::len), Some(5), "{whole}");
         assert_eq!(whole["total"], 5, "{whole}");
         assert_eq!(whole["truncated"], false, "limit={limit}: {whole}");
+    }
+}
+
+/// `held=own` DROPS THE ROLE HALF OF `for=me`, AND SAYS SO (backlog
+/// fa402f71). Measured 2026-11-21: agent-claude-b's `for=me` held 1452
+/// rows, 930 of the first 1000 role-held by platform-admin and nobody's
+/// in particular, while its own assignments were 60. The urgent-first
+/// door counts only the caller's own rows, yet it had to page the whole
+/// role queue — and a write to ANY of those 1452 steps between pages
+/// drifted the snapshot, so every dispatch refused. `held=own` reads the
+/// viewer's ids and aliases alone, whole and unpaged at that size, and
+/// echoes `held: "own"` (with `roles: []`) in `for`, so a reader can
+/// tell this answer from an older server's, which ignores the key and
+/// answers the whole queue.
+#[tokio::test]
+async fn held_own_reads_only_the_viewers_own_rows_past_a_thousand_role_rows() {
+    let (app, jobs) = app(registry());
+    let job = claimed_item(&jobs, "a role-heavy queue", AGENT).await;
+    let at = t("2026-11-09T00:00:00Z");
+    for n in 0..1001 {
+        let mut step = Step::new(job.id, "task", format!("role {n}"), n + 1);
+        step.spec_slug = Some(format!("role-{n}"));
+        step.status = StepStatus::Ready;
+        step.metadata = json!({ "authority_role": "platform-admin" });
+        jobs.add_step_at(&step, at, &[]).await.unwrap();
+    }
+    let mut alias = Step::new(job.id, "task", "on the alias", 2000);
+    alias.spec_slug = Some("on-the-alias".into());
+    alias.status = StepStatus::Ready;
+    alias.assignee_id = Some(ALIAS.into());
+    jobs.add_step_at(&alias, at, &[]).await.unwrap();
+    let who = || Some(user_header(AGENT, "platform-admin"));
+
+    // Control on the same connection: the whole queue is cut at 1000.
+    let (status, whole) = get(&app, "/api/jobs/assignments?for=me&limit=1000", who()).await;
+    assert_eq!(status, StatusCode::OK, "{whole}");
+    assert_eq!(whole["truncated"], true, "the role queue passes the page");
+    assert_eq!(whole["for"]["roles"], json!(["platform-admin"]));
+    assert!(whole["for"].get("held").is_none(), "{}", whole["for"]);
+
+    let (status, own) = get(
+        &app,
+        "/api/jobs/assignments?for=me&held=own&limit=1000",
+        who(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{own}");
+    assert_eq!(titles(&own), ["Build", "on the alias"], "{own}");
+    assert_eq!(own["total"], 2, "{own}");
+    assert_eq!(own["truncated"], false, "{own}");
+    assert_eq!(
+        own["for"],
+        json!({ "ids": [AGENT, ALIAS], "roles": [], "held": "own" }),
+        "the answer echoes the selector it honoured"
+    );
+
+    // Paged, every page carries the echo beside its snapshot.
+    let (status, page) = get(
+        &app,
+        "/api/jobs/assignments?for=me&held=own&limit=1000&offset=0",
+        who(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["for"]["held"], "own", "{page}");
+    assert_eq!(page["total"], 2, "{page}");
+    assert!(page["snapshot"].as_str().is_some_and(|s| s.len() == 64));
+
+    // A `held` that is not `own`, or one without `for=me`, is refused —
+    // never silently the whole queue.
+    for uri in [
+        "/api/jobs/assignments?for=me&held=role",
+        "/api/jobs/assignments?held=own&assignee_id=agent-claude",
+    ] {
+        let (status, body) = get(&app, uri, who()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
     }
 }

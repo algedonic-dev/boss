@@ -1,0 +1,9 @@
+# Published versions are retained: a pending handoff pins its row.
+# These are redirect declarations, not role or policy grants.
+format_version = 1
+
+[[client]]
+client = "cockpit"
+version = 1
+redirect = "boss-cockpit://auth"
+display_name = "BOSS Cockpit"

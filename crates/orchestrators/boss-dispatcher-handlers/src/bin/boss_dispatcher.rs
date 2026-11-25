@@ -406,6 +406,12 @@ async fn main() -> Result<()> {
                 enforced_rules,
                 platform_owner.clone(),
             ));
+            handlers.register(
+                boss_dispatcher_handlers::handlers::board_lock_alarm::BoardLockAlarm::new(
+                    cfg.jobs_api_url.clone(),
+                    platform_owner.clone(),
+                ),
+            );
             handlers.register(JobsAutoPark::new(
                 cfg.jobs_api_url.clone(),
                 platform_owner.clone(),

@@ -519,7 +519,7 @@ async fn run_server<R: JobsRepository + 'static>(
         claims_history: Some(claims_history),
         claims_history_clock,
         completion_contracts,
-        release_actors: Some(agents.clone()),
+        agents: Some(agents.clone()),
         job_edges,
         stations: stations.clone(),
         // The live pools door (`/api/pools`, backlog f399458f): the same

@@ -552,6 +552,13 @@ mod tests {
             "recruiter",
             "support-specialist",
             "it-manager",
+            // An agent's role is a tenant Class (boss-core roles.rs
+            // settles only the platform roles). Its grants ride the
+            // tenant's policy seed: in core they reached every deployment
+            // that names the role, pay read included, and a default rule
+            // dropped later stays live (review of car 4bcc782d, B1;
+            // backlog ddf0773e).
+            "engineering-agent",
         ];
         for role in banned {
             let leak: Vec<_> = rules.iter().filter(|r| r.role == role).collect();

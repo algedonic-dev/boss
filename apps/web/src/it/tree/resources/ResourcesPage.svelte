@@ -1,26 +1,6 @@
 <script lang="ts">
-  // A STATION'S RESOURCES VIEW (backlog 87575d69, car C of David's station
-  // visuals, 2026-11-19; prototype artboard Resources). The pools the
-  // station allocates as a rail of units; each unit drawn where the open
-  // claims hold it, gliding there on a claim and back on a return;
-  // equipment drawn inside its owning station, never moving; each station
-  // saying its pressure; the parent's claim line; the record of moves.
-  // Every figure is resources.ts's; this file owns the reads, the stream
-  // and the strokes.
-  //
-  // THE READS: the station tree (the root found by its shape, as the
-  // station page finds it), GET /api/pools, GET /api/claims for this
-  // station's subtree, GET /api/stations/load, GET /api/claims/waiting
-  // for each counted pool, and one GET /api/jobs/{id} for each of the
-  // first LINE_PLACED steps in a line, to read the station it declares.
-  // EACH READ IS SAID WHEN IT FAILS, and none is drawn as empty.
-  //
-  // MOTION IS THE RECORD MOVING: GET /api/events/stream, narrowed to the
-  // step resource events (jobs.step.reserved, .released,
-  // .resource_refused, .resource_lease_expired), triggers a fresh claims
-  // and line read; the units that changed holder glide, and the record
-  // says which, stamped with the event's own time. A stream that drops
-  // is said, and the view reads the claims on a clock until it answers.
+  // Reservation quantities and holders come from one complete ledger read.
+  // The older station layout is only drawn when its rows match that read.
   import { onMount, untrack } from 'svelte';
   import { navigate } from '../../../router';
   import { fetchRemote, type Remote } from '../../../data/remote';
@@ -28,12 +8,14 @@
   import { safeLinkHref } from '@boss/web-kit/links';
   import LocalUtc from '../LocalUtc.svelte';
   import { stationHref } from '../station-page';
-  import { claimsPath, jobHref, parseTree, rootIdOf, treeHref, type StationTree } from '../station-tree';
+  import { jobHref, parseTree, rootIdOf, treeHref, type StationTree } from '../station-tree';
   import {
-    GEO, MOVES_MAX, UNPLACED, floorGeometry, lineStationOf, parsePools, parseUnitClaims, parseWaitingLine, resourceFloor,
+    GEO, MOVES_MAX, UNPLACED, floorGeometry, lineStationOf, parseWaitingLine, resourceFloor,
     resourcesHref, unitMoves,
-    type LineRead, type PoolRow, type ResourceFloor, type ResourceMove, type Seats, type Unit, type UnitClaim,
+    type LineRead, type ResourceFloor, type ResourceMove, type Seats, type Unit,
   } from './resources';
+
+  import { acceptCapacity, capacityClaims, parseCapacity, type CapacityReading } from './capacity';
 
   type Props = Readonly<{ station: string }>;
   let { station }: Props = $props();
@@ -41,7 +23,7 @@
   const LOADING = { kind: 'loading' } as const;
   /** How many steps of each line are read for the station they declare. */
   const LINE_PLACED = 5;
-  /** The claims clock while the stream is down. */
+  /** A bounded clock, including when events are connected. */
   const POLL_MS = 20_000;
   /** Events landing together are one re-read. */
   const SETTLE_MS = 400;
@@ -49,8 +31,8 @@
   const STREAM_KIND = 'jobs.step.re';
 
   let tree = $state.raw<Remote<StationTree>>(LOADING);
-  let pools = $state.raw<Remote<ReadonlyArray<PoolRow>>>(LOADING);
-  let claims = $state.raw<Remote<ReadonlyArray<UnitClaim>>>(LOADING);
+  let capacity = $state.raw<Remote<CapacityReading>>(LOADING);
+  let stale = $state('');
   let load = $state.raw<Remote<ReadonlyMap<string, StationLoadRow>>>(LOADING);
   let lines = $state.raw<ReadonlyMap<string, LineRead>>(new Map());
   let moves = $state.raw<ReadonlyArray<ResourceMove>>([]);
@@ -61,7 +43,8 @@
   /** Carried from one floor to the next, never drawn, so not reactive:
    *  the seats the last floor gave each unit (a unit keeps its identity
    *  across reads), that floor (what the record diffs against), and the
-   *  time the next re-read's moves are stamped with — the event's own. */
+   *  time of the next complete ledger reading. These are observed changes,
+   *  rather than a replay of individual events. */
   const carry: { seats: Seats; last: ResourceFloor | null; stamp: string | null } = { seats: new Map(), last: null, stamp: null };
 
   async function readTree(): Promise<Exclude<Remote<StationTree>, { kind: 'loading' }>> {
@@ -72,10 +55,21 @@
     return fetchRemote(`/api/stations?under=${encodeURIComponent(id)}`, parseTree);
   }
 
-  const floor = $derived.by<ResourceFloor | null>(() => {
-    if (tree.kind !== 'ready' || pools.kind !== 'ready' || claims.kind !== 'ready' || !tree.data.byName.has(station)) return null;
-    return resourceFloor({ tree: tree.data, station, pools: pools.data, claims: claims.data, seats: carry.seats, load, lines });
+  const placement = $derived.by(() => {
+    if (tree.kind !== 'ready' || capacity.kind !== 'ready') return { floor: null, why: '' };
+    try {
+      const claims = capacityClaims(capacity.data, tree.data);
+      const f = resourceFloor({ tree: tree.data, station, pools: capacity.data.poolRows,
+        claims, seats: carry.seats, load, lines });
+      if (f.tokens.some((t) => t.over > 0) || f.unplaced > 0 || capacity.data.stock.length > 0)
+        return { floor: null, why: 'Some reservations cannot be placed in this allocation layout. The ledger quantities and holders remain above.' };
+      if (claims.some((c) => c.draws.some((d) => !f.pools.some((p) => p.name === d.pool)
+        || (f.tokens.some((t) => t.pool === d.pool) && (d.amount === null || !Number.isSafeInteger(d.amount))))))
+        return { floor: null, why: 'The reservations do not fit whole positions in this layout.' };
+      return { floor: f, why: '' };
+    } catch (e) { return { floor: null, why: e instanceof Error ? e.message : String(e) }; }
   });
+  const floor = $derived(placement.floor);
 
   // Each new floor: carry its seats forward, and record what moved.
   $effect(() => {
@@ -99,6 +93,7 @@
   });
 
   async function readLines(t: StationTree, counted: ReadonlyArray<string>): Promise<void> {
+    const selected = station;
     const read = await Promise.all(counted.map(async (pool) => {
       const r = await fetchRemote(`/api/claims/waiting?pool=${encodeURIComponent(pool)}`, parseWaitingLine);
       if (r.kind !== 'ready') return [pool, r] as const;
@@ -110,49 +105,78 @@
       }));
       return [pool, { kind: 'ready', data: { ...r.data, entries } }] as const;
     }));
-    lines = new Map<string, LineRead>(read);
+    if (mounted && selected === station) lines = new Map<string, LineRead>(read);
   }
 
+  let request: AbortController | null = null;
+  let mounted = false;
   async function readClaims(): Promise<void> {
-    const r = await fetchRemote(claimsPath(station), parseUnitClaims);
-    // A failed re-read keeps the floor drawn from the last good one: the
-    // feed line says the view is stale rather than empty the floor.
-    if (r.kind === 'ready' || claims.kind !== 'ready') claims = r;
-    if (tree.kind === 'ready' && floor !== null) void readLines(tree.data, floor.tokens.map((t) => t.pool));
+    if (!mounted || request !== null) return;
+    const controller = new AbortController();
+    request = controller;
+    const selected = station;
+    const timeout = setTimeout(() => controller.abort(), 8_000);
+    try {
+      const response = await fetch(`/api/claims/capacity?station=${encodeURIComponent(selected)}`, { signal: controller.signal });
+      if (!response.ok) throw new Error(`reservation reading: HTTP ${response.status}`);
+      const next = parseCapacity(await response.json(), selected);
+      if (!mounted || selected !== station) return;
+      capacity = { kind: 'ready', data: acceptCapacity(capacity.kind === 'ready' ? capacity.data : null, next) };
+      carry.stamp = next.at;
+      stale = '';
+      if (tree.kind === 'ready' && floor !== null) void readLines(tree.data, floor.tokens.map((t) => t.pool));
+    } catch (e) {
+      if (!mounted || selected !== station) return;
+      const error = e instanceof Error ? e.message : String(e);
+      if (capacity.kind === 'ready') stale = error;
+      else capacity = { kind: 'failed', error };
+    } finally {
+      clearTimeout(timeout);
+      if (request === controller) request = null;
+    }
   }
+
+  $effect(() => {
+    const selected = station;
+    untrack(() => {
+      request?.abort();
+      request = null;
+      capacity = LOADING;
+      stale = '';
+      carry.seats = new Map();
+      carry.last = null;
+      moves = [];
+      lines = new Map();
+      if (mounted && selected === station) void readClaims();
+    });
+  });
 
   let settle: ReturnType<typeof setTimeout> | null = null;
-  function moved(at: string): void {
-    carry.stamp = at;
+  function moved(): void {
     if (settle !== null) clearTimeout(settle);
     settle = setTimeout(() => { settle = null; void readClaims(); }, SETTLE_MS);
   }
 
   onMount(() => {
     let gone = false;
+    mounted = true;
     void readTree().then((r) => { if (!gone) tree = r; });
-    void fetchRemote('/api/pools', parsePools).then((r) => { if (!gone) pools = r; });
-    void fetchRemote(claimsPath(station), parseUnitClaims).then((r) => { if (!gone) claims = r; });
+    void readClaims();
     void fetchRemote('/api/stations/load', (raw) => new Map(parseStationLoad(raw).map((r) => [r.station, r] as const))).then((r) => { if (!gone) load = r; });
 
-    let poll: ReturnType<typeof setInterval> | null = null;
+    const poll = setInterval(() => void readClaims(), POLL_MS);
     const down = (why: string): void => {
       feed = 'down';
       feedWhy = why;
-      if (poll === null) poll = setInterval(() => void readClaims(), POLL_MS);
+
     };
     let es: EventSource | null = null;
     try {
       es = new EventSource(`/api/events/stream?kind=${encodeURIComponent(STREAM_KIND)}`);
       es.onopen = () => { if (!gone) { feed = 'live'; feedWhy = ''; } };
-      es.onmessage = (ev) => {
+      es.onmessage = () => {
         if (gone) return;
-        let at = new Date().toISOString();
-        try {
-          const e = JSON.parse(ev.data) as { timestamp?: unknown };
-          if (typeof e.timestamp === 'string') at = e.timestamp;
-        } catch { /* a frame that is not JSON still says something moved */ }
-        moved(at);
+        moved();
       };
       es.addEventListener('failed', (ev) => {
         es?.close();
@@ -168,8 +192,10 @@
     }
     return () => {
       gone = true;
+      mounted = false;
+      request?.abort();
       es?.close();
-      if (poll !== null) clearInterval(poll);
+      clearInterval(poll);
       if (settle !== null) clearTimeout(settle);
     };
   });
@@ -188,10 +214,9 @@
     navigate(to);
   }
 
-  const fmt = (n: number): string => String(Math.round(n * 100) / 100);
   const unitTitle = (u: Unit): string =>
-    `${u.pool} unit ${u.index + 1} · ${u.reserved === null ? 'lendable' : `reserved by ${u.reserved}`}` +
-    (u.held === null ? ' · idle in the pool'
+    `${u.pool} position ${u.index + 1}` +
+    (u.held === null ? ' · no reservation placed here; availability is shown in the ledger reading'
       : ` · held${u.box === null ? ' where the record cannot place it' : ` at ${u.box}`} by ${u.held.holder ?? 'a holder the record does not name'}` +
         `${u.held.workflowKind === null ? '' : ` (${u.held.workflowKind})`}${u.held.since === null ? '' : ` since ${u.held.since}`}`);
 </script>
@@ -212,48 +237,56 @@
     <a class="link" href={safeLinkHref(treeHref(null))} onclick={(e) => go(e, treeHref(null))}>the whole floor</a>
   </nav>
 
-  {#if tree.kind === 'loading' || pools.kind === 'loading' || claims.kind === 'loading'}
-    <p role="status" data-resources-loading>Reading the tree, the pools and the claims…</p>
-  {:else if tree.kind === 'failed'}
-    <p class="failed" data-resources-failed="tree">The station tree could not be read, so nothing is drawn: {tree.error}</p>
-  {:else if pools.kind === 'failed'}
-    <p class="failed" data-resources-failed="pools">The pools could not be read, so no unit is drawn: {pools.error}</p>
-  {:else if claims.kind === 'failed'}
-    <p class="failed" data-resources-failed="claims">The claims could not be read, so where each unit is held is unknown and nothing is drawn: {claims.error}</p>
-  {:else if floor === null || geo === null}
-    <p class="failed" data-resources-missing>The tree read holds no station named <code>{station}</code>.</p>
+  {#if capacity.kind === 'loading'}
+    <p role="status" data-resources-loading>Reading the current reservation ledger…</p>
+  {:else if capacity.kind === 'failed'}
+    <p class="failed" data-resources-failed="capacity">Reservation quantities and holders are unknown: {capacity.error}</p>
   {:else}
-    <p class="eyebrow">{station}'s pools <span class="sub">· every unit is lendable until reservations are recorded; a unit returns to the pool the moment its claim ends</span></p>
-
-    <div class="pools" data-pools>
-      {#each floor.pools as p (p.name)}
-        <div class="pool" data-pool={p.name} data-draw={p.draw}>
-          <b>{p.name}</b>
-          {#if p.draw === 'tokens'}
-            {@const t = floor.tokens.find((x) => x.pool === p.name)}
-            <span class="fig">{p.size} {p.unit}{p.size === 1 ? '' : 's'} · {p.size - (t?.free ?? 0)} held · <span class:none={t?.free === 0}>{t?.free ?? 0} lendable free</span></span>
-            <span class="sub">{p.sizeFrom === 'allocation' ? `${station}'s allocation` : 'the registry\'s capacity'}{(t?.over ?? 0) > 0 ? ` · ${t?.over} more held than the pool holds` : ''}</span>
-          {:else if p.draw === 'bar'}
-            {#if p.size === null}
-              <span class="fig unread" data-unread>{fmt(p.held)} {p.unit} held · size not stated</span>
-            {:else}
-              <span class="bar" aria-hidden="true"><span style="width:{Math.min(100, (p.held / p.size) * 100)}%"></span></span>
-              <span class="fig">{fmt(p.held)} of {fmt(p.size)} {p.unit} held</span>
+    <section data-capacity-reading>
+      <p>One current reservation ledger reading · read finished <LocalUtc at={capacity.data.at} seconds /> <span class="sub">({capacity.data.at})</span></p>
+      <p class="sub">Unreserved quantities and station line room describe reservations. Physical use and executor account availability are not measured.</p>
+      {#if stale !== ''}<p class="failed" data-capacity-stale>Last good reading; stale: {stale}</p>{/if}
+      <div class="pools" data-pools>
+        {#each capacity.data.pools as p (p.name)}
+          <div class="pool" data-pool={p.name}>
+            <b>{p.name}</b>
+            <span class="fig">{p.held} held · {p.capacity ?? 'unknown'} configured {p.unit}</span>
+            <span class="fig">{p.unreserved ?? 'unknown'} unreserved globally · {p.room ?? 'unknown'} station line room</span>
+            {#if p.levels.length > 0}
+              <details><summary>Station reservation line</summary>
+                {#each p.levels as level (level.station)}
+                  <span class="fig">{level.station}: {level.holds} allocated · {level.drawn} drawn</span><br />
+                {/each}
+              </details>
             {/if}
-            {#if p.shares.length > 0}<span class="sub">{p.shares.map((s) => `${s.station} holds ${fmt(s.amount)}`).join(', ')}</span>{/if}
-          {:else if p.draw === 'rate'}
-            <span class="fig" class:unread={p.rate === null} data-rate>{p.words}</span>
-          {:else}
-            <span class="fig unread">{p.why}</span>
-          {/if}
-        </div>
-      {/each}
-    </div>
+            {#if p.why !== null}<span class="unread">{p.why}</span>{/if}
+          </div>
+        {/each}
+      </div>
+      <details open>
+        <summary>Current reservation holders (all stations)</summary>
+        {#each capacity.data.holders as c (c.id)}
+          <p data-holder={c.id}>{c.executor} · <a href={safeLinkHref(jobHref(c.job))}>packet</a>
+            {#if c.run !== null} · <a href={safeLinkHref(jobHref(c.run))}>run</a>{:else} · run not recorded{/if}
+            · {c.allocations.map((a) => `${a.amount} ${a.pool}`).join(', ')}</p>
+        {:else}<p>No open reservation holders in this reading.</p>{/each}
+        {#each capacity.data.stock as s, i (`${s.job}-${s.pool}-${i}`)}
+          <p>{s.amount} {s.pool} remains outstanding · {s.holder} · <a href={safeLinkHref(jobHref(s.job))}>packet</a></p>
+        {/each}
+      </details>
+    </section>
+  {/if}
 
+  {#if tree.kind === 'failed'}
+    <p class="failed" data-resources-failed="tree">The station layout could not be read: {tree.error}</p>
+  {:else if capacity.kind === 'ready' && (floor === null || geo === null)}
+    <p class="sub" data-layout-unavailable>Reservation placement unavailable: {placement.why || 'reading the station layout'}</p>
+  {:else if floor !== null && geo !== null}
+    <p class="eyebrow">Reservation positions <span class="sub">· unoccupied positions do not imply admission or executor availability</span></p>
     <p class="feed" data-feed={feed}>
-      {#if feed === 'live'}live: units move as claims and returns are recorded
+      {#if feed === 'live'}event stream connected; the ledger is read every {POLL_MS / 1000} s
       {:else if feed === 'connecting'}connecting to the record…
-      {:else}the event stream is down ({feedWhy}), so the claims are read every {POLL_MS / 1000} s instead{/if}
+      {:else}the event stream is down ({feedWhy}), the ledger is read every {POLL_MS / 1000} s{/if}
     </p>
 
     <div class="floor" bind:clientWidth={width} style="height:{geo.height}px" data-floor>
@@ -277,7 +310,7 @@
               {@const to = resourcesHref(b.name)}
               <a class="bname" href={safeLinkHref(to)} onclick={(e) => go(e, to)}>{b.name}</a>
             {/if}
-            <span class="pressure" data-pressure-words>{b.pressure.words}</span>
+            <span class="pressure" data-pressure-words>{b.pressure.state === 'starved' ? 'work waits; executor availability unmeasured' : b.equipment !== null ? 'equipment occupancy unmeasured by this ledger' : b.pressure.state === 'working' ? 'reservations held' : b.pressure.words}</span>
             {#if b.equipment !== null}<span class="baynote">{b.equipment.count} seat{b.equipment.count === 1 ? '' : 's'}, its own equipment</span>{/if}
           </section>
         {/if}
@@ -297,7 +330,7 @@
           {#each Array.from({ length: b.equipment.count }, (_, i) => i) as i (i)}
             {@const at = geo.equipment.get(`${b.name}#${i}`)}
             {#if at !== undefined}
-              <span class="seat" class:claimed={i < b.equipment.claimed} style="left:{at.x}px; top:{at.y}px"
+              <span class="seat"  style="left:{at.x}px; top:{at.y}px"
                 title={`${b.name} seat ${i + 1}: equipment ${b.name} owns outright`} data-seat={`${b.name}#${i}`}></span>
             {/if}
           {/each}
@@ -311,7 +344,7 @@
           {#if at !== undefined}
             <span class="unit" class:square={r % 2 === 1} class:held={u.held !== null} style="left:{at.x}px; top:{at.y}px"
               title={unitTitle(u)} data-unit={`${u.pool}#${u.index}`} data-unit-box={u.held === null ? 'pool' : (u.box ?? 'unplaced')}
-              data-lendable={u.reserved === null ? 'true' : 'false'}></span>
+              data-reservation-position></span>
           {/if}
         {/each}
       {/each}
@@ -319,7 +352,7 @@
 
     <div class="below">
       <section class="panel" aria-labelledby="h-line" data-claim-line>
-        <h2 id="h-line">{station}'s claim line <span class="sub">· steps waiting for a lendable unit, in order</span></h2>
+        <h2 id="h-line">{station}'s claim line <span class="sub">· separately read waiting steps, in order</span></h2>
         {#each floor.line as l (l.pool)}
           {#if l.state === 'loading'}
             <p class="row muted">{l.pool}: reading the line…</p>
@@ -343,7 +376,7 @@
       </section>
 
       <section class="panel record" aria-labelledby="h-moves" data-moves>
-        <h2 id="h-moves">Resource moves <span class="sub">· the record, since this page opened</span></h2>
+        <h2 id="h-moves">Observed reservation changes <span class="sub">· between complete readings since this page opened</span></h2>
         {#each moves as m, i (`${m.at}-${i}-${m.text}`)}
           <p class="row" data-move><LocalUtc at={m.at} seconds /> {m.text}{#if m.jobId !== null} · <a href={safeLinkHref(jobHref(m.jobId))}>its packet</a>{/if}</p>
         {:else}
@@ -353,8 +386,8 @@
     </div>
 
     <p class="legend">
-      <span><span class="unit held swatch" aria-hidden="true"></span> unit at work</span>
-      <span><span class="unit swatch" aria-hidden="true"></span> unit idle, lendable, in the pool</span>
+      <span><span class="unit held swatch" aria-hidden="true"></span> reservation placed</span>
+      <span><span class="unit swatch" aria-hidden="true"></span> unoccupied reservation position; availability unmeasured</span>
       <span><span class="seat swatch" aria-hidden="true"></span> seat: equipment, never moves</span>
     </p>
   {/if}
@@ -380,9 +413,7 @@
   .pool { display: flex; flex-direction: column; gap: 4px; min-width: 200px; flex: 1 1 200px; max-width: 360px;
     padding: 10px 12px; border: 1px solid var(--hairline); border-radius: 4px; background: var(--ink); font-size: 13px; }
   .fig { font-size: 12px; }
-  .fig .none, .unread { color: var(--troubled-ink); font-weight: 600; }
-  .bar { display: block; height: 12px; background: var(--ink-raised); border-radius: 3px; overflow: hidden; }
-  .bar span { display: block; height: 100%; background: var(--static); transition: width 800ms; }
+  .unread { color: var(--troubled-ink); font-weight: 600; }
   .feed { font-size: 12px; color: var(--static); margin: var(--s2) 0; }
   .feed[data-feed='down'] { color: var(--troubled-ink); }
 

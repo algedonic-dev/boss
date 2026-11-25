@@ -660,6 +660,18 @@ pub(crate) async fn run(
             "boss park: car {id8} was already parked for {branch} — receipt refreshed \
              (regate_receipt), no second car"
         );
+        // The re-gate a red train owed the car, paid by this green or not
+        // (backlog 316f50d4): decided on the car as read above, sent after
+        // the receipt it answers, and landing only while the car still
+        // carries the marker judged (review a1ae0317).
+        let payment = boss_jobs::car::regate_owed_payment(car, &receipt, uuid::Uuid::new_v4());
+        match crate::rerail::pay_owed_regate(&crate::car_retire::Http(&http), car, payment.as_ref())
+            .await
+        {
+            Some(Ok(note)) => println!("boss park: {note}"),
+            Some(Err(note)) => eprintln!("boss park: {note}"),
+            None => {}
+        }
         // A re-gate restates the route too: the item may still be
         // un-triaged from the first park, and a second pass over one
         // already routed writes nothing.

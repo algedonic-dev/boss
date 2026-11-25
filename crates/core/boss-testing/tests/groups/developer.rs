@@ -39,8 +39,6 @@ mod dev_session_reads_events;
 mod dev_session_sh;
 #[path = "../dev_shared_target_sh.rs"]
 mod dev_shared_target_sh;
-#[path = "../isolation_fixture.rs"]
-mod isolation_fixture;
 #[path = "../shared_checkout_guard.rs"]
 mod shared_checkout_guard;
 #[path = "../standby_banner_sh.rs"]

@@ -9,12 +9,18 @@
 # money or answers the outside world apart from a backlog item, and
 # nothing aged it into a signal.
 #
-# THE ARGS ARE THE DECLARATION — `hours.<workflow>`, the wait an
-# agent-held step of that workflow may take before it is late, the
+# THE ARGS ARE THE DECLARATION of WHICH steps are watched, the
 # `cadence-silence-sweep-daily` idiom: this row is registry data,
 # append-only and versioned, editable through /api/dispatcher/rules with
-# no deploy. These four workflows live only in the instance's registry
-# (the company's own protocols, not the platform bundle's), and every
+# no deploy. HOW LONG a step may wait is the step's own `duration_hours`
+# on the workflow version its packet is pinned to (version 4, backlog
+# 82007279) — never restated here. `hours.<workflow>` watches every
+# agent-held step of that workflow, and its number is the STATED DEFAULT
+# for a step whose pinned version declares no bound. These four
+# workflows live only in the instance's registry (the company's own
+# protocols, not the platform bundle's), and on 2026-11-17 none of their
+# rows declared a `duration_hours` on any step, so each number below is
+# that bound's only copy; a version that declares one wins over it. Every
 # agent step in them is work someone outside, or the books, is waiting on:
 #   - receive-a-payout, 4h: a payout's money sits in Cash in Transit
 #     until `post` records it — three fields copied off the packet.
@@ -31,40 +37,54 @@
 # wait: `an-urgent-item-is-released-when-unrun-and-rescoped-when-long`
 # (backlog 9788e22d), which the same test requires to exist.
 #
-# ONE PLATFORM STEP, NARROWED (version 2, backlog c851ed24): `hours.
-# ship-a-change.landed-review`, 24h. Since option A (bd331d38, David
-# 2026-10-09) a car no rule held boards on its green and owes its
+# ONE PLATFORM STEP, NARROWED (version 2, backlog c851ed24): ship-a-
+# change's `landed-review`, named by `watch.ship-a-change`. Since option
+# A (bd331d38, David 2026-10-09) a car no rule held boards on its green
+# and owes its
 # independent review AFTER it lands, and `merged` waits for it — so the
 # backlog item the car carries stays open until a reviewer reads the
 # change. W40 parked 383 cars, most of which would owe one; a review
 # nobody dispatched is an item silently held open, the 8e9d3723 stall.
 # The declaration names the STEP, never the workflow: the same car's
 # `proven` sits on the agent for days honestly waiting on the world, and
-# a whole-ship-a-change bound would alarm on every one of them. A day,
-# because the coordinator dispatches reviewers every cycle (its rule 4)
-# and a car's review older than that has fallen out of the cycle.
-# Measured from the car's last movement (its boarding, or its proof
-# landing later), so the alarm can be late and is never early.
+# a whole-ship-a-change bound would alarm on every one of them. Version
+# 2 bounded it here at a day while the row declared `duration_hours =
+# 2.0` beside it (the reviewer run's allowance); since version 4 the row
+# is the bound and the rule only names the step. Every step a `watch.`
+# names must declare its bound on the row it ships in — the shipped-rule
+# test in jobs_agent_step_overdue.rs refuses one that does not, because a
+# watched step with no bound is judged by nothing. The wait is measured
+# from the later of the car's last movement (its boarding, or its proof
+# landing later) and the instant the step was assigned to the agent
+# holding it (its newest `step.assigned` event), so the alarm can be late
+# and is never early. The assignment half is version 4's too (review
+# d1581351 B1): a landed review sits unheld for hours after boarding —
+# `an-unheld-ready-review-past-its-bound-is-alarmed` owns that wait — and
+# dated from boarding alone, 70 of 80 completed landed reviews measured on
+# 2026-11-17 would have alarmed on the agent the moment one took it; dated
+# from the take, 29 did, each a hold past the row's two hours.
 #
 # TWO MORE PLATFORM STEPS, NARROWED (version 3, design 62f27539 C1,
-# backlog 44caee88): `hours.publish-to-github.measure`, 2h, and
-# `hours.publish-to-github.review`, 4h. Packet d91c2b7b's `review` went
-# ready on 2026-11-09 00:03:55Z, was assigned to agent-claude a second
-# later, and sat there seven days with nothing aging it — the unheld
-# watch reads only steps NOBODY holds, and this one named no publish
-# step. Each hour is the step's own `duration_hours` on the row
-# (infra/platform/workflows/publish-to-github.toml), held equal by
-# platform_bundle_publish_to_github.rs (CLAUDE.md 9a: the watch reads its
-# args, not the row). Both stay under a day ON PURPOSE: the daily
+# backlog 44caee88): publish-to-github's `measure` (2h) and `review`
+# (4h), named by `watch.publish-to-github` since version 4. Packet
+# d91c2b7b's `review` went ready on 2026-11-09 00:03:55Z, was assigned to
+# agent-claude a second later, and sat there seven days with nothing
+# aging it — the unheld watch reads only steps NOBODY holds, and this one
+# named no publish step. Each bound is the step's own `duration_hours` on
+# the row (infra/platform/workflows/publish-to-github.toml). Version 3
+# restated both here and pinned the copies equal with a test; version 4
+# (backlog 82007279) names the steps and reads the row, so there is one
+# copy and no pin. Both stay under a day ON PURPOSE: the daily
 # `a-stale-unsigned-publish-is-superseded-daily` closes an unsigned packet
 # once the tree moves, so a day's bound would let every packet close
-# before its alarm could fire. `measure` is landed by machine within
-# seconds of a clean reading; two hours open means the machine declined
-# and the analyst has not measured. The rest of the workflow stays
-# undeclared: `approve` is David's, and the machine steps are watched by
-# their own verbs' answers.
+# before its alarm could fire (platform_bundle_publish_to_github.rs holds
+# the row to that). `measure` is landed by machine within seconds of a
+# clean reading; two hours open means the machine declined and the
+# analyst has not measured. The rest of the workflow stays undeclared:
+# `approve` is David's, and the machine steps are watched by their own
+# verbs' answers.
 #
-# HOURLY, NOT DAILY: the tightest bound is four hours, and a daily read
+# HOURLY, NOT DAILY: the tightest bound is two hours, and a daily read
 # would let a late payout sit up to a day past it — the handler refuses
 # a firing with no `_at` for that reason.
 [[rule]]
@@ -84,9 +104,17 @@ c851ed24) adds one narrowed declaration: a landed car's owed
 it completes, and nothing else ages that debt into a packet. Version 3
 (backlog 44caee88) adds the publish protocol's two analyst steps, past
 their rows' own bounds: d91c2b7b's review sat seven days on the agent.
+Version 4 (backlog 82007279) stops restating a step's hours here: each
+step is judged by the duration_hours its packet's pinned workflow
+version declares, the landed review by its row's 2.0 rather than this
+rule's 24, which had drifted apart; the four whole-workflow numbers
+stay only as the default for steps whose rows declare none. A wait is
+dated from the later of the packet's last movement and the step's
+assignment to its holder, so an agent is never alarmed for queue time
+it did not hold.
 """
-version = 3
+version = 4
 schedule = { cadence = "hourly", anchor_date = "2026-09-24" }
 [[rule.do]]
 handler = "jobs.agent_step_overdue"
-args = { "hours.receive-a-payout" = "4", "hours.receive-a-sponsorship" = "24", "hours.receive-an-inquiry" = "24", "hours.close-a-period" = "72", "hours.ship-a-change.landed-review" = "24", "hours.publish-to-github.measure" = "2", "hours.publish-to-github.review" = "4" }
+args = { "hours.receive-a-payout" = "4", "hours.receive-a-sponsorship" = "24", "hours.receive-an-inquiry" = "24", "hours.close-a-period" = "72", "watch.ship-a-change" = "\"landed-review\"", "watch.publish-to-github" = "\"measure,review\"" }

@@ -667,12 +667,10 @@ async fn a_row_from_a_superseded_mover_is_held_but_not_crossed<L: Logged>(l: &L,
     // One definition of an active row (backlog 3976779c): the moves
     // read's conservation agrees with the band and conserves raw.
     assert_eq!(
-        m.correction_conservation(at(0, 0)).await.unwrap(),
+        m.history(at(0, 0)).await.unwrap(),
         boss_jobs::moves::History {
             raw: 3,
             active: 1,
-            superseded: 0,
-            unknown: 0,
             superseded_mover: 2,
         },
         "{adapter}: the other movers' rows are their own count"

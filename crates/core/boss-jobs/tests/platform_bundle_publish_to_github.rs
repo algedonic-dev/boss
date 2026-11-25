@@ -707,20 +707,20 @@ fn publish_to_github_v14_measure_declares_every_field_the_rule_records() {
 /// nothing aging it into a signal: the row declared no bound, and the
 /// watch on agent-held real work (`agent-held-real-work-is-watched-
 /// hourly`, `jobs.agent_step_overdue`) did not name the workflow. So both
-/// analyst steps declare a `duration_hours`, and the watch declares the
-/// same hours for the same two steps.
+/// analyst steps declare a `duration_hours`, and the watch names both.
 ///
-/// The bound lives TWICE — the row says how long the step should take,
-/// the rule's `hours.publish-to-github.<slug>` is what the watch reads —
-/// because the watch takes its bounds from its own args and reads no
-/// workflow row. CLAUDE.md §9a: a fact that lives twice gets an equality
-/// test, so this one fails, naming the step, when either copy moves.
-/// The bound must also stay under a day: the daily rule
+/// The bound lives ONCE, on this row: the watch reads it off the
+/// version each packet is pinned to and names the steps with
+/// `watch.publish-to-github` (backlog 82007279). Until rule version 4 it
+/// restated each hour as `hours.publish-to-github.<slug>` and this test
+/// held the two copies equal; CLAUDE.md §9a, collapsed, so the equality
+/// half is gone with the copy. What stays is the row's own constraint:
+/// the bound must be under a day, because the daily rule
 /// `a-stale-unsigned-publish-is-superseded-daily` supersedes an unsigned
 /// packet once the tree moves, and a bound of a day or more would let
 /// each packet close before its alarm could fire — silence by design.
 #[test]
-fn publish_to_github_v15_measure_and_review_are_bounded_and_the_watch_reads_the_bound() {
+fn publish_to_github_v15_measure_and_review_are_bounded_and_the_watch_names_them() {
     let wf = bundled("publish-to-github");
     let rule_file = boss_testing::repo_root()
         .join("infra/dispatcher/rules/agent-held-real-work-is-watched-hourly.toml");
@@ -730,7 +730,18 @@ fn publish_to_github_v15_measure_and_review_are_bounded_and_the_watch_reads_the_
     .expect("the rule file parses");
     let action = &rule["rule"][0]["do"][0];
     assert_eq!(action["handler"].as_str(), Some("jobs.agent_step_overdue"));
+    let watched: Vec<String> = action["args"]["watch.publish-to-github"]
+        .as_str()
+        .expect("the agent-held watch names publish-to-github's steps")
+        .trim_matches('"')
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .collect();
     for slug in ["measure", "review"] {
+        assert!(
+            watched.iter().any(|w| w == slug),
+            "`watch.publish-to-github` must name `{slug}`: {watched:?}"
+        );
         let step = wf
             .steps
             .iter()
@@ -747,17 +758,6 @@ fn publish_to_github_v15_measure_and_review_are_bounded_and_the_watch_reads_the_
             declared > 0.0 && declared < 24.0,
             "`{slug}`'s bound ({declared}h) must be under a day, or the daily supersession \
              closes every packet before its alarm fires"
-        );
-        let key = format!("hours.publish-to-github.{slug}");
-        let watched: f64 = action["args"][key.as_str()]
-            .as_str()
-            .unwrap_or_else(|| panic!("the agent-held watch declares no `{key}`"))
-            .trim_matches('"')
-            .parse()
-            .unwrap_or_else(|e| panic!("`{key}` is not a number: {e}"));
-        assert_eq!(
-            watched, declared,
-            "`{key}` on the watch must equal `{slug}`'s duration_hours on the row"
         );
     }
 }

@@ -115,6 +115,16 @@ const SPAWNS_NOTHING_ON_PURPOSE: &[(&str, &str)] = &[
          roster, spawning no packet is.",
     ),
     (
+        "board-lock-starvation-is-alarmed",
+        "runs `cadence.board_lock_alarm`, which reads the queue-depth boarding cadences' \
+         newest firing records and files an urgent backlog-item ONLY when N consecutive \
+         boards found the conductor lock held with the dock at threshold (30590b0d). On a \
+         tick where boards ran or the dock was below threshold it files NOTHING, which is \
+         the healthy reading; its alarms are backlog-items keyed by `board_lock_rule`, not \
+         a packet kind a sweep could count, and a refused read is an error on the \
+         dispatcher's firing record.",
+    ),
+    (
         SWEEP_RULE,
         "IS the sweep. Its own firing leaves no packet of a kind — its findings are \
          backlog-items keyed by cadence, and a silence in the sweep itself is the gap \
@@ -224,6 +234,21 @@ const SPAWNS_NOTHING_ON_PURPOSE: &[(&str, &str)] = &[
          produces NOTHING, and that zero is the healthy reading.",
     ),
     (
+        "agent-run-dies-when-briefed-never-finishes",
+        "runs `jobs.age_out_step` on an agent-run left at `briefed` with `building` pending \
+         (backlog 130ecb26), ending it on its `died` terminal: the same silence bound as the \
+         building clock, aimed at a run whose build never opened. It files nothing: it \
+         CLOSES packets a dispatch opened, so on an hour with no half-open run it produces \
+         NOTHING, and that zero is the healthy reading.",
+    ),
+    (
+        "an-abandoned-step-is-reclaimed-when-its-unbriefed-run-died",
+        "runs `jobs.reclaim_abandoned_step` for a run that died at `briefed` (backlog \
+         130ecb26), a bound after the death rule above: it puts the work back where the \
+         claim took it from and files nothing, so on an hour with no such dead run it \
+         produces NOTHING, and that zero is the healthy reading.",
+    ),
+    (
         "a-red-gate-returns-the-build-to-its-station",
         "runs `jobs.reclaim_abandoned_step` for a run whose `verdict` a red gate ended \
          `refused` (backlog 2b927025): it puts the item's build back at its station, carrying \
@@ -271,8 +296,8 @@ const SPAWNS_NOTHING_ON_PURPOSE: &[(&str, &str)] = &[
     (
         "agent-held-real-work-is-watched-hourly",
         "runs `jobs.agent_step_overdue`, which files one urgent backlog-item alarm per step \
-         held by an agent past the wait its workflow declares on the rule's args (backlog \
-         078ddcb0), and withdraws it once the step no longer waits. On an hour with no late \
+         held by an agent past the duration_hours its pinned workflow version declares, else \
+         the rule's stated default (backlogs 078ddcb0, 82007279), and withdraws it once the step no longer waits. On an hour with no late \
          step it produces NOTHING, and that zero is the healthy reading; what it files is an \
          alarm keyed by step, not a packet of a kind a sweep could count. It is itself the \
          watch on work no event reports as late.",

@@ -837,6 +837,113 @@ fn a_turn_waits_for_its_subagent_and_starts_by_reading_what_the_last_one_lost() 
     }
 }
 
+/// A seat turn never waits on a gate (backlog ba40cad5, triage run
+/// f3d90af4). Measured 2026-11-22 on the claude-b-factory log: turn 111
+/// spent four hours waiting on two builder subagents that were each
+/// waiting on their own gate, and the loop's 14400 s timeout killed it
+/// and both builders; turn 112 then re-armed waits on gate e508cb19 for
+/// 1h40m, waiting for a review step that could not open until that gate
+/// went green, while four green cars waited for its review and an order
+/// rewritten at 01:02Z sat unread because the order was read once, at
+/// the turn's start. Rule 6 already said a turn ends when its work waits
+/// on a gate; its subagent sentence ("the turn waits for its report")
+/// overrode it. So: a builder past its gate launch is handed off, a wait
+/// is re-armed only after the order and MY WORK are read again, and a
+/// turn that only waits ends — with the loop's kill bound lowered to a
+/// backstop under which a turn that obeys the rule is never killed.
+#[test]
+fn a_seat_turn_never_waits_on_a_gate_and_rereads_its_order_before_any_wait() {
+    let raw = std::fs::read_to_string(repo_root().join("infra/dev/factory-drain.md"))
+        .expect("infra/dev/factory-drain.md");
+    let prompt = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let rules = prompt
+        .split_once(" 6. ")
+        .and_then(|(_, rest)| rest.split_once("## "))
+        .map(|(rule, _)| rule)
+        .expect("factory-drain.md has its rule 6");
+    // Review of car e63edc08 (run d6cc6e5a, F1): a builder's run lands
+    // on its REPORT, not on the green (builder rule 8), and a run with no
+    // report closes `unreported` two hours after it. Ending the turn at
+    // the builder's gate launch killed the builder inside `--wait`
+    // before it wrote one. So the turn waits for the report, records it
+    // at once (a report sent before the green lands on it), and only
+    // then stops waiting; it never waits on the gate itself. F2: the
+    // seat cannot see a subagent's stdout, so the rule names where a
+    // launch is read.
+    //
+    // Re-review (run 4409701b, B2): rule 7's 20-minute clock and its
+    // "or end the turn" on a new order both ended a turn still holding a
+    // builder that had not reported — the same kill by another route, on
+    // nearly every builder, since this car's own build ran 34 minutes to
+    // its launch. A subagent not yet reported is exempt from both exits:
+    // the turn takes a new order in-turn and records the report before
+    // it ends.
+    for stale in [
+        "lands on the green by itself",
+        "counts as handed off",
+        "leave its report to the turn that reads the verdict",
+        "20 minutes of waiting with nothing else done ends the turn",
+    ] {
+        assert!(
+            !rules.contains(stale),
+            "rules 6-7 must not carry `{stale}`: ending the turn before the builder reports \
+             loses its report:\n{rules}"
+        );
+    }
+    for needle in [
+        "waits for its REPORT",
+        "`boss dispatch <run> --report`",
+        "agent-run-lands-a-report-sent-before-green",
+        "the builder's own `gate.log`",
+        "the gate-run packet that names its run",
+        "never waits on a gate",
+        "a step that is not yet open",
+        "goes in the `handoff`",
+        "Before you re-arm any wait",
+        "re-read your order keys (rule 2)",
+        "`boss orient` MY WORK",
+        "a ready review or order beats the wait",
+        "20 minutes of waiting on anything else",
+        "A subagent this turn dispatched that has not reported is exempt",
+        "take the new order in this turn",
+        "record its report first",
+        "turn 112",
+    ] {
+        assert!(
+            rules.contains(needle),
+            "rules 6-7 must carry `{needle}`: a seat that waits on a gate idles the \
+             factory's binding constraint, review:\n{rules}"
+        );
+    }
+
+    // The backstop: the loop's own default, read from the line that sets
+    // it. 14400 s killed turn 111 and the two builders it held; a turn
+    // that obeys the 20-minute wait rule ends long before 7200 s, and
+    // codex-factory's longest turn in five logs (2026-11-20..22) was
+    // 2321 s.
+    let script = std::fs::read_to_string(repo_root().join(SCRIPT)).expect(SCRIPT);
+    // Re-review N1: the comment above the default carried the removed
+    // claim that rules 6-7 end a turn at the gate launch.
+    assert!(
+        !script.contains("end a turn at its"),
+        "factory-loop.sh's kill-bound comment still says the turn ends at the gate launch"
+    );
+    let default: u64 = script
+        .lines()
+        .find_map(|l| {
+            l.trim()
+                .strip_prefix("turn_timeout=${FACTORY_TURN_TIMEOUT:-")
+        })
+        .and_then(|rest| rest.strip_suffix('}'))
+        .and_then(|n| n.parse().ok())
+        .expect("factory-loop.sh sets turn_timeout=${FACTORY_TURN_TIMEOUT:-<seconds>}");
+    assert!(
+        (3600..=7200).contains(&default),
+        "the turn kill bound is a backstop, {default}s: above 7200 it lets a wait-only turn \
+         idle a seat for hours (turn 111, 14400 s); below 3600 it kills a turn still building"
+    );
+}
+
 /// Claude Code -p, FAITHFUL to what the review of car aab5f34e measured
 /// (run ce8970ce, Claude Code 2.1.326, 2026-11-17): EVERY turn fires
 /// SessionStart (`source` startup, or resume for `--resume`) before its
@@ -1297,6 +1404,93 @@ fi
 echo "session id: $STUB_SESSION_ID"
 echo "turn done"
 "#;
+
+#[test]
+fn coordinator_codex_adapter_keeps_prompt_bytes_and_native_resume_identity() {
+    let f = Fixture::new("coordinator-codex-adapter");
+    write_exec(&f.stubs.join("codex"), PULL_CLI_STUB);
+    let prompt = std::fs::read_to_string(repo_root().join("infra/dev/drain.md")).unwrap();
+    std::fs::write(f.root.join("prompt.md"), &prompt).unwrap();
+    let rows = f.root.join("seats.tsv");
+    std::fs::write(
+        &rows,
+        "conductor codex agent-codex infra/dev/drain.md 600 codex -\n",
+    )
+    .unwrap();
+    let stdin = f.root.join("stdin");
+    let (rc, out) = f.run_seat(
+        &["conductor"],
+        "ok ok",
+        2,
+        &[
+            ("FACTORY_SEATS", rows.to_str().unwrap()),
+            ("STUB_STDIN", stdin.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(
+        f.turns(),
+        [
+            "cli exec -".to_string(),
+            format!("cli exec resume {SESSION_ID} -")
+        ]
+    );
+    for n in 1..=2 {
+        assert_eq!(
+            std::fs::read_to_string(f.root.join(format!("stdin.{n}"))).unwrap(),
+            prompt
+        );
+    }
+    assert_eq!(f.sleeps(), ["sleep 600"]);
+    assert_eq!(f.heartbeats().len(), 4);
+    assert!(
+        f.heartbeats()
+            .iter()
+            .all(|b| b["factory_turn"]["by"] == "agent-codex factory-loop")
+    );
+}
+
+#[test]
+fn coordinator_prompt_uses_registered_execution_and_measured_wake_capability() {
+    let raw = std::fs::read_to_string(repo_root().join("infra/dev/drain.md")).unwrap();
+    let p = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    for needle in [
+        "infra/platform/documents/coordinator-rules.md",
+        "registered run",
+        "supported native adapter",
+        "all resource constraints",
+        "next release event",
+        "active-turn polling",
+        "no unattended wake",
+        "source preparation",
+    ] {
+        assert!(
+            p.contains(needle),
+            "coordinator instruction missing {needle}"
+        );
+    }
+    assert!(!p.contains("launch the builder with the Agent tool"));
+    assert!(!p.contains("Run this drain under `/loop`"));
+}
+
+#[test]
+fn coordinator_capacity_retry_waits_for_a_changed_constraint() {
+    let raw = std::fs::read_to_string(repo_root().join("infra/dev/drain.md")).unwrap();
+    let capacity = raw
+        .split_once("A full pool is not that kind of refusal.")
+        .unwrap()
+        .1
+        .split("## 8.")
+        .next()
+        .unwrap();
+    let p = capacity.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        !p.contains("dispatch the queued step again on the next wake"),
+        "{p}"
+    );
+    assert!(p.contains("retry only after the record shows"), "{p}");
+    assert!(p.contains("next release event"), "{p}");
+}
 
 /// `boss dispatch --next`, one answer per word of STUB_PULLS, counted
 /// across processes in a file, its streams split as the real verb's

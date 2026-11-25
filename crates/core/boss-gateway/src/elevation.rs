@@ -340,7 +340,7 @@ pub async fn elevate_begin(
         .filter_map(|r| r["credential_id"].as_str())
         .map(|id| json!({"type": "public-key", "id": id}))
         .collect();
-    Json(json!({
+    let mut response = Json(json!({
         "challenge_id": challenge_id,
         "publicKey": {
             "challenge": challenge_b64,
@@ -351,7 +351,15 @@ pub async fn elevate_begin(
             "timeout": 60_000,
         }
     }))
-    .into_response()
+    .into_response();
+    crate::native_auth::ceremony::started(
+        &mut response,
+        &headers,
+        &pk.session_key,
+        &challenge_id,
+        now_epoch(),
+    );
+    response
 }
 
 #[derive(Deserialize)]
@@ -411,7 +419,15 @@ pub async fn elevate_finish(
         Ok(key) => key,
         Err((reason, r)) => return refused(&reason, r),
     };
-    grant(&state, &sess, &employee_id, now_epoch(), &key).await
+    let mut response = grant(&state, &sess, &employee_id, now_epoch(), &key).await;
+    crate::native_auth::ceremony::finished(
+        &mut response,
+        &headers,
+        &pk.session_key,
+        &body.challenge_id,
+        now_epoch(),
+    );
+    response
 }
 
 /// After a VERIFIED assertion from the operator-tier `key`: ask the

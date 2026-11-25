@@ -25,7 +25,11 @@
 //!   that is still open (an open step is simply edited), a `field` the
 //!   step does not hold, and a `reads` excerpt that is not in that
 //!   field's stored text. The last is what proves the author is
-//!   correcting the sentence that is actually there.
+//!   correcting the sentence that is actually there. A field the step's
+//!   `written_by` reserves stays reserved after the step closes: the
+//!   door refuses its correction from any other automation or agent
+//!   session, never from a person ([`crate::written_by::refused_correction`],
+//!   backlog 8839d18e).
 //! - The generic metadata PATCH refuses the key, and the job PUT
 //!   carries the stored list forward, so the list only ever grows.
 //! - A correction is withdrawn only by appending an entry carrying
