@@ -58,6 +58,9 @@ pub struct Stamp {
     /// The publishing binary's build commit — never the tenant
     /// directory's, which a ConfigMap delivers without a .git.
     pub boss_commit: String,
+    /// The tenant checkout's exact source commit, when known by the publisher.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_sha: Option<String>,
     /// What `--take` named on this run; empty for a plain publish.
     pub took: Vec<String>,
     /// How many doors the plan wrote through.
@@ -71,6 +74,8 @@ pub struct Stamp {
 pub struct NewStamp {
     pub tenant_id: String,
     pub boss_commit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_sha: Option<String>,
     #[serde(default)]
     pub took: Vec<String>,
     pub writes: i32,
@@ -85,6 +90,9 @@ impl NewStamp {
         }
         if self.boss_commit.trim().is_empty() {
             return Err("boss_commit is empty: a stamp names the build that published".into());
+        }
+        if let Some(sha) = &self.tenant_sha {
+            validate_tenant_sha(sha)?;
         }
         if self.writes < 0 {
             return Err(format!(
@@ -102,9 +110,23 @@ impl NewStamp {
             published_at: at,
             published_by: actor.to_string(),
             boss_commit: self.boss_commit.clone(),
+            tenant_sha: self.tenant_sha.clone(),
             took: self.took.clone(),
             writes: self.writes,
         })
+    }
+}
+
+/// Check the optional source before the CLI writes any publish rows, and at the stamp door.
+pub fn validate_tenant_sha(sha: &str) -> Result<(), String> {
+    if sha.len() == 40
+        && sha
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        Ok(())
+    } else {
+        Err("tenant_sha must be a full lowercase 40-digit Git commit SHA".into())
     }
 }
 
@@ -124,17 +146,18 @@ pub fn published_event(stamp: &Stamp) -> Event {
         .published_by
         .parse()
         .unwrap_or_else(|never: std::convert::Infallible| match never {});
-    EventStamp::new("tenant", actor).event(
-        TENANT_PUBLISHED,
-        serde_json::json!({
-            "tenant_id": stamp.tenant_id,
-            "published_at": rfc3339(&stamp.published_at),
-            "published_by": stamp.published_by,
-            "boss_commit": stamp.boss_commit,
-            "took": stamp.took,
-            "writes": stamp.writes,
-        }),
-    )
+    let mut payload = serde_json::json!({
+        "tenant_id": stamp.tenant_id,
+        "published_at": rfc3339(&stamp.published_at),
+        "published_by": stamp.published_by,
+        "boss_commit": stamp.boss_commit,
+        "took": stamp.took,
+        "writes": stamp.writes,
+    });
+    if let Some(tenant_sha) = &stamp.tenant_sha {
+        payload["tenant_sha"] = serde_json::json!(tenant_sha);
+    }
+    EventStamp::new("tenant", actor).event(TENANT_PUBLISHED, payload)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -185,6 +208,7 @@ mod tests {
         NewStamp {
             tenant_id: "acme".into(),
             boss_commit: "478231fb".into(),
+            tenant_sha: None,
             took: took.iter().map(|s| s.to_string()).collect(),
             writes: 12,
         }

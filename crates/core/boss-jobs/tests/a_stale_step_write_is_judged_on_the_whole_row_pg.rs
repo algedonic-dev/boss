@@ -209,6 +209,46 @@ async fn a_terminal_row_takes_a_resend_that_changes_nothing_and_refuses_one_that
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_row_keeps_its_embedded_job_without_recording_a_rejected_change() {
+    let db = TestDb::new().await;
+    let repo = boss_jobs::PgJobs::new(db.pool.clone());
+    let child = job("00000000-0000-0000-0000-000000006ed6");
+    repo.create_job(&child).await.unwrap();
+
+    for (parent, status) in [
+        (
+            "00000000-0000-0000-0000-000000006ed7",
+            StepStatus::Completed,
+        ),
+        ("00000000-0000-0000-0000-000000006ed8", StepStatus::Skipped),
+    ] {
+        let step = ready_step(&repo, parent).await;
+        let (mut live, version) = repo.get_step_versioned(&step.id).await.unwrap().unwrap();
+        live.embedded_job = Some(child.id);
+        repo.update_step_if_unchanged_at(&live, version, chrono::Utc::now(), &[updated(&live)])
+            .await
+            .unwrap();
+
+        live.status = status;
+        repo.update_step(&live).await.unwrap();
+        let (mut done, version) = repo.get_step_versioned(&step.id).await.unwrap().unwrap();
+        assert_eq!(done.embedded_job, Some(child.id));
+        let updates_before = outbox_updates(&db, &step).await;
+        done.embedded_job = None;
+        let answer = repo
+            .update_step_if_unchanged_at(&done, version, chrono::Utc::now(), &[updated(&done)])
+            .await;
+        assert!(
+            matches!(answer, Err(JobsError::TerminalStep { id, .. }) if id == step.id),
+            "got {answer:?}"
+        );
+        let stored = repo.get_step(&step.id).await.unwrap().unwrap();
+        assert_eq!(stored.embedded_job, Some(child.id));
+        assert_eq!(outbox_updates(&db, &step).await, updates_before);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_read_does_not_move_the_version_and_a_list_read_answers_the_same_one() {
     let db = TestDb::new().await;
     let repo = boss_jobs::PgJobs::new(db.pool.clone());

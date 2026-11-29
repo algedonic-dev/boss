@@ -9,6 +9,121 @@ use chrono::NaiveDate;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[allow(dead_code)]
+#[path = "support/reopening.rs"]
+mod reopening;
+
+async fn reviewed_unlock(db: &TestDb, id: Uuid) {
+    let period = list_periods(&db.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == id)
+        .unwrap();
+    let decision = reopening::reviewed(&period);
+    unlock_period(&db.pool, id, &decision, &stamp(), "test")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn reopening_records_approval_and_refuses_replay_against_a_new_lock() {
+    let db = TestDb::new().await;
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO gl_periods (id, kind, starts_on, ends_on, status) VALUES ($1, 'month', '2090-03-01', '2090-03-31', 'open')")
+        .bind(id).execute(&db.pool).await.unwrap();
+    lock_period(&db.pool, id, "emp-founder", &stamp(), "test")
+        .await
+        .unwrap();
+    let period = list_periods(&db.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == id)
+        .unwrap();
+    let reviewed = reopening::reviewed(&period);
+    unlock_period(&db.pool, id, &reviewed, &stamp(), "test")
+        .await
+        .unwrap();
+    boss_events::outbox::drain_outbox_once(
+        &db.pool,
+        &(boss_testing::RecordingEventBus::new() as std::sync::Arc<dyn boss_core::port::EventBus>),
+        100,
+    )
+    .await
+    .unwrap();
+    let event: Value =
+        sqlx::query_scalar("SELECT payload FROM audit_log WHERE kind = 'ledger.period.unlocked'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(event["reason"], "Correct the bank reconciliation");
+    assert_eq!(event["approver"], "emp-founder");
+    assert!(event["approval_step"].is_string());
+    assert_eq!(
+        event["approvals"][event["approval_job"].as_str().unwrap()],
+        "approved"
+    );
+    assert_eq!(event["locked_checksum"], period.locked_checksum.unwrap());
+    lock_period(&db.pool, id, "emp-founder", &stamp(), "test")
+        .await
+        .unwrap();
+    assert!(
+        unlock_period(&db.pool, id, &reviewed, &stamp(), "test")
+            .await
+            .is_err()
+    );
+    let period = list_periods(&db.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == id)
+        .unwrap();
+    assert_eq!(period.status, "locked");
+    boss_events::outbox::drain_outbox_once(
+        &db.pool,
+        &(boss_testing::RecordingEventBus::new() as std::sync::Arc<dyn boss_core::port::EventBus>),
+        100,
+    )
+    .await
+    .unwrap();
+    let events: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE kind = 'ledger.period.unlocked'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(events, 1);
+}
+
+#[tokio::test]
+async fn an_approved_year_reopening_still_refuses_without_clearing_the_lock() {
+    let db = TestDb::new().await;
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO gl_periods (id, kind, starts_on, ends_on, status) VALUES ($1, 'year', '2090-01-01', '2090-12-31', 'open')")
+        .bind(id).execute(&db.pool).await.unwrap();
+    lock_period(&db.pool, id, "emp-founder", &stamp(), "test")
+        .await
+        .unwrap();
+    let period = list_periods(&db.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == id)
+        .unwrap();
+    assert!(
+        unlock_period(
+            &db.pool,
+            id,
+            &reopening::reviewed(&period),
+            &stamp(),
+            "test"
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(list_periods(&db.pool).await.unwrap()[0].status, "locked");
+}
+
 fn stamp() -> boss_core::publisher::EventStamp {
     boss_core::publisher::EventStamp::new(
         "ledger",
@@ -137,9 +252,7 @@ async fn locking_is_deterministic_same_state_same_checksum() {
     let c1 = lock_period(&db.pool, pid, "op", &stamp(), "test")
         .await
         .unwrap();
-    unlock_period(&db.pool, pid, &stamp(), "test")
-        .await
-        .unwrap();
+    reviewed_unlock(&db, pid).await;
     let c2 = lock_period(&db.pool, pid, "op", &stamp(), "test")
         .await
         .unwrap();
@@ -208,9 +321,7 @@ async fn unlock_returns_period_to_open() {
     lock_period(&db.pool, pid, "op", &stamp(), "test")
         .await
         .unwrap();
-    unlock_period(&db.pool, pid, &stamp(), "test")
-        .await
-        .unwrap();
+    reviewed_unlock(&db, pid).await;
 
     let periods = list_periods(&db.pool).await.unwrap();
     let march = periods.iter().find(|p| p.id == pid).unwrap();

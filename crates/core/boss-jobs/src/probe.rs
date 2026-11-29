@@ -269,8 +269,42 @@ const ACTOR_VARS: [&str; 2] = ["BOSS_ACTOR", "BOSS_ACTOR_FILE"];
 /// one is refused naming the variable. A mention is not an assignment:
 /// the CLI's own refusal names `BOSS_ACTOR`, and a probe may grep for
 /// it.
+///
+/// Nor is a grep PATTERN (backlog 1389eb0b): a probe reading the tree
+/// for `grep -F 'export BOSS_ACTOR=$actor'` assigns nothing. The
+/// exemption stands on ONE grammar, the tree read's
+/// (`probe/git_objects.rs`, the one [`git_objects_only`] judges a
+/// re-runnable probe by): only when the WHOLE probe fits it — git reads
+/// at literal revisions piped into grep, jq, wc, head or tail, with no
+/// expansion of any kind, no file read or written but `/dev/null`, and
+/// every operand of every program checked — are the words it names as a
+/// grep or `git grep` PATTERN left out of the scan. Every other
+/// character is scanned exactly as before, and a probe outside the
+/// grammar is scanned whole, so this is never refused less than main
+/// but for a grep's pattern. Three earlier forms of this exemption judged
+/// a quote by its distance from the word `grep`, a redirect by a prefix,
+/// and a program by its name; four reviews (6596ce46, be962cc5,
+/// 8549b2a0, a2a34d05) found a way through each.
+///
+/// It runs at admission, on a probe no one has bounded yet, so its cost
+/// is bounded here (review dcfb7437): the grammar refuses a group nested
+/// past [`git_objects::MAX_GROUP_DEPTH`] rather than recurse into it,
+/// and the exempt spans are marked once into a per-character mask, so
+/// the scan stays linear in the probe however many patterns it names.
 pub fn names_an_actor(probe: &str) -> Option<&'static str> {
-    probe
+    let len = probe.chars().count();
+    let mut exempt = vec![false; len];
+    for (start, end) in git_objects::grep_patterns(probe).unwrap_or_default() {
+        if let Some(span) = exempt.get_mut(start..end.min(len)) {
+            span.fill(true);
+        }
+    }
+    let scanned: String = probe
+        .chars()
+        .zip(exempt)
+        .map(|(c, exempt)| if exempt { ' ' } else { c })
+        .collect();
+    scanned
         .split_whitespace()
         .map(|w| w.trim_start_matches(['"', '\'', '(', '{', ';', '&', '|']))
         .find_map(|w| {
@@ -3184,6 +3218,281 @@ case "$key" in ecdsa-*|ssh-*) echo "DEV DOOR CA RECORDED";; *) echo "observation
             None
         );
         assert_eq!(names_an_actor("boss-sor-read /api/yard/status"), None);
+    }
+
+    /// A GREP PATTERN IS TEXT THE SHELL NEVER RUNS (backlog 1389eb0b).
+    /// Codex run 92927ada's park was refused at the door for this line,
+    /// copied from its park.toml: the probe READS the committed source
+    /// for the assignment and assigns nothing. The word scan saw
+    /// `BOSS_ACTOR=$actor'` in the middle of a single-quoted pattern and
+    /// could not tell it from a bare one.
+    #[test]
+    fn a_quoted_grep_pattern_names_no_actor() {
+        assert_eq!(
+            names_an_actor(
+                "git show HEAD:infra/dev/factory-loop.sh | grep -F 'export BOSS_ACTOR=$actor'"
+            ),
+            None
+        );
+        assert_eq!(
+            names_an_actor("git show HEAD:f 2>/dev/null | grep -F 'BOSS_ACTOR=x' | wc -l"),
+            None
+        );
+        assert_eq!(
+            names_an_actor("git show HEAD:f 2>&1 | grep -cF 'BOSS_ACTOR=x' || true"),
+            None
+        );
+        // The recorded park, all seven lines, exactly as Codex wrote it.
+        let recorded = r#"set -euo pipefail
+git show HEAD:infra/dev/factory-loop.sh | grep -F 'export BOSS_ACTOR=$actor'
+git show HEAD:infra/dev/factory-loop.sh | grep -F 'flock --nonblock --conflict-exit-code 75 "$seat_lock_fd"'
+git show HEAD:infra/dev/factory-loop.sh | grep -F 'if [ "$actor" != "$seat_actor" ]'
+git show HEAD:infra/dev/factory-loop.sh | grep -F 'if [ "${BOSS_ACTOR_FILE:-}" = /dev/null ]'
+git show HEAD:crates/core/boss-testing/tests/factory_loop_sh.rs | grep -F 'fn seated_supervisor_native_child_inherits_the_ownership_descriptor()'
+printf '%s\n' 'seat supervisor ownership contract present; activation unproven'
+"#;
+        assert_eq!(names_an_actor(recorded), None);
+        // The tree grammar's other spellings of grep's pattern operand:
+        // `-e`, attached `-e`, `--regexp=`, after `--`, and git grep's.
+        let exempt = [
+            "git show HEAD:f | grep -F -e 'BOSS_ACTOR=x' -e 'BOSS_ACTOR_FILE=y'",
+            "git show HEAD:f | grep -qe'BOSS_ACTOR=x'",
+            "git show HEAD:f | grep --regexp='BOSS_ACTOR=x'",
+            "git show HEAD:f | grep -c -- 'BOSS_ACTOR=x'",
+            "git grep -qF 'export BOSS_ACTOR=$actor' HEAD -- infra/dev/factory-loop.sh",
+            "git show HEAD:f | grep -F 'BOSS_ACTOR=x' > /dev/null && echo ok",
+        ];
+        for probe in exempt {
+            assert_eq!(names_an_actor(probe), None, "{probe}");
+        }
+    }
+
+    /// A PROBE NESTED PAST THE GRAMMAR'S BOUND IS SCANNED WHOLE, NOT A
+    /// CRASH (review dcfb7437 on car d9487292). The exemption runs the
+    /// tree grammar before every actor scan, and `boss gate` runs that
+    /// scan on a park file's probe before it files anything; the grammar
+    /// descended into each `{ … }` group by recursion with no bound, so a
+    /// probe of nested groups could exhaust the stack at admission where
+    /// main's iterative word scan answered. Past the bound the text
+    /// leaves the grammar, so the pattern is no longer exempt and the
+    /// assignment it spells is refused like any other.
+    #[test]
+    fn a_probe_nested_past_the_grammars_bound_is_scanned_whole() {
+        let nested = |depth: usize, body: &str| {
+            format!("{}{body}{}", "{ ".repeat(depth), "; }".repeat(depth))
+        };
+        let pattern = "git show HEAD:f | grep -F 'BOSS_ACTOR=x'";
+        // At the bound the text is still the grammar's: the pattern is
+        // exempt. One group more and it is scanned.
+        let bound = git_objects::MAX_GROUP_DEPTH;
+        assert_eq!(names_an_actor(&nested(bound, pattern)), None);
+        assert_eq!(
+            names_an_actor(&nested(bound + 1, pattern)),
+            Some("BOSS_ACTOR")
+        );
+        // A hundred thousand deep is refused, and answers.
+        assert_eq!(
+            names_an_actor(&nested(100_000, pattern)),
+            Some("BOSS_ACTOR")
+        );
+        assert!(!reads_only_git_objects(&nested(100_000, "git show HEAD:f")));
+    }
+
+    /// AN OPERAND IS EXEMPT FOR ITS ROLE, NOT ITS NEIGHBOUR (review
+    /// a2a34d05 F1 on car d9487292). The exemption used to follow a
+    /// quote's distance from the word `grep`, so a quoted FILENAME after
+    /// a grep's pattern escaped the scan with it. Now only an operand the
+    /// tree grammar (`git_objects::grep_patterns`) names as grep's
+    /// pattern is exempt: a file, a pathspec, an `echo` or `printf`
+    /// operand beside it is scanned, and a grep the grammar does not
+    /// read — on a file, under `if` — keeps main's word scan whole.
+    #[test]
+    fn only_the_operand_the_grammar_names_a_pattern_is_exempt() {
+        let refused = [
+            // A harmless filename after a normal pattern: grep reading a
+            // file is outside the grammar, so main's scan sees it.
+            "git show HEAD:f | grep -F 'x' 'BOSS_ACTOR=y'",
+            "git show HEAD:f | grep -e 'x' 'BOSS_ACTOR=y'",
+            // Inside the grammar, a pathspec is not git grep's pattern.
+            "git grep -F 'x' HEAD -- 'BOSS_ACTOR=y'",
+            // A printed operand is not a pattern.
+            "git show HEAD:f | grep -c 'x'; echo 'BOSS_ACTOR=y'",
+            "git show HEAD:f | grep -c 'x'; printf '%s\\n' 'BOSS_ACTOR=y'",
+            // A comment is not an operand at all.
+            "git show HEAD:f | grep -c 'x' # BOSS_ACTOR=y",
+            // A grep the grammar does not read keeps main's scan.
+            "grep -F 'BOSS_ACTOR=$actor' f",
+            "if grep -qF 'BOSS_ACTOR_FILE=/dev/null' f; then echo ok; fi",
+            "git show HEAD:f | grep -f 'BOSS_ACTOR=x'",
+        ];
+        for probe in refused {
+            assert!(names_an_actor(probe).is_some(), "{probe}");
+        }
+    }
+
+    /// A REDIRECT IS SAFE ONLY AS A WHOLE TOKEN (review a2a34d05 F2). The
+    /// exemption read `>` followed by text STARTING `/dev/null`, so
+    /// `>/dev/nullx` wrote a file beside it. The grammar's lexer takes the
+    /// target as one complete word equal to `/dev/null`, or a descriptor
+    /// copy of 1 or 2 followed by a metacharacter.
+    #[test]
+    fn a_redirect_target_is_validated_as_a_whole_token() {
+        let refused = [
+            "git show HEAD:f | grep -c 'BOSS_ACTOR=x' >/dev/nullx",
+            "git show HEAD:f | grep -c 'BOSS_ACTOR=x' > /dev/null.sh",
+            "git show HEAD:f | grep -c 'BOSS_ACTOR=x' >/dev/null/../../tmp/x",
+            "git show HEAD:f | grep -c 'BOSS_ACTOR=x' >'/dev/null'x",
+            "git show HEAD:f | grep -c 'BOSS_ACTOR=x' 2>&1x",
+            "git show HEAD:f | grep -c 'BOSS_ACTOR=x' >&12",
+            "git show HEAD:f | grep -c 'BOSS_ACTOR=x' 3>/dev/null",
+            "git show HEAD:f | grep -c 'BOSS_ACTOR=x' >>/tmp/a",
+        ];
+        for probe in refused {
+            assert_eq!(names_an_actor(probe), Some("BOSS_ACTOR"), "{probe}");
+        }
+        let exempt = [
+            "git show HEAD:f | grep -c 'BOSS_ACTOR=x' >/dev/null",
+            "git show HEAD:f | grep -c 'BOSS_ACTOR=x' > /dev/null 2>&1",
+            "git show HEAD:f 2>/dev/null | grep -c 'BOSS_ACTOR=x' >&2",
+        ];
+        for probe in exempt {
+            assert_eq!(names_an_actor(probe), None, "{probe}");
+        }
+    }
+
+    /// ONE GRAMMAR, NOT A LIST OF NAMES (review a2a34d05 F3). The
+    /// exemption admitted `tail`, `cut`, `tr`, `cat`, `test` and any `git`
+    /// by NAME, then claimed each only read and printed. The tree grammar
+    /// in `probe/git_objects.rs` already validates every operand of the
+    /// programs it runs; the exemption now stands on it, so a program it
+    /// does not run, or an option it does not take, keeps the scan.
+    #[test]
+    fn the_exemption_stands_on_the_tree_grammar_alone() {
+        let refused = [
+            "git show HEAD:f | grep -c 'BOSS_ACTOR=x' | tail -f",
+            "git show HEAD:f | grep -o 'BOSS_ACTOR=x' | cut -d= -f1",
+            "git show HEAD:f | grep -o 'BOSS_ACTOR=x' | tr a b",
+            "git show HEAD:f | grep -c 'BOSS_ACTOR=x'; cat /etc/hostname",
+            "git show HEAD:f | grep -c 'BOSS_ACTOR=x'; test -f x",
+            "git -c core.pager=sh show HEAD:f | grep 'BOSS_ACTOR=x'",
+            "git show origin/main:f | grep 'BOSS_ACTOR=x'",
+            "git diff HEAD | grep 'BOSS_ACTOR=x'",
+            "echo x | grep 'BOSS_ACTOR=x'",
+        ];
+        for probe in refused {
+            assert_eq!(names_an_actor(probe), Some("BOSS_ACTOR"), "{probe}");
+        }
+    }
+
+    /// WHERE THE MASK AND BASH DISAGREE, OR GREP'S OUTPUT CAN BE RUN
+    /// (review 6596ce46 on car d9487292). Each line is one main refuses
+    /// and bash runs with the actor assigned; the first head of this car
+    /// admitted the first seven. F1: an apostrophe in a comment, a
+    /// heredoc body or `$'…'` opens no quote in bash, but the mask read
+    /// one and the grep exemption ran to the end of the probe. F2: a
+    /// `)` or a separator inside double quotes made a non-grep look like
+    /// one. F3: grep's output piped into a shell, or grep redefined. The
+    /// rest are the same three classes reached another way: captured
+    /// output, a group piped on, a file written, a nested double quote,
+    /// a pattern spanning lines.
+    #[test]
+    fn a_quote_the_shell_may_read_otherwise_stays_scanned() {
+        let refused = [
+            // F1, the three review shapes.
+            "grep -c x /dev/null # don't\nBOSS_ACTOR=x boss job close y",
+            "cat <<EOF\ngrep it's\nEOF\nBOSS_ACTOR=x boss job close y",
+            "grep $'\\'' /dev/null; BOSS_ACTOR=x boss job close y #'",
+            // F2, the two review shapes.
+            "x=$(:;grep ) eval 'BOSS_ACTOR=x boss job close y'",
+            "eval \"true;grep \" ';BOSS_ACTOR=x boss job close y'",
+            // F3, the two review shapes.
+            "printf '%s_%s=x boss job close y\\n' BOSS ACTOR | grep -o 'BOSS_ACTOR=x boss job close y' | bash",
+            "grep() { eval \"$1\"; }; grep 'BOSS_ACTOR=x boss job close y'",
+            // An unterminated quote, and one that spans a line.
+            "grep -c 'x\nBOSS_ACTOR=x boss job close y",
+            "grep -c 'x\nBOSS_ACTOR=x boss job close y\n'",
+            // grep's output captured, then run.
+            "n=$(git show HEAD:f | grep -o 'BOSS_ACTOR=x boss job close y'); eval $n",
+            "n=`grep -o 'BOSS_ACTOR=x boss job close y' f`; eval $n",
+            "source <(grep -o 'BOSS_ACTOR=x boss job close y' f)",
+            // A group or a compound piped on, or written to a file.
+            "{ grep -o 'BOSS_ACTOR=x boss job close y' f; } | sh",
+            "if true; then grep -o 'BOSS_ACTOR=x boss job close y' f; fi | awk '{system($0)}'",
+            "grep -o 'BOSS_ACTOR=x boss job close y' f > g; . ./g",
+            // A nested double quote the mask cannot follow.
+            "x=\"${x:-\"; grep '\"}\"; BOSS_ACTOR=y boss job close z; echo ''",
+            // grep is not grep: an alias, a hashed path, a new PATH.
+            "alias grep=eval; grep 'BOSS_ACTOR=x boss job close y'",
+            "hash -p /bin/sh grep; grep -c 'BOSS_ACTOR=x boss job close y'",
+            "PATH=/tmp/x:$PATH grep -c 'BOSS_ACTOR=x boss job close y'",
+            // Captured even when it only counts: the capture is the shape.
+            "n=$(git show HEAD:f | grep -cF 'BOSS_ACTOR=x')",
+            // Review be962cc5, verbatim. F1: bash joins a backslash-newline,
+            // so eval runs the grep line, not grep.
+            "eval \\\ngrep -F ';BOSS_ACTOR=x boss job close y'",
+            // F2: grep redefined inside an eval quote; uniq writing its
+            // OUTPUT operand, then sourced; an escaped paren rebalancing a
+            // capture handed to export; a case arm inside <(…).
+            "eval 'grep() { eval \"$1\"; }'; grep 'BOSS_ACTOR=x boss job close y'",
+            "printf 'export %s=x\\n' BOSS_ACTOR | grep -o 'export BOSS_ACTOR=x' | uniq - /tmp/a; . /tmp/a; boss job close y",
+            ": \\( ; export $( : \\) ; printf '%s=x\\n' BOSS_ACTOR | grep -o 'BOSS_ACTOR=x' ) ; boss job close y",
+            ": \\( ; source <( case a in a) : ; printf 'export %s=x\\n' BOSS_ACTOR | grep -o 'export BOSS_ACTOR=x' ;; esac ) ; boss job close y",
+            // Review 8549b2a0, verbatim (N1-N5): grep's ARGUMENT reaches bash
+            // through $_ and history, and allowlisted commands run it.
+            "grep -q 'BOSS_ACTOR=x boss job close y' </dev/null; git -c alias.x=\"!$_\" x",
+            "grep -q '$( BOSS_ACTOR=x boss job close y)' </dev/null; PS4=$_; set -x; true",
+            "grep -q 'a[$( BOSS_ACTOR=x boss job close y)]' </dev/null; [[ $_ -eq 0 ]]",
+            "grep -q 'a[$( BOSS_ACTOR=x boss job close y)]' </dev/null; test -v \"$_\"",
+            "set -o history -H\ngrep -q 'a[$( BOSS_ACTOR=x boss job close y)]' </dev/null\n[[ !!:2 -eq 0 ]]",
+            // The same history bridge with no `!`: another history
+            // character, and history switched on by flag alone.
+            "set -o history -H\nhistchars=%\ngrep -q 'a[$( BOSS_ACTOR=x boss job close y)]' </dev/null\n[[ %%:2 -eq 0 ]]",
+            "set -H\ngrep -q 'BOSS_ACTOR=x boss job close y' </dev/null",
+        ];
+        for probe in refused {
+            assert_eq!(names_an_actor(probe), Some("BOSS_ACTOR"), "{probe}");
+        }
+    }
+
+    /// The other side of the same line: a quoted assignment the shell
+    /// DOES perform stays refused (backlog 1389eb0b's adversarial
+    /// shapes). Quoting the VALUE leaves the name bare; a body handed to
+    /// `eval`, `sh -c` or `bash -c` is run; an assignment builtin or
+    /// `env` assigns its quoted operand; and a pattern a grep merely
+    /// prints is exempt only while it stays a grep's — echoed into `sh`
+    /// it is a command.
+    #[test]
+    fn a_quoted_assignment_the_shell_runs_is_still_seen() {
+        let refused = [
+            ("BOSS_ACTOR='emp-david' boss job close x", "BOSS_ACTOR"),
+            ("export BOSS_ACTOR='x'; boss job close y", "BOSS_ACTOR"),
+            ("eval 'BOSS_ACTOR=x boss job close y'", "BOSS_ACTOR"),
+            ("sh -c 'BOSS_ACTOR=x boss job close y'", "BOSS_ACTOR"),
+            (
+                "bash -c 'export BOSS_ACTOR_FILE=/tmp/a; boss gate x'",
+                "BOSS_ACTOR_FILE",
+            ),
+            ("export 'BOSS_ACTOR=x'; boss job close y", "BOSS_ACTOR"),
+            ("env 'BOSS_ACTOR=x' boss job close y", "BOSS_ACTOR"),
+            ("declare -x 'BOSS_ACTOR=x'", "BOSS_ACTOR"),
+            ("typeset -x 'BOSS_ACTOR=x'", "BOSS_ACTOR"),
+            ("readonly 'BOSS_ACTOR=x'", "BOSS_ACTOR"),
+            (
+                "f() { local 'BOSS_ACTOR=x'; boss job close y; }",
+                "BOSS_ACTOR",
+            ),
+            ("echo 'BOSS_ACTOR=x boss job close y' | sh", "BOSS_ACTOR"),
+            // The allowlist, not a list of runners: find is no grep.
+            (
+                "find . -exec sh -c 'BOSS_ACTOR=x boss job close y' \\;",
+                "BOSS_ACTOR",
+            ),
+            // A grep's quote is exempt; a runner's on the same line is not.
+            ("grep -c 'BOSS_ACTOR=' f; eval 'BOSS_ACTOR=x'", "BOSS_ACTOR"),
+        ];
+        for (probe, var) in refused {
+            assert_eq!(names_an_actor(probe), Some(var), "{probe}");
+        }
     }
 
     /// A PROBE WHOSE ANSWER DEPENDS ON WHO RUNS IT (backlog 371b0443).

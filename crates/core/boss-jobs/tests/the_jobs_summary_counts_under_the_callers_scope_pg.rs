@@ -9,6 +9,7 @@
 //! per-kind counts equal what `list_jobs` totals under the same scope.
 
 use boss_core::job::{Job, JobId, JobStatus, Priority, Subject};
+use boss_core::partition::Partition;
 use boss_jobs::port::{JobFilter, JobScope, JobsRepository};
 use boss_testing::TestDb;
 use chrono::NaiveDate;
@@ -112,5 +113,68 @@ async fn the_counts_by_kind_are_the_lists_totals_under_every_scope_in_postgres()
     assert_eq!(
         all.iter().map(|(_, n)| n).sum::<i64>(),
         PACKETS.len() as i64
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn daily_flow_matches_the_scoped_list_fold() {
+    let db = TestDb::new().await;
+    let repo = boss_jobs::PgJobs::new(db.pool.clone());
+    let since = NaiveDate::from_ymd_opt(2026, 9, 20).expect("day");
+    let through = NaiveDate::from_ymd_opt(2026, 9, 22).expect("day");
+    for (n, p) in PACKETS.iter().enumerate() {
+        let mut packet = job(n, *p);
+        match n {
+            // UTC admission overrides the earlier business day.
+            0 => {
+                packet.opened_on = since.pred_opt().expect("day");
+                packet.opened_at = Some("2026-09-20T00:00:01Z".parse().expect("stamp"));
+            }
+            // A past admission can still close inside the window.
+            1 => packet.opened_on = since.pred_opt().expect("day"),
+            3 => packet.partition = Partition::Shadow,
+            _ => {}
+        }
+        repo.create_job(&packet).await.expect("create");
+    }
+    let scopes = [
+        JobScope::All,
+        JobScope::None,
+        JobScope::OwnerIs("emp-a".into()),
+        JobScope::OwnerIn(vec!["emp-b".into(), "emp-c".into()]),
+        JobScope::AccountIn(vec!["acct-1".into(), "emp-a".into()]),
+    ];
+    for scope in scopes {
+        for partition in [None, Some(Partition::Real), Some(Partition::Shadow)] {
+            let filter = JobFilter {
+                kind: Some("brew-day".into()),
+                scope: scope.clone(),
+                partition,
+                ..Default::default()
+            };
+            let (jobs, _) = repo.list_jobs(&filter, 100, 0).await.expect("list");
+            let expected = boss_jobs::port::job_flow_from_jobs(&jobs, since, through);
+            let actual = repo
+                .job_daily_flow("brew-day", partition, &scope, since, through)
+                .await
+                .expect("daily flow");
+            assert_eq!(actual, expected, "{scope:?} {partition:?}");
+        }
+    }
+    let own = repo
+        .job_daily_flow(
+            "brew-day",
+            Some(Partition::Real),
+            &JobScope::OwnerIs("emp-a".into()),
+            since,
+            through,
+        )
+        .await
+        .expect("daily flow");
+    assert_eq!(
+        own.iter()
+            .map(|row| (row.filed, row.closed))
+            .collect::<Vec<_>>(),
+        [(1, 0), (0, 1), (0, 0)]
     );
 }

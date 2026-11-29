@@ -1,0 +1,22 @@
+{
+  "about": "READ-ONLY scheduling observation prerequisite for backlog 2b7c78f8. Reads the named estate Talos Node first as a target control, then ALL boss-dev Pods and Jobs, PVCs and cluster PVs through fixed canonical server-collection paths on the existing forge ops_kubectl GET door (get --raw, no user URL). Raw collections retain their typed PodList/JobList/PVCList/PVList, resourceVersion and continuation witness; ordinary kubectl get rebuilds a generic List with an empty resourceVersion and is not accepted as a complete reading. Includes unassigned Pods, unlike node-pods' placed inventory. Verifies producer labels/controller UID and unique required node intent (workers' hostname affinity, gates' PVC/PV binding and claimRef UID plus PV node affinity), current unique PodScheduled=False/Unschedulable with CPU/RAM cause, and duration strictly beyond the supplied positive minutes. A running gate init remains Pending but is already PodScheduled=True and is never a capacity finding. Typed JSON contains sample/read-window UTC, explicitly forge-host-wall-clock rather than an authoritative SoR freshness witness, inventory resource versions, placed identities and complete bounded findings with scheduler messages. Unread, malformed, cut, contradictory, ambiguous or future-dated evidence is UNKNOWN and nonzero, never zero/healthy. Does not file, clear, route or activate any alarm. Threshold 10 minutes is the parent's existing chosen bound, supplied as registry data by its eventual caller. The future alarm protocol still owes authoritative uncached time, fenced observation acceptance/raise/clear/dedup interleavings and engineering routing. No workload or registry write. Timeout 300 covers the door's bounded first pull and five bounded Kubernetes reads.",
+  "hosts": [
+    "forge"
+  ],
+  "argv": [
+    "infra/forge/check-pod-scheduling.sh",
+    "{1}",
+    "{2}"
+  ],
+  "params": [
+    {
+      "name": "node",
+      "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+    },
+    {
+      "name": "minutes",
+      "pattern": "^[1-9][0-9]{0,8}$"
+    }
+  ],
+  "timeout": 300
+}

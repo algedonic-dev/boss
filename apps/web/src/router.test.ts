@@ -11,6 +11,9 @@ import { describe, expect, test } from 'bun:test';
 import { notFoundBack, parseRoute } from './router';
 import { RETIRED_ROUTES } from '../tests/mocked/_routes';
 import { ADDRESSES } from '../tests/fixtures/station-tree';
+import { addressesOf } from './shell/page-address';
+import { parseTree } from './it/tree/station-tree';
+import { chainRows, treeRead } from '../tests/fixtures/station-tree';
 
 // Every path is read against the shared fixture's station tree, the
 // server's read standing in: a hosted page's address is its host
@@ -18,6 +21,38 @@ import { ADDRESSES } from '../tests/fixtures/station-tree';
 // places it only with a tree in hand. src/shell/page-address.test.ts
 // pins the unread and failed trees, and a re-parented one.
 const parse = (path: string, search = '') => parseRoute(path, search, ADDRESSES);
+
+test('native handoff is an authentication page even before the station registry answers', () => {
+  for (const at of [{ kind: 'loading' }, { kind: 'failed', why: 'registry unavailable' }] as const) {
+    expect(parseRoute('/native/handoff', '?client=attacker-label', at)).toEqual({ kind: 'nativeHandoff' });
+    expect(parseRoute('/login', '', at)).toEqual({ kind: 'login' });
+  }
+});
+
+describe('the company root and the person Home are different stations', () => {
+  test('the root address resolves the registry root without naming a tenant', () => {
+    for (const root of ['s0', 'another-company']) {
+      const rows = root === 's0' ? chainRows(6) : [{ name: root }];
+      const at = addressesOf(parseTree(treeRead(root, rows)));
+      for (const path of ['/', '/dashboard/']) {
+        expect(parseRoute(path, '', at)).toEqual({ kind: 'systemStation', station: root });
+      }
+    }
+  });
+
+  test('an unread root waits or names its failure, while personal Home remains reachable', () => {
+    expect(parseRoute('/')).toEqual({ kind: 'resolving', path: '/' });
+    expect(parseRoute('/', '', { kind: 'failed', why: 'registry unavailable' })).toEqual({
+      kind: 'notFound', path: '/', why: 'the station tree could not be read: registry unavailable',
+    });
+    expect(parseRoute('/', '', { kind: 'ready', stations: [] })).toEqual({
+      kind: 'notFound', path: '/', why: 'the station tree read holds no root',
+    });
+    for (const at of [{ kind: 'loading' }, { kind: 'failed', why: 'registry unavailable' }] as const) {
+      expect(parseRoute('/me', '', at)).toEqual({ kind: 'me' });
+    }
+  });
+});
 
 // STEP 1 OF DESIGN 01fa5bdf (David, 2026-11-17): the /ux business pages,
 // HR, /it/operate, Atlas, Bottlenecks, Experiments and Policy answer
@@ -98,11 +133,9 @@ describe('parseRoute — every specific path matches its specific case', () => {
   // that the discriminator `kind` is right + any positional param
   // is captured.
   const cases: Array<[string, Record<string, unknown>]> = [
-    // User Experiences home — bare / and /ux both land on My Day (the
-    // actor's personal work view) by default, rendered in place: its own
-    // address is /me, the person's station (backlog 5cb56bb3), with the
-    // inbox and the calendar below it.
-    ['/', { kind: 'me' }],
+    // The company root is /; the person's Home is /me. The existing
+    // legacy /ux spelling remains outside this root-address repair.
+    ['/', { kind: 'systemStation', station: 'company' }],
     ['/ux', { kind: 'me' }],
     ['/me', { kind: 'me' }],
     ['/me/inbox', { kind: 'inbox' }],
@@ -244,8 +277,8 @@ describe('an unmatched path is notFound, naming the path', () => {
 
   test('a department this instance does not have sends the reader Home, even from /it', () => {
     // Its own chrome is the one thing it cannot go back to (e543c6fe).
-    expect(notFoundBack('/service', 'service')).toEqual({ href: '/', label: 'Back to Home' });
-    expect(notFoundBack('/it/estate', 'it')).toEqual({ href: '/', label: 'Back to Home' });
+    expect(notFoundBack('/service', 'service')).toEqual({ href: '/me', label: 'Back to Home' });
+    expect(notFoundBack('/it/estate', 'it')).toEqual({ href: '/me', label: 'Back to Home' });
   });
 });
 
@@ -482,7 +515,7 @@ describe('standalone Views retirement', () => {
     });
   }
   test('remaining Home routes keep their meanings, at the person’s station', () => {
-    expect(parse('/').kind).toBe('me');
+    expect(parse('/me').kind).toBe('me');
     expect(parse('/me/inbox').kind).toBe('inbox');
     expect(parse('/me/calendar').kind).toBe('myCalendar');
   });

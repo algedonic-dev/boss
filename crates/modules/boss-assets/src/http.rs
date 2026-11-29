@@ -78,7 +78,7 @@ pub struct AssetsApiState<R: AssetsRepository, B: EventBus> {
     /// binary). Kept `Option` so tests pass `None`.
     pub classes_client: Option<Arc<dyn ClassesClient>>,
     pub hub: SseHub,
-    /// Row-level authorization for every write here. Required: until
+    /// Authorization for every data read and write here. Required: until
     /// backlog 2b49ab60 (2026-09-27) this was an `Option` and `None`
     /// let every write through — fail-open by configuration, guarded
     /// only by a comment and a source pin on the binary. Now no
@@ -149,7 +149,11 @@ async fn health() -> Json<boss_core::startup::HealthResponse> {
 
 async fn assets_summary<R: AssetsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<AssetsApiState<R, B>>>,
+    CurrentUser(user): CurrentUser,
 ) -> Response {
+    if let Err(refused) = require_asset_read_on(state.policy.as_ref(), &user).await {
+        return refused;
+    }
     // Source `today` from ClockClient so the warranty-expiring-30d
     // count respects sim-time.
     let today = state.clock.now().await.now.date_naive();
@@ -161,8 +165,12 @@ async fn assets_summary<R: AssetsRepository + 'static, B: EventBus + 'static>(
 
 async fn list_asset_ids<R: AssetsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<AssetsApiState<R, B>>>,
+    CurrentUser(user): CurrentUser,
     Query(pagination): Query<Pagination>,
 ) -> Response {
+    if let Err(refused) = require_asset_read_on(state.policy.as_ref(), &user).await {
+        return refused;
+    }
     let limit = pagination.limit();
     let offset = pagination.offset();
     match state.assets.list_asset_ids(limit, offset).await {
@@ -179,8 +187,12 @@ async fn list_asset_ids<R: AssetsRepository + 'static, B: EventBus + 'static>(
 
 async fn list_assets<R: AssetsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<AssetsApiState<R, B>>>,
+    CurrentUser(user): CurrentUser,
     Query(pagination): Query<Pagination>,
 ) -> Response {
+    if let Err(refused) = require_asset_read_on(state.policy.as_ref(), &user).await {
+        return refused;
+    }
     let limit = pagination.limit();
     let offset = pagination.offset();
     match state
@@ -213,8 +225,12 @@ struct OpenTicketCountResponse {
 
 async fn open_ticket_count_for_account<R: AssetsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<AssetsApiState<R, B>>>,
+    CurrentUser(user): CurrentUser,
     Path(account_id): Path<String>,
 ) -> Response {
+    if let Err(refused) = require_asset_read_on(state.policy.as_ref(), &user).await {
+        return refused;
+    }
     match state
         .assets
         .open_ticket_count_for_account(&account_id)
@@ -233,8 +249,12 @@ struct ActiveAssetCountResponse {
 
 async fn active_asset_count_for_sku<R: AssetsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<AssetsApiState<R, B>>>,
+    CurrentUser(user): CurrentUser,
     Path(sku): Path<String>,
 ) -> Response {
+    if let Err(refused) = require_asset_read_on(state.policy.as_ref(), &user).await {
+        return refused;
+    }
     match state.assets.active_asset_count_for_sku(&sku).await {
         Ok(count) => Json(ActiveAssetCountResponse { sku, count }).into_response(),
         Err(e) => (refusal_status(&e), e.to_string()).into_response(),
@@ -247,8 +267,12 @@ async fn active_asset_count_for_sku<R: AssetsRepository + 'static, B: EventBus +
 /// [`crate::asset_insights`] for the shape and aggregator rules.
 async fn asset_insights<R: AssetsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<AssetsApiState<R, B>>>,
+    CurrentUser(user): CurrentUser,
     Path(serial): Path<String>,
 ) -> Response {
+    if let Err(refused) = require_asset_read_on(state.policy.as_ref(), &user).await {
+        return refused;
+    }
     let Some(clients) = &state.insights_clients else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -308,8 +332,12 @@ async fn asset_insights<R: AssetsRepository + 'static, B: EventBus + 'static>(
 
 async fn get_asset<R: AssetsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<AssetsApiState<R, B>>>,
+    CurrentUser(user): CurrentUser,
     Path(asset_id): Path<String>,
 ) -> Response {
+    if let Err(refused) = require_asset_read_on(state.policy.as_ref(), &user).await {
+        return refused;
+    }
     let asset_id = AssetId::new(asset_id);
     let events = match state.assets.events_for(&asset_id).await {
         Ok(e) => e,
@@ -459,6 +487,33 @@ async fn check_asset_classes(
     }
 }
 
+/// Every asset data GET asks the existing Read grant before fetching a
+/// row, aggregate, Parts record or stream (cda177ef). These handlers
+/// implement no scoped row predicate: a holder filter is a query, not
+/// an ownership or department mapping. Refuse narrower grants explicitly
+/// until their predicates exist; never promote them to all or return an
+/// empty result that claims there are no assets. Policy errors retain
+/// the client's refusal response. Health remains the liveness surface.
+pub(crate) async fn require_asset_read_on(
+    policy: &dyn PolicyClient,
+    user: &boss_policy_client::User,
+) -> Result<(), Response> {
+    match policy.ask(user, controls::READ_ASSET).await {
+        Ok(Decision::Allow { scope: Scope::All }) => Ok(()),
+        Ok(Decision::Allow { scope }) => Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "read on asset at scope {} has no implemented row predicate in these handlers; \
+                 only scope all is supported",
+                scope.to_db_string(),
+            ),
+        )
+            .into_response()),
+        Ok(Decision::Deny { reason }) => Err((StatusCode::FORBIDDEN, reason).into_response()),
+        Err(error) => Err(error.into_response()),
+    }
+}
+
 /// Policy: appending an asset event mutates an asset row, so both
 /// event doors ask Update on `Resource::asset()` — one question, asked
 /// one way. Until backlog 6c0f6547 (2026-09-26) only the single-event
@@ -592,7 +647,11 @@ async fn batch_events<R: AssetsRepository + 'static, B: EventBus + 'static>(
 
 async fn event_stream<R: AssetsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<AssetsApiState<R, B>>>,
+    CurrentUser(user): CurrentUser,
 ) -> Response {
+    if let Err(refused) = require_asset_read_on(state.policy.as_ref(), &user).await {
+        return refused;
+    }
     state.hub.sse_response().into_response()
 }
 

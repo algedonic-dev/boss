@@ -50,8 +50,11 @@
 # failed.
 #
 # WHICH FIELDS, EXACTLY. Two, and only these two, because they are the
-# shas a CI run BUILDS AN IMAGE FOR (`.forgejo/workflows/ci.yml` stamps
-# `boss-ci:${{ github.sha }}`):
+# shas a CI run BUILT AN IMAGE FOR (`.forgejo/workflows/ci.yml` stamped
+# `boss-ci:${{ github.sha }}` until 2026-10-18; since backlog 399ee6c3
+# it tags one `boss-ci:<stamp>` per recipe, which no train names, so
+# these fields now key only the sha tags left from before and the
+# registry prune's `boss:<sha>` images):
 #   * the `assemble` step's `train_ref`, `train/<window>@<sha>` — the
 #     train branch head, which is the sha the train's PR run builds;
 #   * the `merged` step's `merge_ref` — the merge commit on main, which

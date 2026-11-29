@@ -97,10 +97,10 @@ export function routePattern(route: Route, pathname: string): string {
 /// has no address yet (the tree unread): the open is recorded once it
 /// has one, never under a guess.
 ///
-/// My Day is the same case: `/` and `/ux` render it in place, and its
-/// own address is the person's station, /me (backlog 5cb56bb3), so every
-/// open of it is recorded as /me — the catalog path the never-opened
-/// list subtracts from. That address needs no tree.
+/// The existing `/ux` spelling still renders My Day in place, and its
+/// own address is the person's station, /me (backlog 5cb56bb3), so an
+/// open of it is recorded as /me. The company root at / is a different
+/// surface and records its own address. Home needs no tree.
 export function openedPattern(route: Route, pathname: string, at: StationAddresses): string | null {
   if (route.kind === 'me') return pagePath(ROUTE_CATALOG.me, at);
   const raw = routable(pathname);

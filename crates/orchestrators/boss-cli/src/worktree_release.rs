@@ -110,9 +110,14 @@ pub(crate) fn owned(run: &Value) -> Option<Owned> {
 
 /// How the run departed — the result its `building` (or `verdict`)
 /// closed with — or `None` while it is building or awaiting a verdict.
+/// A run ended at dispatch has a skipped `building` with no result, so
+/// its `refused` (or `died`) terminal is how it departed (design
+/// da8b2b9d): read as "still building", it was the one reader telling
+/// a closed run's story differently from `run_outcome`.
 pub(crate) fn departed(run: &Value) -> Option<&str> {
     crate::dispatch::building_result(run)
         .filter(|r| matches!(*r, "gated" | "delivered" | "refused" | "died"))
+        .or_else(|| crate::dispatch::run_terminal(run).filter(|t| matches!(*t, "refused" | "died")))
 }
 
 /// What releasing did.

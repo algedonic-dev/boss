@@ -38,12 +38,18 @@ const SESSION_ID: &str = "0199aaaa-bbbb-4ccc-8ddd-eeeeffff0000";
 ///   big    — a clean turn whose work prints 60 lines (review 1c7ab966
 ///            N5: one long turn grew the log past its bound).
 /// Every other turn prints the header codex prints, `session id: <uuid>`,
-/// near its top.
+/// near its top. Two seams change the world DURING a turn (backlog
+/// 774cc869): STUB_TOUCH names a file every turn appends to (a seat's
+/// instructions rewritten while its conversation runs), and the turn
+/// numbered STUB_ORDER_TURN replaces the work-session's `order` in the
+/// job body STUB_JOB, which the door answers for `GET /api/jobs/sess-1`.
 const CLI_STUB: &str = r#"#!/usr/bin/env bash
 echo "cli $*" >> "$STUB_LOG"
 cat > /dev/null
 n=$(( $(cat "$STUB_COUNT" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$STUB_COUNT"
+[ -n "${STUB_TOUCH:-}" ] && echo "rewritten during turn $n" >> "$STUB_TOUCH"
+[ "$n" = "${STUB_ORDER_TURN:-}" ] && printf '{"id":"sess-1","metadata":{"order":"replaced during turn %s","note":"x"}}\n' "$n" > "$STUB_JOB"
 read -r -a turns <<< "$STUB_TURNS"
 what=${turns[$((n - 1))]:-ok}
 if [ "$what" = noroll ]; then
@@ -81,7 +87,10 @@ const BOSS_API_STUB: &str = r#"#!/usr/bin/env bash
 echo "boss-api $1 $2" >> "$STUB_LOG"
 [ "${STUB_API_DOWN:-}" = 1 ] && { echo "curl: (7) Failed to connect" >&2; exit 7; }
 case "$1" in
-  GET) printf '{"data":[{"id":"sess-1"}],"total":1}\n'; echo "HTTP:200" >&2 ;;
+  GET)
+    if [ "$2" = /api/jobs/sess-1 ] && [ -n "${STUB_JOB:-}" ]; then cat "$STUB_JOB"
+    else printf '{"data":[{"id":"sess-1"}],"total":1}\n'; fi
+    echo "HTTP:200" >&2 ;;
   PATCH) { printf 'NOTE '; tr -d '\n' < "$3"; echo; } >> "$STUB_LOG"; echo "HTTP:200" >&2 ;;
   *) exit 9 ;;
 esac
@@ -382,14 +391,23 @@ fn the_factory_reads_orders_and_handoffs_by_key_not_by_date() {
         "`conductor_order_add_*`",
         "`david_order_*`",
         "newer than its `at`",
-        "newest `handoff_*`",
-        "absent or older",
+        "read HANDOFF for where the last turn stopped",
+        "`boss handoff --file <file>` to replace the one `handoff` key",
+        "`previous_session`",
     ] {
         assert!(
             prompt.contains(needle),
             "factory-drain.md no longer names `{needle}`: {prompt}"
         );
     }
+    assert!(
+        !prompt.contains("kind=work-session&limit=10"),
+        "HANDOFF owns the predecessor lookup"
+    );
+    assert!(
+        !prompt.contains("boss-api PATCH /api/jobs/<your session>/metadata"),
+        "boss handoff owns the handoff write"
+    );
 }
 
 // ---- review 97bb7698 (CHANGES at 3346b34d): each finding's RED leg,
@@ -526,6 +544,295 @@ fn every_turn_start_and_end_stamps_the_session_heartbeat() {
             "last_active_at and factory_turn only: {b}"
         );
     }
+}
+
+// ---------------------------------------------------------------------
+// THE CONVERSATION RECORD (backlog 774cc869, car 1 of its plan). From
+// 2026-11-22 to 2026-11-26 Codex's seat resumed ONE conversation for
+// 1257 turns; over 2026-11-25 it stopped acting on its rewritten
+// AGENTS.md and on a replaced `order` key, and a fresh conversation at
+// 02:02:13Z acted on both within a minute. Nothing on the record said
+// how old that conversation was or what it had loaded, so the previous
+// run on this item (19b3f5a1) refused to build a renewal on a turn
+// counter that restarts with the loop and counts pull-only passes. This
+// car writes that record and judges it, and renews nothing: each start
+// and end beat carries `factory_turn.conversation`.
+// ---------------------------------------------------------------------
+
+/// The conversation record each turn's START beat carried, in order.
+fn conversations(f: &Fixture) -> Vec<serde_json::Value> {
+    f.heartbeats()
+        .into_iter()
+        .filter(|b| b["factory_turn"]["phase"] == "start")
+        .map(|b| b["factory_turn"]["conversation"].clone())
+        .collect()
+}
+
+/// The sha256 of the file at `path`, by the coreutils tool the loop uses.
+fn sha256_of(path: &std::path::Path) -> String {
+    let out = std::process::Command::new("sha256sum")
+        .arg(path)
+        .output()
+        .expect("run sha256sum");
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The instructions file a fixture's seat loads, written once.
+fn instructions(f: &Fixture) -> PathBuf {
+    let path = f.root.join("AGENTS.md");
+    std::fs::write(&path, "dispatch up to three parallel runs\n").expect("write instructions");
+    path
+}
+
+#[test]
+fn a_turn_records_its_conversation_its_age_and_what_it_loaded() {
+    let f = Fixture::new("conversation");
+    let agents = instructions(&f);
+    let (rc, out) = f.run(
+        "ok ok",
+        2,
+        &[("FACTORY_INSTRUCTIONS", agents.to_str().unwrap())],
+    );
+    assert_eq!(rc, 0, "{out}");
+    let convs = conversations(&f);
+    assert_eq!(convs.len(), 2, "{}", f.log());
+    let first = &convs[0];
+    // A fresh codex turn has no id until its header names one: null,
+    // never a guess.
+    assert_eq!(first["origin"], "fresh", "{first}");
+    assert!(first["id"].is_null(), "{first}");
+    assert_eq!(first["turns"], 1, "{first}");
+    assert!(first["since"].as_str().is_some(), "{first}");
+    let files = first["instructions"]["files"].as_array().expect("files");
+    assert_eq!(files.len(), 1, "{first}");
+    assert_eq!(files[0]["path"], agents.to_str().unwrap(), "{first}");
+    assert_eq!(files[0]["sha256"], sha256_of(&agents), "{first}");
+    assert_eq!(
+        first["instructions"]["digest"], first["instructions"]["digest_at_since"],
+        "{first}"
+    );
+    assert_eq!(
+        first["bounds"],
+        serde_json::json!({"turns": 300, "hours": 48})
+    );
+    assert_eq!(first["due"], serde_json::json!([]), "{first}");
+    // The door's answer here names no packet: the orders are not known,
+    // and say so, rather than hashing an empty answer.
+    assert!(first["orders"]["digest"].is_null(), "{first}");
+    // The second turn resumes the conversation the first one's header
+    // named: the same conversation, one turn older.
+    let second = &convs[1];
+    assert_eq!(second["id"], SESSION_ID, "{second}");
+    assert_eq!(second["origin"], "fresh", "{second}");
+    assert_eq!(second["turns"], 2, "{second}");
+    assert_eq!(second["since"], first["since"], "{second}");
+    // The end beat carries the record too, so a reader of either phase
+    // sees it.
+    assert_eq!(
+        f.heartbeats()[1]["factory_turn"]["conversation"]["turns"],
+        1,
+        "{}",
+        f.log()
+    );
+}
+
+/// Trigger (1) of the item, judged and recorded: the seat's instructions
+/// changed after its conversation loaded them. Recorded only: the next
+/// turn still resumes the same conversation, because renewing one is the
+/// next car's, after its decision.
+#[test]
+fn an_instructions_change_since_the_conversation_began_is_due_and_not_acted_on() {
+    let f = Fixture::new("conversation-instructions");
+    let agents = instructions(&f);
+    let path = agents.to_str().unwrap();
+    let (rc, out) = f.run(
+        "ok ok",
+        2,
+        &[("FACTORY_INSTRUCTIONS", path), ("STUB_TOUCH", path)],
+    );
+    assert_eq!(rc, 0, "{out}");
+    let convs = conversations(&f);
+    assert_eq!(convs[0]["due"], serde_json::json!([]), "{}", convs[0]);
+    let second = &convs[1];
+    assert_ne!(
+        second["instructions"]["digest"], second["instructions"]["digest_at_since"],
+        "{second}"
+    );
+    assert_eq!(
+        second["instructions"]["digest_at_since"], convs[0]["instructions"]["digest"],
+        "{second}"
+    );
+    assert_eq!(
+        second["due"],
+        serde_json::json!(["instructions-changed"]),
+        "{second}"
+    );
+    assert_eq!(
+        f.turns()[1],
+        format!("cli exec resume {SESSION_ID} -"),
+        "recorded, not acted on: {}",
+        f.log()
+    );
+    let log = std::fs::read_to_string(f.loop_log()).expect("loop log");
+    assert!(
+        log.contains("is due for renewal (instructions-changed)")
+            && log.contains("does not renew a conversation"),
+        "{log}"
+    );
+}
+
+/// Trigger (3) of the item, against its declared bounds (start 300
+/// turns or 48 h): over either one is due, and the bounds ride on the
+/// record. A bound that is not a whole number is the default, said.
+#[test]
+fn a_conversation_past_its_declared_turns_or_age_is_due() {
+    let f = Fixture::new("conversation-turns");
+    let (rc, out) = f.run("ok ok", 2, &[("FACTORY_RENEW_TURNS", "1")]);
+    assert_eq!(rc, 0, "{out}");
+    let convs = conversations(&f);
+    assert_eq!(convs[0]["due"], serde_json::json!([]), "{}", convs[0]);
+    assert_eq!(
+        convs[1]["due"],
+        serde_json::json!(["turns-over-bound"]),
+        "{}",
+        convs[1]
+    );
+    assert_eq!(convs[1]["bounds"]["turns"], 1, "{}", convs[1]);
+    assert_eq!(f.turns()[1], format!("cli exec resume {SESSION_ID} -"));
+
+    let f = Fixture::new("conversation-age");
+    let (rc, out) = f.run("ok", 1, &[("FACTORY_RENEW_HOURS", "0")]);
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(
+        conversations(&f)[0]["due"],
+        serde_json::json!(["age-over-bound"]),
+        "{}",
+        f.log()
+    );
+
+    let f = Fixture::new("conversation-bad-bound");
+    let (rc, out) = f.run("ok", 1, &[("FACTORY_RENEW_TURNS", "lots")]);
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(conversations(&f)[0]["bounds"]["turns"], 300, "{}", f.log());
+    assert!(out.contains("FACTORY_RENEW_TURNS"), "{out}");
+}
+
+#[test]
+fn oversized_conversation_bounds_keep_defaults_without_making_a_fresh_turn_due() {
+    let f = Fixture::new("conversation-oversized-bounds");
+    let (rc, out) = f.run(
+        "ok",
+        1,
+        &[
+            ("FACTORY_RENEW_TURNS", "18446744073709551616"),
+            ("FACTORY_RENEW_HOURS", "2562047788015216"),
+        ],
+    );
+    assert_eq!(rc, 0, "{out}");
+    let convs = conversations(&f);
+    let conv = &convs[0];
+    assert_eq!(
+        conv["bounds"],
+        serde_json::json!({"turns": 300, "hours": 48})
+    );
+    assert_eq!(conv["due"], serde_json::json!([]), "{conv}");
+    assert!(out.contains("FACTORY_RENEW_TURNS"), "{out}");
+    assert!(out.contains("FACTORY_RENEW_HOURS"), "{out}");
+}
+
+#[test]
+fn padded_conversation_bounds_keep_their_decimal_values() {
+    let f = Fixture::new("conversation-padded-bounds");
+    let (rc, out) = f.run(
+        "ok ok",
+        2,
+        &[
+            ("FACTORY_RENEW_TURNS", "00001"),
+            ("FACTORY_RENEW_HOURS", "00008"),
+        ],
+    );
+    assert_eq!(rc, 0, "{out}");
+    let convs = conversations(&f);
+    assert_eq!(
+        convs[0]["bounds"],
+        serde_json::json!({"turns": 1, "hours": 8})
+    );
+    assert_eq!(convs[0]["due"], serde_json::json!([]), "{}", convs[0]);
+    assert_eq!(
+        convs[1]["due"],
+        serde_json::json!(["turns-over-bound"]),
+        "{}",
+        convs[1]
+    );
+}
+
+/// A conversation the loop did not start (FACTORY_CODEX_SESSION pinned
+/// it) is ADOPTED: its age and turns count from the adoption, which is a
+/// lower bound on both, and its record says so rather than claiming a
+/// start it never saw. Dropped, the next conversation starts the record
+/// again.
+#[test]
+fn a_pinned_conversation_is_adopted_and_a_dropped_one_starts_the_record_again() {
+    let f = Fixture::new("conversation-pinned");
+    let (rc, out) = f.run(
+        "noroll noroll ok",
+        3,
+        &[("FACTORY_CODEX_SESSION", SESSION_ID)],
+    );
+    assert_eq!(rc, 0, "{out}");
+    let convs = conversations(&f);
+    assert_eq!(convs.len(), 3, "{}", f.log());
+    assert_eq!(convs[0]["origin"], "pinned", "{}", convs[0]);
+    assert_eq!(convs[0]["id"], SESSION_ID, "{}", convs[0]);
+    assert_eq!(convs[0]["turns"], 1, "{}", convs[0]);
+    assert_eq!(convs[1]["origin"], "pinned", "{}", convs[1]);
+    assert_eq!(convs[1]["turns"], 2, "{}", convs[1]);
+    // The id was dropped after two failures on it; turn 3 is fresh.
+    assert_eq!(convs[2]["origin"], "fresh", "{}", convs[2]);
+    assert!(convs[2]["id"].is_null(), "{}", convs[2]);
+    assert_eq!(convs[2]["turns"], 1, "{}", convs[2]);
+}
+
+/// The orders half of the record: a digest of the work-session's order
+/// keys (`order`, `david_order_*`, `conductor_order_add_*`) and the
+/// conversation turn it was first read on, so a later reader can tell
+/// how many turns an order has stood. Other keys do not move it. It is
+/// recorded and not judged: trigger (2) also needs the seat's
+/// acknowledgement, which this car does not read.
+#[test]
+fn an_order_replaced_during_a_conversation_names_the_turn_it_was_first_read() {
+    let f = Fixture::new("conversation-orders");
+    let job = f.root.join("job.json");
+    std::fs::write(
+        &job,
+        r#"{"id":"sess-1","metadata":{"order":"first","david_order_20261125T144000Z":"seat","note":"y"}}"#,
+    )
+    .expect("write job");
+    let (rc, out) = f.run(
+        "ok ok ok",
+        3,
+        &[
+            ("STUB_JOB", job.to_str().unwrap()),
+            ("STUB_ORDER_TURN", "1"),
+        ],
+    );
+    assert_eq!(rc, 0, "{out}");
+    let convs = conversations(&f);
+    let digest = |i: usize| convs[i]["orders"]["digest"].as_str().map(str::to_string);
+    assert!(digest(0).is_some_and(|d| d.len() == 64), "{}", convs[0]);
+    assert_eq!(convs[0]["orders"]["first_seen_turn"], 1, "{}", convs[0]);
+    assert_ne!(digest(1), digest(0), "{}", convs[1]);
+    assert_eq!(convs[1]["orders"]["first_seen_turn"], 2, "{}", convs[1]);
+    assert_eq!(digest(2), digest(1), "{}", convs[2]);
+    assert_eq!(convs[2]["orders"]["first_seen_turn"], 2, "{}", convs[2]);
+    assert!(
+        convs.iter().all(|c| c["due"] == serde_json::json!([])),
+        "an order is recorded, never judged here: {convs:?}"
+    );
 }
 
 /// Finding 8, measured 2026-10-29 offline (a dead local provider, a
@@ -835,6 +1142,113 @@ fn a_turn_waits_for_its_subagent_and_starts_by_reading_what_the_last_one_lost() 
             "rule 3 must carry `{needle}`: a receipt the next turn never reads is a loss nobody sees:\n{rule3}"
         );
     }
+}
+
+/// A seat turn never waits on a gate (backlog ba40cad5, triage run
+/// f3d90af4). Measured 2026-11-22 on the claude-b-factory log: turn 111
+/// spent four hours waiting on two builder subagents that were each
+/// waiting on their own gate, and the loop's 14400 s timeout killed it
+/// and both builders; turn 112 then re-armed waits on gate e508cb19 for
+/// 1h40m, waiting for a review step that could not open until that gate
+/// went green, while four green cars waited for its review and an order
+/// rewritten at 01:02Z sat unread because the order was read once, at
+/// the turn's start. Rule 6 already said a turn ends when its work waits
+/// on a gate; its subagent sentence ("the turn waits for its report")
+/// overrode it. So: a builder past its gate launch is handed off, a wait
+/// is re-armed only after the order and MY WORK are read again, and a
+/// turn that only waits ends — with the loop's kill bound lowered to a
+/// backstop under which a turn that obeys the rule is never killed.
+#[test]
+fn a_seat_turn_never_waits_on_a_gate_and_rereads_its_order_before_any_wait() {
+    let raw = std::fs::read_to_string(repo_root().join("infra/dev/factory-drain.md"))
+        .expect("infra/dev/factory-drain.md");
+    let prompt = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let rules = prompt
+        .split_once(" 6. ")
+        .and_then(|(_, rest)| rest.split_once("## "))
+        .map(|(rule, _)| rule)
+        .expect("factory-drain.md has its rule 6");
+    // Review of car e63edc08 (run d6cc6e5a, F1): a builder's run lands
+    // on its REPORT, not on the green (builder rule 8), and a run with no
+    // report closes `unreported` two hours after it. Ending the turn at
+    // the builder's gate launch killed the builder inside `--wait`
+    // before it wrote one. So the turn waits for the report, records it
+    // at once (a report sent before the green lands on it), and only
+    // then stops waiting; it never waits on the gate itself. F2: the
+    // seat cannot see a subagent's stdout, so the rule names where a
+    // launch is read.
+    //
+    // Re-review (run 4409701b, B2): rule 7's 20-minute clock and its
+    // "or end the turn" on a new order both ended a turn still holding a
+    // builder that had not reported — the same kill by another route, on
+    // nearly every builder, since this car's own build ran 34 minutes to
+    // its launch. A subagent not yet reported is exempt from both exits:
+    // the turn takes a new order in-turn and records the report before
+    // it ends.
+    for stale in [
+        "lands on the green by itself",
+        "counts as handed off",
+        "leave its report to the turn that reads the verdict",
+        "20 minutes of waiting with nothing else done ends the turn",
+    ] {
+        assert!(
+            !rules.contains(stale),
+            "rules 6-7 must not carry `{stale}`: ending the turn before the builder reports \
+             loses its report:\n{rules}"
+        );
+    }
+    for needle in [
+        "waits for its REPORT",
+        "`boss dispatch <run> --report`",
+        "agent-run-lands-a-report-sent-before-green",
+        "the builder's own `gate.log`",
+        "the gate-run packet that names its run",
+        "never waits on a gate",
+        "a step that is not yet open",
+        "goes in the `handoff`",
+        "Before you re-arm any wait",
+        "re-read your order keys (rule 2)",
+        "`boss orient` MY WORK",
+        "a ready review or order beats the wait",
+        "20 minutes of waiting on anything else",
+        "A subagent this turn dispatched that has not reported is exempt",
+        "take the new order in this turn",
+        "record its report first",
+        "turn 112",
+    ] {
+        assert!(
+            rules.contains(needle),
+            "rules 6-7 must carry `{needle}`: a seat that waits on a gate idles the \
+             factory's binding constraint, review:\n{rules}"
+        );
+    }
+
+    // The backstop: the loop's own default, read from the line that sets
+    // it. 14400 s killed turn 111 and the two builders it held; a turn
+    // that obeys the 20-minute wait rule ends long before 7200 s, and
+    // codex-factory's longest turn in five logs (2026-11-20..22) was
+    // 2321 s.
+    let script = std::fs::read_to_string(repo_root().join(SCRIPT)).expect(SCRIPT);
+    // Re-review N1: the comment above the default carried the removed
+    // claim that rules 6-7 end a turn at the gate launch.
+    assert!(
+        !script.contains("end a turn at its"),
+        "factory-loop.sh's kill-bound comment still says the turn ends at the gate launch"
+    );
+    let default: u64 = script
+        .lines()
+        .find_map(|l| {
+            l.trim()
+                .strip_prefix("turn_timeout=${FACTORY_TURN_TIMEOUT:-")
+        })
+        .and_then(|rest| rest.strip_suffix('}'))
+        .and_then(|n| n.parse().ok())
+        .expect("factory-loop.sh sets turn_timeout=${FACTORY_TURN_TIMEOUT:-<seconds>}");
+    assert!(
+        (3600..=7200).contains(&default),
+        "the turn kill bound is a backstop, {default}s: above 7200 it lets a wait-only turn \
+         idle a seat for hours (turn 111, 14400 s); below 3600 it kills a turn still building"
+    );
 }
 
 /// Claude Code -p, FAITHFUL to what the review of car aab5f34e measured
@@ -1297,6 +1711,93 @@ fi
 echo "session id: $STUB_SESSION_ID"
 echo "turn done"
 "#;
+
+#[test]
+fn coordinator_codex_adapter_keeps_prompt_bytes_and_native_resume_identity() {
+    let f = Fixture::new("coordinator-codex-adapter");
+    write_exec(&f.stubs.join("codex"), PULL_CLI_STUB);
+    let prompt = std::fs::read_to_string(repo_root().join("infra/dev/drain.md")).unwrap();
+    std::fs::write(f.root.join("prompt.md"), &prompt).unwrap();
+    let rows = f.root.join("seats.tsv");
+    std::fs::write(
+        &rows,
+        "conductor codex agent-codex infra/dev/drain.md 600 codex -\n",
+    )
+    .unwrap();
+    let stdin = f.root.join("stdin");
+    let (rc, out) = f.run_seat(
+        &["conductor"],
+        "ok ok",
+        2,
+        &[
+            ("FACTORY_SEATS", rows.to_str().unwrap()),
+            ("STUB_STDIN", stdin.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(
+        f.turns(),
+        [
+            "cli exec -".to_string(),
+            format!("cli exec resume {SESSION_ID} -")
+        ]
+    );
+    for n in 1..=2 {
+        assert_eq!(
+            std::fs::read_to_string(f.root.join(format!("stdin.{n}"))).unwrap(),
+            prompt
+        );
+    }
+    assert_eq!(f.sleeps(), ["sleep 600"]);
+    assert_eq!(f.heartbeats().len(), 4);
+    assert!(
+        f.heartbeats()
+            .iter()
+            .all(|b| b["factory_turn"]["by"] == "agent-codex factory-loop")
+    );
+}
+
+#[test]
+fn coordinator_prompt_uses_registered_execution_and_measured_wake_capability() {
+    let raw = std::fs::read_to_string(repo_root().join("infra/dev/drain.md")).unwrap();
+    let p = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    for needle in [
+        "infra/platform/documents/coordinator-rules.md",
+        "registered run",
+        "supported native adapter",
+        "all resource constraints",
+        "next release event",
+        "active-turn polling",
+        "no unattended wake",
+        "source preparation",
+    ] {
+        assert!(
+            p.contains(needle),
+            "coordinator instruction missing {needle}"
+        );
+    }
+    assert!(!p.contains("launch the builder with the Agent tool"));
+    assert!(!p.contains("Run this drain under `/loop`"));
+}
+
+#[test]
+fn coordinator_capacity_retry_waits_for_a_changed_constraint() {
+    let raw = std::fs::read_to_string(repo_root().join("infra/dev/drain.md")).unwrap();
+    let capacity = raw
+        .split_once("A full pool is not that kind of refusal.")
+        .unwrap()
+        .1
+        .split("## 8.")
+        .next()
+        .unwrap();
+    let p = capacity.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        !p.contains("dispatch the queued step again on the next wake"),
+        "{p}"
+    );
+    assert!(p.contains("retry only after the record shows"), "{p}");
+    assert!(p.contains("next release event"), "{p}");
+}
 
 /// `boss dispatch --next`, one answer per word of STUB_PULLS, counted
 /// across processes in a file, its streams split as the real verb's

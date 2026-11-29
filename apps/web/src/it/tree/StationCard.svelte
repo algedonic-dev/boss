@@ -108,17 +108,17 @@
      so every ring drawn over it) in by its width, once per level. Enamel:
      night-ink frames, 4px corners, light only. */
   .st { position: absolute; box-sizing: border-box; background: var(--ink);
-    outline: 2px solid var(--fog); outline-offset: -2px; border-radius: 4px; }
+    outline: 2px solid var(--fog); outline-offset: -2px; border-radius: var(--radius); }
   .st.adhoc { outline-style: dashed; outline-color: var(--static); }
   .st.troubled { outline-color: var(--troubled); box-shadow: 0 0 0 2px var(--err-wash); }
   /* 1 Rail: the department's line, the card's full height. Hollow when
      the claims read says its source is gone; red when a read failed. */
-  .rail { position: absolute; left: 0; top: 0; bottom: 0; width: 6px; background: var(--line); border-radius: 4px 0 0 4px; }
+  .rail { position: absolute; left: 0; top: 0; bottom: 0; width: 6px; background: var(--line); border-radius: var(--radius) 0 0 var(--radius); }
   .rail.hollow { background: var(--ink); box-shadow: inset 0 0 0 2px var(--line); }
   .rail.failed { background: var(--troubled); }
   /* 2 Band: an enamel band; ad hoc is the pale band of a dashed frame. */
   .band { box-sizing: border-box; height: 28px; display: flex; align-items: center; gap: 8px; padding: 0 8px 0 24px;
-    background: var(--band); color: var(--on-band); border-radius: 4px 4px 0 0; white-space: nowrap; overflow: hidden; }
+    background: var(--band); color: var(--on-band); border-radius: var(--radius) var(--radius) 0 0; white-space: nowrap; overflow: hidden; }
   .st.adhoc .band { background: var(--ink-raised); color: var(--fog); }
   .name { font-weight: 800; font-size: 13px; color: inherit; text-decoration: none; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
   .name:hover { text-decoration: underline; }

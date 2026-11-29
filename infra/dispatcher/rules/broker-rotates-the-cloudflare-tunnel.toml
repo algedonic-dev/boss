@@ -15,14 +15,16 @@
 # once into Secret boss/boss-credential-broker-root key
 # cloudflare-token. That ceremony is the only human act.
 #
-# Fires when the SCOPE step of a rotate-a-credential packet about
-# this credential completes. Two spellings match on purpose: a packet
-# opened ON the credential (subject_id, the registry id — the shape
-# the workflow describes), or one whose scope step names it in
-# `credential` (the leaked-token rotation 2ff7a586 was opened on
-# `bosspipeline` before the registry row existed; its scoper enters
-# `credential = cloudflare-tunnel-credentials`, exactly). An absent
-# metadata key is Absent, not an error, in the expr layer.
+# Fires when the SCOPE step of a rotate-a-credential packet opened ON
+# this credential completes (subject_id, the registry id). Version 1
+# also matched a scope step naming it in `credential`, for one packet:
+# the leaked-token rotation 2ff7a586, opened on `bosspipeline` before
+# the registry row existed. That field can be edited until the step
+# completes, so it let a rotation of one credential be pointed at
+# another (backlog fb38a691). It went in version 2, with no rotation
+# open and each of the nine on record opened on its own credential
+# (measured 2026-11-29); the handler refuses a packet whose scope step says
+# anything but its Subject.
 #
 # The handler then runs the four phases as machine steps of that same
 # packet: ISSUE — POST /accounts/{account}/cfd_tunnel, name
@@ -89,8 +91,9 @@ spawns nothing. Its sibling for the forge token is
 broker-rotates-the-boss-dev-forge-token; this is the second issuer
 on the same protocol (04e5f833).
 """
+version = 2
 on_event = "step.done.credential-rotation"
-when = 'subject_id = "cloudflare-tunnel-credentials" OR metadata.credential = "cloudflare-tunnel-credentials"'
+when = 'subject_id = "cloudflare-tunnel-credentials"'
 [[rule.do]]
 handler = "credential.rotate.cloudflare-tunnel"
 args = { zone = "\"algedonic.dev\"", secret_namespace = "\"boss\"", secret_name = "\"cloudflare-tunnel-credentials\"", secret_key = "\"credentials.json\"", tunnel_name_prefix = "\"boss-cluster\"", hostnames = "\"playground.algedonic.dev\"", verify_hostname = "\"playground.algedonic.dev\"", credential_id = "\"cloudflare-tunnel-credentials\"", restart_deployment = "\"cloudflared\"" }

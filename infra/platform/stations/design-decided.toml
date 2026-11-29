@@ -45,11 +45,12 @@
 # design under engineering/design. Only `parent` changed; the `id`,
 # the predicate and the window are the same, so the board holds the
 # same packets at its new address.
+# Version 7 (backlog 928a69ea): the lens names the Design station.
 # ---------------------------------------------------------------------------
 
 [[station]]
 name = "design-decided"
-version = 6
+version = 7
 id = "ebbae18b-5bee-468e-8be7-53aa54a91e87"
 parent = "cc856b32-3667-4e70-b6cd-667f6fe89007"
 mode = "standing"
@@ -67,7 +68,7 @@ slug = "review"
 status_in = ["completed"]
 
 [station.lens]
-eyebrow = "System Model · Design review"
+eyebrow = "Design station"
 title = "Decided designs"
 subtitle = "Decided and folding, then settled — the week's flow out of review"
 with_steps = true

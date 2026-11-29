@@ -2,8 +2,11 @@
 //! shape. One pin file per kind file (see `platform_bundle.rs`), so a
 //! new protocol touches no shared line.
 
-use boss_jobs::registry::{WorkflowSpec, platform_bundle_path};
+use boss_core::job::{JobId, StepId, Subject};
+use boss_jobs::registry::{WorkflowSpec, materialize_steps, platform_bundle_path};
 use boss_jobs::seed_loader::load_workflows;
+use boss_jobs::step_registry::StepRegistry;
+use serde_json::json;
 
 fn bundled(kind: &str) -> WorkflowSpec {
     load_workflows(platform_bundle_path())
@@ -11,6 +14,58 @@ fn bundled(kind: &str) -> WorkflowSpec {
         .into_iter()
         .find(|w| w.kind == kind)
         .unwrap_or_else(|| panic!("{kind} ships in the platform bundle"))
+}
+
+/// Ending a rotation early is two acts that the self-issued handler
+/// reads differently, and until backlog 06e5195b only its code said so
+/// (`how_closed` in credential_rotate_self_issued.rs; review f4d06e74).
+/// A value half-promoted by a packet CLOSED on its `abandoned` terminal
+/// is finished by the next rotation; one left by a packet CANCELLED (or
+/// closed any other way) refuses that rotation for a person. A person
+/// choosing between the two reads the protocol, not the handler, so the
+/// abandoned step's procedure names both, how each is done and what the
+/// next rotation does after it, and the description sends anyone ending
+/// a rotation there before they choose.
+#[test]
+fn ending_a_rotation_says_what_abandoned_and_cancelled_leave_the_next_one() {
+    let rot = bundled("rotate-a-credential");
+    let abandoned = rot
+        .steps
+        .iter()
+        .find(|s| s.title == "abandoned")
+        .expect("an abandoned outcome step");
+    // The key the procedure tells a person to set is the one the step
+    // goes ready on and the one the handler reads (`/metadata/abandoned`).
+    assert!(
+        abandoned
+            .ready_when
+            .contains("job.metadata.abandoned = \"true\""),
+        "the abandoned terminal goes ready on job.metadata.abandoned: {}",
+        abandoned.ready_when
+    );
+    let procedure = abandoned
+        .metadata_defaults
+        .get("procedure")
+        .and_then(|v| v.as_str())
+        .expect("the abandoned step carries a procedure telling a person which ending to choose");
+    for needle in [
+        "abandoned = \"true\"",
+        "cancel",
+        "half-promoted",
+        "rolls it forward",
+        "refused for a person",
+    ] {
+        assert!(
+            procedure.contains(needle),
+            "the abandoned step's procedure must say {needle:?}: {procedure}"
+        );
+    }
+    let description = rot.description.as_deref().unwrap_or_default();
+    assert!(
+        description.contains("abandoned step's procedure"),
+        "the protocol's description sends a person ending a rotation to the abandoned step: \
+         {description}"
+    );
 }
 
 /// The rotation protocol ships as data, shaped the way David's review
@@ -123,5 +178,60 @@ fn the_rotation_protocol_keeps_its_decided_shape() {
     assert!(
         procedure.contains("boss-credential-broker-root"),
         "the runbook must warn off the broker's root credential"
+    );
+}
+
+/// The scoper is asked for a judgement, never to retype the registry
+/// row (backlog 8dab12d0). Measured 2026-09-26 on rotation d8a24f4f:
+/// David completed `scope` and got `invalid step metadata: credential …
+/// locations … consumers … missing`, three fields that restate the
+/// credentials row the packet's Subject already names, and the operator
+/// prefilled them by hand. Now `credential` is stamped from the Subject
+/// when the packet opens (the rotate handlers and the transport and
+/// installation checks require it to restate the Subject, so it stays
+/// required and present), and `locations` / `consumers` are optional notes: the
+/// row at /api/credentials is their one source. What is left for the
+/// person is `reason` — so a completion carrying only that passes both
+/// validators the step PUT runs, the kind's and the step's own fields.
+#[test]
+fn a_scoper_supplies_only_the_reason() {
+    let rot = bundled("rotate-a-credential");
+    let subject = Subject::new("custom", "boss-dev-forge-token");
+    let steps = materialize_steps(&rot, &subject, JobId::new(), &json!({}), StepId::new);
+    let scope = steps
+        .iter()
+        .find(|s| s.spec_slug.as_deref() == Some("scope"))
+        .expect("a scope step");
+
+    assert_eq!(
+        scope.metadata.get("credential"),
+        Some(&json!("boss-dev-forge-token")),
+        "the scope step names the Subject's credential when the packet opens"
+    );
+
+    let mut done = scope.metadata.clone();
+    done["reason"] = json!("age");
+    let registry = StepRegistry::v1();
+    assert_eq!(
+        registry
+            .validate_metadata(&scope.kind, &done)
+            .map_err(|e| e.into_iter().map(|e| e.field).collect::<Vec<_>>()),
+        Ok(()),
+        "the credential-rotation kind asks the scoper for nothing the registry row holds"
+    );
+    assert_eq!(
+        StepRegistry::validate_authored_fields(&scope.fields, &done)
+            .map_err(|e| e.into_iter().map(|e| e.field).collect::<Vec<_>>()),
+        Ok(()),
+        "the scope step's own fields ask the scoper for nothing the registry row holds"
+    );
+
+    // Not vacuous: the reason is still the person's to give.
+    let without_reason = scope.metadata.clone();
+    assert!(
+        registry
+            .validate_metadata(&scope.kind, &without_reason)
+            .is_err(),
+        "a scope with no reason must still refuse"
     );
 }

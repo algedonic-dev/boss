@@ -57,6 +57,20 @@
 //!    touched the run packet after the death stamp — a late handback, a
 //!    hand — holds the step. The death is the last word only while it
 //!    stays the last word.
+//! 5. **A newer open run holds the step** (backlog dd49f300). A
+//!    re-dispatch files its run before it writes the step's edge, so an
+//!    open run on the board naming the packet and step outranks an edge
+//!    still naming the ended one.
+//! 6. **The write is judged on a fresh read.** The board is minutes
+//!    old by the time a release is judged; the step is read again and
+//!    must still be the same claim — `active`, the same edge, the same
+//!    holder. The merge door has no compare-and-set, so this narrows the
+//!    window to the two writes; it does not close it.
+//!
+//! A run that ENDS `refused` is reclaimed the same way, with no bound
+//! (`a-refused-run-returns-its-step-to-its-station`): the refusal is the
+//! executor's own word that it stopped, and `carry_run` copies its
+//! `report` — why it stopped — onto the step it gives back.
 //!
 //! It is a BOUND, not a mutex, and the rule file says so out loud. The
 //! lock shape is a lease the executor renews; nothing in the tree
@@ -128,6 +142,114 @@ pub(crate) fn release_evidence(
         obj.insert(key.to_string(), carried);
     }
     evidence
+}
+
+/// The longest text a release copies off the RUN PACKET onto the freed
+/// step — the same bound a block's why takes (`boss_jobs::block`), and
+/// for the same reason: a report is prose of any length, and the step
+/// is a record every later reader loads (builder rule 21.1).
+pub(crate) const CARRY_RUN_MAX_CHARS: usize = 2000;
+
+/// PURE: the run packet's own `metadata.<key>`, bounded, for the
+/// `carry_run` arg (backlog dd49f300). `carry` reads a key off the
+/// run's ending STEP, where a red stamps its gate-run; a refusal's
+/// reason is not there — `boss dispatch --report` writes it on the
+/// packet as `report` — so the refused return names a packet key.
+///
+/// Within the bound the value is copied as it stands. Past it, the
+/// step keeps the first [`CARRY_RUN_MAX_CHARS`] characters and says how
+/// long the whole was and which run holds it, so the cut is on the
+/// record rather than silent; the run packet keeps the only full copy,
+/// and it is closed, so it does not move. Absent, `null`: it looked.
+pub(crate) fn carried_from_run(run: &serde_json::Value, key: &str) -> serde_json::Value {
+    let Some(value) = run.pointer(&format!("/metadata/{key}")) else {
+        return serde_json::Value::Null;
+    };
+    let text = match value.as_str() {
+        Some(s) => s.to_string(),
+        None => value.to_string(),
+    };
+    let chars = text.chars().count();
+    if chars <= CARRY_RUN_MAX_CHARS {
+        return value.clone();
+    }
+    json!({
+        "text": text.chars().take(CARRY_RUN_MAX_CHARS).collect::<String>(),
+        "chars": chars,
+        "truncated": true,
+        "whole_on": run.get("id"),
+    })
+}
+
+/// PURE: why the step as a FRESH read shows it is no longer the claim
+/// the board showed — `None` when it still is: `active`, its edge
+/// naming `run_id`, held by `holder`.
+///
+/// The board is read once per tick and can be minutes old by the time
+/// a release is judged; a re-dispatch or a hand in that window moves
+/// the claim, and the release would then free a step somebody just took
+/// (the window ac42dad9 found in the executor-refused arm). The merge
+/// door has no compare-and-set, so this narrows the window to the two
+/// writes rather than closing it, and the evidence says which run the
+/// step was taken from either way.
+pub(crate) fn moved_since_judged(
+    fresh: &serde_json::Value,
+    step_id: &str,
+    run_id: &str,
+    holder: Option<&str>,
+) -> Option<String> {
+    let Some(step) = fresh
+        .get("steps")
+        .and_then(|s| s.as_array())
+        .into_iter()
+        .flatten()
+        .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(step_id))
+    else {
+        return Some(format!("the fresh read carries no step {step_id}"));
+    };
+    let status = step.get("status").and_then(|v| v.as_str());
+    if status != Some(CLAIMED) {
+        return Some(format!("the step is now {status:?}, not `{CLAIMED}`"));
+    }
+    let edge = step
+        .pointer(&format!("/metadata/{}", boss_jobs::agent_runs::EDGE_KEY))
+        .and_then(|v| v.as_str());
+    if edge != Some(run_id) {
+        return Some(format!("the step's edge now names {edge:?}, not {run_id}"));
+    }
+    let now_held = step.get("assignee_id").and_then(|v| v.as_str());
+    if now_held != holder {
+        return Some(format!(
+            "the step is now held by {now_held:?}, not {holder:?}"
+        ));
+    }
+    None
+}
+
+/// The OPEN run of `run_kind`, other than `run_id`, that names `packet`
+/// and the step `slug` — the board's account of a newer run already
+/// working this step. A re-dispatch files its run BEFORE it writes the
+/// step's edge, so for that window the edge still names the ended run;
+/// the run's own `packet` and `step` keys are written at filing, so the
+/// board sees it first. A step with no slug matches any run on its
+/// packet: holding is the safe side of not knowing.
+fn newer_open_run<'a>(
+    board: &'a [serde_json::Value],
+    run_kind: &str,
+    run_id: &str,
+    packet: &str,
+    slug: Option<&str>,
+) -> Option<&'a str> {
+    board
+        .iter()
+        .filter(|j| j.get("kind").and_then(|v| v.as_str()) == Some(run_kind))
+        .filter(|j| j.get("status").and_then(|v| v.as_str()) == Some("open"))
+        .filter(|j| j.pointer("/metadata/packet").and_then(|v| v.as_str()) == Some(packet))
+        .filter(|j| {
+            slug.is_none_or(|s| j.pointer("/metadata/step").and_then(|v| v.as_str()) == Some(s))
+        })
+        .filter_map(|j| j.get("id").and_then(|v| v.as_str()))
+        .find(|id| *id != run_id)
 }
 
 /// The status a claim moves a step FROM (`Ready` → `Active`, the CAS in
@@ -357,6 +479,10 @@ impl Handler for JobsReclaimAbandonedStep {
             Some(Value::String(s)) if !s.is_empty() => Some(s.as_str()),
             _ => None,
         };
+        let carry_run = match arg(args, "carry_run") {
+            Some(Value::String(s)) if !s.is_empty() => Some(s.as_str()),
+            _ => None,
+        };
 
         let now = ctx
             .event_payload
@@ -468,6 +594,59 @@ impl Handler for JobsReclaimAbandonedStep {
                 if since_death < bound {
                     continue;
                 }
+                // GUARD 5. A NEWER OPEN RUN HOLDS THE STEP (backlog
+                // dd49f300; the window ac42dad9 found). The edge is the
+                // step's word on who runs it, and a re-dispatch writes it
+                // only after filing its run — so a live run the board
+                // shows naming this packet and step outranks an edge
+                // that still names the ended one.
+                let slug = step.get("spec_slug").and_then(|v| v.as_str());
+                if let Some(newer) = newer_open_run(&board, run_kind, run_id, job_id, slug) {
+                    tracing::warn!(
+                        rule = %ctx.rule_name,
+                        packet = %job_id,
+                        step = %step_id,
+                        run = %run_id,
+                        "its edge names a run that ended, and open run {newer} names this \
+                         step — a newer run is working it; left alone"
+                    );
+                    continue;
+                }
+                // GUARD 6. THE VERDICT IS THE FRESH READ'S. The board
+                // filtered; the step is read again whole and must still
+                // be the claim it showed before anything is written.
+                let fresh = get_json(
+                    &self.client,
+                    &format!("{}/api/jobs/{job_id}", self.base()),
+                    &ctx.rule_name,
+                )
+                .await?;
+                let fresh = row_or_refuse(fresh, &format!("GET /api/jobs/{job_id}"))
+                    .map_err(HandlerError::Downstream)?;
+                let holder = step.get("assignee_id").and_then(|v| v.as_str());
+                if let Some(why) = moved_since_judged(&fresh, step_id, run_id, holder) {
+                    tracing::warn!(
+                        rule = %ctx.rule_name,
+                        packet = %job_id,
+                        step = %step_id,
+                        run = %run_id,
+                        "the claim moved since the board was read ({why}); left alone"
+                    );
+                    continue;
+                }
+                let mut fields = json!({
+                    "from_run": run_id,
+                    "from_actor": run.pointer("/metadata/agent"),
+                    "ended": dead_result,
+                    "died_at": died_at.to_rfc3339(),
+                    "since_death_hours": (since_death * 100.0).round() / 100.0,
+                    "after_hours": bound,
+                    "at": now.to_rfc3339(),
+                    "rule": ctx.rule_name,
+                });
+                if let Some(key) = carry_run {
+                    fields[key] = carried_from_run(run, key);
+                }
                 let step_url = format!("{}/api/jobs/{job_id}/steps/{step_id}", self.base());
                 // THE EDGE COMES OFF FIRST, while the step is still
                 // `active` (ce3a4b16). For the window between these two
@@ -483,20 +662,7 @@ impl Handler for JobsReclaimAbandonedStep {
                     &release_patch(
                         link,
                         evidence_key,
-                        release_evidence(
-                            run,
-                            run_step,
-                            carry,
-                            json!({
-                                "from_run": run_id,
-                                "from_actor": run.pointer("/metadata/agent"),
-                                "died_at": died_at.to_rfc3339(),
-                                "since_death_hours": (since_death * 100.0).round() / 100.0,
-                                "after_hours": bound,
-                                "at": now.to_rfc3339(),
-                                "rule": ctx.rule_name,
-                            }),
-                        ),
+                        release_evidence(run, run_step, carry, fields),
                     ),
                     &ctx.rule_name,
                 )
@@ -1000,7 +1166,7 @@ mod tests {
                 "id": format!("{DEAD_RUN}-verdict"), "spec_slug": "verdict",
                 "status": "completed", "completed_at": "2026-11-17T10:20:00Z",
                 "metadata": { "result": "refused",
-                    "gate_run": { "car": "9a7e0000-0000-4000-8000-000000000000",
+                    "gate_run": { "id": "9a7e0000-0000-4000-8000-000000000000",
                                   "branch": "fix/x", "outcome": "failed" } } }));
         let (base, writes) = mock_jobs(vec![packet(PACKET, Some(DEAD_RUN)), red]).await;
         let h = JobsReclaimAbandonedStep::with_client(crate::handlers::common::api_client(), &base);
@@ -1027,8 +1193,9 @@ mod tests {
         let note = &step["metadata"]["returned_for_red"];
         assert_eq!(note["from_run"], DEAD_RUN, "{note}");
         assert_eq!(
-            note["gate_run"]["car"], "9a7e0000-0000-4000-8000-000000000000",
-            "the red gate-run rides on the freed step: {note}"
+            note["gate_run"]["id"], "9a7e0000-0000-4000-8000-000000000000",
+            "the red gate-run rides on the freed step, named as the dock red's \
+             return names it (backlog 65d7de09): {note}"
         );
         assert_eq!(note["gate_run"]["branch"], "fix/x", "{note}");
 
@@ -1038,6 +1205,207 @@ mod tests {
             .await
             .expect("the tick runs");
         assert_eq!(writes.lock().unwrap().len(), before, "written once");
+    }
+
+    /// The refused return as SHIPPED: its args read out of its own rule
+    /// file, so the test runs the rule, not a copy typed beside it.
+    const REFUSED_RULE: &str = "a-refused-run-returns-its-step-to-its-station";
+
+    fn shipped_args(rule: &str) -> Vec<(String, Value)> {
+        let dir = boss_testing::dispatcher_rules_dir();
+        let raw = boss_dispatcher::rules::registry::parse_raw_path(&dir)
+            .unwrap_or_else(|e| panic!("parse {}: {e}", dir.display()));
+        let found = raw
+            .rules
+            .iter()
+            .find(|r| r.name == rule)
+            .unwrap_or_else(|| panic!("{rule} is in the shipped registry"));
+        found
+            .do_steps
+            .first()
+            .unwrap_or_else(|| panic!("{rule} declares a do step"))
+            .args
+            .iter()
+            .map(|(k, v)| (k.clone(), Value::String(v.trim_matches('"').to_string())))
+            .collect()
+    }
+
+    /// What run 2a3f2c61 said when it stopped (c4ab4e11), in its shape.
+    const REFUSAL: &str = "Drafting station implementation stopped at the current \
+        registry contract. Slug-only matching would drop the stated kind boundary. \
+        No edit, gate, car, registry change or dispatch automation.";
+
+    /// An `agent-run` in the live shape of 2a3f2c61 (2026-11-26): its
+    /// `building` completed `refused` by `boss dispatch --report`, the
+    /// report on the packet, and the `refused` OUTCOME completed by rule
+    /// a second later — which is the run's own terminal, not movement.
+    fn refused_run(id: &str) -> serde_json::Value {
+        let mut r = run(id, "refused", Some("2026-11-26T23:47:11Z"));
+        r["metadata"]["agent"] = json!("agent-codex");
+        r["metadata"]["report"] = json!(REFUSAL);
+        r["metadata"]["outcome"] = json!("refused");
+        r["steps"][1]["metadata"] = json!({ "result": "refused" });
+        r["steps"]
+            .as_array_mut()
+            .expect("the run has steps")
+            .push(json!({
+                "id": format!("{id}-refused"), "spec_slug": "refused", "kind": "outcome",
+                "status": "completed", "completed_at": "2026-11-26T23:47:12Z",
+                "completed_by": "automation:rule:complete-marker-on-step-ready",
+                "metadata": { "aborted_from": [], "outcome_kind": "aborted" } }));
+        r
+    }
+
+    /// The item's `build` as c4ab4e11's stood: ACTIVE on the claimant,
+    /// the edge naming the refused run, the agent block that made it
+    /// pullable still on it.
+    fn claimed_build(id: &str, run: &str) -> serde_json::Value {
+        let mut item = packet(id, Some(run));
+        item["steps"][1]["assignee_id"] = json!("agent-codex");
+        item["steps"][1]["metadata"] = json!({
+            "agent_run": run,
+            "agent_profile": "builder",
+            "agent_model": "opus-5-5",
+            "agent_budget_usd": 2.0,
+            "agent_effort": "medium",
+            "authority_role": "platform-admin",
+            "completion_contract": "item-awaits-its-car-v1",
+        });
+        item
+    }
+
+    /// THE WHOLE SEQUENCE (backlog dd49f300, twin 5224e3f2). A run
+    /// reports `refused`; the shipped rule's next tick finds its step
+    /// still claimed and gives it back — `ready`, nobody's, the edge
+    /// gone, the run and its REASON on the step — and the pull's own
+    /// filter then offers it to the next seat. Before this rule the step
+    /// stood active under agent-codex for five hours, out of every pull.
+    #[tokio::test]
+    async fn a_refused_runs_step_is_ready_nobodys_and_the_next_pull_offers_it() {
+        const RUN: &str = DEAD_RUN;
+        let (base, writes) = mock_jobs(vec![claimed_build(PACKET, RUN), refused_run(RUN)]).await;
+        let h = JobsReclaimAbandonedStep::with_client(crate::handlers::common::api_client(), &base);
+        let args = shipped_args(REFUSED_RULE);
+        h.invoke(&args, &ctx(tick("2026-11-27T00:00:00Z")))
+            .await
+            .expect("the tick runs");
+
+        let step = stored_step(&base, PACKET, &format!("{PACKET}-build")).await;
+        assert_eq!(step["status"], "ready", "{step}");
+        assert_eq!(step["assignee_id"], serde_json::Value::Null, "{step}");
+        assert!(step["metadata"].get("agent_run").is_none(), "{step}");
+        let note = &step["metadata"]["returned_refused"];
+        assert_eq!(note["from_run"], RUN, "{note}");
+        assert_eq!(note["from_actor"], "agent-codex", "{note}");
+        assert_eq!(
+            note["report"], REFUSAL,
+            "why the run stopped rides on the step it gave back: {note}"
+        );
+
+        // THE NEXT PULL OFFERS IT: ready, held by nobody, holding no
+        // place in a pool's line, and admitted by the pull's own filter
+        // for a seat that holds the step's role and runs its model.
+        assert!(!boss_jobs::flow_resources::holds_its_place(
+            &step["metadata"]
+        ));
+        let settings = boss_jobs::agent_spec::projected(&step["metadata"])
+            .expect("the agent block that made it pullable is kept");
+        let seat = boss_jobs::station_claim::PullExecutor {
+            ids: vec!["agent-claude-b".into()],
+            roles: vec!["platform-admin".into()],
+            model: Some("opus-5-5".into()),
+            model_class: Some("opus".into()),
+        };
+        assert_eq!(
+            seat.refusal(
+                &step["metadata"],
+                step["assignee_id"].as_str(),
+                &settings.model,
+                &boss_jobs::step_executor::ExecutorDemand::parse("model:opus|sol"),
+            ),
+            None,
+            "the next seat's pull takes it: {step}"
+        );
+
+        let before = writes.lock().unwrap().len();
+        h.invoke(&args, &ctx(tick("2026-11-27T00:15:00Z")))
+            .await
+            .expect("the next tick runs");
+        assert_eq!(writes.lock().unwrap().len(), before, "written once");
+    }
+
+    /// A NEWER OPEN RUN HOLDS THE STEP (ac42dad9's window). A re-dispatch
+    /// files its run before it writes the step's edge, so for that
+    /// window the edge still names the refused run while a live one is
+    /// already working the step. The board shows the live run naming
+    /// this packet and step; the step is left alone.
+    #[tokio::test]
+    async fn a_step_a_newer_open_run_names_is_not_released() {
+        let mut newer = running(LIVE_RUN);
+        newer["metadata"]["packet"] = json!(PACKET);
+        let (base, writes) = mock_jobs(vec![
+            claimed_build(PACKET, DEAD_RUN),
+            refused_run(DEAD_RUN),
+            newer,
+        ])
+        .await;
+        let h = JobsReclaimAbandonedStep::with_client(crate::handlers::common::api_client(), &base);
+        h.invoke(
+            &shipped_args(REFUSED_RULE),
+            &ctx(tick("2026-11-27T00:00:00Z")),
+        )
+        .await
+        .expect("the tick runs");
+        assert!(
+            writes.lock().unwrap().is_empty(),
+            "a live run on the step holds it: {:?}",
+            writes.lock().unwrap()
+        );
+        let step = stored_step(&base, PACKET, &format!("{PACKET}-build")).await;
+        assert_eq!(step["status"], "active", "{step}");
+    }
+
+    /// The board is a filter; the write is judged on a FRESH read. A
+    /// step whose claim moved after the board was read — a new edge, a
+    /// new holder, a status no longer `active` — is left alone.
+    #[test]
+    fn the_release_is_judged_on_a_fresh_read_of_the_step() {
+        let step_id = format!("{PACKET}-build");
+        let judged = claimed_build(PACKET, DEAD_RUN);
+        assert_eq!(
+            moved_since_judged(&judged, &step_id, DEAD_RUN, Some("agent-codex")),
+            None
+        );
+        let mut redispatched = judged.clone();
+        redispatched["steps"][1]["metadata"]["agent_run"] = json!(LIVE_RUN);
+        assert!(
+            moved_since_judged(&redispatched, &step_id, DEAD_RUN, Some("agent-codex")).is_some()
+        );
+        let mut reheld = judged.clone();
+        reheld["steps"][1]["assignee_id"] = json!("agent-claude-b");
+        assert!(moved_since_judged(&reheld, &step_id, DEAD_RUN, Some("agent-codex")).is_some());
+        let mut released = judged.clone();
+        released["steps"][1]["status"] = json!("ready");
+        assert!(moved_since_judged(&released, &step_id, DEAD_RUN, Some("agent-codex")).is_some());
+        assert!(moved_since_judged(&judged, "no-such-step", DEAD_RUN, None).is_some());
+    }
+
+    /// What a release copies off the RUN PACKET is bounded: a report is
+    /// prose of any length, the step keeps a sentence of it and says
+    /// where the rest is (builder rule 21.1).
+    #[test]
+    fn a_carried_run_key_is_bounded_and_names_where_the_rest_is() {
+        let mut r = refused_run(DEAD_RUN);
+        assert_eq!(carried_from_run(&r, "report"), json!(REFUSAL));
+        assert_eq!(carried_from_run(&r, "absent"), serde_json::Value::Null);
+        let long = "é".repeat(CARRY_RUN_MAX_CHARS + 10);
+        r["metadata"]["report"] = json!(long);
+        let carried = carried_from_run(&r, "report");
+        let text = carried["text"].as_str().expect("a bounded text");
+        assert_eq!(text.chars().count(), CARRY_RUN_MAX_CHARS);
+        assert_eq!(carried["chars"], CARRY_RUN_MAX_CHARS + 10);
+        assert_eq!(carried["truncated"], true);
+        assert_eq!(carried["whole_on"], DEAD_RUN);
     }
 
     /// The evidence without a `carry` is the evidence as it was; with

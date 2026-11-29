@@ -52,6 +52,11 @@ use crate::review_verdict::Releaser;
 /// module's `Wire` doors rather than a copy of them.
 mod retire;
 
+/// `boss step ask-human` — a READY step put in front of a person at
+/// runtime, with the ask their own queue reads (backlog bf04cfca). A
+/// child module for the same reason as `retire`.
+mod ask_human;
+
 /// Top-level registration — see `merged::Cmd` for why the variants
 /// live in their verb's module (84f9fbc0).
 #[derive(clap::Subcommand)]
@@ -91,7 +96,8 @@ pub enum Cmd {
         /// `boss gate` refuses a park without `--hold` on (backlog
         /// 486dde37). A `build` or `design` route without it names the
         /// areas. The list is read from the worktree the verb runs in,
-        /// else the checkout `BOSS_TREE` names (the pod's shim sets it),
+        /// else the tree `BOSS_TREE` names (the published door sets it
+        /// to its own generation; without isolation, the pod's shim),
         /// else the one this binary was built from; with none of them it
         /// refuses before writing, naming each (backlog a693cf9d).
         #[arg(long, value_name = "AREA", requires = "trust_reason")]
@@ -349,6 +355,16 @@ pub enum StepAction {
         #[arg(long)]
         why: String,
     },
+    /// Ask a PERSON for a READY step: their own queue holds it, with the ask they read.
+    ///
+    /// Writes `human_presentation` {ask, why_person, action, after} and
+    /// the `nomination_requested` record in one merge-door write, then
+    /// puts the step in the person's queue (assignee), and reads it back.
+    /// The assignment rule tells the person once. An agent may ask; it
+    /// never answers: no status, no declared field, nothing signed as the
+    /// person. Refuses an agent addressee, a step not READY, a human_only
+    /// row and a step already carrying a different ask (backlog bf04cfca).
+    AskHuman(ask_human::AskHumanArgs),
     /// Hand a claimed step back to its station: `ready`, unassigned, no run named.
     ///
     /// The door for a step whose executor never came back and which no
@@ -614,6 +630,7 @@ pub async fn dispatch(cmd: Cmd) -> Result<()> {
                 assignee,
                 why,
             } => nominate_step(&wire, &packet, &step, &assignee, &why).await,
+            StepAction::AskHuman(args) => ask_human::ask_human(&wire, &args).await,
             StepAction::Release { packet, step, why } => {
                 release_step(&wire, &packet, &step, &why).await
             }
@@ -1049,7 +1066,7 @@ pub(crate) fn hold_patch(review_md: &Value, reason: &str) -> Value {
     boss_jobs::car::hold_body(review_md, reason)
 }
 
-/// The merge-door body that takes the hold OFF — the key DELETED (an
+/// The merge-door body that takes the hold and operator STOP OFF — keys DELETED (an
 /// explicit null deletes at the merge door), not falsed. `marked`
 /// reads `false`/`""` as released too, but a released car that still
 /// carries the key reads as "held then released" to every eye that is
@@ -1061,7 +1078,7 @@ pub(crate) fn hold_patch(review_md: &Value, reason: &str) -> Value {
 /// (refused_2026_09_23 on that packet). The PUT now refuses any
 /// metadata body; clearing on purpose is a null here.
 pub(crate) fn release_patch_body() -> Value {
-    json!({ "hold": Value::Null })
+    json!({ "hold": Value::Null, boss_jobs::car::OPERATOR_STOP: Value::Null })
 }
 
 /// What a BARE release tells the operator. A hold judged at a head
@@ -1098,6 +1115,7 @@ pub(crate) struct Wire {
     http: crate::machine_http::MachineClient,
     base: String,
     caller: Option<identity::Caller>,
+    hold_now: fn() -> Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl Wire {
@@ -1165,6 +1183,7 @@ impl Wire {
             http: crate::sor_client::machine_client()?,
             base,
             caller,
+            hold_now: || Some(boss_clock_client::wall_now()),
         })
     }
 
@@ -1420,6 +1439,8 @@ impl Wire {
         step: &Value,
         writes: &Map<String, Value>,
     ) -> Result<()> {
+        let packet = self.packet(job_id).await?;
+        recovery_hold_check(&packet, writes, (self.hold_now)())?;
         let step_id = step_id(step)?;
         if !writes.is_empty() {
             self.patch_step_metadata(job_id, step_id, Value::Object(writes.clone()))
@@ -1427,6 +1448,45 @@ impl Wire {
         }
         let body = boss_jobs::flow_resources::exiting(step, completed_status());
         self.put_step(job_id, step_id, body).await
+    }
+}
+
+/// Ordinary routes to real work may end a hold through its machine's
+/// recorded lifecycle. A stale/closing completion cannot use recovery
+/// itself as proof that the declared relapse window elapsed (85940e9c).
+fn recovery_hold_check(
+    packet: &Value,
+    writes: &Map<String, Value>,
+    now: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<()> {
+    if boss_jobs::recovery_hold::real_work_disposition(writes.get("disposition")) {
+        return Ok(());
+    }
+    let metadata = packet.get("metadata").context(
+        "recovery hold cannot be judged: the packet metadata field was not observed; \
+         no completion evidence or status was written. An unread window is not expiry.",
+    )?;
+    let retained_mark = if metadata
+        .get(crate::trust_boundary::KEY)
+        .is_some_and(|value| !value.is_null())
+    {
+        " The observed packet still carried trust_boundary; this refusal did not clear it."
+    } else {
+        ""
+    };
+    match boss_jobs::recovery_hold::state(metadata, now) {
+        boss_jobs::recovery_hold::State::NotHeld | boss_jobs::recovery_hold::State::Elapsed => {
+            Ok(())
+        }
+        boss_jobs::recovery_hold::State::Waiting { until } => bail!(
+            "recovery hold is still running until {}: recovery is not expiry; no completion \
+             evidence or status was written. Leave the machine-owned recovery watch open.{retained_mark}",
+            until.to_rfc3339()
+        ),
+        boss_jobs::recovery_hold::State::Unknown(why) => bail!(
+            "recovery hold cannot be judged: {why}; no completion evidence or status was \
+             written. An unread window is not expiry.{retained_mark}"
+        ),
     }
 }
 
@@ -1574,6 +1634,7 @@ pub(crate) async fn triage_with(
     }
     let writes = triage_writes(step, disposition, evidence, original_id)
         .map_err(|e| anyhow!("{}: {e}", short(&packet)))?;
+    recovery_hold_check(&packet, &writes, (wire.hold_now)())?;
     let jid = crate::envelope::job_id(&packet).context("the packet has no id")?;
     let sid = step_id(step)?;
     // THE OFFER'S LIST BEFORE THE ROUTE (backlog a693cf9d): a route that
@@ -1737,7 +1798,10 @@ pub(crate) async fn fold(
 /// shorthand is the tests' alone.
 #[cfg(test)]
 pub(crate) async fn hold(wire: &Wire, car: &str, reason: Option<&str>) -> Result<()> {
-    hold_as(wire, car, reason, &Releaser::default()).await
+    hold_inner(wire, car, reason, None, &Releaser::default(), |_| {
+        Ok("1".repeat(40))
+    })
+    .await
 }
 
 /// `hold`, given from the shell `releaser` describes: a bare release
@@ -1754,7 +1818,15 @@ pub(crate) async fn hold_as(
     reason: Option<&str>,
     releaser: &Releaser,
 ) -> Result<()> {
-    hold_inner(wire, car, reason, None, releaser).await
+    hold_inner(
+        wire,
+        car,
+        reason,
+        None,
+        releaser,
+        crate::review_verdict::forge_sha,
+    )
+    .await
 }
 
 /// `boss hold <car> --reason <r> [--releaser <actor>]`: the hold, and
@@ -1767,7 +1839,15 @@ pub(crate) async fn hold_reserved(
     reason: &str,
     reserved_for: Option<&str>,
 ) -> Result<()> {
-    hold_inner(wire, car, Some(reason), reserved_for, &Releaser::default()).await
+    hold_inner(
+        wire,
+        car,
+        Some(reason),
+        reserved_for,
+        &Releaser::default(),
+        crate::review_verdict::forge_sha,
+    )
+    .await
 }
 
 /// May the wire's caller, in the shell `releaser` describes, lift
@@ -1899,13 +1979,17 @@ pub(crate) async fn lift_struck_hold(
     ))
 }
 
-async fn hold_inner(
+async fn hold_inner<F>(
     wire: &Wire,
     car: &str,
     reason: Option<&str>,
     reserved_for: Option<&str>,
     releaser: &Releaser,
-) -> Result<()> {
+    mut forge: F,
+) -> Result<()>
+where
+    F: FnMut(&str) -> Result<String>,
+{
     if let Some(r) = reserved_for
         && r.trim().is_empty()
     {
@@ -1991,11 +2075,81 @@ async fn hold_inner(
             body
         }
     };
+    // A STOP preserves a live review obligation but is not itself reviewable
+    // (8bd1bcf5, A2156). The independent marker survives same-text re-holds.
+    // Reading the forge only supplies observational evidence; darkness,
+    // movement or malformed output cannot take away the brake.
+    let mut patch = patch;
+    let inherited_head = if patch.get(boss_jobs::car::HOLD_SHA) == Some(&Value::Null) {
+        None
+    } else {
+        boss_jobs::car_release::hold_sha(&packet).map(str::to_owned)
+    };
     let jid = crate::envelope::job_id(&packet).context("the car has no id")?;
     let sid = step_id(review)?;
-    wire.patch_step_metadata(jid, sid, patch).await?;
+    let observed_head = if let Some(reason) = reason {
+        patch[boss_jobs::car::OPERATOR_STOP] = json!(true);
+        patch["hold_placed_at_head"] = Value::Null;
+        // Persist and verify the brake BEFORE optional network observation.
+        // A hanging forge cannot leave a boardable car behind it.
+        wire.patch_step_metadata(jid, sid, patch).await?;
+        let stopped = wire.packet(jid).await?;
+        let stopped_md = step_after(&stopped, sid)?
+            .get("metadata")
+            .unwrap_or(&Value::Null);
+        if boss_jobs::stranded::marked(stopped_md, "hold").as_deref() != Some(reason.trim())
+            || boss_jobs::car_release::hold_sha(&stopped) != inherited_head.as_deref()
+            || stopped_md.get(boss_jobs::car::OPERATOR_STOP) != Some(&json!(true))
+        {
+            bail!("the operator STOP or its inherited review binding did not read back");
+        }
+        let read = (|| -> Result<String> {
+            if branch == "?" || branch.trim().is_empty() {
+                bail!("the car records no branch");
+            }
+            let reference = format!("refs/heads/{branch}");
+            let head = forge(&reference)?;
+            if head.len() != 40 || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
+                bail!("the forge returned a malformed head");
+            }
+            if forge(&reference)? != head {
+                bail!("the forge head moved during the observation");
+            }
+            Ok(head)
+        })();
+        match read {
+            Ok(head) => {
+                wire.patch_step_metadata(jid, sid, json!({"hold_placed_at_head":head}))
+                    .await
+                    .context(
+                        "the STOP is written; cannot retain its optional forge-head evidence",
+                    )?;
+                Some(head)
+            }
+            Err(why) => {
+                eprintln!(
+                    "boss hold: placing STOP unbound; forge-head evidence unavailable: {why:#}"
+                );
+                None
+            }
+        }
+    } else {
+        wire.patch_step_metadata(jid, sid, patch).await?;
+        None
+    };
 
     let after = wire.packet(jid).await?;
+    if reason.is_some() {
+        if boss_jobs::car_release::hold_sha(&after) != inherited_head.as_deref() {
+            bail!("the STOP was written but its inherited review binding changed");
+        }
+        let got = step_after(&after, sid)?
+            .pointer("/metadata/hold_placed_at_head")
+            .and_then(Value::as_str);
+        if got != observed_head.as_deref() {
+            bail!("the STOP was written but its forge-head evidence did not read back");
+        }
+    }
     let now = boss_jobs::stranded::marked(
         step_after(&after, sid)?
             .get("metadata")
@@ -2326,7 +2480,10 @@ pub(crate) fn design_link_check(packet_id: &str, design: &Value) -> Result<(), S
              File it through the door that writes both: `boss design <title> --answers \
              {short} ...`. For a design that already exists, record the edge on it \
              first — `PATCH /api/jobs/{design_short}/metadata` with \
-             {{\"answers\": \"{packet_id}\"}} — then complete this step."
+             {{\"answers\": \"{packet_id}\"}} — then complete this step. When that \
+             design already decides {short} and the build should go ahead as it decides, \
+             complete with `--field disposition=recorded` instead: no review opens, and \
+             nothing is written onto the design (backlog 52eb2526)."
         )),
     }
 }
@@ -2364,6 +2521,152 @@ pub(crate) fn covering_design_check(packet_id: &str, design: &Value) -> Result<(
         ));
     }
     Ok(())
+}
+
+/// The design a `draft-design` completion is judged against, read off
+/// `stands` — the step as it will stand once `writes` merge onto it
+/// ([`as_it_will_stand`]), the same document the completion contract
+/// and the row's `ready_when` read. It used to be read off `writes`,
+/// and the two differ on an ordinary retry: the merge precedes the
+/// status flip, so a refused flip leaves `design_id` and `recorded` on
+/// the open step, and a retry carrying neither completed it with the
+/// design unread (backlog 52eb2526, review 9c1fa178).
+///
+/// `None` is no design to judge. The exits whose row lifts `design_id`
+/// (`optional_when`: `stale` and `decline`, 7c0fd1e3) owe none, so a
+/// stored id is evidence at most and only one this completion GIVES is
+/// judged, as before.
+fn draft_design_named<'a>(
+    step: &Value,
+    stands: &'a Value,
+    writes: &Map<String, Value>,
+) -> Option<&'a str> {
+    let owes_none = step
+        .get("fields")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|f| f.get("name").and_then(Value::as_str) == Some("design_id"))
+        .filter_map(|f| f.get("optional_when"))
+        .filter_map(|w| serde_json::from_value::<boss_core::job::OptionalWhen>(w.clone()).ok())
+        .any(|w| w.holds(stands));
+    if owes_none && !writes.contains_key("design_id") {
+        return None;
+    }
+    stands.get("design_id").and_then(Value::as_str)
+}
+
+/// Which check a `draft-design` completion naming `design_id` must pass,
+/// chosen by the disposition it completes with. One function, so the
+/// choice is testable without a wire.
+pub(crate) fn draft_design_check(
+    packet_id: &str,
+    design: &Value,
+    disposition: Option<&str>,
+) -> Result<(), String> {
+    match disposition {
+        // A duplicate names a design that answers something ELSE, so the
+        // link check would refuse the one honest exit (2d3cbeb2).
+        Some("duplicate") => covering_design_check(packet_id, design),
+        Some("recorded") => recorded_design_check(packet_id, design),
+        _ => design_link_check(packet_id, design),
+    }
+}
+
+/// A `draft-design` completed with `disposition = recorded` names a
+/// design that already DECIDES the item, and the build goes ahead as it
+/// decides (backlog 52eb2526, measured 2026-11-28 by run 89c17cbe).
+/// The 2c7dd4ab link check does not apply: its reason is that
+/// `design-review` would wait forever on an edge nothing follows, and
+/// `design-review` reads `recorded` negatively while `build` opens on it
+/// (backlog-item.toml), so nothing on this item waits on the design's
+/// edge. Item 86fe25ad was refused against closed design 942dc0ac,
+/// which decides several items and names none, and the only way past was
+/// a write onto that closed design. The link is recorded on the ITEM, in
+/// this step's `design_id`; nothing is written onto the design. It must
+/// still be a design, because every reader of the item takes `design_id`
+/// as the design that decided it.
+///
+/// AND IT MUST HAVE DECIDED (review 7567d654 F1): accepting any design
+/// opened the build on a question its decider had not answered, while
+/// this item's design-review never opened. Decided is the predicate the
+/// design-doc row's own `fold` waits on — its review completed, or it
+/// asks no question (`no_open_questions = "true"` and no question, the
+/// ac141c99 shape) — and a closed design must have reached `published`:
+/// the stale-closed designs on the record skipped review, fold and
+/// terminal alike, and decided nothing. A status the read did not carry
+/// is refused, not assumed open.
+pub(crate) fn recorded_design_check(packet_id: &str, design: &Value) -> Result<(), String> {
+    let short = &packet_id[..8.min(packet_id.len())];
+    let design_short = design
+        .get("id")
+        .and_then(Value::as_str)
+        .map(|i| i[..8.min(i.len())].to_string())
+        .unwrap_or_else(|| "?".into());
+    let kind = design
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("(no kind)");
+    if kind != "design-doc" {
+        return Err(format!(
+            "{design_short} is a {kind}, not a design-doc. A `recorded` draft names the \
+             DESIGN that decides {short}, in `design_id`, and the build goes ahead as that \
+             design decides."
+        ));
+    }
+    let status = design
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("(no status)");
+    let outcome = design
+        .pointer("/metadata/outcome")
+        .and_then(Value::as_str)
+        .unwrap_or("(none)");
+    match (status, outcome) {
+        ("open", _) | ("closed", "published") => {}
+        ("closed", _) => {
+            return Err(format!(
+                "design {design_short} closed with outcome {outcome}, not published, so it \
+                 decided nothing a `recorded` draft can build on. Name a published design \
+                 that decides {short}, or draft one: `boss design <title> --answers {short} ...`."
+            ));
+        }
+        _ => {
+            return Err(format!(
+                "design {design_short}'s status is {status}, so whether it decided {short} \
+                 cannot be judged; a `recorded` draft names a design that has."
+            ));
+        }
+    }
+    let review = crate::envelope::steps(design)
+        .into_iter()
+        .find(|s| s.get("spec_slug").and_then(Value::as_str) == Some("review"));
+    let questions = design
+        .pointer("/metadata/questions")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let asks_nothing = questions == 0
+        && design
+            .pointer("/metadata/no_open_questions")
+            .and_then(Value::as_str)
+            == Some("true");
+    let reviewed = review.is_some_and(|r| status_of(r) == "completed");
+    if reviewed || asks_nothing {
+        return Ok(());
+    }
+    let open = review.map(open_anchors).unwrap_or_default();
+    Err(format!(
+        "design {design_short} has not decided yet: its review is {}{}. A `recorded` draft \
+         builds on what the design decides, so the build would start on a question its \
+         decider has not answered. Decide it on the design review page (/engineering/design) \
+         first, then record {short} against it.",
+        review.map_or("absent", status_of),
+        if open.is_empty() {
+            String::new()
+        } else {
+            format!(", question(s) still open: {}", open.join(", "))
+        }
+    ))
 }
 
 /// THE LANDED REVIEW IS AN INDEPENDENT ONE, ON THE RECORD (backlog
@@ -2436,20 +2739,21 @@ pub(crate) async fn complete(
     // Checked here rather than left to the rule, because the rule's
     // silence is the whole defect: a hand-linked design is decided, out
     // of the reviewer's queue, and its packet waits forever.
+    // Judged on the merged document, like the contract below it.
+    let stands = as_it_will_stand(step, &writes);
     if slug == "draft-design"
-        && let Some(design_ref) = writes.get("design_id").and_then(Value::as_str)
+        && let Some(design_ref) = draft_design_named(step, &stands, &writes)
     {
         let design = wire.resolve(design_ref, None).await?;
         let packet_id = crate::envelope::job_id(&packet)
             .context("the packet has no id")?
             .to_string();
-        // A duplicate names a design that answers something ELSE, so the
-        // link check would refuse the one honest exit (2d3cbeb2).
-        let check = match writes.get("disposition").and_then(Value::as_str) {
-            Some("duplicate") => covering_design_check,
-            _ => design_link_check,
-        };
-        check(&packet_id, &design).map_err(|e| anyhow!("{} `{slug}`: {e}", short(&packet)))?;
+        draft_design_check(
+            &packet_id,
+            &design,
+            stands.get("disposition").and_then(Value::as_str),
+        )
+        .map_err(|e| anyhow!("{} `{slug}`: {e}", short(&packet)))?;
     }
     // Merged, not replaced — the step keeps its `procedure`, its
     // `agent` block and its audience — and the MERGED document is what
@@ -2457,8 +2761,7 @@ pub(crate) async fn complete(
     // merge. Judged HERE, before the first of the two writes, so a
     // completion the row would refuse at done never leaves its fields
     // half-written on an open step.
-    contract_check(step, &as_it_will_stand(step, &writes))
-        .map_err(|e| anyhow!("{} `{slug}`: {e}", short(&packet)))?;
+    contract_check(step, &stands).map_err(|e| anyhow!("{} `{slug}`: {e}", short(&packet)))?;
     let jid = crate::envelope::job_id(&packet).context("the packet has no id")?;
     let sid = step_id(step)?;
     wire.complete_step(jid, step, &writes).await?;
@@ -2794,12 +3097,18 @@ fn unname_status() -> Value {
 /// Every spelling the agents registry ties to `holder`. A holder it does
 /// not hold is a person (or nobody), and a registry that cannot be read
 /// whole is no evidence either way — both refused before the cohort is.
-async fn holder_spellings(wire: &Wire, holder: &str) -> Result<Vec<String>> {
-    let agents = wire
-        .call(reqwest::Method::GET, "/api/agents", None)
+/// The agents registry, the one record of who is an agent. Shared by
+/// `unname` (the holder must be one) and `ask-human` (the addressee
+/// must not be one); each judges the roster's completeness itself.
+async fn agents_registry(wire: &Wire) -> Result<Value> {
+    wire.call(reqwest::Method::GET, "/api/agents", None)
         .await
         .context("reading the agents registry, which says who is an agent")?
-        .context("the agents registry read back empty")?;
+        .context("the agents registry read back empty")
+}
+
+async fn holder_spellings(wire: &Wire, holder: &str) -> Result<Vec<String>> {
+    let agents = agents_registry(wire).await?;
     let rows = agents
         .get("data")
         .and_then(Value::as_array)
@@ -3103,6 +3412,23 @@ pub(crate) async fn nominate_step(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn hold_reserved(
+        wire: &Wire,
+        car: &str,
+        reason: &str,
+        reserved_for: Option<&str>,
+    ) -> Result<()> {
+        hold_inner(
+            wire,
+            car,
+            Some(reason),
+            reserved_for,
+            &Releaser::default(),
+            |_| Ok("1".repeat(40)),
+        )
+        .await
+    }
 
     /// `field_writes_against` with no kind fields — the tests'
     /// shorthand. It was a top-level `pub(crate)` read only by these
@@ -3610,7 +3936,10 @@ mod tests {
     /// but as "held, then released" to every other eye.
     #[test]
     fn a_release_deletes_the_key_rather_than_falsing_it() {
-        assert_eq!(release_patch_body(), json!({ "hold": null }));
+        assert_eq!(
+            release_patch_body(),
+            json!({ "hold": null, "operator_stop":null })
+        );
     }
 
     #[test]
@@ -4294,6 +4623,12 @@ mod tests {
                         }
                     }
                 }
+                if protocol.definition.get("recovery_after_mark") == Some(&json!(true))
+                    && sent.get(crate::trust_boundary::KEY).is_some()
+                {
+                    p["metadata"]["recovered_at"] = json!("2026-11-22T03:30:00Z");
+                    p["metadata"]["held_days"] = json!(7);
+                }
                 ("200 OK", p.to_string())
             }
             _ => ("404 Not Found", "unrouted".into()),
@@ -4503,6 +4838,234 @@ mod tests {
             triaged["metadata"]["authority_role"],
             json!("platform-admin"),
             "the stored key survives, as read back"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unexpired_recovery_hold_refuses_stale_before_any_write() {
+        let mut held = packet(
+            "backlog-item",
+            vec![step("filed", "completed"), backlog_triage("ready")],
+        );
+        held["metadata"] = json!({
+            "recovered_at": "2026-11-22T03:30:00.881332489Z",
+            "held_days": 7,
+            "recovery": "RECOVERED; the declared recovery window has not elapsed"
+        });
+        let s = stub(vec![held]).await;
+        let mut wire = Wire::at(s.base.clone(), named()).unwrap();
+        wire.hold_now = || {
+            Some(
+                chrono::DateTime::parse_from_rfc3339("2026-11-23T00:00:00Z")
+                    .unwrap()
+                    .into(),
+            )
+        };
+        let before = s.packets.lock().unwrap().clone();
+        let result = triage(
+            &wire,
+            "0d2e1655",
+            "stale",
+            "actor is moving again",
+            None,
+            None,
+        )
+        .await;
+        assert!(result.is_err(), "recovery is not hold expiry: {result:?}");
+        assert!(
+            s.puts.lock().unwrap().is_empty(),
+            "a refusal writes no evidence or status"
+        );
+        assert_eq!(*s.packets.lock().unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn a_recovery_hold_blocks_generic_measure_on_unknown_or_unexpired_time() {
+        for unavailable in [false, true] {
+            let mut measure = backlog_triage("active");
+            measure["spec_slug"] = json!("measure");
+            let mut held = packet("backlog-item", vec![measure]);
+            held["metadata"] = json!({"recovered_at":"2026-11-22T03:30:00Z","held_days":7});
+            let s = stub(vec![held]).await;
+            let mut wire = Wire::at(s.base.clone(), named()).unwrap();
+            wire.hold_now = if unavailable {
+                || None
+            } else {
+                || {
+                    Some(
+                        chrono::DateTime::parse_from_rfc3339("2026-11-23T00:00:00Z")
+                            .unwrap()
+                            .into(),
+                    )
+                }
+            };
+            let before = s.packets.lock().unwrap().clone();
+            let result = complete(
+                &wire,
+                "0d2e1655",
+                "measure",
+                &given(&[("disposition", "stale"), ("evidence", "it is clear")]),
+            )
+            .await;
+            assert!(result.is_err(), "unknown={unavailable}: {result:?}");
+            assert!(s.puts.lock().unwrap().is_empty());
+            assert_eq!(*s.packets.lock().unwrap(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recovery_hold_refusal_precedes_even_a_trust_boundary_mark() {
+        let mut held = packet("backlog-item", vec![backlog_triage("ready")]);
+        held["metadata"] = json!({"recovered_at":"unread","held_days":7});
+        let s = stub(vec![held]).await;
+        let wire = Wire::at(s.base.clone(), named()).unwrap();
+        let mark = crate::trust_boundary::Mark {
+            area: Some("mutating-verb".into()),
+            reason: Some("a mark must not land".into()),
+        };
+        let before = s.packets.lock().unwrap().clone();
+        assert!(
+            triage_with(
+                &wire,
+                "0d2e1655",
+                "stale",
+                "clear",
+                None,
+                Some(&mark),
+                || Ok(vec![])
+            )
+            .await
+            .is_err()
+        );
+        assert!(s.puts.lock().unwrap().is_empty());
+        assert_eq!(*s.packets.lock().unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn a_recovery_hold_expiry_legacy_notes_and_relapse_allow_the_ordinary_stale_route() {
+        for metadata in [
+            Value::Null,
+            json!({"recovered_at":"2026-11-22T03:30:00.881332489Z","held_days":7}),
+            json!({"recovered_at":"historical note","held_days":null}),
+            json!({"recovered_at":null,"held_days":null}),
+            json!({"recovered_at":"2026-11-22T03:30:00Z","held_days":null,"hold_ended":"build is active"}),
+        ] {
+            let mut held = packet("backlog-item", vec![backlog_triage("ready")]);
+            held["metadata"] = metadata.clone();
+            let s = stub(vec![held]).await;
+            let mut wire = Wire::at(s.base.clone(), named()).unwrap();
+            wire.hold_now = || {
+                Some(
+                    chrono::DateTime::parse_from_rfc3339("2026-11-29T03:30:00.881332489Z")
+                        .unwrap()
+                        .into(),
+                )
+            };
+            triage(
+                &wire,
+                "0d2e1655",
+                "stale",
+                "the relevant condition no longer holds",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(s.puts.lock().unwrap().len(), 2, "{metadata}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unread_packet_metadata_refuses_stale_before_any_write() {
+        for metadata in [None, Some(json!("unread metadata")), Some(json!([]))] {
+            let mut unread = packet("backlog-item", vec![backlog_triage("ready")]);
+            unread.as_object_mut().unwrap().remove("metadata");
+            if let Some(metadata) = metadata {
+                unread["metadata"] = metadata;
+            }
+            let s = stub(vec![unread]).await;
+            let wire = Wire::at(s.base.clone(), named()).unwrap();
+            let before = s.packets.lock().unwrap().clone();
+            let error = triage(&wire, "0d2e1655", "stale", "clear", None, None)
+                .await
+                .expect_err("unread metadata is not observed absence");
+            assert!(format!("{error:#}").contains("recovery hold"));
+            assert!(s.puts.lock().unwrap().is_empty());
+            assert_eq!(*s.packets.lock().unwrap(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recovery_hold_does_not_prevent_an_explicit_route_to_real_work() {
+        let mut held = packet("backlog-item", vec![backlog_triage("ready")]);
+        held["metadata"] = json!({"recovered_at":"2026-11-22T03:30:00Z","held_days":7});
+        let s = stub(vec![held]).await;
+        let mut wire = Wire::at(s.base.clone(), named()).unwrap();
+        wire.hold_now = || {
+            Some(
+                chrono::DateTime::parse_from_rfc3339("2026-11-23T00:00:00Z")
+                    .unwrap()
+                    .into(),
+            )
+        };
+        triage_with(
+            &wire,
+            "0d2e1655",
+            "build",
+            "real work remains",
+            None,
+            None,
+            || Ok(vec![]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(s.puts.lock().unwrap().len(), 2);
+        assert_eq!(
+            s.packets.lock().unwrap()[0]["metadata"]["held_days"],
+            7,
+            "only the native lifecycle ends the hold"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recovery_hold_arriving_after_a_mark_names_the_partial_write() {
+        let s = stub_with_protocol(
+            vec![packet("backlog-item", vec![backlog_triage("ready")])],
+            json!({"recovery_after_mark":true}),
+        )
+        .await;
+        let mut wire = Wire::at(s.base.clone(), named()).unwrap();
+        wire.hold_now = || {
+            Some(
+                chrono::DateTime::parse_from_rfc3339("2026-11-23T00:00:00Z")
+                    .unwrap()
+                    .into(),
+            )
+        };
+        let mark = crate::trust_boundary::Mark {
+            area: Some("mutating-verb".into()),
+            reason: Some("a retained mark".into()),
+        };
+        let error = triage_with(
+            &wire,
+            "0d2e1655",
+            "stale",
+            "clear",
+            None,
+            Some(&mark),
+            || Ok(vec![]),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            s.puts.lock().unwrap().len(),
+            1,
+            "only the earlier mark landed"
+        );
+        assert_eq!(s.packets.lock().unwrap()[0]["steps"][0]["status"], "ready");
+        assert!(
+            format!("{error:#}").contains("observed packet still carried trust_boundary"),
+            "the refusal must name the retained mark: {error:#}"
         );
     }
 
@@ -5348,7 +5911,7 @@ mod tests {
         .expect("holds, reserved");
         assert_eq!(
             s.puts.lock().unwrap()[0].1,
-            json!({ "hold": "David releases this one", boss_jobs::car::RELEASER: "emp-david" })
+            json!({ "hold": "David releases this one", "operator_stop":true,"hold_placed_at_head":null, boss_jobs::car::RELEASER: "emp-david" })
         );
         let car = s.packets.lock().unwrap()[0].clone();
         assert_eq!(
@@ -5362,7 +5925,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(s.puts.lock().unwrap().len(), 1);
+        assert_eq!(s.puts.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -5418,7 +5981,7 @@ mod tests {
             hold(&wire, "fix/held", Some("David only"))
                 .await
                 .expect("the raw held marker reads back as held");
-            assert_eq!(s.puts.lock().unwrap().len(), 1);
+            assert_eq!(s.puts.lock().unwrap().len(), 2);
         }
     }
 
@@ -5474,8 +6037,393 @@ mod tests {
             .unwrap();
             let answer = hold_reserved(&wire, "fix/held", "owner only", Some("agent-next")).await;
             assert_eq!(answer.is_ok(), allowed, "{reserved}/{actor}: {answer:?}");
-            assert_eq!(s.puts.lock().unwrap().len(), usize::from(allowed));
+            assert_eq!(s.puts.lock().unwrap().len(), 2 * usize::from(allowed));
         }
+    }
+
+    #[tokio::test]
+    async fn operator_stop_keeps_an_inherited_review_binding() {
+        for inherited in [false, true] {
+            let mut md = json!({"agent_run":"5eed5eed-0000-4000-8000-000000000000"});
+            if inherited {
+                md["hold"] = json!("existing gate review hold at the earlier head");
+                md["hold_sha"] = json!("2".repeat(40));
+            }
+            let s = stub(vec![car("ready", md)]).await;
+            let wire = Wire::at(s.base.clone(), named()).unwrap();
+            hold_inner(
+                &wire,
+                "fix/held",
+                Some("operator STOP after RELEASE verdict"),
+                None,
+                &Releaser::default(),
+                |_| Ok("1".repeat(40)),
+            )
+            .await
+            .unwrap();
+            let held = s.packets.lock().unwrap()[0].clone();
+            assert_eq!(
+                boss_jobs::car_release::hold_sha(&held),
+                inherited.then_some("2".repeat(40)).as_deref(),
+                "the STOP must not erase the review obligation: {held}"
+            );
+            assert_eq!(
+                held.pointer("/steps/1/metadata/operator_stop"),
+                Some(&json!(true))
+            );
+            assert_eq!(
+                held.pointer("/steps/1/metadata/hold_placed_at_head")
+                    .and_then(Value::as_str),
+                Some("1".repeat(40).as_str()),
+                "observational forge evidence only"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn operator_stop_survives_an_unread_forge() {
+        let s = stub(vec![car("ready", json!({"hold_sha":"1".repeat(40)}))]).await;
+        let wire = Wire::at(s.base.clone(), named()).unwrap();
+        hold_inner(
+            &wire,
+            "fix/held",
+            Some("STOP while forge is dark"),
+            None,
+            &Releaser::default(),
+            |_| bail!("forge dark"),
+        )
+        .await
+        .expect("STOP must be written");
+        let held = s.packets.lock().unwrap()[0].clone();
+        assert_eq!(
+            boss_jobs::car_release::hold_sha(&held),
+            Some("1".repeat(40).as_str())
+        );
+        assert!(held.to_string().contains("STOP while forge is dark"));
+        assert_eq!(s.puts.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn operator_stop_is_persisted_before_any_optional_forge_observation() {
+        let s = stub(vec![car("ready", json!({"hold_sha":"1".repeat(40)}))]).await;
+        let wire = Wire::at(s.base.clone(), named()).unwrap();
+        hold_inner(
+            &wire,
+            "fix/held",
+            Some("STOP before network observation"),
+            None,
+            &Releaser::default(),
+            |_| {
+                let held = s.packets.lock().unwrap()[0].clone();
+                assert_eq!(
+                    held.pointer("/steps/1/metadata/hold")
+                        .and_then(Value::as_str),
+                    Some("STOP before network observation"),
+                    "the forge may block indefinitely"
+                );
+                assert_eq!(
+                    boss_jobs::car_release::hold_sha(&held),
+                    Some("1".repeat(40).as_str())
+                );
+                bail!("forge unavailable after STOP")
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(s.puts.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn operational_stop_then_bare_release_boards_a_clear_diff() {
+        let s = stub(vec![car(
+            "ready",
+            json!({"authority_role":"platform-admin"}),
+        )])
+        .await;
+        let wire = Wire::at(s.base.clone(), named()).unwrap();
+        hold_inner(
+            &wire,
+            "fix/held",
+            Some("waiting on a kubectl delete"),
+            None,
+            &Releaser::default(),
+            |_| Ok("1".repeat(40)),
+        )
+        .await
+        .unwrap();
+        hold(&wire, "c6bd173e", None).await.unwrap();
+        let car = s.packets.lock().unwrap()[0].clone();
+        assert_eq!(
+            crate::mutating_verb::dock(
+                &car,
+                &"1".repeat(40),
+                || crate::mutating_verb::Judgement::Clear,
+                |_, _| Err("no replay".into())
+            ),
+            crate::mutating_verb::Dock::Board
+        );
+    }
+
+    #[tokio::test]
+    async fn operator_stop_over_review_hold_then_bare_release_still_needs_review() {
+        let head = "1".repeat(40);
+        for reason in ["gate review", "different operator reason"] {
+            let s = stub(vec![car(
+                "ready",
+                json!({"hold":"gate review","hold_sha":head}),
+            )])
+            .await;
+            let wire = Wire::at(s.base.clone(), named()).unwrap();
+            hold_inner(
+                &wire,
+                "fix/held",
+                Some(reason),
+                None,
+                &Releaser::default(),
+                |_| Ok(head.clone()),
+            )
+            .await
+            .unwrap();
+            hold(&wire, "c6bd173e", None).await.unwrap();
+            let after = s.packets.lock().unwrap()[0].clone();
+            assert!(after.pointer("/steps/1/metadata/operator_stop").is_none());
+            assert_eq!(
+                boss_jobs::car_release::hold_sha(&after),
+                Some(head.as_str())
+            );
+            assert!(matches!(
+                crate::mutating_verb::dock(
+                    &after,
+                    &head,
+                    || crate::mutating_verb::Judgement::Clear,
+                    |_, _| Err("no replay".into())
+                ),
+                crate::mutating_verb::Dock::Hold { .. }
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn operator_stop_reservation_preserves_the_yards_inherited_head() {
+        let head = "1".repeat(40);
+        let s = stub(vec![car(
+            "ready",
+            json!({"hold":"gate review","hold_sha":head}),
+        )])
+        .await;
+        let wire = Wire::at(s.base.clone(), named()).unwrap();
+        hold_inner(
+            &wire,
+            "fix/held",
+            Some("reserved STOP"),
+            Some("emp-david"),
+            &Releaser::default(),
+            |_| Ok(head.clone()),
+        )
+        .await
+        .unwrap();
+        let held = s.packets.lock().unwrap()[0].clone();
+        assert_eq!(boss_jobs::car_release::hold_sha(&held), Some(head.as_str()));
+        assert_eq!(
+            boss_jobs::car_release::reserved_for(&held),
+            Some("emp-david")
+        );
+        assert_eq!(
+            held.pointer("/steps/1/metadata/operator_stop"),
+            Some(&json!(true))
+        );
+    }
+
+    #[tokio::test]
+    async fn unread_or_moving_forge_never_prevents_an_operator_stop() {
+        for scenario in ["dark", "malformed", "moved", "recheck-unread"] {
+            let s = stub(vec![car("ready", json!({}))]).await;
+            let wire = Wire::at(s.base.clone(), named()).unwrap();
+            let mut calls = 0;
+            let answer = hold_inner(
+                &wire,
+                "fix/held",
+                Some("review"),
+                None,
+                &Releaser::default(),
+                |reference| {
+                    assert_eq!(reference, "refs/heads/fix/held");
+                    calls += 1;
+                    match (scenario, calls) {
+                        ("dark", _) | ("recheck-unread", 2) => bail!("forge unavailable"),
+                        ("malformed", _) => Ok("z".repeat(40)),
+                        ("moved", 2) => Ok("2".repeat(40)),
+                        _ => Ok("1".repeat(40)),
+                    }
+                },
+            )
+            .await;
+            assert!(answer.is_ok(), "{scenario}: {answer:?}");
+            assert_eq!(
+                s.puts.lock().unwrap().len(),
+                1,
+                "{scenario}: STOP is written"
+            );
+            let held = s.packets.lock().unwrap()[0].clone();
+            assert!(boss_jobs::car_release::hold_sha(&held).is_none());
+            assert!(
+                held.pointer("/steps/1/metadata/hold_placed_at_head")
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn operator_head_is_an_observation_not_a_post_write_forge_reservation() {
+        let s = stub(vec![car("ready", json!({}))]).await;
+        let wire = Wire::at(s.base.clone(), named()).unwrap();
+        let mut calls = 0;
+        hold_inner(
+            &wire,
+            "fix/held",
+            Some("review"),
+            None,
+            &Releaser::default(),
+            |_| {
+                calls += 1;
+                Ok(if calls == 3 { "2" } else { "1" }.repeat(40))
+            },
+        )
+        .await
+        .expect("later forge movement cannot invalidate the STOP");
+        assert_eq!(calls, 2);
+        assert_eq!(s.puts.lock().unwrap().len(), 2);
+        assert_eq!(
+            s.packets.lock().unwrap()[0]
+                .pointer("/steps/1/metadata/hold_placed_at_head")
+                .and_then(Value::as_str),
+            Some("1".repeat(40).as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn operational_rehold_records_evidence_without_reusing_an_old_release() {
+        use boss_jobs::car_release::{JudgedHold, ReleaseAsk, judge};
+        let head = "1".repeat(40);
+        let reviewer = "5eed5eed-0000-4000-8000-000000000000";
+        let s = stub(vec![car(
+            "ready",
+            json!({"hold_sha":head,"agent_run":reviewer,
+            "release":{"sha":head,"review":reviewer}}),
+        )])
+        .await;
+        let wire = Wire::at(s.base.clone(), named()).unwrap();
+        hold_inner(
+            &wire,
+            "fix/held",
+            Some("new operational stop"),
+            None,
+            &Releaser::default(),
+            |_| Ok(head.clone()),
+        )
+        .await
+        .expect("preserve the post-release hold contract");
+        let held = s.packets.lock().unwrap()[0].clone();
+        assert!(boss_jobs::car_release::hold_sha(&held).is_none());
+        let run = json!({"id":reviewer,"kind":"agent-run","metadata":{
+            "review":crate::review_verdict::review_record(&held,&head,"release","old approval","t")}});
+        let ask = ReleaseAsk {
+            review: reviewer.into(),
+            hold: JudgedHold::of(&held),
+            ..Default::default()
+        };
+        let why = judge(
+            &wire,
+            &held,
+            &run,
+            &ask,
+            "automation:rule:release-a-held-car-on-its-reviewer-verdict",
+            "t",
+        )
+        .await
+        .expect_err("the earlier review cannot release this operational hold");
+        assert!(why.contains("operator_stop"), "{why}");
+        assert_eq!(
+            s.puts.lock().unwrap().len(),
+            2,
+            "the old release never clears the new hold"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_hold_opens_the_changes_repair_at_its_forge_head() {
+        let head = "1".repeat(40);
+        let reviewer = "5eed5eed-0000-4000-8000-000000000000";
+        let s = stub(vec![car("ready", json!({"agent_run":reviewer}))]).await;
+        let wire = Wire::at(s.base.clone(), named()).unwrap();
+        hold(&wire, "fix/held", Some("combined-tree changes"))
+            .await
+            .expect("a formerly unheld car can be held");
+        let held = s.packets.lock().unwrap()[0].clone();
+        let run = json!({"id":reviewer,"kind":"agent-run","metadata":{
+            "packet":held["id"],"step":"review",
+            "review":crate::review_verdict::review_record(&held,&head,"changes","repair the combined tree","t")
+        }});
+        let repair = crate::dispatch::repair_owed_at_head(&held, &run, &head)
+            .expect("the current forge head admits the CHANGES repair without binding the STOP");
+        assert_eq!(repair.head, head);
+        let mut stale = run.clone();
+        stale["metadata"]["review"]["reviewed_sha"] = json!("2".repeat(40));
+        assert!(crate::dispatch::repair_owed_at_head(&held, &stale, &head).is_err());
+    }
+
+    #[tokio::test]
+    async fn an_operator_stop_is_not_lifted_even_by_a_later_release_review() {
+        use crate::review_verdict::{ReviewSourceRepo, record_in};
+        use boss_jobs::car_release::{JudgedHold, ReleaseAsk, judge};
+        let source = ReviewSourceRepo::new();
+        let reviewer = "5eed5eed-0000-4000-8000-000000000000";
+        let s = stub(vec![
+            car("ready", json!({"agent_run":reviewer})),
+            source_review_run(reviewer),
+        ])
+        .await;
+        let wire = Wire::at(s.base.clone(), named()).unwrap();
+        hold_inner(
+            &wire,
+            "fix/held",
+            Some("independent review"),
+            None,
+            &Releaser::default(),
+            |r| source.forge(r),
+        )
+        .await
+        .expect("hold a car originally parked without one");
+        record_in(
+            source.path(),
+            &wire,
+            "fix/held",
+            "release",
+            "no findings",
+            Some(reviewer),
+            |r| source.forge(r),
+        )
+        .await
+        .expect("the independent reviewer retains its actual source record");
+        let held = s.packets.lock().unwrap()[0].clone();
+        let run = s.packets.lock().unwrap()[1].clone();
+        let ask = ReleaseAsk {
+            review: reviewer.into(),
+            hold: JudgedHold::of(&held),
+            ..Default::default()
+        };
+        let why = judge(
+            &wire,
+            &held,
+            &run,
+            &ask,
+            "automation:rule:release-a-held-car-on-its-reviewer-verdict",
+            "t",
+        )
+        .await
+        .expect_err("an automatic reviewer verdict cannot lift an operator STOP");
+        assert!(why.contains("operator_stop"), "{why}");
+        assert!(boss_jobs::stranded::marked(&held["steps"][1]["metadata"], "hold").is_some());
     }
 
     #[tokio::test]
@@ -5491,12 +6439,20 @@ mod tests {
             .expect("holds");
         {
             let puts = s.puts.lock().unwrap();
-            assert_eq!(puts.len(), 1);
+            assert_eq!(puts.len(), 2);
             assert_eq!(
                 puts[0].0, "/c6bd173e-3dc9-426f-8fff-866a3b2a6117/steps/s-review/metadata",
-                "a hold is a one-key write to the merge door"
+                "the STOP marker and reason are one merge-door write"
             );
-            assert_eq!(puts[0].1, json!({ "hold": "waiting on a kubectl delete" }));
+            assert_eq!(
+                puts[0].1,
+                json!({ "hold": "waiting on a kubectl delete", "operator_stop":true, "hold_placed_at_head":null })
+            );
+            assert_eq!(
+                puts[1].1,
+                json!({"hold_placed_at_head":"1".repeat(40)}),
+                "separate observational write after STOP"
+            );
         }
         assert_eq!(
             boss_jobs::stranded::marked(
@@ -5514,12 +6470,12 @@ mod tests {
             // is a null through the merge door instead.
             let puts = s.puts.lock().unwrap();
             assert_eq!(
-                puts[1].0,
+                puts[2].0,
                 "/c6bd173e-3dc9-426f-8fff-866a3b2a6117/steps/s-review/metadata"
             );
-            assert_eq!(puts[1].1["hold"], json!(null), "{:?}", puts[1].1);
+            assert_eq!(puts[2].1["hold"], json!(null), "{:?}", puts[2].1);
             assert_eq!(
-                puts[1].1[crate::review_verdict::BARE_RELEASE]["hold"],
+                puts[2].1[crate::review_verdict::BARE_RELEASE]["hold"],
                 json!("waiting on a kubectl delete"),
                 "the bare release records what it lifted"
             );
@@ -5531,7 +6487,7 @@ mod tests {
         hold(&wire, "fix/held", None)
             .await
             .expect("nothing to release");
-        assert_eq!(s.puts.lock().unwrap().len(), 2);
+        assert_eq!(s.puts.lock().unwrap().len(), 3);
     }
 
     #[tokio::test]
@@ -5563,7 +6519,7 @@ mod tests {
             )
             .await
             .expect("historical train does not collect a current car");
-            assert_eq!(s.puts.lock().unwrap().len(), 1);
+            assert_eq!(s.puts.lock().unwrap().len(), 2);
         }
     }
 
@@ -6675,6 +7631,172 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
+    // A draft-design RETRY (backlog 52eb2526, review 9c1fa178). The
+    // merge precedes the status flip, so a refused flip leaves the
+    // fields on the open step and the next attempt need not repeat
+    // them. The design guard judges what will STAND, not what this
+    // invocation happens to carry.
+    // ------------------------------------------------------------------
+
+    const DRAFT_ITEM: &str = "86fe25ad-1111-4000-8000-000000000001";
+    const DRAFT_DESIGN: &str = "942dc0ac-2222-4000-8000-000000000002";
+
+    /// backlog-item's open `draft-design`, its two fields as the row
+    /// declares them, holding `stored` from an earlier attempt.
+    fn drafting_item(stored: Value) -> Value {
+        let mut design_id = field("design_id", "string", true);
+        design_id["optional_when"] =
+            json!({ "field": "disposition", "values": ["stale", "decline"] });
+        json!({
+            "id": DRAFT_ITEM, "kind": "backlog-item", "status": "open",
+            "title": "An item at its draft", "metadata": {},
+            "steps": [{
+                "id": "44444444-4444-4444-4444-444444444444",
+                "spec_slug": "draft-design", "kind": "task", "status": "ready",
+                "fields": [
+                    design_id,
+                    field("disposition", "duplicate|filed|recorded|stale|decline", false),
+                    field("evidence", "string", false),
+                ],
+                "metadata": stored,
+            }],
+        })
+    }
+
+    /// A design with one question, no `answers` edge, and its review in
+    /// `review`.
+    fn asking_design(review: &str) -> Value {
+        json!({
+            "id": DRAFT_DESIGN, "kind": "design-doc", "status": "open", "title": "A design",
+            "metadata": {
+                "no_open_questions": "false",
+                "questions": [{ "anchor": "q1", "title": "Spend?", "proposal": "yes" }],
+            },
+            "steps": [{
+                "id": "55555555-5555-5555-5555-555555555555",
+                "spec_slug": "review", "kind": "review-design", "status": review,
+                "metadata": {
+                    "questions": [{ "anchor": "q1", "title": "Spend?", "proposal": "yes" }],
+                },
+            }],
+        })
+    }
+
+    /// One `boss step complete <item> --step draft-design` against
+    /// `stored`, and how many writes reached the wire.
+    async fn retry_draft(
+        stored: Value,
+        review: &str,
+        fields: &[(&str, &str)],
+    ) -> (Result<()>, usize) {
+        let s = stub(vec![drafting_item(stored), asking_design(review)]).await;
+        let wire = Wire::at(s.base.clone(), named()).unwrap();
+        let result = complete(&wire, DRAFT_ITEM, "draft-design", &given(fields)).await;
+        let writes = s.puts.lock().unwrap().len();
+        (result, writes)
+    }
+
+    /// THE FINDING (review 9c1fa178 of car 44a3d51e, F1's open half): a
+    /// stored `recorded` was completed by a retry carrying no field,
+    /// the design unread, and the row opened the build on that stored
+    /// value — although the design had stopped qualifying, or never
+    /// had. Every mix of stored and given fields is judged alike, and
+    /// refused before any write.
+    #[tokio::test]
+    async fn a_retry_of_a_stored_recorded_draft_is_judged_against_the_design_as_it_stands() {
+        let both = json!({ "design_id": DRAFT_DESIGN, "disposition": "recorded" });
+        for (stored, fields) in [
+            (both.clone(), vec![]),
+            (both.clone(), vec![("design_id", DRAFT_DESIGN)]),
+            (both.clone(), vec![("disposition", "recorded")]),
+            (both.clone(), vec![("evidence", "942dc0ac decides it")]),
+            (
+                json!({ "design_id": DRAFT_DESIGN }),
+                vec![("disposition", "recorded")],
+            ),
+            (
+                json!({ "disposition": "recorded" }),
+                vec![("design_id", DRAFT_DESIGN)],
+            ),
+        ] {
+            let (result, writes) = retry_draft(stored.clone(), "ready", &fields).await;
+            let err = result.expect_err("an undecided design records nothing");
+            assert!(
+                err.to_string().contains("has not decided yet") && err.to_string().contains("q1"),
+                "{stored} + {fields:?}: {err}"
+            );
+            assert_eq!(writes, 0, "{stored} + {fields:?}: refused before any write");
+
+            // THE CONTROL: the same retry against a design that has
+            // decided completes.
+            let (result, writes) = retry_draft(stored.clone(), "completed", &fields).await;
+            result.unwrap_or_else(|e| panic!("{stored} + {fields:?}: {e}"));
+            assert!(writes >= 1, "{stored} + {fields:?}: the status was written");
+        }
+    }
+
+    /// The same shape under the other two checks. A stored `duplicate`
+    /// or an ordinary draft owes its `design_id` too, so its retry is
+    /// judged by the check its standing disposition names; and a retry
+    /// that CHANGES the disposition is judged by the new one.
+    #[tokio::test]
+    async fn a_retry_is_judged_by_the_disposition_that_will_stand() {
+        let recorded = json!({ "design_id": DRAFT_DESIGN, "disposition": "recorded" });
+        for (stored, fields) in [
+            (json!({ "design_id": DRAFT_DESIGN }), vec![]),
+            (
+                json!({ "design_id": DRAFT_DESIGN, "disposition": "filed" }),
+                vec![],
+            ),
+            (recorded.clone(), vec![("disposition", "filed")]),
+        ] {
+            let (result, writes) = retry_draft(stored.clone(), "completed", &fields).await;
+            let err = result.expect_err("its review would wait on an edge nobody wrote");
+            assert!(
+                err.to_string().contains("2c7dd4ab"),
+                "{stored} + {fields:?}: {err}"
+            );
+            assert_eq!(writes, 0, "{stored} + {fields:?}");
+        }
+        // A stored duplicate naming a design that covers it completes,
+        // with the id given again or not; the recorded check, which this
+        // undecided design fails, does not apply to it.
+        let duplicate = json!({ "design_id": DRAFT_DESIGN, "disposition": "duplicate" });
+        for fields in [vec![], vec![("design_id", DRAFT_DESIGN)]] {
+            let (result, _) = retry_draft(duplicate.clone(), "ready", &fields).await;
+            result.unwrap_or_else(|e| panic!("duplicate + {fields:?}: {e}"));
+        }
+    }
+
+    /// THE CONTROL, unchanged by the fix: `stale` and `decline` owe no
+    /// `design_id` (7c0fd1e3), so an id an earlier attempt left on the
+    /// step is evidence at most and does not hold the exit. An id this
+    /// invocation GIVES is still judged, exactly as before.
+    #[tokio::test]
+    async fn an_exit_owing_no_design_is_not_judged_on_the_id_a_retry_found_stored() {
+        for exit in ["stale", "decline"] {
+            for stored in [
+                json!({ "design_id": DRAFT_DESIGN, "disposition": "recorded" }),
+                json!({ "design_id": DRAFT_DESIGN, "disposition": exit }),
+                json!({}),
+            ] {
+                let (result, _) =
+                    retry_draft(stored.clone(), "ready", &[("disposition", exit)]).await;
+                result.unwrap_or_else(|e| panic!("{exit} over {stored}: {e}"));
+            }
+            let (result, writes) = retry_draft(
+                json!({}),
+                "ready",
+                &[("disposition", exit), ("design_id", DRAFT_DESIGN)],
+            )
+            .await;
+            let err = result.expect_err("a given id is judged as it always was");
+            assert!(err.to_string().contains("2c7dd4ab"), "{exit}: {err}");
+            assert_eq!(writes, 0, "{exit}");
+        }
+    }
+
+    // ------------------------------------------------------------------
     // `boss step release` — the door for a step a dead executor left
     // claimed (backlog e871febf).
     // ------------------------------------------------------------------
@@ -6721,6 +7843,10 @@ mod tests {
     /// declarations at one line conflicted on assembly (review 956f882f
     /// finding 3).
     mod retire;
+
+    /// `boss step ask-human`'s tests (backlog bf04cfca), beside the
+    /// same stub and fixtures for the same reason.
+    mod ask_human;
 
     /// ONLY A CLAIMED STEP IS RELEASABLE. A `ready` step is already
     /// where a release puts one; writing the evidence anyway would
@@ -7962,6 +9088,171 @@ mod design_link_tests {
             .expect_err("a backlog-item is not a design");
         assert!(err.contains("backlog-item"), "{err}");
         assert!(err.contains("design-doc"), "{err}");
+    }
+
+    /// THE INCIDENT (backlog 52eb2526, measured 2026-11-28 by run
+    /// 89c17cbe): 86fe25ad's only open decision is answered by CLOSED
+    /// design 942dc0ac, which carries no `answers` edge because it
+    /// answers several items. Completing draft-design with
+    /// `disposition=recorded` was refused by the 2c7dd4ab link check,
+    /// whose reason — design-review waiting forever on an edge nothing
+    /// follows — does not hold for `recorded`: design-review reads
+    /// `recorded` negatively and `build` opens on it, so nothing waits on
+    /// the design's edge. The link lives on the item, in `design_id`.
+    #[test]
+    fn recorded_against_a_closed_design_with_no_answers_edge_is_accepted() {
+        // 942dc0ac's own shape, read 2026-11-28: closed, outcome
+        // published, its review completed with a resolution per question.
+        let closed = decided_design(DESIGN, None, "closed");
+        draft_design_check(PACKET, &closed, Some("recorded"))
+            .expect("a design that already decides this item records it; build opens");
+        // Open with its review completed, too: the build follows the
+        // design's decision, and no review on this item reads its edge.
+        draft_design_check(
+            PACKET,
+            &decided_design(DESIGN, None, "open"),
+            Some("recorded"),
+        )
+        .expect("an open design whose review is decided records it as well");
+        // And one whose edge names another item it also decides.
+        draft_design_check(
+            PACKET,
+            &decided_design(DESIGN, Some(OTHER), "open"),
+            Some("recorded"),
+        )
+        .expect("a design answering another item may decide this one too");
+    }
+
+    /// A design-doc with a question and a review step in `review_status`.
+    /// `closed` is the published terminal 942dc0ac reached.
+    fn design_with_a_question(status: &str, review_status: &str) -> Value {
+        let mut d = design_doc(DESIGN, None);
+        d["status"] = json!(status);
+        d["metadata"]["no_open_questions"] = json!("false");
+        d["metadata"]["questions"] =
+            json!([{ "anchor": "q1", "title": "Spend money?", "proposal": "yes" }]);
+        let resolutions = if review_status == "completed" {
+            json!([{ "anchor": "q1", "decision": "accept" }])
+        } else {
+            json!([])
+        };
+        d["steps"] = json!([
+            { "spec_slug": "drafted", "status": "completed" },
+            { "spec_slug": "review", "status": review_status,
+              "metadata": { "questions": d["metadata"]["questions"].clone(),
+                            "resolutions": resolutions } },
+        ]);
+        d
+    }
+
+    fn decided_design(id: &str, answers: Option<&str>, status: &str) -> Value {
+        let mut d = design_with_a_question(status, "completed");
+        d["id"] = json!(id);
+        if let Some(a) = answers {
+            d["metadata"]["answers"] = json!(a);
+        }
+        if status == "closed" {
+            d["metadata"]["outcome"] = json!("published");
+        }
+        d
+    }
+
+    /// REVIEW 7567d654 F1: `recorded` means the named design already
+    /// DECIDES the item (draft_records writes it only for a design that
+    /// asks no question, ac141c99). A design whose question its decider
+    /// has not answered decides nothing yet, and accepting it opened the
+    /// build on that question while this item's design-review never
+    /// opened. Refused, naming the open anchor.
+    #[test]
+    fn recorded_against_a_design_with_an_undecided_question_is_refused() {
+        for review in ["ready", "active", "pending"] {
+            let err = draft_design_check(
+                PACKET,
+                &design_with_a_question("open", review),
+                Some("recorded"),
+            )
+            .expect_err("an undecided design decides nothing");
+            assert!(
+                err.contains("q1"),
+                "{review}: names the open question: {err}"
+            );
+            assert!(err.contains("not decided"), "{review}: {err}");
+        }
+    }
+
+    /// REVIEW 7567d654 F1, the closed half: a design closed without
+    /// reaching `published` — the four stale-closed designs on the
+    /// record, review/fold/published all skipped — was cancelled, not
+    /// decided. So was one whose status the read did not carry: no
+    /// status is not a pass.
+    #[test]
+    fn recorded_against_a_closed_unpublished_design_is_refused() {
+        let mut cancelled = design_with_a_question("closed", "skipped");
+        cancelled["metadata"]["stale_reason"] = json!("superseded");
+        let err = draft_design_check(PACKET, &cancelled, Some("recorded"))
+            .expect_err("a cancelled design decided nothing");
+        assert!(err.contains("published"), "{err}");
+        // Even one that asks no question: closing it did not publish it.
+        let mut quiet = design_doc(DESIGN, None);
+        quiet["status"] = json!("closed");
+        quiet["metadata"]["no_open_questions"] = json!("true");
+        quiet["metadata"]["questions"] = json!([]);
+        let err = draft_design_check(PACKET, &quiet, Some("recorded"))
+            .expect_err("closed is not published");
+        assert!(err.contains("published"), "{err}");
+        let mut unknown = decided_design(DESIGN, None, "open");
+        if let Some(o) = unknown.as_object_mut() {
+            o.remove("status");
+        }
+        draft_design_check(PACKET, &unknown, Some("recorded"))
+            .expect_err("a design whose status was not read cannot be judged decided");
+    }
+
+    /// THE CONTROL for F1: a design that asks no question — the ac141c99
+    /// shape `boss design --no-questions` files, whose review never
+    /// opens — decides by what it records, so it is accepted while open.
+    #[test]
+    fn recorded_against_a_design_that_asks_no_question_is_accepted() {
+        let mut d = design_doc(DESIGN, None);
+        d["status"] = json!("open");
+        d["metadata"]["no_open_questions"] = json!("true");
+        d["metadata"]["questions"] = json!([]);
+        d["steps"] = json!([
+            { "spec_slug": "drafted", "status": "completed" },
+            { "spec_slug": "review", "status": "pending" },
+        ]);
+        draft_design_check(PACKET, &d, Some("recorded"))
+            .expect("a design asking nothing has decided what it records");
+        // But the flag alone, beside a question, is not that shape
+        // (backlog 5932204e): the question still waits for its decider.
+        d["metadata"]["questions"] =
+            json!([{ "anchor": "q1", "title": "Spend money?", "proposal": "yes" }]);
+        draft_design_check(PACKET, &d, Some("recorded"))
+            .expect_err("a contradictory flag does not hide a question");
+    }
+
+    /// But `recorded` still names a DESIGN: `design_id` is what every
+    /// reader of the item takes as the design that decided it.
+    #[test]
+    fn recorded_naming_a_packet_that_is_not_a_design_is_refused() {
+        let mut not_a_design = design(OTHER, None);
+        not_a_design["kind"] = json!("backlog-item");
+        let err = draft_design_check(PACKET, &not_a_design, Some("recorded"))
+            .expect_err("a backlog-item is not a design");
+        assert!(err.contains("backlog-item"), "{err}");
+        assert!(err.contains("design-doc"), "{err}");
+    }
+
+    /// THE CONTROL: `filed` (and an absent disposition) opens
+    /// design-review, whose closing rule follows the design's edge, so
+    /// the 2c7dd4ab refusal still stands for both.
+    #[test]
+    fn filed_with_no_answers_edge_is_still_refused() {
+        for disposition in [Some("filed"), None] {
+            let err = draft_design_check(PACKET, &design_doc(DESIGN, None), disposition)
+                .expect_err("a filed draft's review would wait on an edge nobody wrote");
+            assert!(err.contains("2c7dd4ab"), "{disposition:?}: {err}");
+        }
     }
 }
 

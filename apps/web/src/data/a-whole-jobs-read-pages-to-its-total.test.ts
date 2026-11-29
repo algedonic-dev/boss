@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { jobsWindowUrl } from './paginated';
 
 /** A read of the jobs list that wants the whole set pages to its total
  *  (backlog b68a9dde, 2026-09-27).
@@ -11,32 +12,55 @@ import { describe, expect, test } from 'bun:test';
  *  which pages until the rows it holds reach the total or says it
  *  stopped.
  *
- *  This pin refuses the shape they shared: a `/api/jobs?` URL with a
- *  LITERAL `limit=` of 200 or more. A limit that big is a read that
- *  wants everything, and everything is `fetchEvery`'s. What it leaves
- *  alone is deliberate: a small newest-N window (`limit=40` trains,
- *  `limit=1` for a count) is a window, not a whole read, and a line
- *  calling `fetchPaged` holds the page's `total` in its answer. */
+ *  This pin catches a Jobs list URL capped at 200 or more by a literal
+ *  or a numeric constant declared in the same file. Whole reads use
+ *  `fetchEvery`. Bounded windows use `jobsWindowUrl` to state their
+ *  intent. `fetchPaged` keeps the page's total visible to its caller. */
 
 /** The jobs-list URL every offending line contains, as a fixed string. */
 const JOBS_LIST = '/api/jobs?';
 
-/** A jobs-list URL with a literal limit of 200 or more (3+ digits, the
- *  first making it >= 200 or 4+ digits). */
-const BIG_LITERAL_LIMIT = /\/api\/jobs\?[^'"`\s]*\blimit=(?:[2-9]\d\d|\d{4,})\b/;
+const LITERAL_LIMIT = /\/api\/jobs\?[^'"`\s]*\blimit=(\d+)\b/;
+const NAMED_LIMIT = /\/api\/jobs\?[^'"`\s]*\blimit=\$\{\s*([A-Za-z_$][\w$]*)\s*\}/;
+const NUMERIC_CONST = /^\s*(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*(?::\s*number\s*)?=\s*(\d+)\s*(?:as const\s*)?;?\s*(?:\/\/.*)?$/;
+const CONST_PREFILTER = 'const[[:space:]]+[[:alnum:]_$]+[[:space:]]*([:][[:space:]]*number[[:space:]]*)?=[[:space:]]*[0-9]+';
+
+// These two URL producers carry the total to a named truncation check
+// or a bounded pager. Their callers use a domain envelope parser.
+const DOMAIN_PAGE_READS: Readonly<Record<string, string>> = {
+  'apps/web/src/departments/department.ts': '/api/jobs?department=${encodeURIComponent(code)}&terminal=false&limit=${LIVE_PAGE}',
+  'apps/web/src/it/yard/human-needs.ts': '/api/jobs?status=open&department=it&human_required_view=true&limit=${NEEDS_YOU_LIMIT}',
+};
 
 /** A comment line naming the old shape is history, not a read. */
 const COMMENT = /^\s*(\/\/|\*|\/\*)/;
 
-function offending(line: string): boolean {
-  return BIG_LITERAL_LIMIT.test(line) && !COMMENT.test(line) && !line.includes('fetchPaged');
+function numericConstants(lines: Iterable<string>): ReadonlyMap<string, number> {
+  const limits = new Map<string, number>();
+  for (const line of lines) {
+    const [, name, amount] = NUMERIC_CONST.exec(line) ?? [];
+    if (name !== undefined) limits.set(name, Math.max(limits.get(name) ?? 0, Number(amount)));
+  }
+  return limits;
+}
+
+function offending(name: string, line: string, limits: ReadonlyMap<string, number>): boolean {
+  if (COMMENT.test(line) || line.includes('fetchPaged')) return false;
+  const pageUrl = DOMAIN_PAGE_READS[name];
+  if (pageUrl && line.includes(`\`${pageUrl}\``)) return false;
+  const literal = LITERAL_LIMIT.exec(line)?.[1];
+  const constant = NAMED_LIMIT.exec(line)?.[1];
+  return (literal !== undefined && Number(literal) >= 200)
+    || (constant !== undefined && (limits.get(constant) ?? 0) >= 200);
 }
 
 function offenders(name: string, text: string): ReadonlyArray<string> {
-  return text.split('\n').flatMap((line, i) => (offending(line) ? [`${name}:${i + 1}: ${line.trim()}`] : []));
+  const lines = text.split('\n');
+  const limits = numericConstants(lines);
+  return lines.flatMap((line, i) => (offending(name, line, limits) ? [`${name}:${i + 1}: ${line.trim()}`] : []));
 }
 
-/** Every line of src/ that names the jobs list, read ONCE, by git, at
+/** Jobs URLs and candidate constant declarations, read once by Git at
  *  module load (backlog a653fe65, 2026-10-09).
  *
  *  This file walked src/ in JS and read all 362 .ts/.svelte files inside
@@ -48,14 +72,10 @@ function offenders(name: string, text: string): ReadonlyArray<string> {
  *  itself (the first test) still took 6.59 ms there. Two changes, and
  *  neither narrows what is pinned:
  *
- *  - `git grep -F` reads the tree natively, on several threads at once
- *    rather than one file after another, and hands back only the ~60
- *    lines that name `/api/jobs?` (57 ms quiet — no faster than the
- *    walk there; the threads are for the loaded gate) — every line
- *    BIG_LITERAL_LIMIT can match contains that fixed string, so the
- *    prefilter cannot drop an offender, and `offending` still judges
- *    each line. `--untracked` keeps a new, not-yet-added file in view,
- *    as the walk had it; src/ holds no ignored files.
+ *  - `git grep` reads the tree natively on several threads and returns
+ *    only Jobs URLs and numeric declarations. `offending` still judges
+ *    each URL against its own file's declarations. `--untracked` keeps
+ *    new files in view, as the walk had it.
  *  - It runs here rather than in a test, as the sister pin's read does.
  *    The read is synchronous, so a per-test timeout could never have
  *    interrupted it: the 120 s budget only turned a slow read into a red
@@ -63,14 +83,15 @@ function offenders(name: string, text: string): ReadonlyArray<string> {
  *    receipt (`web_timings`), so a slow read stays visible. */
 const SEARCH = Bun.spawnSync(
   [
-    'git', 'grep', '-z', '-n', '--full-name', '-I', '--untracked', '--no-color', '-F', '-e', JOBS_LIST,
+    'git', 'grep', '-z', '-n', '--full-name', '-I', '--untracked', '--no-color', '-E',
+    '-e', '/api/jobs[?]', '-e', CONST_PREFILTER,
     '--', '*.ts', '*.svelte', ':!*.test.ts',
   ],
   { cwd: import.meta.dir + '/..', stdout: 'pipe', stderr: 'pipe' },
 );
 
 /** `path\0line\0text` per line (-z), path relative to the repo root. */
-const CANDIDATES: ReadonlyArray<Readonly<{ name: string; line: number; text: string }>> = SEARCH.stdout
+const MATCHES: ReadonlyArray<Readonly<{ name: string; line: number; text: string }>> = SEARCH.stdout
   .toString()
   .split('\n')
   .filter((row) => row !== '')
@@ -79,17 +100,20 @@ const CANDIDATES: ReadonlyArray<Readonly<{ name: string; line: number; text: str
     return { name, line: Number(line), text: text.join('\0') };
   });
 
+const CANDIDATES = MATCHES.filter((match) => match.text.includes(JOBS_LIST));
+
 describe('a whole read of the jobs list pages to its total', () => {
   test('the pin reads the tree it pins, and catches the shape it was filed on', () => {
     // git grep answers 0 with matches and 1 with none; anything else (no
     // repo, no git) is a search that did not happen, and says why.
     expect({ status: SEARCH.exitCode, stderr: SEARCH.stderr.toString() }).toEqual({ status: 0, stderr: '' });
-    // Control: the search reached .svelte and .ts files that read the
-    // jobs list (each reads it through fetchEvery since 2026-09-27) …
+    // Control: the search reached both .svelte and .ts Jobs readers,
+    // including a constant declaration alongside an interpolated URL.
     const names = CANDIDATES.map((c) => c.name);
-    // (TriageFlow.svelte was the .svelte control until it went with
-    // the Department Map's boards, design 01fa5bdf step 1.)
-    expect(names).toContain('apps/web/src/me/GuestHome.svelte');
+    const model = 'apps/web/src/landing/SystemModelLiveView.svelte';
+    expect(names).toContain(model);
+    const modelLines = MATCHES.filter((m) => m.name === model).map((m) => m.text);
+    expect(numericConstants(modelLines).has('RIGHT_PANEL_LIMIT')).toBe(true);
     expect(names).toContain('apps/web/src/it/yard/yard.ts');
     // … and left the test files out: this one names the shape in its
     // planted lines below, so a search that read it would red the pin.
@@ -115,8 +139,35 @@ describe('a whole read of the jobs list pages to its total', () => {
     }
   });
 
-  test('no source file reads the jobs list with a big literal limit', () => {
-    const found = CANDIDATES.filter((c) => offending(c.text)).map((c) => `${c.name}:${c.line}: ${c.text.trim()}`);
+  test('no source file reads the jobs list with an unmarked large limit', () => {
+    const sources = new Map<string, string[]>();
+    for (const { name, text } of MATCHES) {
+      const lines = sources.get(name);
+      if (lines) lines.push(text);
+      else sources.set(name, [text]);
+    }
+    const limits = new Map([...sources].map(([name, lines]) => [name, numericConstants(lines)]));
+    const found = CANDIDATES.flatMap(({ name, line, text }) => {
+      const fileLimits = limits.get(name);
+      return fileLimits && offending(name, text, fileLimits) ? [`${name}:${line}: ${text.trim()}`] : [];
+    });
     expect(found).toEqual([]);
+  });
+
+  test('a numeric constant cannot hide a large limit', () => {
+    const declaration = 'const JOB_CAP: number = 500;';
+    const url = '`/api/jobs?kind=gate-run&limit=${JOB_CAP}`';
+    expect(offenders('planted', `${declaration}\nfetch(${url})`)).toHaveLength(1);
+    expect(offenders('planted', `${declaration}\nconst jobs = ${url};`)).toHaveLength(1);
+    expect(offenders('planted', `${declaration}\nfetchPaged<Job>(${url})`)).toEqual([]);
+    expect(offenders('planted', `const JOB_CAP = 40;\nfetch(${url})`)).toEqual([]);
+    expect(offenders('planted', `${declaration}\njobsWindowUrl('/api/jobs?kind=gate-run', JOB_CAP)`)).toEqual([]);
+  });
+
+  test('marked windows keep the existing query, bound and full-packet selection', () => {
+    expect(jobsWindowUrl('/api/jobs?subject_id=account%201', 500)).toBe('/api/jobs?subject_id=account%201&limit=500');
+    expect(jobsWindowUrl('/api/jobs?kind=user-feedback', 100)).toBe('/api/jobs?kind=user-feedback&limit=100');
+    expect(jobsWindowUrl('/api/jobs?kind=pr-train', 40, { full: true })).toBe('/api/jobs?kind=pr-train&limit=40&full=true');
+    expect(jobsWindowUrl('/api/jobs?kind=gate-run', 60, { full: true })).toBe('/api/jobs?kind=gate-run&limit=60&full=true');
   });
 });

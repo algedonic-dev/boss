@@ -356,8 +356,9 @@ fn waived_by(row: &Value, profile: &str) -> bool {
 /// reads, before the claim and before the worker door: nothing is
 /// claimed, ensured or written. A run naming no profile is billed, so it
 /// is not asked about; a pinned version that cannot be read is refused,
-/// because whether its claim draws a host is then unknown.
-async fn refuse_a_worker_its_bill_waives<F, Fut>(run: &Value, read: F) -> Result<()>
+/// because whether its claim draws a host is then unknown. Answers the
+/// pinned row it read, for [`refuse_a_worker_under_a_hostless_claim`].
+async fn refuse_a_worker_its_bill_waives<F, Fut>(run: &Value, read: F) -> Result<Option<Pinned>>
 where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<Option<Value>>>,
@@ -370,30 +371,133 @@ where
         ))
         .and_then(Value::as_str)
     else {
-        return Ok(());
+        return Ok(None);
     };
+    let pinned = pinned_row(
+        job,
+        read,
+        &format!("waives profile `{profile}` (draws no host)"),
+    )
+    .await
+    .context("this verb claimed nothing and asked for no worker")?;
+    let (kind, version, row) = &pinned;
+    if waived_by(row, profile) {
+        bail!(
+            "this run's profile `{profile}` is billed no vCPU: {kind} v{version}'s building bill \
+             lists it in workerless_profiles, so its claim draws no host, and a worker under it \
+             would run where no host pool counts it. A waived run binds no worker: run --started \
+             without --local-root. This verb claimed nothing and asked for no worker."
+        );
+    }
+    Ok(Some(pinned))
+}
+
+/// A run's pinned version row, as read: its kind, its version, its body.
+type Pinned = (String, i64, Value);
+
+/// The run's pinned agent-run version row. `judging` names what the row
+/// was read to judge, for the refusal.
+async fn pinned_row<F, Fut>(job: &Value, read: F, judging: &str) -> Result<Pinned>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Value>>>,
+{
     let kind = job
         .get("kind")
         .and_then(Value::as_str)
-        .context("own run names no kind; no worker asked for")?;
+        .context("own run names no kind")?;
     let version = crate::start_inputs::pinned_version(job)
-        .context("own run names no pinned workflow version; no worker asked for")?;
+        .context("own run names no pinned workflow version")?;
     let row = read(format!("/api/workflows/{kind}/versions/{version}"))
         .await
         .and_then(|row| row.context("it read back empty"))
         .with_context(|| {
             format!(
                 "{kind} v{version}, this run's pinned version, could not be read, so whether its \
-                 building bill waives profile `{profile}` (draws no host) is unknown; this verb \
-                 claimed nothing and asked for no worker"
+                 building bill {judging} is unknown"
             )
         })?;
-    if waived_by(&row, profile) {
+    Ok((kind.to_string(), version, row))
+}
+
+/// The host the run's building claim drew its vCPU from: the one
+/// `host:<node>` pool among its allocations, and the same node named by
+/// its bill — or `None` when the claim names none, or names it two ways.
+/// The reading `infra/dev/dev-build.py` `claimed_node` places the worker
+/// by, so a claim this answers `None` for is one the worker would run
+/// unpinned under.
+fn claimed_host(job: &Value) -> Option<String> {
+    let claim = building(job)?
+        .get("metadata")?
+        .get(boss_jobs::flow_resources::TOKEN_KEY)?;
+    let mut nodes = claim
+        .get("allocations")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a.get("pool").and_then(Value::as_str))
+        .filter_map(boss_jobs::station_tree::host_of);
+    let (node, None) = (nodes.next()?, nodes.next()) else {
+        return None;
+    };
+    (claim.pointer("/bill/host/node").and_then(Value::as_str) == Some(node))
+        .then(|| node.to_string())
+}
+
+/// A CLAIM THAT NAMES NO HOST TAKES NO WORKER WHERE ITS BILL DRAWS ONE
+/// (backlog e9f84298; review N1 of car 221885da). The refusal above reads
+/// the run's `profile` as it stands at --started, and the claim read it
+/// as it stood at the claim: a run claimed as `analyst` (no host drawn)
+/// that read `builder` by --started passed it, and its 2.5-vCPU worker
+/// ran unpinned under a claim no host pool counted. The jobs API now
+/// holds `profile` to its first value, and this reads the invariant off
+/// the CLAIM, so it holds whatever moved in between — a profile, or a
+/// pin to another version: where the pinned bill, by the claim door's
+/// own rule (`claim_draws_a_host`), places this run's vCPU on a host, a
+/// claim that names none is refused a worker. A claim naming a host is
+/// not asked; a pinned row or bill that cannot be read is refused,
+/// because whether the claim should have drawn a host is then unknown.
+async fn refuse_a_worker_under_a_hostless_claim<F, Fut>(
+    run: &Value,
+    judged: Option<Pinned>,
+    read: F,
+) -> Result<()>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Value>>>,
+{
+    let job = run.get("data").unwrap_or(run);
+    if claimed_host(job).is_some() {
+        return Ok(());
+    }
+    let (kind, version, row) = match judged {
+        Some(pinned) => pinned,
+        None => pinned_row(job, read, "places this run's vCPU on a host").await?,
+    };
+    let row = row.get("data").unwrap_or(&row);
+    let bill = row
+        .get("steps")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|s| s.get("title").and_then(Value::as_str) == Some("building"))
+        .and_then(|s| s.get("resources"));
+    let Some(bill) = bill else {
+        // A building step that bills nothing draws no host.
+        return Ok(());
+    };
+    let bill: boss_jobs::resources::ResourceBill = serde_json::from_value(bill.clone())
+        .with_context(|| {
+            format!(
+                "{kind} v{version}'s building bill could not be read by this CLI, so whether this \
+                 run's claim should have drawn a host is unknown"
+            )
+        })?;
+    if boss_jobs::flow_resources::claim_draws_a_host(&bill, job.get("metadata")) {
         bail!(
-            "this run's profile `{profile}` is billed no vCPU: {kind} v{version}'s building bill \
-             lists it in workerless_profiles, so its claim draws no host, and a worker under it \
-             would run where no host pool counts it. A waived run binds no worker: run --started \
-             without --local-root. This verb claimed nothing and asked for no worker."
+            "this run's building claim names no host, and {kind} v{version}'s building bill \
+             places this run's vCPU on one: a worker under it would run where no host pool \
+             counts it (backlog e9f84298), so no worker is asked for under it."
         );
     }
     Ok(())
@@ -457,6 +561,34 @@ pub(crate) async fn started_with_worker_at(
     let mut before = api(reqwest::Method::GET, None)
         .await?
         .context("own run read returned no body")?;
+    let job = before.get("data").unwrap_or(&before);
+    if let Some(root) = local_root
+        && !records_a_binding(job)
+        && job.pointer("/metadata/repair/continuation_head").is_some()
+    {
+        let output = tokio::process::Command::from(crate::git_auth::command())
+            .arg("-C")
+            .arg(root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .await
+            .context("reading the repair continuation checkout")?;
+        if !output.status.success() {
+            bail!(
+                "repair continuation checkout is unreadable; no worker asked for: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let head = String::from_utf8(output.stdout).context("repair continuation checkout head")?;
+        let branch = worktree_tracked_car_branch(root)
+            .context("reading the repair continuation tracking branch")?;
+        check_review_continuation(
+            job,
+            Some(&branch),
+            head.trim(),
+            crate::review_verdict::forge_sha,
+        )?;
+    }
     if local_root.is_none() && crate::door_env::isolation_forwards() {
         let profile = before
             .pointer("/metadata/profile")
@@ -476,20 +608,21 @@ pub(crate) async fn started_with_worker_at(
             );
         }
     }
-    if local_root.is_some() {
-        refuse_a_worker_its_bill_waives(&before, |path| async move {
-            crate::sor_client::api_at_signed(
-                http,
-                base,
-                reqwest::Method::GET,
-                &path,
-                None,
-                crate::identity::Signature::As(actor.to_string()),
-            )
-            .await
-        })
-        .await?;
-    }
+    let read_row = |path: String| async move {
+        crate::sor_client::api_at_signed(
+            http,
+            base,
+            reqwest::Method::GET,
+            &path,
+            None,
+            crate::identity::Signature::As(actor.to_string()),
+        )
+        .await
+    };
+    let pinned = match local_root {
+        Some(_) => refuse_a_worker_its_bill_waives(&before, read_row).await?,
+        None => None,
+    };
     // THE WORKER TAKES ITS OWN NOMINATION (backlog 2f7b8c00, 2026-10-07).
     // Nothing in the protocol claimed a run's Building: dispatch claims
     // the SOURCE step, the dispatcher service nominates Building, and the
@@ -588,6 +721,16 @@ pub(crate) async fn started_with_worker_at(
                 )));
             }
         }
+    }
+    // A worker runs only under a claim that names the host its bill
+    // places it on (backlog e9f84298), judged on the claim as read back
+    // just above. A refusal here hands that claim back like the worker
+    // door's own refusal: no claim, no worker, the step READY again.
+    if local_root.is_some()
+        && let Err(refused) =
+            refuse_a_worker_under_a_hostless_claim(&before, pinned, read_row).await
+    {
+        return Err(return_to_waiting(http, base, run, actor, registered, &before, refused).await);
     }
     let worker = match local_root {
         Some(root) => match workers.ensure(run, root).await {
@@ -716,13 +859,6 @@ pub(crate) async fn started_with_worker_at(
     Ok(())
 }
 
-/// The excludes a car admitted at build start carries until its builder
-/// states them: the boundary is the builder's to write, and the run's
-/// packet has no field for it.
-pub(crate) const ADMITTED_EXCLUDES: &str = "Not yet stated: this car was admitted by boss \
-     dispatch when its build started, before its builder wrote the boundary; the builder \
-     states it at the gate (park excludes), and the green records it on the car.";
-
 /// The branch a worktree's HEAD names, read from the files alone — no
 /// git is spawned here, because the worktree is the builder's and this
 /// runs in the credentialled session (design a68fc42a D2). `None` for a
@@ -733,6 +869,42 @@ pub(crate) fn worktree_branch(root: &std::path::Path) -> Option<String> {
         .strip_prefix("ref: refs/heads/")
         .map(str::to_string)
         .filter(|b| !b.is_empty())
+}
+
+/// Check the checkout identity, never the historical judgement anchor
+/// (review a82dc281 P1), before the first worker can be admitted.
+fn check_review_continuation<G>(
+    run: &Value,
+    branch: Option<&str>,
+    local: &str,
+    forge: G,
+) -> Result<()>
+where
+    G: Fn(&str) -> Result<String>,
+{
+    let repair = run
+        .pointer("/metadata/repair")
+        .context("repair continuation record missing")?;
+    let expected = repair
+        .get("continuation_head")
+        .and_then(Value::as_str)
+        .context("repair continuation head is malformed")?;
+    let expected_branch = repair
+        .get("branch")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .context("repair continuation branch missing")?;
+    if branch != Some(expected_branch) || local != expected {
+        bail!(
+            "repair continuation checkout differs from the dispatched branch/head; no worker asked for"
+        );
+    }
+    let current =
+        crate::dispatch::continuation_head(expected_branch, forge).map_err(anyhow::Error::msg)?;
+    if current != expected {
+        bail!("repair continuation forge head moved after dispatch; no worker asked for");
+    }
+    Ok(())
 }
 
 /// The gitdir a worktree's `.git` names: the directory itself, or the
@@ -827,14 +999,30 @@ pub(crate) fn tracked_car_branch(config: &str, local: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// PURE: the branch a car is admitted for, or why none is.
-///
-/// A car is admitted for a BUILDER run on a backlog-item's `build` step,
-/// whose worktree is on a car branch — `feat/…` or `fix/…`, the builder
-/// rules' own naming (rule 1). Anything else is a run whose branch is not
-/// yet cut (the harness's `worktree-agent-…`), a detached head, or not a
-/// change at all: admitting a car for it would put one on a branch nobody
-/// gates, and the green would file a second for the real one.
+/// The parent GET must identify the packet this run actually names.
+/// Missing and wrong-target reads cannot supply routing provenance.
+fn admission_packet(run: &Value, item: &Value) -> Result<String, String> {
+    let expected = run
+        .pointer("/metadata/packet")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or("the run names no packet")?;
+    let actual = item
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or("the run's packet read names no id")?;
+    if actual != expected {
+        return Err(format!(
+            "the run's packet read named {actual}, expected {expected}; no car changed"
+        ));
+    }
+    Ok(actual.to_string())
+}
+
+/// PURE: the branch a car is admitted for, or why none is. Only a
+/// backlog-item build on a car branch admits a new car. The harness's
+/// unnamed worktree or a detached head must not file a car nobody gates.
 pub(crate) fn admission_branch(
     run: &Value,
     item: &Value,
@@ -846,6 +1034,7 @@ pub(crate) fn admission_branch(
     if item.get("kind").and_then(Value::as_str) != Some("backlog-item") {
         return Err("the run's packet is not a backlog-item".into());
     }
+    let _ = admission_packet(run, item)?;
     let Some(branch) = head else {
         return Err("the worktree is on no branch (detached or unreadable)".into());
     };
@@ -911,15 +1100,17 @@ async fn take_dock_red_car(
 }
 
 /// ADMIT THE DISPATCHED BUILD'S CAR through `boss car open`'s own door
-/// ([`crate::car::admit`]) — or adopt the branch's live car, which a
-/// repair on an existing car's branch finds. `Ok(None)` when the run is
-/// not one a car is admitted for; the reason is said, not hidden.
+/// ([`crate::car::admit`]) with an explicit boundary and answer — or
+/// adopt the branch's existing car without changing its answer. A missing
+/// file defers new admission to the gate. `Ok(None)` when the run is not
+/// one a car is admitted for; the reason is said, not hidden.
 pub(crate) async fn admit_run_car(
     http: &crate::machine_http::MachineClient,
     base: &str,
     actor: &str,
     run: &Value,
     root: &std::path::Path,
+    intent: Option<&crate::car::BuildIntent>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<String>> {
     if run.pointer("/metadata/step").and_then(Value::as_str) != Some("build") {
@@ -928,6 +1119,9 @@ pub(crate) async fn admit_run_car(
     let Some(packet) = run.pointer("/metadata/packet").and_then(Value::as_str) else {
         return Ok(None);
     };
+    if let Some(intent) = intent {
+        intent.for_packet(packet)?;
+    }
     let run_id = run
         .get("id")
         .and_then(Value::as_str)
@@ -943,11 +1137,7 @@ pub(crate) async fn admit_run_car(
     .await?
     .context("the run's packet read back empty")?;
     let item = item.get("data").unwrap_or(&item);
-    let item_id = item
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or(packet)
-        .to_string();
+    let item_id = admission_packet(run, item).map_err(|why| anyhow::anyhow!(why))?;
     let door = crate::steps::Wire::at(
         base.to_string(),
         Some(crate::identity::Caller {
@@ -955,8 +1145,15 @@ pub(crate) async fn admit_run_car(
             source: crate::identity::Source::Env,
         }),
     )?;
-    if let Some(said) = take_dock_red_car(&door, run, run_id).await {
-        println!("{said}");
+    // Check an explicit repair answer before even the dock-red binding
+    // write. Omitting a new declaration keeps the recorded answer.
+    if let Some(car_id) = dock_red_car(run) {
+        let car = crate::car_retire::read_via(&door, car_id).await?;
+        crate::car::check_build_origin(&car, packet)?;
+        crate::car::check_adoption_answer(&car, intent.map(|i| &i.item))?;
+        if let Some(said) = take_dock_red_car(&door, run, run_id).await {
+            println!("{said}");
+        }
     }
     // THE TRACKED FORGE BRANCH KEYS THE CAR ONLY WHEN THE RECORD SAYS ITS
     // CAR IS THIS CHANGE'S (review dce2840b F1): this run's, or this
@@ -987,24 +1184,21 @@ pub(crate) async fn admit_run_car(
             )));
         }
     };
-    let title = item
-        .get("title")
-        .and_then(Value::as_str)
-        .filter(|t| !t.trim().is_empty())
-        .unwrap_or(&branch)
-        .to_string();
     // BY THE RUN FIRST, THEN THE BRANCH (Codex review of car 0d04ee3e,
     // R1): a second --started after the builder renamed its branch finds
     // the run's car and re-points it, where a branch-first admission
     // filed a twin beside it.
-    if let Some(said) = crate::car::resolve_run_car(&door, run_id, &item_id, &branch).await? {
+    if let Some(said) =
+        crate::car::resolve_run_car(&door, run_id, &item_id, &branch, intent.map(|i| &i.item))
+            .await?
+    {
         return Ok(Some(format!("boss dispatch --started: {said}")));
     }
-    let answer = crate::car::ItemAnswer {
-        backlog_item: Some(item_id),
-        ..Default::default()
+    let Some(intent) = intent else {
+        return Ok(Some("boss dispatch --started: no --car-file, so no early car admitted; worker receipt stands and the gate files the car as before".into()));
     };
     let extra = serde_json::Map::from_iter([
+        (crate::car::BUILD_INTENT_KEY.into(), intent.record(&item_id)),
         ("agent_run".to_string(), json!(run_id)),
         (
             boss_jobs::car::ADMITTED_BY.to_string(),
@@ -1016,9 +1210,9 @@ pub(crate) async fn admit_run_car(
         &door,
         &crate::car::Admission {
             branch: &branch,
-            summary: &title,
-            excludes: ADMITTED_EXCLUDES,
-            item: &answer,
+            summary: &intent.summary,
+            excludes: &intent.excludes,
+            item: &intent.item,
             actor,
             host: &crate::prove::host(),
             worktree: &root.display().to_string(),
@@ -1112,6 +1306,7 @@ pub(crate) async fn record_station_setup(
 pub(crate) async fn started(
     run: String,
     local_root: Option<std::path::PathBuf>,
+    car_file: Option<std::path::PathBuf>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
     // This is deliberately not a prefix resolver: own-run identity is exact.
@@ -1119,6 +1314,22 @@ pub(crate) async fn started(
     if id.to_string() != run {
         bail!("--started requires the canonical native run UUID");
     }
+    // A bounded explicit declaration is validated before any worker or
+    // car effect. Omitting it never supplies an implicit closing edge.
+    let intent = match car_file {
+        Some(path) => {
+            use tokio::io::AsyncReadExt;
+            let file = tokio::fs::File::open(path)
+                .await
+                .context("opening --car-file")?;
+            let mut bytes = Vec::new();
+            file.take((crate::car::BUILD_INTENT_MAX_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+                .await?;
+            Some(crate::car::BuildIntent::from_bytes(&bytes)?)
+        }
+        None => None,
+    };
     let actor = crate::identity::sign(&reqwest::Method::PATCH, "/api/jobs")?;
     let owned = std::env::var("BOSS_AGENT_RUN").ok();
     let http = crate::sor_client::machine_client()?;
@@ -1152,14 +1363,14 @@ pub(crate) async fn started(
             .await?
             .context("own run read returned no body")?;
             let job = read.get("data").unwrap_or(&read);
-            admit_run_car(&http, &base, &actor, job, root, now).await
+            admit_run_car(&http, &base, &actor, job, root, intent.as_ref(), now).await
         }
         .await;
         match admitted {
             Ok(Some(said)) => println!("{said}"),
             Ok(None) => {}
             Err(e) => eprintln!(
-                "boss dispatch --started: no car admitted at build ({e:#}); the worker \
+                "boss dispatch --started: early car admission did not finish ({e:#}); the worker \
                  receipt above stands, and the green files the car as before"
             ),
         }
@@ -1214,6 +1425,434 @@ fn start_profile_isolation(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn explicit_parent_read_is_checked_before_any_repair_write() {
+        use axum::response::IntoResponse;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let packet = "88147400-0000-4000-8000-0000000000a1";
+        let car = "88147400-0000-4000-8000-0000000000a2";
+        let run_id = "88147400-0000-4000-8000-0000000000a3";
+        let intent = crate::car::BuildIntent {
+            summary: "Source".into(),
+            excludes: "Runtime".into(),
+            item: crate::car::ItemAnswer {
+                no_item: Some("Standalone".into()),
+                ..Default::default()
+            },
+        };
+        for returned in [
+            None,
+            Some("88147400-0000-4000-8000-0000000000a4"),
+            Some(packet),
+        ] {
+            let writes = Arc::new(AtomicUsize::new(0));
+            let observed = writes.clone();
+            let item = match returned {
+                Some(id) => json!({"id":id,"kind":"backlog-item"}),
+                None => json!({"kind":"backlog-item"}),
+            };
+            let car_row = json!({"id":car,"kind":"ship-a-change","status":"open",
+                "metadata":{"agent_run":run_id,"branch":"fix/read-identity","no_item_reason":"Standalone",
+                    (crate::car::BUILD_INTENT_KEY):intent.record(packet)},
+                "steps":[{"spec_slug":"gate","status":"pending"}]});
+            let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+                let writes = observed.clone();
+                let item = item.clone();
+                let car_row = car_row.clone();
+                async move {
+                    if request.method() != axum::http::Method::GET {
+                        writes.fetch_add(1, Ordering::SeqCst);
+                        return (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            "injected failed write",
+                        )
+                            .into_response();
+                    }
+                    let path = request.uri().path();
+                    if path == format!("/api/jobs/{packet}") {
+                        return axum::Json(item).into_response();
+                    }
+                    if path == format!("/api/jobs/{car}") {
+                        return axum::Json(car_row).into_response();
+                    }
+                    if path == "/api/jobs" {
+                        return axum::Json(json!({"data":[car_row],"total":1})).into_response();
+                    }
+                    (axum::http::StatusCode::NOT_FOUND, "unexpected fixture read").into_response()
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let run = json!({"id":run_id,"metadata":{"step":"build","packet":packet,
+                "repair":{"origin":crate::dispatch::RepairOrigin::DockRed.as_str(),"car":car}}});
+            let tree = worktree_on("parent-read-before-write", "fix/read-identity");
+            let http = crate::sor_client::machine_client().unwrap();
+            let result = super::admit_run_car(
+                &http,
+                &base,
+                ADMIN,
+                &run,
+                &tree,
+                Some(&intent),
+                at("2026-11-23T05:00:00Z"),
+            )
+            .await;
+            if returned == Some(packet) {
+                assert!(result.is_ok(), "valid read control: {result:?}");
+                assert_eq!(
+                    writes.load(Ordering::SeqCst),
+                    1,
+                    "the control reaches the actual repair PATCH"
+                );
+            } else {
+                assert!(result.is_err());
+                assert_eq!(
+                    writes.load(Ordering::SeqCst),
+                    0,
+                    "bad identity must refuse before any write"
+                );
+            }
+            server.abort();
+        }
+    }
+
+    /// Older path fixtures explicitly build their whole item. They no
+    /// longer depend on the production door inventing that answer.
+    async fn admit_run_car(
+        http: &crate::machine_http::MachineClient,
+        base: &str,
+        actor: &str,
+        run: &Value,
+        root: &std::path::Path,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<String>> {
+        let item = run
+            .pointer("/metadata/packet")
+            .and_then(Value::as_str)
+            .unwrap();
+        let row = crate::sor_client::api_at_signed(
+            http,
+            base,
+            reqwest::Method::GET,
+            &format!("/api/jobs/{item}"),
+            None,
+            crate::identity::Signature::As(actor.into()),
+        )
+        .await?
+        .unwrap();
+        let intent = crate::car::BuildIntent {
+            summary: row["title"].as_str().unwrap_or("Fixture change").into(),
+            excludes: "Fixture excludes runtime activation".into(),
+            item: crate::car::ItemAnswer {
+                backlog_item: Some(item.into()),
+                ..Default::default()
+            },
+        };
+        super::admit_run_car(http, base, actor, run, root, Some(&intent), now).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn explicit_partial_start_preserves_its_answer_on_retry_repair_and_gate() {
+        let base = crate::car_unland::tests::serve().await;
+        let door = admin_wire(&base);
+        let item = file_item(&door, "The parent still needs runtime acceptance").await;
+        let run_id = "88147400-0000-4000-8000-000000000081";
+        let repair_id = "88147400-0000-4000-8000-000000000082";
+        let run = |id: &str| json!({"id":id,"metadata":{"step":"build","packet":item}});
+        let tree = worktree_on("partial-start", "fix/partial-prerequisite");
+        let http = crate::sor_client::machine_client().unwrap();
+        let now = at("2026-11-23T05:00:00Z");
+        let skipped = super::admit_run_car(&http, &base, ADMIN, &run(run_id), &tree, None, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(skipped.contains("no --car-file"), "{skipped}");
+        assert!(every_open_car(&door).await.is_empty());
+        let partial = crate::car::BuildIntent {
+            summary: "Only the source prerequisite".into(),
+            excludes: "Production acceptance remains on the parent".into(),
+            item: crate::car::ItemAnswer {
+                partial_item: Some(item.clone()),
+                ..Default::default()
+            },
+        };
+        super::admit_run_car(
+            &http,
+            &base,
+            ADMIN,
+            &run(run_id),
+            &tree,
+            Some(&partial),
+            now,
+        )
+        .await
+        .unwrap();
+        super::admit_run_car(
+            &http,
+            &base,
+            ADMIN,
+            &run(run_id),
+            &tree,
+            Some(&partial),
+            now,
+        )
+        .await
+        .unwrap();
+        let repair_tree = tracking_worktree(
+            "partial-start-repair",
+            "repair/partial-start",
+            "origin",
+            "fix/partial-prerequisite",
+        );
+        super::admit_run_car(
+            &http,
+            &base,
+            ADMIN,
+            &run(repair_id),
+            &repair_tree,
+            Some(&partial),
+            now,
+        )
+        .await
+        .unwrap();
+        super::admit_run_car(
+            &http,
+            &base,
+            ADMIN,
+            &run(repair_id),
+            &repair_tree,
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+        let cars = every_open_car(&door).await;
+        assert_eq!(cars.len(), 1);
+        assert_eq!(cars[0]["metadata"]["partial_item"], item);
+        assert!(cars[0]["metadata"].get("backlog_item").is_none());
+        assert_eq!(cars[0]["metadata"]["agent_run"], repair_id);
+        let mut whole = partial.clone();
+        whole.item = crate::car::ItemAnswer {
+            backlog_item: Some(item.clone()),
+            ..Default::default()
+        };
+        assert!(
+            super::admit_run_car(&http, &base, ADMIN, &run(run_id), &tree, Some(&whole), now)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            every_open_car(&door).await,
+            cars,
+            "refusal precedes adoption writes"
+        );
+        let park = crate::gate::ParkIntent {
+            partial_item: Some(item.clone()),
+            summary: Some("Source".into()),
+            ..Default::default()
+        };
+        park.require_build_answer(&cars, "fix/partial-prerequisite")
+            .unwrap();
+        let mut bad = park;
+        bad.partial_item = None;
+        bad.backlog_item = Some(item.clone());
+        assert!(
+            bad.require_build_answer(&cars, "fix/partial-prerequisite")
+                .is_err()
+        );
+        let car_id = cars[0]["id"].as_str().unwrap();
+        crate::car::into_gate(
+            &door,
+            "fix/partial-prerequisite",
+            "3c6b2f0e-0000-4000-8000-000000000081",
+            "partial-head",
+            "source tests",
+            Some(repair_id),
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+        let full = door
+            .call(reqwest::Method::GET, &format!("/api/jobs/{car_id}"), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let receipt = boss_jobs::car::Receipt {
+            raw: r#"{"verdict":"green","head":"partial-head","mode":"auto"}"#.into(),
+            head: "partial-head".into(),
+            mode: "auto".into(),
+        };
+        for write in boss_jobs::car::finish_writes(
+            &full,
+            "Source prerequisite",
+            "Parent acceptance remains owed",
+            "source tests",
+            "source only",
+            &receipt,
+            now,
+        )
+        .unwrap()
+        {
+            write_step(
+                &door,
+                car_id,
+                &write.step_id,
+                write.metadata,
+                write.status_body,
+            )
+            .await;
+        }
+        let cars = every_open_car(&door).await;
+        assert_eq!(cars.len(), 1);
+        assert_eq!(cars[0]["metadata"]["partial_item"], item);
+        assert!(cars[0]["metadata"].get("backlog_item").is_none());
+        assert_eq!(status_of(&cars[0], "gate"), "completed");
+        // Deliver the actual arrival obligation, with args read from its
+        // authored rule. The provenance record is not a closing edge.
+        use boss_dispatcher::rules::handler::{Handler, InvocationContext};
+        use boss_dispatcher_handlers::handlers::jobs_complete_linked_step::JobsCompleteLinkedStep;
+        let handler = JobsCompleteLinkedStep::with_client(
+            boss_dispatcher_handlers::handlers::common::api_client(),
+            &base,
+            std::sync::Arc::new(boss_core::platform_owner::Fixed(ADMIN.into())),
+        );
+        let rule = "complete-feedback-branch-on-car-merged";
+        let context = InvocationContext {
+            event_timestamp: None,
+            rule_name: rule.into(),
+            triggering_event_id: "partial-car-arrival".into(),
+            triggering_topic: "jobs.job.closed".into(),
+            event_payload: json!({"id":cars[0]["id"],"kind":"ship-a-change","outcome":"merged"}),
+        };
+        handler
+            .invoke(
+                &crate::dispatch_report_orders::tests::rule_args(rule),
+                &context,
+            )
+            .await
+            .unwrap();
+        let parent = door
+            .call(reqwest::Method::GET, &format!("/api/jobs/{item}"), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parent["status"], "open");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn explicit_itemless_start_keeps_origin_and_refuses_another_parents_repair() {
+        let base = crate::car_unland::tests::serve().await;
+        let door = admin_wire(&base);
+        let item = file_item(&door, "Origin of an item-less car").await;
+        let other = file_item(&door, "An unrelated parent").await;
+        let tree = worktree_on("itemless-start", "fix/an-itemless-delivery");
+        let http = crate::sor_client::machine_client().unwrap();
+        let now = at("2026-11-23T05:00:00Z");
+        let run =
+            |id: &str, packet: &str| json!({"id":id,"metadata":{"step":"build","packet":packet}});
+        let owner = "88147400-0000-4000-8000-000000000091";
+        let repair = "88147400-0000-4000-8000-000000000092";
+        let stranger = "88147400-0000-4000-8000-000000000093";
+        let intent = crate::car::BuildIntent {
+            summary: "A bounded item-less car".into(),
+            excludes: "No parent delivery claim".into(),
+            item: crate::car::ItemAnswer {
+                no_item: Some("A standalone measurement".into()),
+                ..Default::default()
+            },
+        };
+        super::admit_run_car(
+            &http,
+            &base,
+            ADMIN,
+            &run(owner, &item),
+            &tree,
+            Some(&intent),
+            now,
+        )
+        .await
+        .unwrap();
+        super::admit_run_car(
+            &http,
+            &base,
+            ADMIN,
+            &run(repair, &item),
+            &tree,
+            Some(&intent),
+            now,
+        )
+        .await
+        .unwrap();
+        let before = every_open_car(&door).await;
+        assert_eq!(before.len(), 1);
+        assert!(before[0]["metadata"].get("backlog_item").is_none());
+        assert!(before[0]["metadata"].get("partial_item").is_none());
+        assert_eq!(
+            boss_jobs::car::build_packet(&before[0]),
+            Some(item.as_str())
+        );
+        assert!(
+            super::admit_run_car(
+                &http,
+                &base,
+                ADMIN,
+                &run(stranger, &other),
+                &tree,
+                Some(&intent),
+                now
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(every_open_car(&door).await, before);
+        let mut mismatched = run(stranger, &other);
+        mismatched["metadata"]["repair"] = json!({
+            "origin":crate::dispatch::RepairOrigin::DockRed.as_str(),"car":before[0]["id"]});
+        assert!(
+            super::admit_run_car(&http, &base, ADMIN, &mismatched, &tree, Some(&intent), now)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            every_open_car(&door).await,
+            before,
+            "origin refusal precedes dock-red binding"
+        );
+        let extra = serde_json::Map::from_iter([
+            (crate::car::BUILD_INTENT_KEY.into(), intent.record(&other)),
+            ("agent_run".into(), json!(stranger)),
+        ]);
+        let late = crate::car::admit(
+            &door,
+            &crate::car::Admission {
+                branch: "fix/an-itemless-delivery",
+                summary: &intent.summary,
+                excludes: &intent.excludes,
+                item: &intent.item,
+                actor: ADMIN,
+                host: "fixture",
+                worktree: "fixture",
+                extra,
+            },
+            ADMIN,
+            false,
+            now,
+        )
+        .await;
+        assert!(
+            late.is_err(),
+            "late admission must not adopt another origin: {late:?}"
+        );
+        assert_eq!(every_open_car(&door).await, before);
+    }
 
     #[test]
     fn a_shared_start_resolves_its_profile_without_a_cwd_worktree() {
@@ -1309,11 +1948,17 @@ mod tests {
         assert!(start_profile_isolation(&scratch, Some(&current), &named, "observer").is_err());
     }
 
+    /// The run with its building claim as the claim door records one on
+    /// a from-run bill: the host pool it drew, and the host its bill
+    /// names (backlog 5608c1a2). A claim that names a host is what a
+    /// worker may run under (backlog e9f84298).
     fn active() -> serde_json::Value {
         json!({"id":"own-run","kind":"agent-run","status":"open",
             "metadata":{"agent":"codex@algedonic.dev","unrelated":"kept"},
             "steps":[{"spec_slug":"building","status":"active","assignee_id":"agent-codex",
-                "metadata":{"worker_start_expectation":{"schema":1,"minutes":15}}}]})
+                "metadata":{"worker_start_expectation":{"schema":1,"minutes":15},
+                    "resource_claim":{"allocations":[{"pool":"host:w-1"}],
+                        "bill":{"host":{"node":"w-1","station":"engineering"}}}}}]})
     }
 
     #[test]
@@ -1579,6 +2224,9 @@ mod tests {
     #[tokio::test]
     async fn the_supported_door_merges_only_its_receipt_and_retries_without_a_second_write() {
         let (base, state) = stub(false, false).await;
+        state.lock().unwrap().0["metadata"]["repair"] = json!({
+            "car":"legacy-car", "branch":"fix/legacy", "head":"1".repeat(40), "review":"legacy-review"
+        });
         let client = crate::sor_client::machine_client().unwrap();
         for _ in 0..2 {
             started_at(
@@ -1625,6 +2273,66 @@ mod tests {
         async fn stop(&self, _: &str) -> Result<Option<Value>> {
             Ok(None)
         }
+    }
+
+    #[tokio::test]
+    async fn a_review_continuation_is_checked_before_asking_for_a_worker() {
+        let (base, state) = stub(false, false).await;
+        state.lock().unwrap().0["metadata"]["repair"] = json!({
+            "car":"held-car", "branch":"fix/failed-repair", "head":"1".repeat(40),
+            "review":"review-run", "continuation_head":"2".repeat(40)
+        });
+        let worker = Worker {
+            refused: false,
+            calls: Default::default(),
+        };
+        let root = boss_testing::scratch::scratch_dir("repair-continuation-unchecked-root");
+        let error = started_with_worker_at(
+            &crate::sor_client::machine_client().unwrap(),
+            &base,
+            "own-run",
+            "agent-codex",
+            Some("own-run"),
+            Some(&root),
+            &worker,
+        )
+        .await
+        .expect_err("an unread continuation checkout admits no worker");
+        assert!(format!("{error:#}").contains("continuation"), "{error:#}");
+        assert!(worker.calls.lock().unwrap().is_empty());
+        assert!(state.lock().unwrap().1.is_empty(), "no receipt written");
+    }
+
+    #[test]
+    fn review_continuation_keeps_h2_and_refuses_moved_checkout_or_forge() {
+        let (h1, h2, h3) = ("1".repeat(40), "2".repeat(40), "3".repeat(40));
+        let run = json!({"metadata":{"repair":{"head":h1,"branch":"fix/failed-repair",
+            "continuation_head":h2}}});
+        let branch = Some("fix/failed-repair");
+        assert!(check_review_continuation(&run, branch, &h2, |_| Ok(h2.clone())).is_ok());
+        for (local, forge) in [(&h1, &h2), (&h2, &h3)] {
+            assert!(check_review_continuation(&run, branch, local, |_| Ok(forge.clone())).is_err());
+        }
+        assert!(
+            check_review_continuation(&run, Some("fix/other"), &h2, |_| Ok(h2.clone())).is_err()
+        );
+        let calls = std::cell::Cell::new(0);
+        assert!(
+            check_review_continuation(&run, branch, &h2, |_| {
+                calls.set(calls.get() + 1);
+                Ok(if calls.get() == 1 {
+                    h2.clone()
+                } else {
+                    h3.clone()
+                })
+            })
+            .is_err()
+        );
+        assert_eq!(calls.get(), 2);
+        assert_eq!(
+            run["metadata"]["repair"]["head"], h1,
+            "judgement anchor stays H1"
+        );
     }
 
     #[tokio::test]
@@ -2331,6 +3039,65 @@ mod tests {
         assert_eq!(floor.lock().unwrap().1, vec!["version 99 read"]);
     }
 
+    /// A CLAIM THAT NAMES NO HOST TAKES NO WORKER WHERE ITS BILL DRAWS
+    /// ONE (backlog e9f84298; review N1 of car 221885da). The refusal
+    /// above reads the run's `profile` as it stands at --started, and
+    /// the claim read it as it stood at the claim: a run claimed as
+    /// `analyst` (no host drawn) that then reads `builder` passed it, and
+    /// its 2.5-vCPU worker ran unpinned under a claim no host pool
+    /// counted. So the door also reads the CLAIM: where the pinned bill,
+    /// by the claim door's own rule, draws a host for this run, a claim
+    /// naming none gets no worker — handed back, nothing ensured, bound
+    /// or receipted — whatever the profile says. A run naming no profile
+    /// is billed, so it is asked the same.
+    #[tokio::test]
+    async fn a_claim_that_names_no_host_is_refused_a_worker_its_bill_would_place() {
+        for (profile, version) in [(Some("builder"), 16), (None, 15)] {
+            let (base, floor) = floor("ready", Door::Grants).await;
+            {
+                let mut s = floor.lock().unwrap();
+                s.0["workflow_version"] = json!(version);
+                if let Some(profile) = profile {
+                    s.0["metadata"][boss_jobs::resources::RUN_PROFILE_KEY] = json!(profile);
+                }
+                // The claim as the door recorded it for an analyst: the
+                // model slot alone, no host drawn.
+                s.0["steps"][0]["metadata"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("resource_claim");
+            }
+            let refused = format!("{:#}", start(&base, &floor, false).await.unwrap_err());
+            let case = format!("{profile:?} on v{version}: {refused}");
+            assert!(refused.contains("names no host"), "{case}");
+            assert!(refused.contains("HANDED BACK"), "{case}");
+            let s = floor.lock().unwrap();
+            // A profile is judged before the claim, and that read is the
+            // one the claim is judged against; a run naming none is read
+            // only once its claim is seen to name no host.
+            let read = format!("version {version} read");
+            let judged: Vec<String> = match profile {
+                Some(_) => vec![read, "claim".into()],
+                None => vec!["claim".into(), read],
+            };
+            assert_eq!(
+                s.1,
+                [
+                    judged,
+                    vec![
+                        "building metadata".into(),
+                        r#"building put {"status":"ready"}"#.into()
+                    ]
+                ]
+                .concat(),
+                "the bill read once, the claim, then the hand-back: no ensure, no receipt ({case})"
+            );
+            assert_eq!(s.0["steps"][0]["status"], "ready", "{case}");
+            assert!(s.0["metadata"].get(crate::dispatch_worker::KEY).is_none());
+            assert!(s.0["metadata"].get(RECEIPT_KEY).is_none());
+        }
+    }
+
     /// THE BUILDING CLAIM PRECEDES THE WORKER (backlog 5608c1a2, review
     /// 593436d2 R1): claim, then ensure, then the binding on the claim's
     /// own step, then the binding and receipt on the run — in that order.
@@ -2879,12 +3646,18 @@ mod tests {
     #[test]
     fn a_car_is_admitted_only_for_a_build_on_a_car_branch() {
         let run = json!({"metadata": {"step": "build", "packet": "i"}});
-        let item = json!({"kind": "backlog-item"});
+        let item = json!({"kind": "backlog-item", "id":"i"});
         assert_eq!(
             admission_branch(&run, &item, Some(CAR_BRANCH)).unwrap(),
             CAR_BRANCH
         );
         assert!(admission_branch(&run, &item, Some("fix/x")).is_ok());
+        for unread in [
+            json!({"kind":"backlog-item"}),
+            json!({"kind":"backlog-item","id":"other"}),
+        ] {
+            assert!(admission_branch(&run, &unread, Some(CAR_BRANCH)).is_err());
+        }
         let e = admission_branch(&run, &item, Some("worktree-agent-ad97")).unwrap_err();
         assert!(e.contains("not a car branch"), "{e}");
         assert!(admission_branch(&run, &item, None).is_err());
@@ -3684,6 +4457,9 @@ mod tests {
             (Action::Update, Resource::job()),
             (Action::Read, Resource::step()),
             (Action::Update, Resource::step()),
+            // The pinned row a claim that names no host is judged
+            // against (backlog e9f84298).
+            (Action::Read, Resource::workflow()),
         ] {
             policy = policy.allow("platform-admin", action, resource, Scope::All);
         }
@@ -3692,6 +4468,9 @@ mod tests {
         let bus_dyn: Arc<dyn boss_core::port::EventBus> = bus.clone();
         let app = boss_jobs::http::router(boss_jobs::http::JobsApiState {
             kind_registry: Some(workflows as Arc<dyn WorkflowRegistry>),
+            // No tree: the claim door judges the billed claim on its pool
+            // alone, where it refuses an unwired registry (review 87c07f9c B1).
+            stations: Some(Arc::new(boss_jobs::InMemoryStations::new())),
             ..boss_jobs::http::JobsApiState::minimal(
                 jobs.clone(),
                 bus,

@@ -187,6 +187,101 @@ async fn stored(jobs: &InMemoryJobs) -> Step {
         .expect("step exists")
 }
 
+const ALARM_NOMINATION: &str = r#"{"assignee_id":"agent-dispatcher-pick","why":"seated alarm reader","by":"rule:alarm","at":"2026-11-26T04:00:00Z"}"#;
+
+async fn nominate_alarm(app: &Router) -> (StatusCode, String) {
+    send(
+        app,
+        "POST",
+        &format!("/api/jobs/{JOB}/steps/{STEP}/nominate-if-unassigned"),
+        "automation:dispatcher",
+        ALARM_NOMINATION,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn alarm_nomination_commits_intent_and_assignment_together() {
+    let (app, jobs) = seed(StepStatus::Ready, None).await;
+    let (status, body) = nominate_alarm(&app).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let row = stored(&jobs).await;
+    let expected: serde_json::Value = serde_json::from_str(ALARM_NOMINATION).unwrap();
+    assert_eq!(row.assignee_id.as_deref(), Some(DISPATCHER_PICK));
+    assert_eq!(row.metadata["nomination_requested"], expected);
+    assert_eq!(row.metadata["authority_role"], "platform-admin");
+}
+
+#[tokio::test]
+async fn alarm_nomination_preserves_a_manual_choice_after_the_alarm_read() {
+    for manual_target in [CLAIMANT, DISPATCHER_PICK] {
+        for assigned in [false, true] {
+            let (app, jobs) = seed(StepStatus::Ready, None).await;
+            let alarm_read = stored(&jobs).await;
+            assert_eq!(alarm_read.assignee_id, None);
+            assert!(alarm_read.metadata.get("nomination_requested").is_none());
+
+            let intent = serde_json::json!({
+                "assignee_id": manual_target, "why": "manual coverage decision",
+                "by": CLAIMANT, "at": "2026-11-26T04:00:01Z"
+            });
+            let (status, body) = send(
+                &app,
+                "PATCH",
+                &format!("/api/jobs/{JOB}/steps/{STEP}/metadata"),
+                CLAIMANT,
+                &serde_json::json!({"nomination_requested": intent}).to_string(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+            if assigned {
+                let (status, body) = put_step(
+                    &app,
+                    CLAIMANT,
+                    &serde_json::json!({"assignee_id": manual_target}).to_string(),
+                )
+                .await;
+                assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+            }
+            let (status, body) = nominate_alarm(&app).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&body).unwrap()["code"],
+                boss_jobs::step_release::AUTOMATIC_ASSIGNMENT_SUPERSEDED
+            );
+            let row = stored(&jobs).await;
+            assert_eq!(
+                row.assignee_id.as_deref(),
+                assigned.then_some(manual_target)
+            );
+            assert_eq!(row.metadata["nomination_requested"], intent);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_manual_intent_written_while_the_alarm_is_at_cas_wins() {
+    let (app, jobs) = seed(StepStatus::Ready, None).await;
+    let intent = serde_json::json!({
+        "assignee_id": CLAIMANT, "why": "manual coverage decision", "by": CLAIMANT
+    });
+    jobs.merge_after_next_read(
+        &StepId::from_uuid(Uuid::parse_str(STEP).unwrap()),
+        serde_json::json!({"nomination_requested": intent})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    let (status, body) = nominate_alarm(&app).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(boss_jobs::step_metadata_write::is_step_race(
+        &serde_json::from_str(&body).unwrap()
+    ));
+    let row = stored(&jobs).await;
+    assert_eq!(row.assignee_id, None);
+    assert_eq!(row.metadata["nomination_requested"], intent);
+}
+
 #[tokio::test]
 async fn a_stale_automatic_pick_cannot_overwrite_a_newer_explicit_nomination() {
     let (app, jobs) = seed(StepStatus::Ready, None).await;

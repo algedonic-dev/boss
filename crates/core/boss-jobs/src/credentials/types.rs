@@ -103,6 +103,41 @@ pub struct CredentialRow {
     /// since the registry existed.
     pub rotated_at: Option<DateTime<Utc>>,
     pub notes: String,
+    /// When the registry was told nothing reads this credential any
+    /// more; `None` = live. Set ONLY by the retire door (`POST
+    /// /api/credentials/{id}/retire`, one `credential.retired` fact,
+    /// stamped with that fact's own instant) — and once, for
+    /// `dauld-github-token`, by the migration that added the column,
+    /// whose retirement was prose in `notes` (backlog eb88a82a). The
+    /// row stays, as a revoked credential's always has (202609031700);
+    /// `boss tenant export` writes no retired row into a seed.
+    /// `#[serde(default)]`: a reader built before the column (or a
+    /// server answering without it) reads every row as live, which is
+    /// what it was before this car.
+    #[serde(default)]
+    pub retired_at: Option<DateTime<Utc>>,
+}
+
+/// The event a retirement leaves: one `credential.retired` per row the
+/// retire door moved from live to retired, carrying `credential_id`, the
+/// caller's `reason` and `retired_by` (the stamp's actor); the row's
+/// `retired_at` is the event's own timestamp, so a replay sets the same
+/// instant the door did. A retire of a row already retired records
+/// nothing (backlog eb88a82a).
+pub const CREDENTIAL_RETIRED: &str = "credential.retired";
+
+/// The most a retirement's `reason` may carry. It rides on an event the
+/// log keeps forever, so it is bounded before the write (builder rule
+/// 21.1); a sentence or two says why nothing reads the credential.
+pub const RETIRE_REASON_MAX: usize = 1000;
+
+/// What the retire door did: the row as it now stands, and whether this
+/// call recorded the retirement (`false` = it was already retired, and
+/// the call left no second fact).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Retirement {
+    pub row: CredentialRow,
+    pub recorded: bool,
 }
 
 /// The event a declaration leaves: one `credential.declared` per row
@@ -225,8 +260,24 @@ pub struct CredentialBatch {
 
 /// What a batch did: how many rows it received and how many it
 /// inserted (the rest were already there and kept as they were).
+///
+/// A RETIRED ID STAYS RETIRED (backlog eb88a82a). A declaration naming
+/// an id the registry holds retired is a kept row like any other —
+/// insert-if-absent never touches a held row, so `retired_at` survives
+/// and no `credential.declared` fact is left — and the id is NAMED in
+/// `kept_retired`, so a seed that still declares a credential the
+/// record says nothing reads is seen, not silently absorbed. Kept
+/// rather than refused because the batch is one transaction: refusing
+/// would fail every other row of a tenant's publish over a contradiction
+/// the registry already resolves in the record's favour.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CredentialsBatchOutcome {
     pub received: usize,
     pub inserted: usize,
+    /// Declared ids the registry holds retired, kept retired, in the
+    /// batch's order. `#[serde(default)]` so an answer from a server
+    /// built before this field reads as none; omitted when empty, so a
+    /// batch naming no retired id answers exactly as it did before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_retired: Vec<String>,
 }

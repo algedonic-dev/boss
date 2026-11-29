@@ -130,6 +130,7 @@ async fn file(wire: &crate::steps::Wire, metadata: Value) -> Result<String> {
             source: None,
             area: None,
             defect_class: None,
+            not_duplicate: Default::default(),
         },
     )
     .await

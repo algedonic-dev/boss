@@ -1,0 +1,43 @@
+# Read the build node's worker and gate scheduling every fifteen
+# minutes, so a builder or gate refused for capacity is a packet and not
+# an exit 75 somebody notices (backlog 2b7c78f8, part 4).
+#
+# THE GAP. On 2026-11-21 builders exited 75 after a 300 s scheduler
+# wait and a gate sat Unschedulable on w-1; nothing said so. Car 75dc7942
+# landed the reader, the read-only verb check-pod-scheduling, and the
+# item's source check of 2026-11-25 measured that no rule ever filed it.
+#
+# THE DATA. The node (w-1, the build node: infra/estate/estate.toml) and
+# the bound (10 minutes, the item's own chosen threshold, which the
+# verb's file names as "supplied as registry data by its eventual
+# caller") are this rule's args. A second node is a second rule.
+#
+# WHY FIFTEEN MINUTES. The forge runner walks its queue serially, so
+# every read waits behind and delays whatever is ahead of it (a
+# converge): measured 2026-09-19, run-car-probe at hourly was 171 of 300
+# requests. Fifteen minutes is 96 short reads a day — five bounded
+# kubectl GETs each — and a refusal past ten minutes is seen within
+# twenty-five. Faster wants the queue depth read first.
+#
+# NO GUARD. The check is read-only and idempotent; a `NOT open_*` guard
+# would let one unfinished request retire the cadence
+# (`a-dedup-guard-silently-retires-a-cadence`). The subject
+# `pod-scheduling-w-1` is this rule's alone, so the silence sweep derives
+# an `ops-request/pod-scheduling-w-1` cadence and a reader that stops
+# running is itself noticed.
+[[rule]]
+name = "a-capacity-refusal-on-the-build-node-is-read-every-fifteen-minutes"
+why = """
+A TIMER: "fifteen minutes passed" is no packet's event, and the
+condition read is a LEVEL outside the system (EXTERNAL INGRESS) — a
+Kubernetes Pod the scheduler cannot place — which no Workflow
+consequence can observe. Asked for on backlog 2b7c78f8 (part 4: a
+capacity alarm when a worker or gate waits for capacity past N
+minutes). It files the read-only check-pod-scheduling verb for the
+forge; a-capacity-refusal-on-the-build-node-is-alarmed judges each
+answer. One firing spawns one ops-request; it adds no routing.
+"""
+schedule = { cadence = "every-15-minutes", anchor_date = "2026-11-27" }
+[[rule.do]]
+handler = "jobs.spawn"
+args = { kind = '"ops-request"', subject_kind = '"custom"', subject = '"pod-scheduling-w-1"', title = '"read whether a builder or gate waits on w-1 for capacity past ten minutes"', "metadata.host" = '"forge"', "metadata.verb" = '"check-pod-scheduling"', "metadata.args" = '["w-1", "10"]', "metadata.area" = '"platform"' }

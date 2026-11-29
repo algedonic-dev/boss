@@ -49,6 +49,7 @@ impl Fixture {
             "trunk-ref.sh",
             "public-mirror.sh",
             "scanned.sh",
+            "extensible-fixtures.py",
         ] {
             copy(
                 &root.join("infra/lint/lib").join(lib),
@@ -173,6 +174,78 @@ fn the_other_meanings_of_machine_pass_in_an_added_file() {
         out.contains("scanned"),
         "a scanning lint says what it scanned: {out}"
     );
+}
+
+#[test]
+fn the_live_policy_scope_reference_passes_only_as_an_exact_rust_code_token() {
+    let f = Fixture::new("policy-scope", &[("README.md", "base\n")], true);
+    f.write(
+        "crates/read.rs",
+        "let scope = Scope::Territory;\nmatch scope { Scope::Territory => false, _ => true }\n",
+    );
+    let (code, out) = f.lint();
+    assert_eq!(
+        code, 0,
+        "the live policy enum is not a factory place: {out}"
+    );
+}
+
+#[test]
+fn policy_compatibility_does_not_excuse_prose_neighbours_or_other_retired_words() {
+    let f = Fixture::new("policy-scope-neighbours", &[("README.md", "base\n")], true);
+    let cases = [
+        ("crates/plain.rs", "let territory = 0;\n", 1),
+        ("docs/prose.md", "Scope::Territory is a region.\n", 1),
+        ("apps/other.ts", "const s = Scope::Territory;\n", 1),
+        (
+            "crates/lookalike.rs",
+            "let s = CustomScope::Territory;\n",
+            1,
+        ),
+        ("crates/prefix.rs", "let s = other::Scope::Territory;\n", 1),
+        ("crates/suffix.rs", "let s = Scope::Territory::Other;\n", 1),
+        (
+            "crates/sameline.rs",
+            "let s = Scope::Territory; let territory = 0;\n",
+            1,
+        ),
+        (
+            "crates/mover.rs",
+            "let s = Scope::Territory; let mover = 0;\n",
+            1,
+        ),
+        (
+            "crates/executor.rs",
+            "let s = Scope::Territory; let kind = ExecutorKind::Machine;\n",
+            1,
+        ),
+        ("crates/comment.rs", "// Scope::Territory\n", 1),
+        ("crates/string.rs", "let s = \"Scope::Territory\";\n", 1),
+        (
+            "crates/raw.rs",
+            "let s = r#\"an embedded \" Scope::Territory\"#;\n",
+            1,
+        ),
+        ("crates/block.rs", "/*\nScope::Territory\n*/\n", 2),
+        (
+            "crates/adjacent.rs",
+            "let s = Scope::Territory; // territory\n",
+            1,
+        ),
+        ("crates/raw_ident.rs", "let s = r#Scope::Territory;\n", 1),
+        ("crates/wrong_case.rs", "let s = Scope::territory;\n", 1),
+    ];
+    for (path, source, _) in cases {
+        f.write(path, source);
+    }
+    let (code, out) = f.lint();
+    assert_eq!(code, 1, "{out}");
+    for (path, _, line) in cases {
+        assert!(
+            out.contains(&format!("{path}:{line}:")),
+            "{path} must remain refused: {out}"
+        );
+    }
 }
 
 /// Station tree T4 (backlog 3c5115ee): an added CODE file may not use

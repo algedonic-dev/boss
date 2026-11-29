@@ -39,6 +39,31 @@ Reading a host is an **ops-request**, never ssh: `boss ops <host>
 and boss-gcp's journals are also readable over HTTP on `:19531`
 (`infra/forge/OPERATIONS.md` §Reading the host from the pod).
 
+### Count open packets near the packet budget
+
+```sh
+boss-api GET '/api/jobs?budget_cohort=true&kind=work-session&partition=real&order=oldest'
+```
+
+The response reports three disjoint counts. `warning_band` covers rows
+from `warning_band_from_bytes` (half the event bound), inclusive, up to
+`near_budget_from_bytes`, exclusive. `near_budget` covers rows from that
+threshold up to the budget, exclusive. `at_or_over_budget` covers rows at
+or above the budget. The endpoint measures each current row as a
+`jobs.job.updated` event with the request's actor, the current wall time
+and the packet's partition, using the outbox encoder. The reported
+thresholds and counts apply to that measurement. A future write can carry
+a different row or envelope.
+
+The normal job list read scope and filters apply. The endpoint measures
+one open-job page of up to 32 rows. Use `page.examined` and `page.has_more`
+to read the coverage. An offset of zero with `has_more: false` covers
+every matching visible row at the time of the page read. Use `limit` and
+`offset` for further pages. Separate requests observe separate snapshots,
+so adding their counts can miss or double-count packets if the rows change.
+The response contains aggregate counts and page coverage. A denied read
+answers 403.
+
 ---
 
 ## Backup

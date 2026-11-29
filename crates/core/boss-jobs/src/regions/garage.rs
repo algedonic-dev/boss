@@ -432,6 +432,7 @@ mod tests {
             reason: "independent review".into(),
             kind: crate::yard::CarHoldKind::Operator,
             release: None,
+            owed: None,
             auto_release: None,
         });
         let cars = vec![(car, steps)];

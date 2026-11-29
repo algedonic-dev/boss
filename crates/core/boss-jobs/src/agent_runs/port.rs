@@ -22,7 +22,10 @@ use boss_core::agent::{AgentCaps, AgentLoad, BudgetDecision};
 use chrono::{DateTime, Utc};
 
 use super::profile::{RunProfile, WorkProfile};
-use super::types::{AgentRun, NewAgentRun, RateCardRow, RunFilter, TokenUsage};
+use super::types::{
+    AgentRun, CACHE_WRITE_PRICING_KEY, NewAgentRun, RateCardRow, RunFilter, TokenUsage,
+    cache_write_lifetimes,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentRunError {
@@ -268,6 +271,12 @@ pub fn validate(run: &NewAgentRun) -> Result<(), AgentRunError> {
                 .into(),
         ));
     }
+    if run.detail.get(CACHE_WRITE_PRICING_KEY).is_some() {
+        return Err(AgentRunError::BadRequest(format!(
+            "{CACHE_WRITE_PRICING_KEY} belongs to the recorder; submit measured counts only"
+        )));
+    }
+    cache_write_lifetimes(run).map_err(AgentRunError::BadRequest)?;
     Ok(())
 }
 

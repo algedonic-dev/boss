@@ -83,6 +83,10 @@ pub const TREE_WIDE_TEST_PATTERN: &str = "TREE_WIDE_TEST_PATTERN";
 /// The gate.sh variable holding the `src/` crate-pin marker's pattern:
 /// a test `--lint` runs when the tree implies its crate (backlog e2d091f7).
 pub const CRATE_PIN_TEST_PATTERN: &str = "CRATE_PIN_TEST_PATTERN";
+/// The gate.sh variable holding the `tests/` crate-pin marker's pattern:
+/// a whole tests/ file `--lint` runs when the tree implies its crate
+/// (backlog 136d6b5b).
+pub const CRATE_PIN_FILE_PATTERN: &str = "CRATE_PIN_FILE_PATTERN";
 
 /// A tree-wide pin marker's pattern — the ERE `infra/gate.sh` assigns as
 /// `<name>='<ERE>'` and runs the pins by (`tree_wide_pins`) — read out

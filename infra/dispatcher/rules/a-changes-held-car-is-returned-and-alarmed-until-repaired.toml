@@ -1,8 +1,7 @@
 # Every hour, each HELD car whose review stands at a CHANGES verdict is
 # judged again: its item's build goes back to its station by the same
-# judgement the verdict's own rule makes, and a car that has gone
-# `alarm_hours` with no repair gate-run since the verdict files one alarm
-# naming it (backlog 205ce78a).
+# judgement the verdict's own rule makes. A CHANGES that has stood at the
+# recorded held head for `alarm_hours` files one alarm (205ce78a, 8493ca22).
 #
 # THE CASE. Measured 2026-11-21 16:14-16:30Z (triage run 85bad576, 15
 # held CHANGES cars read whole): 11 were stranded. Seven had been
@@ -17,19 +16,20 @@
 # THE RETURN reuses the verdict rule's functions (`changes_of`,
 # `owed_item`, `return_build`), so the two cannot judge one car two ways;
 # the sweep adds one case, a build this verdict returned that was taken
-# again by a run that has since CLOSED. THE ALARM reads the repair's own
-# record: a gate-run on the car's branch opened after the verdict ends the
-# wait. One alarm per car, held while it stays open; closing it re-arms.
+# again by a run that has since CLOSED. THE ALARM uses the hold's recorded
+# head, which a parked repair or refresh can advance. One alarm per car,
+# held while it stays open. Closing it re-arms.
 #
 # The pull half — a returned repair drains before fresh work of its
-# priority — is the station queue's discipline (boss-jobs
-# `station_queue::order_returns_first`), not a rule.
+# rank, and a CHANGES repair ranks a level above its item — is the
+# station queue's discipline (boss-jobs `station_queue::order_owed_first`),
+# not a rule.
 [[rule]]
 name = "a-changes-held-car-is-returned-and-alarmed-until-repaired"
 why = """
 A TIMER over an ABSENCE, the standing exemption: the conditions are a
 pull and a repair that did NOT happen, and no event says "twelve hours
-passed and no gate-run was opened on this car" or "the run this build
+passed at the reviewed head of this held car" or "the run this build
 waited on closed". Its event twin acts only on the verdict's own write.
 Measured 2026-11-21 (backlog 205ce78a): 11 of 15 held CHANGES cars
 stranded, the oldest eight days, four of them on a build active on a

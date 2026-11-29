@@ -424,6 +424,7 @@ mod owner_order_tests {
                 rotation_policy: "on-demand".into(),
                 rotated_at: None,
                 notes: String::new(),
+                retired_at: None,
             }]);
             let attempt = uuid::Uuid::new_v4();
             let packet = uuid::Uuid::new_v4();

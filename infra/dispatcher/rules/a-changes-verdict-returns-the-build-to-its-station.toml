@@ -1,5 +1,5 @@
-# A reviewer's CHANGES verdict on a held car returns its item's build to
-# the item's station, where a builder pulls it as that car's repair
+# A reviewer's CHANGES verdict returns its item's build to the item's
+# station as a repair candidate, rechecked at the claim door
 # (backlog c2b21676, part 2 of eb86a174 "the factory routes stranded
 # work itself").
 #
@@ -19,9 +19,9 @@
 #
 # WHAT IT DOES. On the verdict's own write (the trigger the release rule
 # reads, narrowed to `changes`), the handler reads the car and asks the
-# repair door's own facts of it: open, held at its review step, the
+# repair door's shared review binding and release guard: open, unreleased, the
 # verdict from the reviewer that step was dispatched to and not the
-# car's builder run, at the head the hold stands at, and naming its
+# car's builder run, at the bound review head when present, and naming its
 # item as `backlog_item` or, for one piece of it, `partial_item`
 # (backlog 390f9e55). Then the item's `build`: an ACTIVE build whose
 # run edge names no OPEN run is released to `ready` and nobody's — the
@@ -37,8 +37,13 @@
 # admits can do the repair. The builder is named in the note for the
 # reader, not as an assignee.
 #
-# WHAT IT LEAVES. A RELEASE (the release rule's), a car not held or
-# held at another head (the repair is in, or owes a review), a verdict
+# An unbound candidate records requires_forge_head_check: the handler has
+# observed no forge head. Dispatch judges at the matching green when one
+# exists, else at the twice-read forge; an owed review repair separately
+# observes and rechecks the forge continuation before briefing a checkout.
+#
+# WHAT IT LEAVES. A released review, a car bound at another head
+# (the repair is in, or owes a review), a verdict
 # from a run the review step does not name, a car answering no item
 # (the repair door reads `backlog_item` and `partial_item`), an item
 # build not open, and a build whose run edge names an
@@ -61,9 +66,12 @@ item 76f89301's build stayed active on an actor whose run had closed,
 so the repair the door would admit was reachable only by a conductor
 reading the car. The reaction is a return to the station, never a
 nomination; the repair door (`boss dispatch`) judges the repair when
-the step is pulled.
+the step is pulled. A bound review uses hold_sha; an unbound candidate
+is judged at a matching green, else the door's fresh double forge read.
+The door separately observes and rechecks the forge continuation before
+briefing an owed review repair. This station return grants no repair authority.
 """
-version = 1
+version = 3
 on_event = "jobs.job.updated"
 when = 'kind = "agent-run" AND metadata.review.car > "" AND metadata.review.verdict = "changes"'
 [[rule.do]]

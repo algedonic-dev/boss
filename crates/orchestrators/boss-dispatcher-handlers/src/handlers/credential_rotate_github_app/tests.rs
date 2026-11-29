@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::handlers::credential_issuer::{GitHubApi, GitHubAppRoot, Unconfigured};
+use crate::handlers::credential_subject::stub::{About, steerings};
 use crate::handlers::github_stub::{self, APP_ID, GitHubStub, INSTALLATION_ID};
 use std::sync::Mutex;
 
@@ -93,6 +94,7 @@ struct Jobs {
     steps: Arc<Mutex<Vec<(String, String)>>>,
     writes: Captured,
     rotations: Captured,
+    about: About,
 }
 
 impl Jobs {
@@ -139,6 +141,8 @@ async fn jobs(step_statuses: &[(&str, &str)]) -> Jobs {
     let writes: Captured = Default::default();
     let rotations: Captured = Default::default();
     let slug_of = |sid: &str| sid.trim_start_matches("step-").to_string();
+    let about = About::of(CREDENTIAL);
+    let about_get = about.clone();
     let (st_get, st_put) = (steps.clone(), steps.clone());
     let (w_put, w_merge) = (writes.clone(), writes.clone());
     let rot = rotations.clone();
@@ -146,7 +150,7 @@ async fn jobs(step_statuses: &[(&str, &str)]) -> Jobs {
         .route(
             "/api/jobs/{id}",
             get(move |Path(id): Path<String>| {
-                let st = st_get.clone();
+                let (st, ab) = (st_get.clone(), about_get.clone());
                 async move {
                     let steps: Vec<JsonValue> = st
                         .lock()
@@ -156,7 +160,7 @@ async fn jobs(step_statuses: &[(&str, &str)]) -> Jobs {
                             json!({"id": format!("step-{slug}"), "spec_slug": slug, "status": status})
                         })
                         .collect();
-                    Json(json!({"id": id, "metadata": {}, "steps": steps}))
+                    Json(ab.stamp(json!({"id": id, "metadata": {}, "steps": steps})))
                 }
             }),
         )
@@ -227,6 +231,7 @@ async fn jobs(step_statuses: &[(&str, &str)]) -> Jobs {
         steps,
         writes,
         rotations,
+        about,
     }
 }
 
@@ -284,7 +289,11 @@ fn tick_ctx() -> InvocationContext {
     }
 }
 
-fn scope_ctx(metadata: JsonValue) -> InvocationContext {
+fn scope_ctx(mut metadata: JsonValue) -> InvocationContext {
+    // The scope step restates the Subject unless the test says otherwise.
+    if metadata.get("credential").is_none() {
+        metadata["credential"] = json!(CREDENTIAL);
+    }
     InvocationContext {
         event_timestamp: None,
         rule_name: "broker-rotates-the-github-dr-push-token".into(),
@@ -863,6 +872,41 @@ async fn a_scope_naming_a_token_the_broker_cannot_revoke_is_refused_before_the_m
     assert_eq!(gh.minted(), 1, "only the fixture's own mint");
 }
 
+/// Backlog fb38a691. The packet's Subject is the credential: a scope step
+/// edited to name another one, or another Subject's scope step naming this
+/// token, mints nothing at GitHub and ends nothing there.
+#[tokio::test]
+async fn a_packet_steered_off_its_subject_mints_nothing_and_revokes_nothing() {
+    for (subject, restated) in steerings(CREDENTIAL) {
+        // As the firing carries it, and as the record holds it.
+        for on_the_packet in [false, true] {
+            let gh = github_stub::serve(&[REPO]).await;
+            let old = a_live_token(&gh).await;
+            let api = jobs(PENDING).await;
+            let secrets = Arc::new(FakeSecrets::default());
+            secrets.seed(KEY, &old);
+            let mut ctx = scope_ctx(json!({}));
+            if on_the_packet {
+                api.about.set(&subject, restated.clone());
+            } else {
+                ctx.event_payload["subject_id"] = json!(subject);
+                ctx.event_payload["metadata"]["credential"] = restated.clone();
+            }
+            let h = CredentialRotateGitHubApp::new(api.url.clone(), issuer(&gh), secrets.clone());
+            let r = h.invoke(&args(&[]), &ctx).await;
+            let why = format!("{subject} restated {restated}, on_the_packet {on_the_packet}");
+            assert!(
+                r.as_ref().is_err_and(HandlerError::is_permanent),
+                "{why}: {r:?}"
+            );
+            assert_eq!(gh.minted(), 1, "only the fixture's own mint: {why}");
+            assert!(gh.state.lock().unwrap().live.contains(&old), "{why}");
+            assert_eq!(secrets.writes(), 0, "{why}");
+            assert!(api.phases().is_empty(), "{why}");
+        }
+    }
+}
+
 /// The App is the one root; an installation is per organisation. A rule
 /// row that names `installation_id` mints for THAT installation — a
 /// customer's org later — with no code and no new root key; one that
@@ -940,12 +984,16 @@ async fn a_credential_with_no_registry_row_mints_nothing() {
         }
         a
     };
+    let mut scope = scope_ctx(json!({"credential": "github-undeclared-token"}));
+    scope.event_payload["subject_id"] = json!("github-undeclared-token");
     for (a, ctx) in [
         (undeclared(refresh_args()), tick_ctx()),
-        (undeclared(args(&[])), scope_ctx(json!({}))),
+        (undeclared(args(&[])), scope),
     ] {
         let api = jobs(PENDING).await;
         let secrets = Arc::new(FakeSecrets::default());
+        api.about
+            .set("github-undeclared-token", json!("github-undeclared-token"));
         let h = CredentialRotateGitHubApp::new(api.url.clone(), issuer(&gh), secrets.clone());
         let err = h.invoke(&a, &ctx).await.expect_err("no row");
         assert!(matches!(err, HandlerError::Permanent(_)), "{err:?}");

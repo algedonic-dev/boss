@@ -45,7 +45,8 @@
 //!   that the checkout's HEAD holds the car, and says nothing about its
 //!   other refs. No relative date (`--since`, `--until`), which reads
 //!   the clock;
-//! - a connective: `|`, `&&`, `||`, `;`, a newline, `!` and `{ … }`;
+//! - a connective: `|`, `&&`, `||`, `;`, a newline, `!` and `{ … }`,
+//!   nested at most [`MAX_GROUP_DEPTH`] deep;
 //! - a redirection to `/dev/null` or of descriptor 1 or 2 to the other.
 //!
 //! Everything else refuses, including `if`, `case`, `for`, `while`,
@@ -71,6 +72,24 @@ pub fn reads_only_git_objects(probe: &str) -> bool {
 /// `Ok` only when `probe` invokes `git` and every word of it meets the
 /// grammar above; otherwise the first place the text left it.
 pub fn git_objects_only(probe: &str) -> Result<(), Refused> {
+    parse(probe).map(|_| ())
+}
+
+/// THE PATTERN OPERANDS of every `grep` and `git grep` in `probe`, as
+/// `[start, end)` character spans of the words the shell hands them —
+/// or `None` when `probe` leaves the grammar above (backlog 1389eb0b,
+/// review a2a34d05). A word here has no expansion, so each span is a
+/// literal grep only MATCHES: [`super::names_an_actor`] scans every
+/// other character of the probe. The role is read by the same
+/// argument check that admits the command ([`grep_args`],
+/// [`git_grep`]), never by a word's distance from `grep`: a file, a
+/// pathspec or a printed operand beside a pattern is not one.
+pub(crate) fn grep_patterns(probe: &str) -> Option<Vec<(usize, usize)>> {
+    parse(probe).ok()
+}
+
+/// [`git_objects_only`], keeping the grep pattern spans it read.
+fn parse(probe: &str) -> Fit<Vec<(usize, usize)>> {
     let mut lexer = Lexer {
         chars: probe.chars().collect(),
         at: 0,
@@ -82,13 +101,15 @@ pub fn git_objects_only(probe: &str) -> Result<(), Refused> {
         chars: &lexer.chars,
         at: 0,
         reads_git: false,
+        patterns: Vec::new(),
+        depth: 0,
     };
     parser.list()?;
     if parser.at != toks.len() {
         return Err(parser.refused());
     }
     if parser.reads_git {
-        Ok(())
+        Ok(parser.patterns)
     } else {
         Err(Refused::NoGit)
     }
@@ -427,7 +448,23 @@ struct Parser<'t> {
     chars: &'t [char],
     at: usize,
     reads_git: bool,
+    /// The `[start, end)` spans of every grep pattern operand read so far.
+    patterns: Vec<(usize, usize)>,
+    /// How many `{ … }` groups enclose the token being read.
+    depth: usize,
 }
+
+/// THE DEEPEST `{ … }` NESTING THE GRAMMAR READS (review dcfb7437 on car
+/// d9487292). The parser descends into a group by recursion, and since
+/// backlog 1389eb0b [`super::names_an_actor`] runs it on every probe
+/// `boss gate` admits — before the forge lookup and before any packet
+/// is filed — so an unbounded descent let a probe of nested groups
+/// overflow the stack in input validation. Past this depth the text
+/// leaves the grammar like any other shape it does not read: the actor
+/// scan then reads the whole probe, and `boss prove` keeps the recorded
+/// host. No probe this file's tests record as accepted nests a group in
+/// another; eight is room to spare, at a few hundred stack bytes a level.
+pub(crate) const MAX_GROUP_DEPTH: usize = 8;
 
 impl<'t> Parser<'t> {
     /// Refused at the token the parser stands on, or at the end of the
@@ -510,11 +547,15 @@ impl<'t> Parser<'t> {
 
     /// A `{ … }` group or a simple command. No `if`, `case` or loop: of
     /// the 497 newest closed cars' probes, none that this grammar could
-    /// otherwise read needed one.
+    /// otherwise read needed one. A group opened past [`MAX_GROUP_DEPTH`]
+    /// refuses at its `{`.
     fn command(&mut self) -> Fit<()> {
         if self.peek_keyword() == Some("{") {
+            self.fit(self.depth < MAX_GROUP_DEPTH)?;
             self.at += 1;
+            self.depth += 1;
             self.list()?;
+            self.depth -= 1;
             self.expect_keyword("}")
         } else {
             self.simple()
@@ -524,53 +565,59 @@ impl<'t> Parser<'t> {
     fn simple(&mut self) -> Fit<()> {
         let first = self.at;
         let mut words = Vec::new();
-        while let Some(Tok::Word(w)) = self.peek() {
-            words.push(w);
+        while let Some((start, Tok::Word(w))) = self.toks.get(self.at) {
+            words.push((*start, w));
             self.at += 1;
         }
-        let Some((program, args)) = words.split_first() else {
+        let Some(((_, program), args)) = words.split_first() else {
             return Err(self.refused());
         };
-        let fits = program.plain
-            && (program.text == "echo" || !args.iter().any(|w| w.status))
-            && self.fits(&program.text, args);
-        if fits {
+        let patterns = (program.plain
+            && (program.text == "echo" || !args.iter().any(|(_, w)| w.status)))
+        .then(|| self.fits(&program.text, args))
+        .flatten();
+        if let Some(patterns) = patterns {
+            self.patterns
+                .extend(patterns.into_iter().map(|i| (args[i].0, args[i].1.end)));
             return Ok(());
         }
         // The command as the probe spells it, from its first word to the
         // end of its last.
-        let end = words.last().map_or(self.chars.len(), |w| w.end);
+        let end = words.last().map_or(self.chars.len(), |(_, w)| w.end);
         Err(Refused::Command {
             command: spelled(self.chars, self.toks[first].0, end),
         })
     }
 
-    /// Whether `program` takes these arguments.
-    fn fits(&mut self, program: &str, args: &[&Word]) -> bool {
-        let args: Vec<&str> = args.iter().map(|w| w.text.as_str()).collect();
+    /// Whether `program` takes these arguments: `None` when it does not,
+    /// else the indices of the arguments that are a grep's pattern.
+    fn fits(&mut self, program: &str, args: &[(usize, &Word)]) -> Option<Vec<usize>> {
+        let args: Vec<&str> = args.iter().map(|(_, w)| w.text.as_str()).collect();
+        let none = |ok: bool| ok.then(Vec::new);
         match program {
-            "echo" => true,
+            "echo" => Some(Vec::new()),
             // `%(…)T` is the host's clock in the host's zone.
-            "printf" => args
-                .first()
-                .is_some_and(|f| !f.starts_with('-') && !reads_the_clock(f)),
-            "exit" => matches!(args.as_slice(), [] | [_]) && args.iter().all(|n| digits(n)),
-            "true" | "false" | ":" => args.is_empty(),
-            "set" => set_args(&args),
+            "printf" => none(
+                args.first()
+                    .is_some_and(|f| !f.starts_with('-') && !reads_the_clock(f)),
+            ),
+            "exit" => none(matches!(args.as_slice(), [] | [_]) && args.iter().all(|n| digits(n))),
+            "true" | "false" | ":" => none(args.is_empty()),
+            "set" => none(set_args(&args)),
             "grep" => grep_args(&args),
-            "jq" => jq_args(&args),
-            "wc" => args.iter().all(|a| {
+            "jq" => none(jq_args(&args)),
+            "wc" => none(args.iter().all(|a| {
                 matches!(
                     *a,
                     "-l" | "-c" | "-w" | "-m" | "--lines" | "--bytes" | "--words" | "--chars"
                 )
-            }),
-            "head" | "tail" => head_args(&args, program == "tail"),
+            })),
+            "head" | "tail" => none(head_args(&args, program == "tail")),
             "git" => {
                 self.reads_git = true;
                 git_args(&args)
             }
-            _ => false,
+            _ => None,
         }
     }
 }
@@ -679,7 +726,10 @@ fn head_args(args: &[&str], tail: bool) -> bool {
 /// `grep` filtering its stdin: one pattern (or `-e` patterns only), and
 /// only options that shape the match. No file, no directory, no
 /// `-f FILE`, and no long option but the ones spelled here in full.
-fn grep_args(args: &[&str]) -> bool {
+/// `Some` names the arguments that ARE a pattern: the positional one,
+/// the word after `-e`, and the word carrying an attached `-e…` or
+/// `--regexp=…`.
+fn grep_args(args: &[&str]) -> Option<Vec<usize>> {
     const LONG: [&str; 17] = [
         "--quiet",
         "--silent",
@@ -705,24 +755,25 @@ fn grep_args(args: &[&str]) -> bool {
         "--before-context=",
         "--context=",
     ];
-    let (mut patterns, mut positionals, mut dashes) = (false, 0, false);
+    // `-e` patterns, and the positional words, by index.
+    let (mut patterns, mut positionals, mut dashes) = (Vec::new(), Vec::new(), false);
     let mut i = 0;
     while i < args.len() {
         let s = args[i];
         i += 1;
         if dashes {
-            positionals += 1;
+            positionals.push(i - 1);
             continue;
         }
         if s == "--" {
             dashes = true;
         } else if s.starts_with("--") {
             if s.starts_with("--regexp=") {
-                patterns = true;
+                patterns.push(i - 1);
             } else if !LONG.contains(&s)
                 && !VALUED.iter().any(|v| s.strip_prefix(v).is_some_and(digits))
             {
-                return false;
+                return None;
             }
         } else if s.len() > 1 && s.starts_with('-') {
             for (at, c) in s.char_indices().skip(1) {
@@ -738,7 +789,7 @@ fn grep_args(args: &[&str]) -> bool {
                         digits(rest)
                     };
                     if !ok {
-                        return false;
+                        return None;
                     }
                     break;
                 }
@@ -746,21 +797,27 @@ fn grep_args(args: &[&str]) -> bool {
                     if rest.is_empty() {
                         i += 1;
                         if i > args.len() {
-                            return false;
+                            return None;
                         }
                     }
-                    patterns = true;
+                    // The rest of this word, or else the whole next one.
+                    patterns.push(i - 1);
                     break;
                 }
-                return false;
+                return None;
             }
         } else if !s.starts_with('-') {
-            positionals += 1;
+            positionals.push(i - 1);
         } else {
-            return false;
+            return None;
         }
     }
-    positionals == usize::from(!patterns)
+    // With no `-e`, the one positional word is the pattern; with one,
+    // there may be none, since a positional would be a FILE.
+    (positionals.len() == usize::from(patterns.is_empty())).then(|| {
+        patterns.extend(positionals);
+        patterns
+    })
 }
 
 /// `jq` filtering its stdin: one program, options that shape output,
@@ -841,19 +898,19 @@ fn jq_program_reads_only_its_input(program: &str) -> bool {
 
 /// A git read of objects at literally spelled revisions, and nothing
 /// about this checkout: not its worktree, index, config-driven diff
-/// drivers, local or remote-tracking refs, or a file.
-fn git_args(args: &[&str]) -> bool {
+/// drivers, local or remote-tracking refs, or a file. `Some` names the
+/// arguments that are a `git grep` pattern, as [`grep_args`] does.
+fn git_args(args: &[&str]) -> Option<Vec<usize>> {
     let skip = usize::from(args.first() == Some(&"--no-pager"));
-    let Some((sub, rest)) = args[skip..].split_first() else {
-        return false;
-    };
+    let (sub, rest) = args[skip..].split_first()?;
+    let none = |ok: bool| ok.then(Vec::new);
     match *sub {
-        "show" => git_show(rest),
-        "log" => git_log(rest),
-        "cat-file" => git_cat_file(rest),
-        "rev-parse" => git_rev_parse(rest),
-        "grep" => git_grep(rest),
-        _ => false,
+        "show" => none(git_show(rest)),
+        "log" => none(git_log(rest)),
+        "cat-file" => none(git_cat_file(rest)),
+        "rev-parse" => none(git_rev_parse(rest)),
+        "grep" => git_grep(rest).map(|p| p.into_iter().map(|i| i + skip + 1).collect()),
+        _ => None,
     }
 }
 
@@ -991,7 +1048,11 @@ fn git_rev_parse(args: &[&str]) -> bool {
 
 /// `git grep [options] <pattern> <revision>… [-- <path>…]` — at least
 /// one literal revision, since without one git grep reads the worktree.
-fn git_grep(args: &[&str]) -> bool {
+/// `Some` names the arguments that are its pattern: the first
+/// positional word when no `-e` came before it, the word after `-e`,
+/// and a word carrying `-e…` or `--regexp=…`. A revision or a path is
+/// not one.
+fn git_grep(args: &[&str]) -> Option<Vec<usize>> {
     const LONG: [&str; 14] = [
         "--quiet",
         "--count",
@@ -1008,18 +1069,18 @@ fn git_grep(args: &[&str]) -> bool {
         "--perl-regexp",
         "--full-name",
     ];
-    let (mut patterns, mut pattern, mut revs) = (false, false, 0);
+    let (mut patterns, mut revs) = (Vec::new(), 0);
     let mut i = 0;
     while i < args.len() {
         let s = args[i];
         i += 1;
         if s == "--" {
-            return revs > 0 && args[i..].iter().all(|p| is_path(p));
+            return (revs > 0 && args[i..].iter().all(|p| is_path(p))).then_some(patterns);
         } else if s.starts_with("--") {
             if s.starts_with("--regexp=") {
-                patterns = true;
+                patterns.push(i - 1);
             } else if !LONG.contains(&s) {
-                return false;
+                return None;
             }
         } else if s.len() > 1 && s.starts_with('-') {
             for (at, c) in s.char_indices().skip(1) {
@@ -1030,26 +1091,27 @@ fn git_grep(args: &[&str]) -> bool {
                     if s[at + 1..].is_empty() {
                         i += 1;
                         if i > args.len() {
-                            return false;
+                            return None;
                         }
                     }
-                    patterns = true;
+                    // The rest of this word, or else the whole next one.
+                    patterns.push(i - 1);
                     break;
                 }
-                return false;
+                return None;
             }
-        } else if !patterns && !pattern {
+        } else if patterns.is_empty() {
             if s.starts_with('-') {
-                return false;
+                return None;
             }
-            pattern = true;
+            patterns.push(i - 1);
         } else if is_object(s) || is_rev(s) {
             revs += 1;
         } else {
-            return false;
+            return None;
         }
     }
-    revs > 0 && (patterns || pattern)
+    (revs > 0 && !patterns.is_empty()).then_some(patterns)
 }
 
 /// `REV:path` — an object named through a literal revision. The path is
@@ -1901,6 +1963,35 @@ mod tests {
                 assert!(near.chars().count() <= 41, "{near}");
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// A GROUP NESTS AT MOST [`super::MAX_GROUP_DEPTH`] DEEP (review
+    /// dcfb7437). At the bound the text still fits; one more `{` refuses
+    /// AT that `{`, and so does a text nested far enough to have
+    /// overflowed the stack before the bound — an answer, not a crash.
+    #[test]
+    fn a_group_nested_past_the_bound_refuses_at_its_brace() {
+        use super::{MAX_GROUP_DEPTH, Refused, git_objects_only};
+        let nested = |depth: usize| {
+            format!(
+                "{}git show HEAD:a | grep -q b{}",
+                "{ ".repeat(depth),
+                "; }".repeat(depth)
+            )
+        };
+        assert_eq!(git_objects_only(&nested(MAX_GROUP_DEPTH)), Ok(()));
+        for depth in [MAX_GROUP_DEPTH + 1, 100_000] {
+            let probe = nested(depth);
+            match git_objects_only(&probe) {
+                // Each `{ ` is two characters: the first one past the
+                // bound begins at twice the bound.
+                Err(Refused::Shell { at, near }) => {
+                    assert_eq!(at, 2 * MAX_GROUP_DEPTH, "depth {depth}");
+                    assert!(near.starts_with("{ "), "depth {depth}: {near}");
+                }
+                other => panic!("depth {depth}: {other:?}"),
+            }
         }
     }
 

@@ -14,7 +14,7 @@
 use boss_core::actor::ActorId;
 use boss_core::publisher::EventStamp;
 use boss_jobs::agents::automations::{load_automations_dir, platform_automations_path};
-use boss_jobs::agents::{AUTOMATION_DECLARED, AgentsRegistry, PgAgents};
+use boss_jobs::agents::{AUTOMATION_DECLARED, AUTOMATION_PLACED, AgentsRegistry, PgAgents};
 use boss_testing::TestDb;
 
 fn stamp() -> EventStamp {
@@ -24,6 +24,27 @@ fn stamp() -> EventStamp {
 fn bundle() -> Vec<boss_jobs::agents::AutomationActor> {
     load_automations_dir(std::path::Path::new(platform_automations_path()))
         .expect("the in-tree automations bundle loads")
+}
+
+#[test]
+fn the_recorded_unregistered_callers_keep_the_roles_they_sent() {
+    let rows = bundle();
+    for (actor, role) in [
+        ("automation:jobs", "platform-admin"),
+        ("automation:operator-baseline", "platform-admin"),
+        ("automation:account-provisioning", "system"),
+        ("automation:sensor:stripe-sponsorships", "platform-admin"),
+        ("automation:sensor:stripe-payouts", "platform-admin"),
+        ("automation:ops-runner-wake", "audit-readonly"),
+    ] {
+        let row = boss_jobs::agents::automations::row_of_record(&rows, actor)
+            .unwrap_or_else(|| panic!("the measured caller {actor} has no row"));
+        assert_eq!(row.role, role, "{actor}");
+        assert!(row.access_tier.is_none(), "a role row does not mint a tier");
+    }
+    assert!(
+        boss_jobs::agents::automations::row_of_record(&rows, "operator:unidentified").is_none()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -57,6 +78,7 @@ async fn the_bundle_lands_once_at_the_role_its_callers_assert_and_a_narrowed_row
             a.role != "platform-admin"
                 && a.role != "audit-readonly"
                 && a.role != boss_policy_client::User::ANONYMOUS_ROLE
+                && !(a.id == "automation:account-provisioning" && a.role == "system")
         })
         .map(|a| (&a.id, &a.role))
         .collect();
@@ -82,7 +104,8 @@ async fn the_bundle_lands_once_at_the_role_its_callers_assert_and_a_narrowed_row
         families,
         [
             ("automation:dispatcher", "automation:rule:"),
-            ("automation:ops-runner", "automation:ops-runner:")
+            ("automation:ops-runner", "automation:ops-runner:"),
+            ("automation:sensor", "automation:sensor:")
         ]
     );
 
@@ -304,6 +327,89 @@ async fn a_recorded_tier_round_trips_and_only_auditor_is_recordable() {
     assert!(
         why.contains("automation:yard-mover") && why.contains("operator"),
         "{why}"
+    );
+}
+
+/// THE LIVE ROWS ARE PLACED THROUGH THE SEED'S OWN DOOR (backlog
+/// 096a4354). Every row the registry held before the `station` column
+/// (migration 20261108044535) holds none, and an insert-if-absent seed
+/// would never give it one: 46 such rows on the live instance. The next
+/// start places each where its bundle row stands, in the seed's
+/// transaction, with one `automation.placed` fact apiece; a narrowed
+/// role survives the placement; and the start after that places nothing
+/// and records nothing — the backfill is idempotent, not a migration.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rows_that_predate_the_station_column_are_placed_once() {
+    let db = TestDb::new().await;
+    let registry = PgAgents::new(db.pool.clone());
+    let declared = bundle();
+    registry
+        .declare_automations(&declared, &stamp())
+        .await
+        .expect("a fresh database takes the bundle");
+    // The live shape: the rows as they stood before the column, and one
+    // role an operator narrowed.
+    sqlx::query("UPDATE automation_actors SET station = NULL")
+        .execute(&db.pool)
+        .await
+        .expect("clear every station");
+    sqlx::query("UPDATE automation_actors SET role = 'audit-readonly' WHERE id = $1")
+        .bind("automation:recovery-kit")
+        .execute(&db.pool)
+        .await
+        .expect("narrow one row");
+
+    let placed = registry
+        .declare_automations(&declared, &stamp())
+        .await
+        .expect("the start that places");
+    let mut want: Vec<&str> = declared.iter().map(|d| d.id.as_str()).collect();
+    let mut got: Vec<&str> = placed.placed.iter().map(String::as_str).collect();
+    want.sort_unstable();
+    got.sort_unstable();
+    assert_eq!(got, want, "{placed}");
+    assert!(placed.inserted.is_empty(), "{placed}");
+    let rows = registry.list_automations().await.expect("listing");
+    for d in &declared {
+        let held = rows.iter().find(|r| r.id == d.id).expect("the row is held");
+        assert_eq!(held.station, d.station, "{}", d.id);
+    }
+    let role: String = sqlx::query_scalar(
+        "SELECT role FROM automation_actors WHERE id = 'automation:recovery-kit'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("read back");
+    assert_eq!(role, "audit-readonly", "placement keeps a narrowed role");
+    let staged: Vec<serde_json::Value> =
+        sqlx::query_scalar("SELECT payload FROM event_outbox WHERE kind = $1")
+            .bind(AUTOMATION_PLACED)
+            .fetch_all(&db.pool)
+            .await
+            .expect("outbox reads");
+    assert_eq!(staged.len(), declared.len());
+    assert!(
+        staged.iter().all(|p| p["from"].is_null()
+            && p["placed_by"] == "automation:platform-workflow-seed"
+            && declared.iter().any(|d| p["id"] == d.id.as_str()
+                && p["station"] == d.station.as_deref().unwrap_or_default())),
+        "{staged:?}"
+    );
+
+    let again = registry
+        .declare_automations(&declared, &stamp())
+        .await
+        .expect("the start after");
+    assert!(again.placed.is_empty(), "{again}");
+    let facts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event_outbox WHERE kind = $1")
+        .bind(AUTOMATION_PLACED)
+        .fetch_one(&db.pool)
+        .await
+        .expect("outbox count");
+    assert_eq!(
+        facts as usize,
+        declared.len(),
+        "a second start records nothing"
     );
 }
 

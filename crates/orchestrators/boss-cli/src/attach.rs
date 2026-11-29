@@ -202,6 +202,30 @@ pub(crate) fn target_for(job: &Value, step: Option<&str>) -> Result<Target> {
     }
 }
 
+/// The store's 409 for these exact bytes — the digest this verb computed
+/// on disk — already held under an attachment this target may not
+/// reuse: another target's, or a detached one. The store keeps one
+/// attachment per stored object, so the bytes cannot be attached here
+/// too.
+///
+/// TYPED, so a caller can tell it from every other refusal (backlog
+/// 4f8783fb, review 17c64e1a B1): `boss job patch` keeps such a value
+/// inline instead of failing a write origin/main accepted. As text it is
+/// the refusal `boss attach` always printed.
+#[derive(Debug)]
+pub(crate) struct HeldElsewhere {
+    pub(crate) sha256: String,
+    said: String,
+}
+
+impl std::fmt::Display for HeldElsewhere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.said)
+    }
+}
+
+impl std::error::Error for HeldElsewhere {}
+
 /// What the store recorded, as the verb confirmed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Attached {
@@ -259,6 +283,17 @@ pub(crate) async fn attach_at(
             body.trim(),
             limit_sentence()
         );
+    }
+    if status == reqwest::StatusCode::CONFLICT
+        && body
+            .trim_start()
+            .starts_with(&boss_content::files::http::held_elsewhere_refusal(&on_disk))
+    {
+        return Err(HeldElsewhere {
+            sha256: on_disk,
+            said: format!("POST {url} -> {status}: {}", body.trim()),
+        }
+        .into());
     }
     if !status.is_success() {
         bail!("POST {url} -> {status}: {}", body.trim());
@@ -468,6 +503,65 @@ pub(crate) mod tests {
             pool: None,
             clock: Arc::new(boss_clock_client::WallClockClient),
         }))
+        .await
+    }
+
+    /// [`store`] with its pin door dark: uploads and reads land, and every
+    /// `POST /api/files/{id}/pin` answers 503 — the partial failure a
+    /// writer must name once its write has committed (backlog 4f8783fb).
+    pub(crate) async fn store_refusing_pins() -> String {
+        use axum::response::IntoResponse;
+        let real = router(FilesApiState {
+            repo: Arc::new(InMemoryFileRepository::new()),
+            storage: Arc::new(InMemoryFileStorage::new()),
+            publisher: None,
+            policy: Arc::new(boss_policy_client::PermissivePolicyClient),
+            bucket: "test".into(),
+            pool: None,
+            clock: Arc::new(boss_clock_client::WallClockClient),
+        });
+        serve(real.layer(axum::middleware::from_fn(
+            |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                if req.uri().path().ends_with("/pin") {
+                    return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "pin door dark")
+                        .into_response();
+                }
+                next.run(req).await
+            },
+        )))
+        .await
+    }
+
+    /// [`store`] whose reads go dark while `dark` is set: every
+    /// `GET /api/files/{id}` answers 503, and uploads, the listing and
+    /// the pin door still land — a transient read failure on one stored
+    /// object after a write that names it committed (review 2748d351 B1).
+    pub(crate) async fn store_with_dark_reads(dark: Arc<std::sync::atomic::AtomicBool>) -> String {
+        use axum::response::IntoResponse;
+        let real = router(FilesApiState {
+            repo: Arc::new(InMemoryFileRepository::new()),
+            storage: Arc::new(InMemoryFileStorage::new()),
+            publisher: None,
+            policy: Arc::new(boss_policy_client::PermissivePolicyClient),
+            bucket: "test".into(),
+            pool: None,
+            clock: Arc::new(boss_clock_client::WallClockClient),
+        });
+        serve(real.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let dark = dark.clone();
+                async move {
+                    if dark.load(std::sync::atomic::Ordering::SeqCst)
+                        && req.method() == axum::http::Method::GET
+                        && req.uri().path().starts_with("/api/files/")
+                    {
+                        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "reads dark")
+                            .into_response();
+                    }
+                    next.run(req).await
+                }
+            },
+        )))
         .await
     }
 

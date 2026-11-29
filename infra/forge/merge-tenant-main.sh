@@ -130,7 +130,7 @@ REF=$(cut -f8 <<< "$row")
     || refuse "instance [$INSTANCE] is image-sourced — it has no tenant_repo, so there is no tenant main to land on"
 [ "$BRANCH" != "$REF" ] || refuse "the merge branch cannot be $REF itself"
 URL=$(tenant_repo_url "$REMOTE_OF" "$TENANT_REPO") \
-    || fail "cannot derive the URL for $TENANT_REPO — $REMOTE_OF has no forgejo remote"
+    || fail "cannot derive the URL for $TENANT_REPO"
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT

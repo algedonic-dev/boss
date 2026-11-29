@@ -42,11 +42,10 @@ fn the_rotation_fires_on_the_scope_step_of_a_packet_about_the_machine_token() {
     let reg = rules();
     let r = rule(&reg, ROTATION);
     assert_eq!(r.on_event.as_deref(), Some("step.done.credential-rotation"));
-    let when = r.when.as_deref().unwrap_or_default();
-    assert!(
-        when.contains(r#"subject_id = "boss-machine-token""#)
-            && when.contains(r#"metadata.credential = "boss-machine-token""#),
-        "both spellings every broker rule matches: {when}"
+    assert_eq!(
+        r.when.as_deref(),
+        Some(r#"subject_id = "boss-machine-token""#),
+        "the packet's Subject is the credential, and no second way in (backlog fb38a691)"
     );
     assert_eq!(r.do_steps.len(), 1);
     assert_eq!(r.do_steps[0].handler, HANDLER);

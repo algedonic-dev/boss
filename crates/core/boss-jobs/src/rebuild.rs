@@ -15,6 +15,12 @@
 //! - `jobs.job.updated`  — full Job row → UPSERT (UPDATE if exists,
 //!   INSERT if not — tolerates missing CREATE in pre-enrichment
 //!   audit slices)
+//! - `jobs.job.evidence_externalised` — full Job row → UPSERT, after
+//!   checking that each key it moved to the file store holds a
+//!   reference to exactly the value it replaced and that nothing else
+//!   moved (backlog 4f8783fb, [`crate::externalise`]); one that does not
+//!   is applied and counted in
+//!   [`RebuildReport::externalisations_unverified`]
 //! - `jobs.step.created` — full Step row → INSERT
 //! - `jobs.step.updated` — full Step row → UPSERT
 //! - `jobs.step.stamps_invalidated` — the stamps an edit voided
@@ -83,6 +89,14 @@ pub struct RebuildReport {
     /// log cannot change, so failing here would make every later rebuild
     /// impossible over one packet.
     pub bounded_closes_unreproduced: u64,
+    /// `jobs.job.evidence_externalised` events whose row does not prove
+    /// it kept the originals it moved (backlog 4f8783fb, design 6ab85352
+    /// point 5): a moved key's reference does not name exactly the bytes
+    /// of the value it replaced, or another key moved unlisted
+    /// ([`crate::externalise::judge`]). Applied, warned per event and
+    /// counted, as an unreproduced bounded close is: the log cannot
+    /// change, and the originals stay in the earlier state events.
+    pub externalisations_unverified: u64,
 }
 
 /// The operator's one-line summary: EVERY counter, `name=value`.
@@ -102,6 +116,7 @@ impl std::fmt::Display for RebuildReport {
             stamps_voided,
             sign_offs_unreproduced,
             bounded_closes_unreproduced,
+            externalisations_unverified,
         } = self;
         write!(
             f,
@@ -109,7 +124,8 @@ impl std::fmt::Display for RebuildReport {
              jobs_inserted={jobs_inserted} jobs_updated={jobs_updated} \
              steps_inserted={steps_inserted} steps_updated={steps_updated} \
              stamps_voided={stamps_voided} sign_offs_unreproduced={sign_offs_unreproduced} \
-             bounded_closes_unreproduced={bounded_closes_unreproduced}"
+             bounded_closes_unreproduced={bounded_closes_unreproduced} \
+             externalisations_unverified={externalisations_unverified}"
         )
     }
 }
@@ -191,22 +207,28 @@ pub async fn rebuild_jobs_and_steps(pool: &PgPool) -> Result<RebuildReport, Rebu
     // delete steps first to make the order explicit and to make the
     // rebuild work even if the cascade is ever loosened.
     let conserved = std::sync::Mutex::new(std::collections::HashMap::new());
-    let move_ledger = std::sync::Mutex::new(std::collections::HashMap::new());
     let resource_ledger = std::sync::Mutex::new(std::collections::HashMap::new());
-    let admission_observations = std::sync::Mutex::new(std::collections::HashMap::new());
+    let translation_receipts = std::sync::Mutex::new(std::collections::HashMap::new());
+    let translation_starts = std::sync::Mutex::new(std::collections::HashMap::new());
     let conditional_pairs =
         std::sync::Mutex::new(crate::conditional_metadata::replay::Pairs::default());
     let stats = replay_projection_checked(
         pool,
         REBUILD_LOCK_KEY,
-        &["DELETE FROM yard_move_admission_observations", "DELETE FROM yard_move_corrections", "DELETE FROM station_claim_receipts", "DELETE FROM resource_stock_obligations", "DELETE FROM resource_identity_bindings", "DELETE FROM step_resource_allocations", "DELETE FROM step_resource_claims", "DELETE FROM steps", "DELETE FROM jobs"],
+        &["DELETE FROM station_claim_receipts", "DELETE FROM resource_stock_obligations", "DELETE FROM resource_identity_bindings", "DELETE FROM step_resource_allocations", "DELETE FROM step_resource_claims", "DELETE FROM steps", "DELETE FROM jobs"],
         "kind LIKE 'jobs.job.%' OR kind LIKE 'jobs.step.%' OR kind IN ('jobs.pool.published', 'jobs.station.claimed', 'jobs.station.resource_refused', 'jobs.station.selection_evidence', 'jobs.metadata.conditionally_merged') OR kind LIKE 'jobs.yard.move.%'",
         async |_, events| {
             *resource_ledger.lock().map_err(|_|"resource ledger unavailable")?=crate::flow_resources_replay::reconstruct(events)?;
-            *admission_observations.lock().map_err(|_|"admission observation ledger unavailable")?=crate::move_admission::reconstruct(&events.iter().map(|e|boss_core::event::Event{id:e.event_id,timestamp:e.ts,source:"jobs".into(),kind:e.kind.clone(),payload:e.payload.clone()}).collect::<Vec<_>>())?.into_iter().collect::<std::collections::HashMap<_,_>>();
             *conditional_pairs.lock().map_err(|_|"conditional pair index unavailable")?=
                 crate::conditional_metadata::replay::Pairs::read(events)?;
-            *move_ledger.lock().map_err(|_|"move ledger unavailable")? = crate::move_diagnosis::reconstruct(&events.iter().map(|e|boss_core::event::Event{id:e.event_id,timestamp:e.ts,source:"jobs".into(),kind:e.kind.clone(),payload:e.payload.clone()}).collect::<Vec<_>>())?.into_iter().enumerate().map(|(index,(id,entry))|(id,(index as i64 + 1,entry))).collect();
+            let checked_translations=crate::packet_translation::command::replay::read(events)?;
+            let mut starts=std::collections::HashMap::new();
+            for (marker,receipt) in &checked_translations {
+                let first=receipt.first_source_event().ok_or("translation lacks its first source fact")?;
+                if starts.insert(first,*marker).is_some(){return Err("source fact belongs to multiple original translations".into());}
+            }
+            *translation_starts.lock().map_err(|_|"translation start index unavailable")?=starts;
+            *translation_receipts.lock().map_err(|_|"translation receipt index unavailable")?=checked_translations;
             let artifacts = crate::selection_evidence::reconstruct(events).map_err(|error| error.to_string())?;
             *conserved.lock().map_err(|_| "selection evidence unavailable")? = artifacts.into_iter()
                 .filter(|event| event.payload.get("receipt_manifest").is_some())
@@ -222,19 +244,15 @@ pub async fn rebuild_jobs_and_steps(pool: &PgPool) -> Result<RebuildReport, Rebu
                     crate::flow_resources_replay::restore_flow_ledger_in_tx(&mut *conn,&entry).await?;
                     Ok(Applied::Yes)
                 }
-                crate::move_admission::EVENT_KIND=>{
-                    let observation=admission_observations.lock().map_err(|_|"admission observation ledger unavailable")?.get(&ev.event_id).cloned().ok_or("admission observation receipt missing")?;
-                    sqlx::query("INSERT INTO yard_move_admission_observations(id,original_seq,diagnosis_id,body,event_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT(id) DO NOTHING")
-                        .bind(observation.id).bind(observation.diagnosis.original.seq).bind(observation.diagnosis.id).bind(serde_json::to_string(&observation).map_err(|e|e.to_string())?).bind(ev.event_id).execute(&mut *conn).await.map_err(|e|e.to_string())?;
-                    Ok(Applied::Yes)
-                }
-                crate::move_diagnosis::EVENT_KIND | crate::move_diagnosis::CORRECTED_KIND | crate::move_diagnosis::WITHDRAWN_KIND => {
-                    let (seq,entry)=move_ledger.lock().map_err(|_|"move ledger unavailable")?.get(&ev.event_id).cloned().ok_or("move ledger receipt missing")?;
-                    let body=serde_json::to_string(&entry).map_err(|e|e.to_string())?;
-                    sqlx::query("INSERT INTO yard_move_corrections(seq,id,original_seq,body,event_id) VALUES($5,$1,$2,$3,$4) ON CONFLICT(id) DO NOTHING")
-                        .bind(entry.id()).bind(entry.original_seq()).bind(body).bind(ev.event_id).bind(seq).execute(&mut *conn).await.map_err(|e|e.to_string())?;
-                    Ok(Applied::Yes)
-                }
+                // THE RETIRED MOVE-CORRECTION LEDGER (backlog a9c424ee):
+                // its routes, code and two tables are deleted, and its
+                // events stay in the immutable log and declared in
+                // `event_kinds`. Read and skipped, never applied — and
+                // named here so they never reach the unknown-kind arm.
+                "jobs.yard.move.diagnosed"
+                | "jobs.yard.move.corrected"
+                | "jobs.yard.move.withdrawn"
+                | "jobs.yard.move.admission-observed" => Ok(Applied::Skipped),
 
                 crate::events::STATION_CLAIMED | crate::events::STATION_RESOURCE_REFUSED => {
                     let receipt_json = if ev.payload.get("receipt_manifest").is_some() {
@@ -264,6 +282,20 @@ pub async fn rebuild_jobs_and_steps(pool: &PgPool) -> Result<RebuildReport, Rebu
                         .bind(*step.id.inner().as_uuid()).bind(&record.key).bind(receipt)
                         .execute(&mut *conn).await.map_err(|e| e.to_string())?;
                     if inserted { report.steps_inserted += 1; } else { report.steps_updated += 1; }
+                    Ok(Applied::Yes)
+                }
+                crate::packet_translation::command::LINK_EVENT => Ok(Applied::Skipped),
+                crate::packet_translation::command::EVENT => {
+                    let receipt = translation_receipts.lock().map_err(|_|"translation receipt index unavailable")?
+                        .get(&ev.event_id).cloned().ok_or("translation receipt was not prevalidated")?;
+                    let body=serde_json::to_string(&receipt).map_err(|e|e.to_string())?;
+                    let prior:Option<String>=sqlx::query_scalar("SELECT receipt FROM packet_translation_receipts WHERE source_id=$1 AND actor=$2 AND command_id=$3")
+                        .bind(*receipt.source.id.inner().as_uuid()).bind(&receipt.actor).bind(receipt.command.idempotency_key)
+                        .fetch_optional(&mut *conn).await.map_err(|e|e.to_string())?;
+                    if prior.as_ref().is_some_and(|prior|prior!=&body){return Err("translation receipt changed during replay".into());}
+                    sqlx::query("INSERT INTO packet_translation_receipts(source_id,actor,command_id,receipt) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING")
+                        .bind(*receipt.source.id.inner().as_uuid()).bind(&receipt.actor).bind(receipt.command.idempotency_key).bind(body)
+                        .execute(&mut *conn).await.map_err(|e|e.to_string())?;
                     Ok(Applied::Yes)
                 }
                 "jobs.metadata.conditionally_merged" => {
@@ -305,6 +337,15 @@ pub async fn rebuild_jobs_and_steps(pool: &PgPool) -> Result<RebuildReport, Rebu
                 crate::events::JOB_CLOSED_OVER_BOUND => {
                     if !apply_bounded_close(&mut *conn, &ev).await? {
                         report.bounded_closes_unreproduced += 1;
+                    }
+                    report.jobs_updated += 1;
+                    Ok(Applied::Yes)
+                }
+                // The repair door's shrunken row, its moved keys checked
+                // against the originals they replaced (backlog 4f8783fb).
+                crate::events::JOB_EVIDENCE_EXTERNALISED => {
+                    if !apply_externalisation(&mut *conn, &ev).await? {
+                        report.externalisations_unverified += 1;
                     }
                     report.jobs_updated += 1;
                     Ok(Applied::Yes)
@@ -357,6 +398,22 @@ pub async fn rebuild_jobs_and_steps(pool: &PgPool) -> Result<RebuildReport, Rebu
                     Ok(Applied::Yes)
                 }
                 "jobs.step.created" | "jobs.step.updated" => {
+                    let start=translation_starts.lock().map_err(|_|"translation start index unavailable")?.get(&ev.event_id).copied();
+                    let receipt=match start {
+                        Some(marker)=>Some(translation_receipts.lock().map_err(|_|"translation receipt index unavailable")?
+                            .get(&marker).cloned().ok_or("translation start lost its original receipt")?),
+                        None=>None,
+                    };
+                    if let Some(receipt)=receipt {
+                        let before=crate::postgres::get_job_on(&mut *conn,&receipt.source_before.id).await
+                            .map_err(|e|e.to_string())?.ok_or("translation lacks its preceding source projection")?;
+                        let mut rows=crate::postgres::steps_for_jobs_on(&mut *conn,&[before.id]).await.map_err(|e|e.to_string())?;
+                        let mut retained:Vec<_>=receipt.steps_before.iter().map(|row|row.step.clone()).collect();
+                        rows.sort_by_key(|row|row.id.to_string());retained.sort_by_key(|row|row.id.to_string());
+                        if before!=receipt.source_before || rows!=retained {
+                            return Err("translation original preimage differs from its actual preceding source/step projection".into());
+                        }
+                    }
                     let step: Step = match serde_json::from_value(ev.payload.clone()) {
                         Ok(s) => s,
                         Err(e) => {
@@ -475,10 +532,11 @@ pub async fn rebuild_jobs_and_steps(pool: &PgPool) -> Result<RebuildReport, Rebu
 
 /// Replay a close staged as [`crate::packet_budget::BoundedClose`]
 /// (backlog b96df4f8): the close's one UPDATE — status, `closed_on`, its
-/// owned keys merged over the metadata as the row stands — applied to the
-/// row the earlier state events built, then the result checked against
-/// the digest the live close recorded. Answers whether the replayed row
-/// hashes to that digest.
+/// owned keys merged over the metadata as the row stands, the scratch keys
+/// it purged removed (backlog 4f8783fb) — applied to the row the earlier
+/// state events built, then the result checked against the digest the
+/// live close recorded. Answers whether the replayed row hashes to that
+/// digest.
 ///
 /// A payload that does not parse, or a close of a row no earlier event
 /// built, is an `Err`: nothing can be applied, and the rebuild's
@@ -495,8 +553,8 @@ async fn apply_bounded_close(
         .map_err(|e| format!("a bounded close whose payload does not parse: {e}"))?;
     let updated = sqlx::query(
         "UPDATE jobs SET status = $2, closed_on = $3, \
-         metadata = (CASE WHEN jsonb_typeof(metadata) = 'object' \
-                          THEN metadata ELSE '{}'::jsonb END) || $4::jsonb, \
+         metadata = ((CASE WHEN jsonb_typeof(metadata) = 'object' \
+                           THEN metadata ELSE '{}'::jsonb END) || $4::jsonb) - $6::text[], \
          updated_at = $5 \
          WHERE id = $1",
     )
@@ -505,6 +563,7 @@ async fn apply_bounded_close(
     .bind(close.closed_on)
     .bind(serde_json::Value::Object(close.merged.clone()))
     .bind(ev.ts)
+    .bind(&close.purged)
     .execute(&mut *conn)
     .await
     .map_err(|e| e.to_string())?;
@@ -532,6 +591,51 @@ async fn apply_bounded_close(
         );
     }
     Ok(reproduced)
+}
+
+/// Replay a [`crate::events::JOB_EVIDENCE_EXTERNALISED`] (backlog
+/// 4f8783fb, design 6ab85352 point 5): its row upserted as a
+/// `jobs.job.updated` row is, after [`crate::externalise::judge`] has
+/// held it against the row the earlier state events built. Answers
+/// whether the event proved it kept its originals.
+///
+/// A payload that is not a Job, or an externalisation of a row no
+/// earlier event built, is an `Err`: there is nothing to judge it
+/// against, and the rebuild's transaction rolls back. A judgement that
+/// fails is `Ok(false)` — applied, warned by name and counted in
+/// [`RebuildReport::externalisations_unverified`], as a bounded close
+/// whose digest disagrees is: the log cannot change, and the originals
+/// stay in the earlier state events.
+async fn apply_externalisation(
+    conn: &mut sqlx::PgConnection,
+    ev: &boss_events::replay::ReplayEvent,
+) -> Result<bool, String> {
+    let job: Job = serde_json::from_value(ev.payload.clone())
+        .map_err(|e| format!("an evidence externalisation whose row does not parse: {e}"))?;
+    let before = crate::postgres::get_job_on(&mut *conn, &job.id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| {
+            format!(
+                "the evidence externalisation of job {} names a row no earlier state event built",
+                job.id
+            )
+        })?;
+    let judged = crate::externalise::moved_keys(&ev.payload)
+        .and_then(|moved| crate::externalise::judge(&before.metadata, &job.metadata, &moved));
+    if let Err(disagreement) = &judged {
+        warn!(
+            event_id = ev.audit_id,
+            job_id = %job.id,
+            error = %disagreement,
+            "an evidence externalisation that does not prove it kept its originals"
+        );
+    }
+    let partition = Partition::from_event_payload(&ev.payload);
+    upsert_job(&mut *conn, &job, ev.ts, partition, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(judged.is_ok())
 }
 
 /// Upsert a Job row, stamping `created_at` (only on insert) and
@@ -854,12 +958,13 @@ mod tests {
             stamps_voided: 7,
             sign_offs_unreproduced: 8,
             bounded_closes_unreproduced: 9,
+            externalisations_unverified: 10,
         };
         assert_eq!(
             report.to_string(),
             "events_processed=1 events_skipped=2 jobs_inserted=3 jobs_updated=4 \
              steps_inserted=5 steps_updated=6 stamps_voided=7 sign_offs_unreproduced=8 \
-             bounded_closes_unreproduced=9"
+             bounded_closes_unreproduced=9 externalisations_unverified=10"
         );
     }
 

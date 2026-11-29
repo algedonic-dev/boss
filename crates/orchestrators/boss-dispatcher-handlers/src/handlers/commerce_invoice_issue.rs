@@ -198,9 +198,12 @@ impl Handler for CommerceInvoiceIssue {
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            return Err(HandlerError::Downstream(format!(
-                "POST {url} returned {status}: {text}"
-            )));
+            let message = format!("POST {url} returned {status}: {text}");
+            // Replaying the same invoice request cannot resolve a policy refusal.
+            if status == reqwest::StatusCode::FORBIDDEN {
+                return Err(HandlerError::Permanent(message));
+            }
+            return Err(HandlerError::Downstream(message));
         }
         let body: serde_json::Value = resp.json().await.map_err(|e| {
             HandlerError::Downstream(format!("POST {url}: decode batch response: {e}"))
@@ -242,8 +245,55 @@ fn batch_holds_the_invoice(body: &serde_json::Value, invoice_id: &str) -> Result
 
 #[cfg(test)]
 mod tests {
-    use super::batch_holds_the_invoice;
+    use super::{CommerceInvoiceIssue, batch_holds_the_invoice};
+    use axum::{Router, http::StatusCode, routing::post};
+    use boss_dispatcher::rules::handler::{Handler, HandlerError, InvocationContext};
     use serde_json::json;
+
+    async fn issue_with_reply(status: StatusCode) -> HandlerError {
+        let app = Router::new().route(
+            "/api/commerce/invoices/batch",
+            post(move || async move { (status, "commerce test response") }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        CommerceInvoiceIssue::new(format!("http://{addr}"))
+            .invoke(
+                &[],
+                &InvocationContext {
+                    rule_name: "issue-test-invoice".into(),
+                    triggering_event_id: "evt-1".into(),
+                    triggering_topic: "step.done.billing".into(),
+                    event_payload: json!({
+                        "job_id": "job-1",
+                        "step_id": "step-1",
+                        "kind": "billing",
+                        "subject_kind": "account",
+                        "subject_id": "acct-1",
+                        "completed_on": "2026-09-30",
+                        "metadata": {"line_items": [{"amount_cents": 100}]},
+                    }),
+                    event_timestamp: None,
+                },
+            )
+            .await
+            .expect_err("Commerce rejected the invoice")
+    }
+
+    #[tokio::test]
+    async fn a_commerce_policy_refusal_terminates_invoice_delivery() {
+        let error = issue_with_reply(StatusCode::FORBIDDEN).await;
+        assert!(error.is_permanent(), "{error}");
+        assert!(error.to_string().contains("403"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_commerce_outage_remains_retryable() {
+        let error = issue_with_reply(StatusCode::SERVICE_UNAVAILABLE).await;
+        assert!(matches!(&error, HandlerError::Downstream(_)), "{error}");
+        assert!(error.to_string().contains("503"), "{error}");
+    }
 
     #[test]
     fn a_written_invoice_is_held() {

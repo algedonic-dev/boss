@@ -1,0 +1,60 @@
+# A run that ends `refused` gives back the step it was dispatched for,
+# carrying its own report, where the next pull offers it (backlog
+# dd49f300; its twin 5224e3f2 measured the same three runs).
+#
+# WHAT HAPPENED. `boss dispatch --report` ends a run that stopped
+# without building on `building` = `refused`, and the run closes on its
+# `refused` terminal. Nothing moved the item: its step stayed ACTIVE on
+# the claimant, its `agent_run` edge naming a closed run, so no seat's
+# pull could reach it (a pull takes READY steps) and no rule returned
+# it. Measured 2026-11-26/27: run 2a3f2c61 (agent-codex, urgent
+# c4ab4e11) closed refused at 23:47Z and its build sat active for five
+# hours until David ordered it back by hand; runs 9f996177 and 9796b720
+# left their items' builds the same way. The dispatch door's OWN
+# capacity refusal already ends the run refused AND releases the step
+# (`released`, ready, nobody's, edge cleared); the report path did
+# neither. The death reclaim's header excused this case on the belief
+# that "the hand that writes `refused` is present and can release the
+# step in the same breath". Three runs in one night say it does not.
+#
+# WHAT IT DOES. The reclaim that frees a dead run's step, aimed at
+# `building` completed `refused`. The step's edge is cleared, the step
+# goes back to `ready` and nobody's, and `returned_refused` records the
+# run it was taken from, its actor, and through `carry_run` the run's
+# own `report` (the refusal's reason, bounded): the next builder's brief
+# prints the step's metadata verbatim, so the next attempt starts from
+# why the last one stopped instead of re-deriving it.
+#
+# WHY NO BOUND. The death rules keep "dead" and "free" an `after_hours`
+# apart so the record says the run is dead before its work moves. A
+# refusal is the executor's own word that it has stopped, already on a
+# closed run, so the bound is zero and the cadence alone separates the
+# two facts — as for the red return.
+#
+# WHAT IT LEAVES. A step whose edge names another run (a re-dispatch
+# writes its own run there); a step a NEWER OPEN run on the board names
+# by packet and step, even before that run's edge lands (the window
+# ac42dad9 found in the executor-refused arm); a step whose fresh read
+# no longer shows the claim the board showed; a step with no edge; a
+# run that moved after its refusal; and a run that ended any other way.
+# A `refused` on `verdict` is the red's, and is the red return's file.
+[[rule]]
+name = "a-refused-run-returns-its-step-to-its-station"
+why = """
+A TIMER, the standing exemption the reclaim rules share: the condition
+is a step still CLAIMED by a run that already ended `refused`, and the
+refusal is a step on the run while the claimed step lives on a second
+packet, the item the run was dispatched for, so no single Workflow can
+declare it, and the reclaim handler reads the claimed steps off the open
+board rather than following one event. Measured 2026-11-27 (backlog
+dd49f300, twin 5224e3f2): three refused runs left their items' build
+steps active on the claimant for hours, invisible to every pull, until a
+hand released them. It adds no routing beyond the release: the step
+returns to `ready` and unassigned at its own station, the state the
+claim took it from.
+"""
+version = 1
+schedule = { cadence = "every-15-minutes", anchor_date = "2026-11-27" }
+[[rule.do]]
+handler = "jobs.reclaim_abandoned_step"
+args = { run_kind = "\"agent-run\"", run_step = "\"building\"", dead_result = "\"refused\"", link = "\"agent_run\"", after_hours = "\"0\"", evidence_key = "\"returned_refused\"", carry_run = "\"report\"" }

@@ -4,6 +4,9 @@
 use super::*;
 
 use crate::conditional_completion::CompletionOutcome;
+
+const NOMINATION_REQUESTED: &str = "nomination_requested";
+
 // A proxy may name the person it represents; an agent is itself the CPU.
 // Both create and update use this same predicate and record attribution
 // separately from authority, without changing the event's signed actor.
@@ -125,6 +128,9 @@ pub(super) async fn add_step<R: JobsRepository + 'static, B: EventBus + 'static>
     Path(id): Path<String>,
     Json(mut step): Json<Step>,
 ) -> Response {
+    if let Err(error) = crate::qualified_slice::preserve(&serde_json::Value::Null, &step.metadata) {
+        return (StatusCode::CONFLICT, error.to_string()).into_response();
+    }
     let job_id = match super::jobs::resolve_path_job_id(&state, &id).await {
         Ok(job_id) => job_id,
         Err(refusal) => return refusal,
@@ -595,7 +601,8 @@ async fn dispatch_workflow_publish(
             .await
     };
     result.map_err(|e| match e {
-        crate::registry::WorkflowError::CoverageUnavailable(message) => {
+        crate::registry::WorkflowError::CoverageUnavailable(message)
+        | crate::registry::WorkflowError::StationsUnavailable(message) => {
             (StatusCode::SERVICE_UNAVAILABLE, message)
         }
         crate::registry::WorkflowError::Conflict(message) => (StatusCode::CONFLICT, message),
@@ -629,9 +636,8 @@ async fn dispatch_workflow_publish(
 ///
 /// `Presence` is producible exactly one way — the gateway verified a
 /// WebAuthn assertion over `sha256(shape_hash || ":" || nonce)` and
-/// signed a ticket for it, and THIS SERVICE verifies that ticket's
-/// signature (`boss_core::presence::PresenceTicket::decode`, the same
-/// function the gateway checks it with) before reading a word of it.
+/// signed a ticket for it. The gateway listener verifies the signature,
+/// and this service checks the returned claims against the step and actor.
 /// Until backlog 72fe3640 (2026-09-24) the header held the ticket's
 /// fields as plain JSON and was trusted because the gateway's edge strip
 /// removes inbound `x-boss-*` — but the machine door (:7900) is
@@ -731,12 +737,11 @@ pub(super) fn judge_assurance(
     step: &boss_core::job::Step,
     step_id_str: &str,
     user_id: &str,
-    headers: &axum::http::HeaderMap,
-    // The gateway's key, or `None` when this service has none — and then
-    // nothing verifies (http/presence.rs).
-    key: Option<&[u8]>,
+    claim: Option<
+        Result<boss_core::presence::PresenceTicket, boss_core::gateway_verifier::VerifyError>,
+    >,
 ) -> Assured {
-    use boss_core::presence::{HEADER, PresenceTicket, now_epoch};
+    use boss_core::gateway_verifier::VerifyError;
     // The step's own requirement wins when it is stronger than the
     // kind's floor; a Workflow may raise, never lower.
     //
@@ -759,23 +764,16 @@ pub(super) fn judge_assurance(
         declared
     };
     let shape = boss_core::job::step_shape_hash(&step.title, &step.metadata);
-    // Absent → no claim. Present → it verifies against the key, or it is
-    // refused; there is no third reading of a header anyone at the
-    // machine door can write.
-    let claim = headers.get(HEADER).map(|v| {
-        v.to_str()
-            .ok()
-            .zip(key)
-            .and_then(|(value, key)| PresenceTicket::decode(value, key, now_epoch()))
-    });
+    // A claim carries the gateway's verdict before this step judges the
+    // actor, step id and shape bound to the ticket.
     let (produced, presence_nonce, detail, unverified) = match &claim {
-        Some(Some(t)) if t.s == step_id_str && t.h == shape && t.i == user_id => (
+        Some(Ok(t)) if t.s == step_id_str && t.h == shape && t.i == user_id => (
             boss_core::job::Assurance::Presence,
             Some(t.n.clone()),
             "",
             false,
         ),
-        Some(Some(_)) => (
+        Some(Ok(_)) => (
             boss_core::job::Assurance::Session,
             None,
             " A presence ticket WAS presented but did not match: either the step's \
@@ -783,14 +781,18 @@ pub(super) fn judge_assurance(
              the current content) or it was minted for a different step or actor.",
             false,
         ),
-        Some(None) => (
+        Some(Err(VerifyError::InvalidCredential)) => (
             boss_core::job::Assurance::Session,
             None,
             "An x-boss-presence header was presented and did not verify: it is not a \
-             ticket the gateway signed, it has expired, or this service holds no key to \
-             check it with. Presence is granted only on a signed ticket, verified here \
-             (backlog 72fe3640) — run the passkey ceremony through the gateway and \
+             ticket the gateway signed, or it has expired. Run the passkey ceremony through the gateway and \
              present the ticket it issues.",
+            true,
+        ),
+        Some(Err(VerifyError::Unavailable)) => (
+            boss_core::job::Assurance::Session,
+            None,
+            "An x-boss-presence header was presented and the session verifier is unavailable.",
             true,
         ),
         None => (
@@ -1119,7 +1121,67 @@ pub(super) async fn complete_step_if<R: JobsRepository + 'static, B: EventBus + 
         user,
         headers,
         serde_json::json!({"status": "completed"}),
-        Some(request),
+        Some(StepWriteCondition::Completion(request)),
+        caller.map(|axum::Extension(value)| value),
+    )
+    .await
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AutomaticNomination {
+    assignee_id: String,
+    why: String,
+    by: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    at: Option<String>,
+}
+
+pub(super) enum StepWriteCondition {
+    Completion(crate::conditional_completion::CompletionRequest),
+    Nomination(serde_json::Value),
+}
+
+/// Commits the one nomination record and its holder together. A
+/// separate door makes older Jobs APIs refuse this request outright.
+pub(super) async fn nominate_if_unassigned<R: JobsRepository + 'static, B: EventBus + 'static>(
+    State(state): State<Arc<JobsApiState<R, B>>>,
+    Path(ids): Path<(String, String)>,
+    CurrentUser(user): CurrentUser,
+    headers: axum::http::HeaderMap,
+    caller: Option<axum::Extension<crate::field_writer::CredentialedCaller>>,
+    Json(nomination): Json<AutomaticNomination>,
+) -> Response {
+    if nomination.assignee_id.trim().is_empty()
+        || nomination.assignee_id.trim() != nomination.assignee_id
+        || nomination.by.trim().is_empty()
+        || nomination.why.trim().is_empty()
+        || nomination
+            .at
+            .as_ref()
+            .is_some_and(|at| chrono::DateTime::parse_from_rfc3339(at).is_err())
+    {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid nomination record",
+        )
+            .into_response();
+    }
+    let nomination = serde_json::json!(nomination);
+    if nomination.to_string().len() > 4096 {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "nomination record exceeds 4096 bytes",
+        )
+            .into_response();
+    }
+    update_step_with_condition(
+        state,
+        ids,
+        user,
+        headers,
+        serde_json::json!({"assignee_id": nomination["assignee_id"]}),
+        Some(StepWriteCondition::Nomination(nomination)),
         caller.map(|axum::Extension(value)| value),
     )
     .await
@@ -1168,9 +1230,14 @@ pub(super) async fn update_step_with_condition<
     user: User,
     headers: axum::http::HeaderMap,
     body: serde_json::Value,
-    condition: Option<crate::conditional_completion::CompletionRequest>,
+    condition: Option<StepWriteCondition>,
     caller: Option<crate::field_writer::CredentialedCaller>,
 ) -> Response {
+    let (condition, nomination) = match condition {
+        Some(StepWriteCondition::Completion(request)) => (Some(request), None),
+        Some(StepWriteCondition::Nomination(record)) => (None, Some(record)),
+        None => (None, None),
+    };
     let (id, step_id_str) = ids;
     // The job segment is the id the page was opened with, so a short one
     // resolves as at the job doors — ambiguous 409, absent 404 (backlog
@@ -1195,6 +1262,23 @@ pub(super) async fn update_step_with_condition<
         Some(raw) => match crate::step_metadata_write::expectation_from_header(raw.as_bytes()) {
             Ok(judged) => Some(judged),
             Err(why) => return (StatusCode::BAD_REQUEST, why).into_response(),
+        },
+    };
+    // The step of this packet the writer judged OPEN, when it names one
+    // (backlog 130ecb26; `crate::while_open`): judged by the adapter
+    // under the write's own lock at the foot. One that is not a step id
+    // is refused, never dropped into the unjudged write it asked not to be.
+    let while_open = match headers.get(crate::while_open::HEADER) {
+        None => None,
+        Some(raw) => match raw.to_str().ok().and_then(parse_step_id) {
+            Some(open) => Some(open),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!("{} is not a step id", crate::while_open::HEADER),
+                )
+                    .into_response();
+            }
         },
     };
 
@@ -1268,7 +1352,7 @@ pub(super) async fn update_step_with_condition<
                 == Some(true)
             && let Some(target) = body.get("assignee_id").and_then(serde_json::Value::as_str)
         {
-            let requested = old.metadata.get("nomination_requested");
+            let requested = old.metadata.get(NOMINATION_REQUESTED);
             let requested_actor = requested
                 .and_then(|v| v.get("assignee_id"))
                 .and_then(serde_json::Value::as_str);
@@ -1339,6 +1423,32 @@ pub(super) async fn update_step_with_condition<
     // write that must not be able to make itself admissible.
     if !step_writable_reported(&state, &user, &scope, parent_job.as_ref(), &old) {
         return step_not_found();
+    }
+
+    // The alarm must leave even a same-target manual reason alone. A
+    // person records intent before assigning, so a blank holder alone
+    // is insufficient. The final row-version compare freezes all three
+    // facts through the write (backlog abcd8e8e).
+    if nomination.is_some()
+        && (old.status != StepStatus::Ready
+            || old
+                .assignee_id
+                .as_deref()
+                .is_some_and(|holder| !holder.trim().is_empty())
+            || old
+                .metadata
+                .get(NOMINATION_REQUESTED)
+                .is_some_and(|record| !record.is_null()))
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "code": crate::step_release::AUTOMATIC_ASSIGNMENT_SUPERSEDED,
+                "error": "automatic nomination requires a ready step without a holder or nomination",
+                "step_id": step_id.to_string(),
+            })),
+        )
+            .into_response();
     }
 
     if let Some(refusal) = assignment_refusal() {
@@ -1509,11 +1619,18 @@ pub(super) async fn update_step_with_condition<
         merged_obj.insert(k.clone(), v.clone());
     }
 
-    if let Some(request) = &condition {
-        let mut evidence = request.evidence.clone();
+    let evidence = match (&condition, nomination) {
+        (Some(request), _) => Some(request.evidence.clone()),
+        (_, Some(record)) => Some(serde_json::Map::from_iter([(
+            NOMINATION_REQUESTED.to_string(),
+            record,
+        )])),
+        _ => None,
+    };
+    if let Some(mut evidence) = evidence {
         // Evidence is a metadata write too. Judge the same original
         // reservation as the merge door; the final old_version CAS
-        // freezes that judgment through completion and its outbox.
+        // freezes that judgment through the write and its outbox.
         if let Err(refusal) =
             review_reservation_expectation(&state, &user, &old, parent_job.as_ref(), &evidence)
                 .await
@@ -1830,6 +1947,11 @@ pub(super) async fn update_step_with_condition<
         if step.notes != old.notes {
             frozen.push("notes");
         }
+        // The child link identifies work attached to this step when it
+        // finished (backlog a5956b1a).
+        if step.embedded_job != old.embedded_job {
+            frozen.push("embedded_job");
+        }
         if !frozen.is_empty() {
             return (
                 StatusCode::CONFLICT,
@@ -2003,13 +2125,11 @@ pub(super) async fn update_step_with_condition<
             .get(&old.kind)
             .map(|t| t.assurance_floor)
             .unwrap_or_default();
-        let key = super::presence::key_for(state.presence_key.as_deref(), &headers).await;
+        let claim = super::presence::claim(state.gateway_verifier.as_deref(), &headers).await;
         // The request's own ticket, then the one judgement of what the
         // completion stands on — that ticket, or the stamps the step
         // already holds (design 1ce67f7e; `judge_completion`).
-        let ticket = judge_assurance(floor, &old, &step_id_str, &user.id, &headers, key);
-        let ticket =
-            super::presence::name_a_changed_key(state.presence_key.as_deref(), ticket).await;
+        let ticket = judge_assurance(floor, &old, &step_id_str, &user.id, claim);
         let assured = match judge_completion(
             ticket,
             &old,
@@ -2914,10 +3034,24 @@ pub(super) async fn update_step_with_condition<
     // Judged on the row's VERSION, not its metadata (backlog 6ec22d71):
     // a claim moves status and holder and no metadata, and this write
     // computed before it wrote `ready` and its own holder back over it.
-    let written = state
-        .jobs
-        .update_step_if_unchanged_at(&step, old_version, stamp.timestamp, &step_events)
-        .await;
+    //
+    // And, when the writer judged ANOTHER step open, only while that step
+    // still is — under the same lock (backlog 130ecb26): the briefed
+    // clock's abort of a run whose `briefed` completed since its read.
+    let written = match &while_open {
+        Some(open) => {
+            state
+                .jobs
+                .update_step_while_open_at(&step, old_version, open, stamp.timestamp, &step_events)
+                .await
+        }
+        None => {
+            state
+                .jobs
+                .update_step_if_unchanged_at(&step, old_version, stamp.timestamp, &step_events)
+                .await
+        }
+    };
     // Landed over the very row `old` was read as, so `step` is what is
     // stored. A skip of an Active step releases its hold only now, once
     // the skip has landed (558396ff); a refused write reserved nothing
@@ -2979,6 +3113,23 @@ pub(super) async fn update_step_with_condition<
                     "hint": "nothing was written; send the same request again — the \
                              handler reads the row afresh",
                 })),
+            )
+                .into_response();
+        }
+        // The step the writer judged open was not, under the write's lock
+        // (backlog 130ecb26): nothing was written, and a re-send would be
+        // refused the same way — the packet moved on.
+        Err(e @ crate::port::JobsError::RecoveryHold(_)) => {
+            return (StatusCode::CONFLICT, e.to_string()).into_response();
+        }
+        Err(crate::port::JobsError::WatchedStepClosed { watched, status }) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(crate::while_open::refusal_body(
+                    &step_id.to_string(),
+                    &watched.to_string(),
+                    &status,
+                )),
             )
                 .into_response();
         }
@@ -3174,15 +3325,11 @@ async fn settle_after_step_write<R: JobsRepository + 'static, B: EventBus + 'sta
         let old_status = job.status;
         job.status = new_status;
         if new_status == JobStatus::Closed {
-            // Same business-date contract as step.completed_on:
-            // the closing transition is the step we just wrote, so
-            // its completed_on (a date on the authoritative — sim-
-            // aware — calendar) is the right anchor for the Job's
-            // closed_on too. Falls through to the authoritative
-            // clock's date only if the step somehow lacks one.
-            let job_now = boss_clock_client::now_from(&state.clock).await;
-            job.closed_on = closing_date.or(Some(job_now.date_naive()));
-            stamp_close_instant(&mut job, &job_now);
+            // Keep a fresh close on the step write's clock read
+            // (6872e458). A second read could cross midnight after
+            // the step already recorded its completion day.
+            job.closed_on = closing_date;
+            stamp_close_instant(&mut job, &now);
             // A catch-all close that FOLLOWS a completed declared
             // terminal names that terminal's outcome. Two completers
             // of one marker (a verb's PUT and the dispatcher's
@@ -3402,8 +3549,8 @@ pub(super) fn contract_refusal(job: &Job, why: &anyhow::Error) -> Response {
 fn close_not_written(job_id: &boss_core::job::JobId, e: &crate::port::JobsError) -> Response {
     tracing::error!(job_id = %job_id, error = %e, "step written, but its job close failed");
     // A close the event bound refused (backlog 4f8783fb) is a packet too
-    // large to close, not a store that failed: 413, and the refusal names
-    // the repair door that shrinks it so the re-send can close it.
+    // large to close. The 413 response names the reviewed migration
+    // needed to externalise existing values.
     let status = match e {
         crate::port::JobsError::OverBudget(_) => StatusCode::PAYLOAD_TOO_LARGE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
@@ -4396,7 +4543,7 @@ pub(super) async fn patch_step_metadata_expecting<
         Ok(step) => step,
         // The packet budget or the event bound refused it (backlog
         // 4f8783fb): nothing was written, and the text names the size,
-        // the budget, the bound and the repair door.
+        // the budget, the bound and the reviewed recovery dependency.
         Err(crate::port::JobsError::OverBudget(refusal)) => {
             return (StatusCode::PAYLOAD_TOO_LARGE, refusal.to_string()).into_response();
         }
@@ -4490,7 +4637,9 @@ pub(super) async fn patch_step_metadata_expecting<
 /// `{index, correction}`. Refuses: an open step (409 — it is still
 /// editable), and with 422 a missing key, a `field` the step does not
 /// hold, a `reads` excerpt not in that field's stored text, and a
-/// withdrawal that names no live entry of this step. The step itself
+/// withdrawal that names no live entry of this step; and with 403 a
+/// correction of a field the step's `written_by` reserves, from any
+/// other automation or agent session (backlog 8839d18e). The step itself
 /// and every event it produced are untouched; the entry is signed with
 /// the caller and stamped with the write's time.
 ///
@@ -4533,6 +4682,42 @@ pub(super) async fn post_step_correction<R: JobsRepository + 'static, B: EventBu
     // Same containment rule as the claim and merge routes.
     if step.job_id != job_id {
         return (StatusCode::NOT_FOUND, "step not on this job").into_response();
+    }
+    // THE RESERVATION OUTLIVES THE STEP'S CLOSE (backlog 8839d18e). The
+    // merge door refuses a declared field from another automation or
+    // agent session only while the step is open, and this door opens
+    // only once it is closed, so a field reserved to the broker's rule
+    // (the deposit-key `public_key`) took a second, unreserved voice
+    // beside it. The same signer and the same rule as the merge door; a
+    // withdrawal is judged by the field of the entry it withdraws, and an
+    // index naming no entry falls through to `entry_for`'s own 422.
+    // `field_writer` declarations are not consulted here: that guard
+    // believes only a server-resolved credential, which this route is
+    // not handed.
+    if let Some(writer) = crate::written_by::declared(&step.metadata) {
+        let field = match req.withdraws {
+            Some(index) => crate::corrections::list(&job.metadata)
+                .get(index)
+                .and_then(|entry| entry.get("field"))
+                .and_then(serde_json::Value::as_str),
+            None => req.field.as_deref(),
+        };
+        let refused =
+            crate::written_by::refused_correction(&step.metadata, &step.fields, field, &user.id);
+        if !refused.is_empty() {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(crate::written_by::refusal_body(
+                    &step_id.to_string(),
+                    &step.title,
+                    &format!("POST /api/jobs/{job_id}/steps/{step_id}/corrections"),
+                    &user.id,
+                    writer,
+                    &refused,
+                )),
+            )
+                .into_response();
+        }
     }
 
     let actor = user
@@ -4654,47 +4839,86 @@ pub(super) async fn claim_step<R: JobsRepository + 'static, B: EventBus + 'stati
 /// station the step was queued at (backlog 2682c418), which recorded
 /// `a.<role>.<model>` and `q.<role>.<kind>` names the tree retires.
 ///
-/// Best-effort by design: it only RECORDS, so a registry that cannot
-/// answer leaves the claim recording no station — which the claims
-/// console names `not-recorded` — and never refuses a claim the gates
-/// above admitted.
+/// `Ok(None)` is a registry that holds no tree (no single root): there is
+/// no station to stand at and no line to misplace a claim on, and the
+/// adapters judge it on its pools' capacity alone. An `Err` says why no
+/// station was resolved, with the status a refusal answers: 503 for a
+/// registry that is not wired or could not be read, 409 for a tree that
+/// holds no station for this step. The door decides what that costs
+/// (review 87c07f9c B1, item bf2310ed): a step with no resource bill is
+/// claimed recording no station — which the claims console names
+/// `not-recorded` — while a billed one is REFUSED, because the adapters
+/// judge its admission on the recorded station's line, and a claim
+/// recording none was judged at the root and placed off its line.
 async fn tree_station<R: JobsRepository, B: EventBus>(
     state: &JobsApiState<R, B>,
     job: Option<&Job>,
     step: &Step,
     active: Option<&crate::registry::WorkflowSpec>,
     pinned: Option<&crate::registry::WorkflowSpec>,
-) -> Option<serde_json::Value> {
-    let (Some(registry), Some(job)) = (&state.stations, job) else {
-        return None;
+) -> Result<Option<serde_json::Value>, (StatusCode, String)> {
+    let Some(registry) = &state.stations else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the station registry is not configured".into(),
+        ));
     };
-    let stations = match registry.list_active().await {
-        Ok(stations) => stations,
-        Err(e) => {
-            tracing::warn!(
-                step = %step.id,
-                "claim records no station: the station registry could not be read: {e}"
-            );
-            return None;
-        }
+    let Some(job) = job else {
+        return Err((
+            StatusCode::CONFLICT,
+            "the step's packet could not be read".into(),
+        ));
     };
-    crate::station_tree::resolve_claim_station(
+    let stations = registry.list_active().await.map_err(|e| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("the station registry could not be read: {e}"),
+        )
+    })?;
+    if crate::station_tree::line_of(&stations, None).is_empty() {
+        return Ok(None);
+    }
+    let resolution = crate::station_tree::resolve_claim_station(
         &stations,
         pinned,
         job,
         &crate::agent_spec::resolved(step, active),
     )
-    .map(|resolution| {
-        let mut fact = serde_json::json!({
-            events::CLAIM_STATION_KEY: resolution.station.name,
-            events::CLAIM_STATION_ID_KEY: resolution.station.id,
-            events::STATION_RESOLUTION_KEY: resolution.method,
-        });
-        if let Some(reason) = resolution.reason {
-            fact[events::STATION_RESOLUTION_REASON_KEY] = serde_json::json!(reason);
-        }
-        fact
-    })
+    .ok_or_else(|| {
+        (
+            StatusCode::CONFLICT,
+            "no station of the tree holds this step: its `at` names none, or its protocol's \
+             owner queues it at none"
+                .to_string(),
+        )
+    })?;
+    let mut fact = serde_json::json!({
+        events::CLAIM_STATION_KEY: resolution.station.name,
+        events::CLAIM_STATION_ID_KEY: resolution.station.id,
+        events::STATION_RESOLUTION_KEY: resolution.method,
+    });
+    if let Some(reason) = resolution.reason {
+        fact[events::STATION_RESOLUTION_REASON_KEY] = serde_json::json!(reason);
+    }
+    Ok(Some(fact))
+}
+
+/// The refusal of a billed claim whose claim station was not resolved
+/// (review 87c07f9c B1): its resources have no line to be judged on, and
+/// the root is not a stand-in for one.
+fn unresolved_claim_station(
+    step_id: &boss_core::job::StepId,
+    status: StatusCode,
+    why: &str,
+) -> Response {
+    (
+        status,
+        format!(
+            "the claim station of step {step_id} could not be resolved, so its resources have no \
+             line to be judged on and it is not claimed: {why}"
+        ),
+    )
+        .into_response()
 }
 
 /// One attributed claim fact, not a writable metadata shortcut. The adapter
@@ -5635,7 +5859,8 @@ pub(super) async fn claim_step_with_selection<
     };
     let mut claim_fact = stamp.event(
         events::STEP_UPDATED,
-        serde_json::to_value(&claimed).unwrap_or_default(),
+        events::claim_fact_payload(&claimed, crate::recovery_hold::ClaimIntent::Ordinary)
+            .unwrap_or_default(),
     );
     if let Some(body) = claim_fact.payload.as_object_mut() {
         body.insert(
@@ -5652,22 +5877,90 @@ pub(super) async fn claim_step_with_selection<
     // generated `a.`/`q.` name, and not the station the claim NAMED: the
     // gate above judged the claim there, but where a claim stands is a
     // function of the tree (D7), not of the door it came in by, and the
-    // name a claimant sends today is usually a generated one. It records
-    // a fact and decides nothing; a registry that cannot be read records
-    // none rather than refusing. `claim-next` writes its own receipt,
-    // which names its station, so it writes no second one here.
+    // name a claimant sends today is usually a generated one. `claim-next`
+    // writes its own receipt, which names its station, so it writes no
+    // second one here.
+    //
+    // THE RECORDED STATION DECIDES ADMISSION (backlog 30c1efe8): the
+    // adapters judge a billed claim on that station's line. So a billed
+    // claim whose station could not be resolved — a registry not wired or
+    // not read, a tree that holds no station for the step, a selection
+    // outside the tree — is REFUSED here, by name, before anything is
+    // written (review 87c07f9c B1): it used to record none and be judged
+    // at the root, its vCPU placed on a box no station of its line
+    // reserves, answering 200. An unbilled step needs no line, and is
+    // claimed recording no station, as before.
+    let pinned_row = pinned.as_ref().and_then(|read| read.as_ref().ok());
+    // Refuse known slice uncertainty before named claims reserve external
+    // calendar work. The repository re-reads this judgment under its write
+    // boundary; this preflight cannot authorize a claim on its own.
+    if let Some(job) = parent_job.as_ref()
+        && let Err(error) = crate::qualified_slice::admit(job, &old, pinned_row)
+    {
+        return (StatusCode::CONFLICT, error.to_string()).into_response();
+    }
+    let billed = pinned_row
+        .is_some_and(|row| crate::flow_resources::bills_resources(row, old.spec_slug.as_deref()));
     let claim_station = match &selection {
-        Some(_) => None,
-        None => {
-            tree_station(
-                &state,
-                parent_job.as_ref(),
-                &old,
-                active_row.as_ref(),
-                pinned.as_ref().and_then(|read| read.as_ref().ok()),
-            )
-            .await
+        Some(context) => {
+            if billed && context.claim_station_id().is_none() {
+                // Refused only where a tree exists to misplace it on.
+                let has_tree = |rows: &[crate::stations::StationSpec]| {
+                    !crate::station_tree::line_of(rows, None).is_empty()
+                };
+                let tree = match (&context.tree_selection, &state.stations) {
+                    (Some(tree), _) => Ok(has_tree(&tree.inputs.stations)),
+                    (None, Some(registry)) => registry
+                        .list_active()
+                        .await
+                        .map(|rows| has_tree(&rows))
+                        .map_err(|e| {
+                            (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                format!("the station registry could not be read: {e}"),
+                            )
+                        }),
+                    (None, None) => Err((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "the station registry is not configured".to_string(),
+                    )),
+                };
+                match tree {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        return unresolved_claim_station(
+                            &step_id,
+                            StatusCode::CONFLICT,
+                            "no station of the tree holds it where it was selected",
+                        );
+                    }
+                    Err((status, why)) => {
+                        return unresolved_claim_station(&step_id, status, &why);
+                    }
+                }
+            }
+            None
         }
+        None => match tree_station(
+            &state,
+            parent_job.as_ref(),
+            &old,
+            active_row.as_ref(),
+            pinned_row,
+        )
+        .await
+        {
+            Ok(station) => station,
+            Err((status, why)) if billed => {
+                return unresolved_claim_station(&step_id, status, &why);
+            }
+            Err((status, why)) => {
+                if status == StatusCode::SERVICE_UNAVAILABLE {
+                    tracing::warn!(step = %old.id, "claim records no station: {why}");
+                }
+                None
+            }
+        },
     };
     if let (Some(station), Some(body)) = (claim_station, claim_fact.payload.as_object_mut())
         && let Some(evidence) = station.as_object()
@@ -5820,6 +6113,11 @@ pub(super) async fn claim_step_with_selection<
                 Json(serde_json::json!({"holder":holder,"status":status})),
             )
                 .into_response(),
+            // A claim whose record would pass the packet budget (review
+            // 7f932036 P2): nothing was written, and the text names it.
+            Err(crate::port::JobsError::OverBudget(refusal)) => {
+                (StatusCode::PAYLOAD_TOO_LARGE, refusal.to_string()).into_response()
+            }
             Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
         };
     }
@@ -5888,6 +6186,12 @@ pub(super) async fn claim_step_with_selection<
         }
         Err(crate::port::JobsError::SelectionConflict(reason)) => {
             (StatusCode::CONFLICT, reason).into_response()
+        }
+        // A claim whose record would pass the packet budget, or a refusal
+        // the bus could never carry (review 7f932036 P2): nothing was
+        // written, and the text names the size, the budget and the bound.
+        Err(crate::port::JobsError::OverBudget(refusal)) => {
+            (StatusCode::PAYLOAD_TOO_LARGE, refusal.to_string()).into_response()
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
@@ -6143,6 +6447,15 @@ pub(super) async fn post_step_sign_off<R: JobsRepository + 'static, B: EventBus 
         Ok(None) => return (StatusCode::NOT_FOUND, "no such step").into_response(),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
+    // Same containment rule as the claim, merge and PUT routes, and
+    // BEFORE the role and policy checks (backlog 3669f62f): the step is
+    // read by its OWN id, so without this a sign-off POSTed under packet
+    // A for packet B's step stamped B's step and recorded a signed-off
+    // event naming A — an approval on a packet the path never named,
+    // with provenance pointing at one the signer never touched.
+    if step.job_id != job_id {
+        return (StatusCode::NOT_FOUND, "step not on this job").into_response();
+    }
     let role = body.role;
     if !step.sign_offs_required.iter().any(|r| r == &role) {
         return (
@@ -6181,9 +6494,8 @@ pub(super) async fn post_step_sign_off<R: JobsRepository + 'static, B: EventBus 
         .get(&step.kind)
         .map(|t| t.assurance_floor)
         .unwrap_or_default();
-    let key = super::presence::key_for(state.presence_key.as_deref(), &headers).await;
-    let assured = judge_assurance(floor, &step, &step_id_str, &user.id, &headers, key);
-    let assured = super::presence::name_a_changed_key(state.presence_key.as_deref(), assured).await;
+    let claim = super::presence::claim(state.gateway_verifier.as_deref(), &headers).await;
+    let assured = judge_assurance(floor, &step, &step_id_str, &user.id, claim);
     let produced = assured.produced;
     let presence_nonce = assured.presence_nonce.clone();
     if assured.falls_short() {

@@ -396,6 +396,15 @@ pub struct Region {
     /// stands, and on an older payload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judged: Option<usize>,
+    /// THE ALARMS, a figure beside the count (backlog 40cbb7ec, design
+    /// 47c74967 D3): receiving's members that are backlog items an alarm
+    /// rule filed ([`crate::alarm_items`]). Not part of `count`, because
+    /// a watch that fires must not read as backlog growing. `count +
+    /// waiting + judged + alarms` is what the partition places here.
+    /// Present, zero included, wherever receiving was read; absent on
+    /// every other region and on an older payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alarms: Option<usize>,
     /// The bound the count is read against, where the region has one:
     /// the gate concurrency, the boarding depth, the run cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]

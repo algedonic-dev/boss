@@ -429,3 +429,183 @@ async fn an_aborted_terminal_without_its_reason_still_answers_400() {
     assert_eq!(still_open["status"], "open");
     assert_eq!(step_by_slug(&still_open, "aborted")["status"], "pending");
 }
+
+/// The abort's flip, judged on ANOTHER step of the packet being open
+/// (backlog 130ecb26, the review of car 3cf75d5b): the status alone,
+/// carrying [`boss_jobs::while_open::HEADER`] naming `watched`.
+async fn flip_while_open(
+    app: &axum::Router,
+    job_id: &str,
+    step: &serde_json::Value,
+    watched: &str,
+) -> (StatusCode, serde_json::Value) {
+    let step_id = step["id"].as_str().expect("step id");
+    send(
+        app,
+        Request::builder()
+            .method("PUT")
+            .uri(format!("/api/jobs/{job_id}/steps/{step_id}"))
+            .header("content-type", "application/json")
+            .header("x-boss-user", admin_header())
+            .header(boss_jobs::while_open::HEADER, watched)
+            .body(Body::from(
+                serde_json::json!({ "status": "completed" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await
+}
+
+/// THE CLOCK'S RACE, AT THE SERVER (backlog 130ecb26; reviewer run
+/// 64f7d624's counterexample). A clock read the packet with `work` open
+/// and decided to abort it; before its flip lands, `work` completes —
+/// the executor moved on. The abort judged on `work` being open is
+/// refused by name and writes nothing: the packet stays open, the
+/// terminal stays pending, and no done marker is recorded. While `work`
+/// IS open the same flip lands and closes the packet, as any abort does.
+#[tokio::test]
+async fn an_abort_judged_on_an_open_step_is_refused_once_that_step_completed() {
+    let h = harness();
+
+    // The control: `work` still open, the judged abort lands.
+    let open_id = open_job(&h.app).await;
+    let open = get_job(&h.app, &open_id).await;
+    let work = step_by_slug(&open, "work");
+    let aborted = step_by_slug(&open, "aborted");
+    let (status, body) = send(
+        &h.app,
+        Request::builder()
+            .method("PATCH")
+            .uri(format!(
+                "/api/jobs/{open_id}/steps/{}/metadata",
+                aborted["id"].as_str().unwrap()
+            ))
+            .header("content-type", "application/json")
+            .header("x-boss-user", admin_header())
+            .body(Body::from(
+                serde_json::json!({ "reason": "silent past its bound" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    let (status, body) =
+        flip_while_open(&h.app, &open_id, &aborted, work["id"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "control: {body}");
+    assert_eq!(get_job(&h.app, &open_id).await["status"], "closed");
+
+    // The race: the clock read `work` open, then `work` completed.
+    let job_id = open_job(&h.app).await;
+    let job = get_job(&h.app, &job_id).await;
+    let work = step_by_slug(&job, "work");
+    let aborted = step_by_slug(&job, "aborted");
+    let watched = work["id"].as_str().expect("work id").to_string();
+    let (status, body) = complete(&h.app, &job_id, &work, serde_json::json!({})).await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "the executor moves on: {body}"
+    );
+    let (status, body) = send(
+        &h.app,
+        Request::builder()
+            .method("PATCH")
+            .uri(format!(
+                "/api/jobs/{job_id}/steps/{}/metadata",
+                aborted["id"].as_str().unwrap()
+            ))
+            .header("content-type", "application/json")
+            .header("x-boss-user", admin_header())
+            .body(Body::from(
+                serde_json::json!({ "reason": "silent past its bound" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert!(status.is_success(), "the clock's evidence lands: {body}");
+    let markers_before = h
+        .jobs
+        .recorded_events()
+        .iter()
+        .filter(|e| e.kind == "step.done.outcome")
+        .count();
+
+    let (status, body) = flip_while_open(&h.app, &job_id, &aborted, &watched).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "an abort judged on a step that has since completed must be refused: {body}"
+    );
+    assert!(
+        boss_jobs::while_open::is_refusal(&body),
+        "refused by its code: {body}"
+    );
+    assert_eq!(body["watched_step_id"], watched.as_str());
+    assert_eq!(body["watched_status"], "completed");
+    let after = get_job(&h.app, &job_id).await;
+    assert_eq!(
+        after["status"], "open",
+        "the packet is not closed: {after:#}"
+    );
+    assert_eq!(step_by_slug(&after, "aborted")["status"], "pending");
+    assert_eq!(
+        h.jobs
+            .recorded_events()
+            .iter()
+            .filter(|e| e.kind == "step.done.outcome")
+            .count(),
+        markers_before,
+        "no done marker for an abort that did not land"
+    );
+
+    // The same flip naming a step that IS open lands: `done`, readied
+    // by `work`'s completion, is open.
+    let done = step_by_slug(&after, "done");
+    let (status, body) =
+        flip_while_open(&h.app, &job_id, &aborted, done["id"].as_str().unwrap()).await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "judged open, it lands: {body}"
+    );
+    assert_eq!(get_job(&h.app, &job_id).await["status"], "closed");
+}
+
+/// A watched step that is not on this packet is not an open step of it:
+/// refused the same way, and a header that is not a step id is refused
+/// before anything is judged.
+#[tokio::test]
+async fn an_abort_judged_on_a_step_not_on_the_packet_is_refused() {
+    let h = harness();
+    let other = open_job(&h.app).await;
+    let foreign = step_by_slug(&get_job(&h.app, &other).await, "work");
+    let job_id = open_job(&h.app).await;
+    let aborted = step_by_slug(&get_job(&h.app, &job_id).await, "aborted");
+    let (status, body) = send(
+        &h.app,
+        Request::builder()
+            .method("PATCH")
+            .uri(format!(
+                "/api/jobs/{job_id}/steps/{}/metadata",
+                aborted["id"].as_str().unwrap()
+            ))
+            .header("content-type", "application/json")
+            .header("x-boss-user", admin_header())
+            .body(Body::from(
+                serde_json::json!({ "reason": "silent past its bound" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+
+    let (status, body) =
+        flip_while_open(&h.app, &job_id, &aborted, foreign["id"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(boss_jobs::while_open::is_refusal(&body), "{body}");
+    assert_eq!(body["watched_status"], "absent");
+
+    let (status, body) = flip_while_open(&h.app, &job_id, &aborted, "not-a-step-id").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(get_job(&h.app, &job_id).await["status"], "open");
+}

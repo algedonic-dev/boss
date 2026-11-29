@@ -167,9 +167,9 @@ pub const POLICY_OUTAGE_RETRY_AFTER_SECS: u64 = 5;
 /// [`PolicyClientError::Unreachable`], 500 for anything else. Both
 /// refuse; neither is a 403, because neither is a permission fact.
 ///
-/// The BODY is fixed words, never the detail: the detail is reqwest's
-/// text, which names the policy service's internal URL, and it was
-/// handed to every caller of every door until backlog fe9d212c
+/// The BODY is fixed words, never the detail. Reqwest's error text can
+/// name the policy service's internal URL, and it was handed to every
+/// caller of every door until backlog fe9d212c
 /// (2026-09-26). An outage's detail is logged where it is raised
 /// (`ReqwestPolicyClient::check`); a transport failure's is logged
 /// here, because nothing upstream of this logs it.
@@ -681,8 +681,18 @@ impl PolicyClient for ReqwestPolicyClient {
                 )))
             }
             Err(e) => {
-                tracing::warn!(error = %e, "policy service unreachable; refusing");
-                Err(PolicyClientError::Unreachable(e.to_string()))
+                // A connect timeout can satisfy both checks. Keep the cause
+                // without reqwest's URL or source text (backlog e9410e5d).
+                let cause = if e.is_timeout() {
+                    "timeout"
+                } else if e.is_connect() {
+                    "connect"
+                } else {
+                    "other"
+                };
+                let error = PolicyClientError::Unreachable(cause.into());
+                tracing::warn!(error = %error, "policy service unreachable; refusing");
+                Err(error)
             }
         }
     }
@@ -1133,6 +1143,33 @@ mod tests {
             matches!(scope, Err(PolicyClientError::Unreachable(_))),
             "{scope:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn policy_send_errors_report_only_the_transport_class() {
+        use boss_core::machine_token::Source;
+        use std::time::Duration;
+
+        let dark = boss_testing::dark_port();
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token = Arc::new(Source::fixed(None));
+        for (url, timeout, expected) in [
+            (dark.base.clone(), Duration::from_secs(60), "connect"),
+            (
+                format!("http://{}", stalled.local_addr().unwrap()),
+                Duration::from_millis(100),
+                "timeout",
+            ),
+            ("://invalid".into(), Duration::from_secs(60), "other"),
+        ] {
+            let client = ReqwestPolicyClient::with_source("test", url, timeout, token.clone());
+            let error = client
+                .check(&user(), Action::Read, Resource::job())
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), format!("policy-unreachable: {expected}"));
+            assert!(matches!(&error, PolicyClientError::Unreachable(detail) if detail == expected));
+        }
     }
 
     /// A 4xx is the policy service refusing the QUESTION, not deciding

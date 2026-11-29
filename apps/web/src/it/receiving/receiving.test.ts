@@ -33,6 +33,7 @@ const WORKFLOWS = [
   { kind: 'gate-run', category: 'platform', status: 'active' },
   { kind: 'ship-a-change', category: 'platform', status: 'active' },
   { kind: 'ops-request', category: 'platform', status: 'active' },
+  { kind: 'agent-run', category: 'platform', status: 'active' },
   { kind: 'payroll-run', category: 'finance', status: 'active' },
   { kind: 'learning', category: 'platform', status: 'retired' },
 ];

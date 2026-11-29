@@ -23,12 +23,12 @@ const PLAN = 'Rebase the car onto main.\nRe-gate it with the park flags.';
 const json = (r: Route, b: unknown, status = 200) =>
   r.fulfill({ status, contentType: 'application/json', body: JSON.stringify(b) });
 
-async function mocks(page: Page) {
+async function mocks(page: Page, kind = 'backlog-item', extraMetadata = {}) {
   await page.addInitScript(() => {
     setInterval(() => document.querySelector('bun-hmr')?.remove(), 200);
   });
   const job = {
-    id: JOB_ID, kind: 'backlog-item', title: 'Annotated packet', status: 'open',
+    id: JOB_ID, kind, title: 'Annotated packet', status: 'open',
     opened_on: '2026-09-27', due_on: null, closed_on: null, owner_id: 'emp-001',
     priority: 'urgent', simulated: false, tags: [],
     subject: { subject_kind: 'custom', id: 'fixture' },
@@ -45,6 +45,7 @@ async function mocks(page: Page) {
       remaining: `The car behind ${CAR_A} still owes its probe.`,
       related_job: LINKED,
       corrections: [{ step: 'triage', field: 'evidence', reads: 'x', should_read: 'y' }],
+      ...extraMetadata,
     },
     steps: [],
   };
@@ -55,6 +56,32 @@ async function mocks(page: Page) {
     json(r, [{ source_kind: 'backlog-item', field_path: 'related_job', field_kind: 'job_id', description: 'a related job' }]));
   await page.route(new RegExp(`/api/jobs/${JOB_ID}$`), (r) => json(r, job));
 }
+
+test('a car shows its recorded re-gate summary beside the original title', async ({ page }) => {
+  await mocks(page, 'ship-a-change', {
+    summary: 'The original scope also included the completion-date pin.',
+    regate_summary: 'Keep the terminal field guard.',
+    regate_receipt: JSON.stringify({ verdict: 'green' }),
+  });
+  await page.goto(`/ux/jobs/${JOB_ID}`);
+
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Annotated packet');
+  await expect(page.getByRole('heading', { name: 'Re-gate summary' })).toBeVisible();
+  await expect(page.getByText('Keep the terminal field guard.', { exact: true })).toBeVisible();
+  await expect(page.locator('[data-key="summary"] dd')).toHaveText('The original scope also included the completion-date pin.');
+  await expect(page.locator('[data-key="regate_summary"]')).toHaveCount(0);
+});
+
+test('a car without a readable green receipt keeps the summary in annotations', async ({ page }) => {
+  await mocks(page, 'ship-a-change', {
+    regate_summary: 'Unqualified summary.',
+    regate_receipt: '{',
+  });
+  await page.goto(`/ux/jobs/${JOB_ID}`);
+
+  await expect(page.locator('[data-key="regate_summary"] dd')).toHaveText('Unqualified summary.');
+  await expect(page.getByRole('heading', { name: 'Re-gate summary' })).toHaveCount(0);
+});
 
 test('every operator annotation renders, alarm keys first, prose intact, ids linked', async ({ page }) => {
   await mocks(page);

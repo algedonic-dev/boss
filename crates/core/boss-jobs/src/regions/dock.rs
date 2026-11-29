@@ -10,7 +10,7 @@ use super::*;
 /// about whether a car can board (backlog 4142d821, design cf820810 Q7).
 /// A car that declares no edge is not listed; a declared predecessor with
 /// no reading in [`RegionInputs::predecessors`] is judged unreadable,
-/// which boards (fail-open, as the conductor is) and is said.
+/// which HOLDS, as the conductor holds it (backlog c303aa90).
 pub(crate) fn dock_edges<'a>(
     inputs: &RegionInputs<'a>,
 ) -> Vec<(&'a crate::yard::DockCar, crate::car::EdgeOutcome)> {
@@ -82,7 +82,9 @@ fn held_by_kind(held: &[crate::yard::HeldCar]) -> String {
 /// behind X)" and asks for attention (past its hold) rather than promising a train. An edge that
 /// can NEVER clear — an abandoned or missing predecessor — troubles the
 /// region: the conductor refuses it identically every window until a
-/// person acts, and a troubled thing must look troubled.
+/// person acts, and a troubled thing must look troubled. So does an edge
+/// whose predecessor could not be read: the conductor holds that car
+/// too (backlog c303aa90), and the region says so as a read failure.
 pub(super) fn dock(inputs: &RegionInputs<'_>, w: &Windows) -> Region {
     let status = inputs.status;
     let boarded_at: std::collections::HashMap<String, Instant> = inputs
@@ -124,7 +126,9 @@ pub(super) fn dock(inputs: &RegionInputs<'_>, w: &Windows) -> Region {
             vec![measure("cars that cannot board", None, "cars")],
         ),
         Reading::Read => {
-            use crate::car::{EDGE_HOLD_NEEDS_HUMAN, EDGE_HOLD_WAITING, EdgeOutcome};
+            use crate::car::{
+                EDGE_HOLD_NEEDS_HUMAN, EDGE_HOLD_UNREAD, EDGE_HOLD_WAITING, EdgeOutcome,
+            };
             let depth = status.dock.len();
             let parked = plural(depth, "car parked", "cars parked");
             let edges = dock_edges(inputs);
@@ -136,12 +140,10 @@ pub(super) fn dock(inputs: &RegionInputs<'_>, w: &Windows) -> Region {
                 })
                 .collect();
             let holds: Vec<&crate::car::EdgeHold> = held.iter().map(|(_, h)| *h).collect();
-            let unjudged = edges
-                .iter()
-                .filter(|(_, o)| matches!(o, EdgeOutcome::BoardUnjudged(_)))
-                .count();
             let waiting = behind_of(&holds, EDGE_HOLD_WAITING);
             let stuck = behind_of(&holds, EDGE_HOLD_NEEDS_HUMAN);
+            let unread = behind_of(&holds, EDGE_HOLD_UNREAD);
+            let unread_cars = holds.iter().filter(|h| h.kind == EDGE_HOLD_UNREAD).count();
             // A held car has been unable to board at least since it
             // parked — the car's own `gate` completion, else the dock
             // row's stamp.
@@ -172,6 +174,27 @@ pub(super) fn dock(inputs: &RegionInputs<'_>, w: &Windows) -> Region {
                          satisfied; a human must clear it",
                         holds.len(),
                         stuck.join(", ")
+                    ),
+                ));
+            }
+            // AN EDGE NOBODY COULD READ (backlog c303aa90, design 87c7a624
+            // D2): held, as the conductor holds it, and said on a line of
+            // its own, worded as the read failure it is — never "waiting",
+            // which would make an outage read as ordinary queueing.
+            if unread_cars > 0 {
+                findings.push(Finding::new(
+                    bands::DOCK_EDGE_UNREAD,
+                    onset(EDGE_HOLD_UNREAD),
+                    String::new(),
+                    format!(
+                        "{parked}, {} held: {} could not be read this pass ({})",
+                        plural(unread_cars, "car", "cars"),
+                        if unread_cars == 1 {
+                            "its predecessor"
+                        } else {
+                            "their predecessors"
+                        },
+                        unread.join(", ")
                     ),
                 ));
             }
@@ -248,25 +271,6 @@ pub(super) fn dock(inputs: &RegionInputs<'_>, w: &Windows) -> Region {
                 format!("{clear_why} — {} being made up", titles.join(", "))
             };
             let settled = settle(findings, clear_why, inputs.now);
-            // Unknown is not zero: an edge nobody could judge boards (the
-            // conductor fails open on it too), and the region says so.
-            let settled = if unjudged > 0 {
-                Settled {
-                    why: format!(
-                        "{} · {} could not be read — the conductor boards {} anyway",
-                        settled.why,
-                        plural(unjudged, "ordering edge", "ordering edges"),
-                        if unjudged == 1 {
-                            "its car"
-                        } else {
-                            "their cars"
-                        }
-                    ),
-                    ..settled
-                }
-            } else {
-                settled
-            };
             // What the partition places here: the parked cars and any
             // train being made up.
             region(
@@ -436,15 +440,20 @@ mod tests {
         );
     }
 
-    /// FAIL-OPEN, AS THE CONDUCTOR IS. An edge whose predecessor could
-    /// not be read boards the car, so it is not counted as held — but
-    /// the region says it could not judge it rather than staying silent.
-    /// And a dock with no edges at all reads exactly as it did.
+    /// HELD, AS THE CONDUCTOR HOLDS IT (backlog c303aa90, design 87c7a624
+    /// D1-D2). An edge whose predecessor could not be read holds its car,
+    /// so the dock counts it as unable to board — on a line of its own,
+    /// worded as the read failure it is: never "waiting" (nothing says
+    /// the predecessor is in flight), and never "a train is due" on its
+    /// account. A troubled packet must look troubled. The car beside it
+    /// with no edge is still parked and still counted as boardable. A
+    /// predecessor the handler did not read on this pass is the same
+    /// unknown. And a dock with no edges at all reads exactly as it did.
     #[test]
-    fn an_unread_edge_boards_as_the_conductor_boards_it_and_says_so() {
+    fn an_unread_edge_holds_its_car_on_a_line_of_its_own() {
         let pred_id = "dddddddd-1111-2222-3333-444444444444".to_string();
         let car = parked("fix/after-a-blip", json!({ "boards_after": pred_id }));
-        let cars = vec![car];
+        let cars = vec![car, parked("fix/unrelated", json!({}))];
         let status = dock_at_depth(&cars);
         let preds = vec![(
             pred_id,
@@ -454,19 +463,26 @@ mod tests {
         i.predecessors = &preds;
         let out = regions(&i);
         let dock = by_name(&out, "dock");
-        // A train due is the dock WORKING (design 62de32ae, decision 1).
-        assert_eq!(dock.state, RegionState::Clear, "{}", dock.why);
-        assert!(
-            dock.why
-                .starts_with("1 car parked — the boarding depth is met, a train is due"),
-            "{}",
-            dock.why
+        assert_eq!(dock.state, RegionState::Troubled, "{}", dock.why);
+        assert_eq!(
+            dock.why,
+            "2 cars parked, 1 car held: its predecessor could not be read this pass \
+             (car dddddddd)"
         );
-        assert!(
-            dock.why.contains("1 ordering edge could not be read"),
-            "{}",
-            dock.why
-        );
+        let band = dock.band.as_ref().expect("the band that decided it");
+        assert_eq!(band.id, "dock-edge-unread");
+        assert_eq!(dock.kpi[0].text, "1 car cannot board");
+        for never in ["a train is due", "waiting", "boards", "anyway"] {
+            assert!(!dock.why.contains(never), "{never} in: {}", dock.why);
+        }
+
+        // Not read on this pass at all: the same unknown, the same hold.
+        let mut i = inputs(&status, &[], &[], &cars, &[], Some(&[]), Some(&[]));
+        i.predecessors = &[];
+        let out = regions(&i);
+        let dock = by_name(&out, "dock");
+        assert_eq!(dock.state, RegionState::Troubled, "{}", dock.why);
+        assert_eq!(dock.kpi[0].text, "1 car cannot board");
 
         let plain = vec![parked("fix/no-edge", json!({}))];
         let status = dock_at_depth(&plain);

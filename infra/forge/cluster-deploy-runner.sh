@@ -592,6 +592,10 @@ run_summary_json deposit_config "$(cat "$APPLY_DIR/deposit-config.json")"
 # The applied copy carries the build that is ALREADY converged (the
 # stamp), not the manifest's placeholder tag: the apply must never
 # change what runs. Rolling to $HEAD is roll_deployment's job below.
+# With NO stamp (LAST=none: a first converge, or a host whose stamp is
+# gone) the committed placeholders ARE what this apply runs, until the
+# roll, so the helper refuses one it would pull only if absent over a
+# moving tag, and set -e stops here before any apply (review f2dbaa66).
 while IFS="$IFS_ROW" read -r iname ins_ns tdir _s _h _share trepo tref site; do
     manifests_with_image "$RENDER_DIR/$ins_ns" "$APPLY_DIR/$ins_ns" "$REGISTRY" "$LAST"
     if [ "$ins_ns" = "$SOURCE_NS" ]; then

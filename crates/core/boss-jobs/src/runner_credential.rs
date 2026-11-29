@@ -658,28 +658,11 @@ mod tests {
     }
 
     /// `resolve` under a subscriber that keeps what it logs, so a test can
-    /// read the warning an operator would.
+    /// read the warning an operator would — through the one capture that
+    /// holds in a many-test binary (backlog 8a2b216a gap 3). INFO is the
+    /// level the fmt subscriber's own default kept here before.
     fn resolve_logged(dir: &Path, presented: &str) -> (Resolution, String) {
-        #[derive(Clone, Default)]
-        struct Kept(Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Kept {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let log = Kept::default();
-        let writer = log.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .finish();
-        let resolution = tracing::subscriber::with_default(subscriber, || resolve(dir, presented));
-        let text = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
-        (resolution, text)
+        boss_testing::log_capture::capture(tracing::Level::INFO, || resolve(dir, presented))
     }
 
     /// A slot directory of `entries` entries in all: the named slots, and

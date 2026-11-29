@@ -252,14 +252,10 @@ impl PgClaimsHistory {
             let reducer=InMemoryClaimsHistory::from_state(state);
             reducer.apply_batch(expected,batch,source)?;
             let state=reducer.into_state()?;
-            let facts:Vec<_>=state.events.iter().map(|(id,seq)|json!({"seq":seq,"event_id":id,"fingerprint":state.fingerprints[seq],"at":state.cuts.get(seq).copied().unwrap_or(batch.through_at)})).collect();
+            let facts:Vec<_>=state.events.iter().map(|(id,seq)|json!({"seq":seq,"event_id":id,"fingerprint":state.fingerprints[seq],"at":state.fact_at.get(seq).copied().unwrap_or(batch.through_at)})).collect();
             budget.refresh(&mut tx).await.map_err(unavailable)?;
             sqlx::query("INSERT INTO jobs_claim_history_facts SELECT $2,f.* FROM jsonb_to_recordset($1) AS f(seq bigint,event_id uuid,fingerprint text,at timestamptz) ON CONFLICT DO NOTHING")
                 .bind(json!(facts)).bind(generation).execute(&mut *tx).await.map_err(unavailable)?;
-            let cuts:Vec<_>=state.cuts.iter().map(|(seq,at)|json!({"seq":seq,"at":at})).collect();
-            budget.refresh(&mut tx).await.map_err(unavailable)?;
-            sqlx::query("INSERT INTO jobs_claim_history_cuts SELECT $2,f.* FROM jsonb_to_recordset($1) AS f(seq bigint,at timestamptz) ON CONFLICT DO NOTHING")
-                .bind(json!(cuts)).bind(generation).execute(&mut *tx).await.map_err(unavailable)?;
             let groups:Vec<_>=state.groups.iter().map(|(id,(lo,hi))|json!({"id":id,"lo":lo,"hi":hi,"evidence":state.group_evidence[id]})).collect();
             budget.refresh(&mut tx).await.map_err(unavailable)?;
             sqlx::query("INSERT INTO jobs_claim_history_groups SELECT $2,g.* FROM jsonb_to_recordset($1) AS g(id uuid,lo bigint,hi bigint,evidence text) ON CONFLICT DO NOTHING")
@@ -299,7 +295,10 @@ impl ClaimsHistory for PgClaimsHistory {
             let (generation,through,mut pruned)=known.ok_or_else(||unavailable("no observed projection to prune"))?;
             if expected!=(ProjectionCursor{generation,through}) {return Err(invalid("prune cursor changed"))}
             // The identifiers/predicates are private fixed source, never an API
-            // selector. One shared remaining bound covers ALL six tables.
+            // selector. One shared remaining bound covers every table. The
+            // newest pruned fact is the watermark a transaction group is
+            // reclaimed under, so facts go before groups; it was the newest
+            // pruned cut until the cuts table went (backlog 4bec011d).
             let obsolete="((t.kind IN('step','station-claim') AND EXISTS(SELECT 1 FROM jobs_claim_history_current j WHERE j.generation=p.gen AND j.kind='job' AND j.key=t.body->>'job_id' AND j.at<p.floor AND j.body->>'status' IN('closed','cancelled'))) OR (t.kind='job' AND EXISTS(SELECT 1 FROM jobs_claim_history_current j WHERE j.generation=p.gen AND j.kind='job' AND j.key=t.key AND j.at<p.floor AND j.body->>'status' IN('closed','cancelled')) AND NOT EXISTS(SELECT 1 FROM jobs_claim_history_current s WHERE s.generation=p.gen AND s.kind IN('step','station-claim') AND s.body->>'job_id'=t.key)) OR (t.kind='acquisition' AND EXISTS(SELECT 1 FROM jobs_claim_history_current a WHERE a.generation=p.gen AND a.kind='acquisition' AND a.key=t.key AND a.at<p.floor AND a.body->'active'='false'::jsonb)))";
             let obsolete=obsolete.replace("a.body->'active'='false'::jsonb", "a.body->'active'='false'::jsonb AND NOT jsonb_path_exists(a.body, '$.stock_obligations[*] ? (@.returned_by == null)')");
             let rows=format!("(t.kind IN('release','refusal') AND t.at<p.metrics_floor) OR (t.kind NOT IN('release','refusal') AND t.at<p.floor AND ({obsolete} OR EXISTS(SELECT 1 FROM jobs_claim_history_rows newer WHERE newer.generation=p.gen AND newer.kind=t.kind AND newer.key=t.key AND newer.seq>t.seq AND newer.at<=p.floor)))");
@@ -307,7 +306,6 @@ impl ClaimsHistory for PgClaimsHistory {
             let mut total=0;
             for (table,condition,sequence) in [
                 ("jobs_claim_history_facts","t.at<p.floor".to_owned(),"seq"),
-                ("jobs_claim_history_cuts","t.at<p.floor".to_owned(),"seq"),
                 ("jobs_claim_history_groups","t.hi<=p.pruned".to_owned(),"hi"),
                 ("jobs_claim_history_rows",rows,"seq"),
                 ("jobs_claim_history_current",current,"seq"),
@@ -316,7 +314,7 @@ impl ClaimsHistory for PgClaimsHistory {
                 let sql=format!("WITH params AS(SELECT $1::bigint AS gen,$2::timestamptz AS floor,$3::timestamptz AS metrics_floor,$4::bigint AS lim,$5::bigint AS pruned), selected AS(SELECT t.ctid FROM {table} t CROSS JOIN params p WHERE t.generation<>p.gen OR (t.generation=p.gen AND ({condition})) LIMIT (SELECT lim FROM params)) DELETE FROM {table} d WHERE d.ctid IN(SELECT ctid FROM selected) RETURNING generation,{sequence}");
                 budget.refresh(&mut tx).await.map_err(unavailable)?;
                 let deleted:Vec<(i64,i64)>=sqlx::query_as(&sql).bind(generation).bind(floor).bind(metrics_floor).bind((limit-total) as i64).bind(pruned).fetch_all(&mut *tx).await.map_err(unavailable)?;
-                if table=="jobs_claim_history_cuts" {for (row_generation,seq) in &deleted {if *row_generation==generation {pruned=pruned.max(*seq);}}}
+                if table=="jobs_claim_history_facts" {for (row_generation,seq) in &deleted {if *row_generation==generation {pruned=pruned.max(*seq);}}}
                 total+=deleted.len();
             }
             budget.refresh(&mut tx).await.map_err(unavailable)?;
@@ -394,18 +392,11 @@ impl ClaimsHistory for PgClaimsHistory {
     async fn materialize(&self, batch: &HistoryBatch) -> Result<(), ClaimsError> {
         self.apply_batch(None, batch, None).await
     }
-    async fn read(
-        &self,
-        as_of: Option<i64>,
-        hours: i64,
-        now: DateTime<Utc>,
-    ) -> Result<ClaimsReading, ClaimsError> {
-        self.read_traced(as_of, hours, now, ReadTrace::default())
-            .await
+    async fn read(&self, hours: i64, now: DateTime<Utc>) -> Result<ClaimsReading, ClaimsError> {
+        self.read_traced(hours, now, ReadTrace::default()).await
     }
     async fn read_traced(
         &self,
-        as_of: Option<i64>,
         hours: i64,
         now: DateTime<Utc>,
         trace: ReadTrace,
@@ -422,35 +413,24 @@ impl ClaimsHistory for PgClaimsHistory {
         let result=async {
             trace.finish();trace.start("snapshot");sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *tx).await.map_err(|e|unavailable(format!("query budget/refusal: {e}; {}",trace.describe())))?;
             trace.finish();trace.start("head");budget.refresh(&mut tx).await.map_err(|e|unavailable(format!("query budget/refusal: {e}; {}",trace.describe())))?;
-            let (head,head_at,generation,source_head,source_at,source_failed,pruned):(i64,DateTime<Utc>,i64,Option<i64>,Option<DateTime<Utc>>,Option<DateTime<Utc>>,i64)=sqlx::query_as("SELECT seq,at,generation,source_head,source_at,source_failed_at,pruned_through FROM jobs_claim_history_head WHERE singleton AND observed")
+            let (head,head_at,generation,source_head,source_at,source_failed):(i64,DateTime<Utc>,i64,Option<i64>,Option<DateTime<Utc>>,Option<DateTime<Utc>>)=sqlx::query_as("SELECT seq,at,generation,source_head,source_at,source_failed_at FROM jobs_claim_history_head WHERE singleton AND observed")
                 .fetch_optional(&mut *tx).await.map_err(|e|unavailable(format!("query budget/refusal: {e}; {}",trace.describe())))?.ok_or_else(||unavailable("no observed materialized horizon"))?;
-            if as_of.is_none() {
-                if let Some(at)=source_failed {return Err(unavailable(format!("native source unavailable at{at}; materialized through{head}")))}
-                if source_head.is_some_and(|source|source>head) {return Err(unavailable(format!("catch-up pending: materialized through{head}, observed audit head{source_head:?}")))}
-            }
-            let cut=as_of.unwrap_or(head);if cut<0 || cut>head {return Err(invalid("requested sequence exceeds materialized horizon"))}
-            if as_of.is_some() && cut<=pruned && cut!=head {return Err(ClaimsError::OutsideRetention("requested cut was pruned outside the supported window".into()))}
+            if let Some(at)=source_failed {return Err(unavailable(format!("native source unavailable at{at}; materialized through{head}")))}
+            if source_head.is_some_and(|source|source>head) {return Err(unavailable(format!("catch-up pending: materialized through{head}, observed audit head{source_head:?}")))}
+            // The head is the only cut there is: the historical read and the
+            // cuts table that was its time basis went with the console's
+            // time travel (backlog 4bec011d).
+            let (cut,at)=(head,head_at);
             trace.finish();trace.start("split");budget.refresh(&mut tx).await.map_err(|e|unavailable(format!("query budget/refusal: {e}; {}",trace.describe())))?;
             let split:bool=sqlx::query_scalar(SPLIT_SQL)
                 .bind(cut).bind(generation).fetch_one(&mut *tx).await.map_err(|e|unavailable(format!("query budget/refusal: {e}; {}",trace.describe())))?;
-            if split {return Err(invalid("requested sequence bisects an original transaction"))}
-            let at=if cut==head {head_at}else {
-                trace.finish();trace.start("cut_at");budget.refresh(&mut tx).await.map_err(|e|unavailable(format!("query budget/refusal: {e}; {}",trace.describe())))?;
-                sqlx::query_scalar("SELECT at FROM jobs_claim_history_cuts WHERE seq=$1 AND generation=$2").bind(cut).bind(generation).fetch_optional(&mut *tx).await.map_err(|e|unavailable(format!("query budget/refusal: {e}; {}",trace.describe())))?.ok_or_else(||invalid("requested sequence has no recorded time basis"))?
-            };
-            if as_of.is_some() && at<now-chrono::Duration::hours(memory::RETENTION_HOURS) {return Err(ClaimsError::OutsideRetention("requested cut is older than168hours".into()))}
-            // Both branches use the same parameter shape; current reads have no
-            // history scan, and historical reads reconstruct only projection rows.
-            let sql=if cut==head {CURRENT_ROWS.to_owned()}else {
-                let latest="SELECT DISTINCT ON(kind,key) kind,key,seq,at,body FROM jobs_claim_history_rows WHERE seq<=$1 AND generation=$3 AND kind=ANY(ARRAY['pool','motion','job','step','station-claim','acquisition','unknown-resource']) ORDER BY kind,key,seq DESC";
-                format!("WITH latest AS NOT MATERIALIZED ({latest}), visible AS MATERIALIZED(SELECT * FROM latest WHERE kind='step' AND (body->>'status'='active' OR (body->>'status'='ready' AND body->'waiting_on'<>'null'::jsonb)) LIMIT $2) SELECT kind,key,seq,at,body FROM latest l WHERE kind IN('pool','motion','unknown-resource') OR (kind IN('step','station-claim') AND key IN(SELECT key FROM visible)) OR (kind='job' AND key IN(SELECT body->>'job_id' FROM visible)) OR (kind='acquisition' AND (body->'active'='true'::jsonb OR jsonb_path_exists(body, '$.stock_obligations[*] ? (@.returned_by == null)') OR key IN(SELECT body->'resource_claim'->>'id' FROM visible))) LIMIT $2")
-            };
-            let precheck=rows_bound_sql(&sql);
+            if split {return Err(invalid("the materialized head bisects an original transaction"))}
+            let precheck=rows_bound_sql(CURRENT_ROWS);
             trace.finish();trace.start("rows_bound");budget.refresh(&mut tx).await.map_err(|e|unavailable(format!("query budget/refusal: {e}; {}",trace.describe())))?;
             let (count,bytes):(i64,i64)=sqlx::query_as(&precheck).bind(cut).bind(READ_ROWS+1).bind(generation).fetch_one(&mut *tx).await.map_err(|e|unavailable(format!("query budget/refusal: {e}; {}",trace.describe())))?;
             if count>READ_ROWS || bytes>2*MAX_READING_BYTES as i64 {return Err(unavailable("materialized row/byte bound exceeded before body fetch"))}
             trace.finish();trace.start("rows");budget.refresh(&mut tx).await.map_err(|e|unavailable(format!("query budget/refusal: {e}; {}",trace.describe())))?;
-            let found:Vec<WireRow>=sqlx::query_as(&sql).bind(cut).bind(READ_ROWS+1).bind(generation).fetch_all(&mut *tx).await.map_err(|e|unavailable(format!("query budget/refusal: {e}; {}",trace.describe())))?;
+            let found:Vec<WireRow>=sqlx::query_as(CURRENT_ROWS).bind(cut).bind(READ_ROWS+1).bind(generation).fetch_all(&mut *tx).await.map_err(|e|unavailable(format!("query budget/refusal: {e}; {}",trace.describe())))?;
             if found.len() as i64>READ_ROWS {return Err(unavailable("claims projection read exceeds4096row bound"))}
             let mut rows:Vec<_>=found.into_iter().map(row).collect();
             trace.finish();trace.start("metrics_plan");budget.refresh(&mut tx).await.map_err(|e|unavailable(format!("query budget/refusal: {e}; {}",trace.describe())))?;
@@ -490,7 +470,7 @@ mod read_plan_tests {
             clock: after_the_measured_stall,
             ..PgClaimsHistory::new(db.pool.clone())
         };
-        let refused = production.read(None, 24, now).await;
+        let refused = production.read(24, now).await;
         match refused {
             Err(ClaimsError::Unavailable(why)) => assert!(
                 why.contains("pre-commit statement budget expired")
@@ -504,7 +484,7 @@ mod read_plan_tests {
             clock: after_the_measured_stall,
             ..PgClaimsHistory::new(db.pool.clone())
         };
-        match control.read(None, 24, now).await {
+        match control.read(24, now).await {
             Err(ClaimsError::Unavailable(why)) => assert!(
                 why.contains("no observed materialized horizon") && !why.contains("budget"),
                 "{why}"

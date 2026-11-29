@@ -4,23 +4,34 @@
 //! Waiters declared their block by writing `metadata.waiting_on` (the
 //! `('*', 'waiting_on')` job edge, migration 110); this handler finds
 //! them with the jobs API's `?waiting_on=` filter — prefix-aware, so
-//! a waiter that wrote an 8-char prefix still wakes — and clears the
-//! key on each. The clear goes through the job merge door, `PATCH
-//! /api/jobs/{id}/metadata` (9e7000f6; it was a whole-row PUT from the
-//! listing's copy), which re-evaluates metadata-gated steps as the PUT
-//! does (aa9980c8), so a step whose `ready_when` references
+//! a waiter that wrote an 8-char prefix still wakes — reading every page
+//! of it, and clears the key on each. The clear goes through the job's
+//! conditional door, `POST /api/jobs/{id}/metadata/conditional` (review
+//! 9a79128e; it was the plain merge door, 9e7000f6, and before that a
+//! whole-row PUT from the listing's copy), landing only on the block the
+//! listing showed, and that door re-evaluates metadata-gated steps as the
+//! PUT does (aa9980c8), so a step whose `ready_when` references
 //! `job.metadata.waiting_on` becomes ready in the same write. Clearing writes `""` rather than
 //! deleting the key: the edge guard resolves the empty string
 //! trivially, and boards read "" as no wait.
 //!
 //! Idempotent by construction: re-delivery finds no remaining waiters
 //! (the filter matches only jobs still carrying the value) and no-ops.
+//!
+//! A STEP WAKES ITS OWN WAITERS (backlog e6416efa). `boss block <item>
+//! --on <job>:<step>` names one step of the blocker in
+//! `waiting_on_step` (`boss_jobs::block`); the rule
+//! `jobs-clear-waiting-on-step` fires this handler on `step.done.*`,
+//! whose payload carries the step's `spec_slug`, and it clears only the
+//! waiters that named that slug. Every clear leaves `waiting_on_cleared` saying what
+//! the block was and why it ended.
 
 use super::common::{dispatcher_actor_header, dispatcher_reader_header, sim_origin_value};
 use async_trait::async_trait;
 use boss_dispatcher::rules::expr::Value;
 use boss_dispatcher::rules::handler::{Handler, HandlerError, InvocationContext};
-use serde_json::json;
+use boss_jobs::block;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 pub struct JobsClearWaiting {
@@ -60,77 +71,247 @@ impl Handler for JobsClearWaiting {
         _args: &[(String, Value)],
         ctx: &InvocationContext,
     ) -> Result<(), HandlerError> {
-        let Some(blocker_id) = ctx.event_payload.get("id").and_then(|v| v.as_str()) else {
+        // Two firings share one wake (backlog e6416efa): the close
+        // (`jobs.job.closed`, flat `id`) ends every block on the packet;
+        // a step completion (`step.done.*`: `job_id`, `step_id`,
+        // `spec_slug`) ends only the blocks that named that step.
+        let payload = &ctx.event_payload;
+        let completed_step = payload.get("step_id").and_then(|v| v.as_str());
+        let blocker = match completed_step {
+            Some(_) => payload.get("job_id"),
+            None => payload.get("id"),
+        };
+        let Some(blocker_id) = blocker.and_then(|v| v.as_str()) else {
             // Malformed payload: nothing to retry into existence.
             return Ok(());
         };
 
         let base = self.jobs_base.trim_end_matches('/');
-        let list_url = format!("{base}/api/jobs?waiting_on={blocker_id}&status=open&limit=100");
+        let job8: String = blocker_id.chars().take(8).collect();
+        let by = format!("rule:{}", ctx.rule_name);
+        let at = ctx.event_timestamp.map(|t| t.to_rfc3339());
+        // The completion names its slug; a payload that does not (an
+        // older publisher) is answered from the blocker, once.
+        let mut slug: Option<String> = payload
+            .get("spec_slug")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        // Each waiter is written at most once per block it was listed
+        // with: a waiter the door refused as moved is not tried again
+        // unless a later listing shows it carrying a different block.
+        let mut tried: HashSet<String> = HashSet::new();
+
+        // EVERY PAGE, AND AGAIN UNTIL NOTHING IS LEFT (review 9a79128e,
+        // finding 3). This read one page of 100 and filtered it for the
+        // slug, so a waiter past that page was never woken, and the
+        // completion is the only event that would ever wake it. The
+        // shared walk reads every page on the listing's `total`; a pass
+        // that writes is followed by another, because a waiter another
+        // writer moved out of the filter between two pages shifts the
+        // offsets under the walk and can hide one behind it. A pass that
+        // finds nothing new ends the firing.
+        for _ in 0..MAX_PASSES {
+            let waiters = self.waiters(base, blocker_id, &ctx.rule_name).await?;
+            let (woken, why): (Vec<serde_json::Value>, String) = match completed_step {
+                None => (waiters, format!("{job8} closed")),
+                Some(step_id) => {
+                    // Only a step-level waiter can be woken by a step;
+                    // with none, the blocker is never read (most
+                    // completions).
+                    if !waiters
+                        .iter()
+                        .any(|w| block::waits_on_step(&metadata_of(w)).is_some())
+                    {
+                        return Ok(());
+                    }
+                    let s = match &slug {
+                        Some(s) => s.clone(),
+                        None => {
+                            let s = self.completed_slug(base, blocker_id, step_id).await?;
+                            slug = Some(s.clone());
+                            s
+                        }
+                    };
+                    let woken = waiters
+                        .into_iter()
+                        .filter(|w| block::woken_by_step(&metadata_of(w), &s))
+                        .collect();
+                    (woken, format!("{job8}:{s} completed"))
+                }
+            };
+            let todo: Vec<(String, serde_json::Value)> = woken
+                .iter()
+                .filter_map(|w| {
+                    let id = w.get("id").and_then(|v| v.as_str())?;
+                    let md = metadata_of(w);
+                    let listed = serde_json::to_string(&block::as_read(&md)).ok()?;
+                    tried
+                        .insert(format!("{id} {listed}"))
+                        .then(|| (id.to_string(), md))
+                })
+                .collect();
+            if todo.is_empty() {
+                return Ok(());
+            }
+            for (id, md) in todo {
+                self.clear(base, &id, &md, &why, &by, at.as_deref(), &ctx.rule_name)
+                    .await?;
+            }
+        }
+        Err(HandlerError::Downstream(format!(
+            "waiters on {job8} were still listed as woken after {MAX_PASSES} passes; every \
+             clear so far landed or was judged moved, and a redelivery reads the rest afresh"
+        )))
+    }
+}
+
+/// How many listings one firing reads before it hands the rest to a
+/// redelivery. The second pass normally finds nothing and ends it.
+const MAX_PASSES: usize = 3;
+
+fn metadata_of(w: &serde_json::Value) -> serde_json::Value {
+    w.get("metadata")
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::Object(Default::default()))
+}
+
+impl JobsClearWaiting {
+    /// Every open waiter on `blocker_id`, every page of it. A listing
+    /// with no `data` array is NO ANSWER: read as zero waiters it ACKed
+    /// the close, the one event that will ever wake them, and every
+    /// waiter stayed blocked (backlog 37fc5837). The walk refuses it, and
+    /// the refusal names this read.
+    async fn waiters(
+        &self,
+        base: &str,
+        blocker_id: &str,
+        rule_name: &str,
+    ) -> Result<Vec<serde_json::Value>, HandlerError> {
+        super::common::jobs_where_slim(
+            &self.client,
+            base,
+            &format!("waiting_on={blocker_id}&status=open"),
+            rule_name,
+        )
+        .await
+        .map_err(|e| match e {
+            HandlerError::Downstream(why) => HandlerError::Downstream(format!(
+                "the waiter read (GET /api/jobs?waiting_on=): {why}"
+            )),
+            other => other,
+        })
+    }
+
+    /// End ONE waiter's block, as the listing showed it, through the
+    /// job's conditional door (review 9a79128e, finding 2): the edge to
+    /// `""`, the companions removed, and what it was and why it ended
+    /// kept beside it (e6416efa), landing only while the waiter is open
+    /// and its block still reads as listed. This was a plain merge
+    /// (9e7000f6, itself replacing a whole-row PUT), so a block that had
+    /// REPLACED the listed one between the listing and the write was
+    /// wiped by a wake that never judged it. A refusal is judged against
+    /// the record, not its status: the waiter is read again, and only one
+    /// that no longer carries the listed block (or is no longer open) is
+    /// left as it stands. One still reading as listed is a refusal this
+    /// handler does not understand, and it errs for a redelivery.
+    #[allow(clippy::too_many_arguments)]
+    async fn clear(
+        &self,
+        base: &str,
+        id: &str,
+        listed: &serde_json::Value,
+        why: &str,
+        by: &str,
+        at: Option<&str>,
+        rule_name: &str,
+    ) -> Result<(), HandlerError> {
+        let command = block::guarded(
+            listed,
+            block::clear_patch(listed, why, by, at),
+            uuid::Uuid::new_v4(),
+        );
+        let url = format!("{base}/api/jobs/{id}/metadata/conditional");
         let resp = self
             .client
-            .get(&list_url)
+            .post(&url)
+            .header("content-type", "application/json")
+            .header("x-boss-user", dispatcher_actor_header(rule_name))
+            .header("x-sim-origin", sim_origin_value())
+            .json(&command)
+            .send()
+            .await
+            .map_err(|e| HandlerError::Downstream(format!("POST {url}: {e}")))?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let body = resp.text().await.unwrap_or_default();
+        if status == reqwest::StatusCode::CONFLICT {
+            let now =
+                super::common::get_json(&self.client, &format!("{base}/api/jobs/{id}"), rule_name)
+                    .await?;
+            let open = now.get("status").and_then(|v| v.as_str()) == Some("open");
+            if !open || block::as_read(&metadata_of(&now)) != command.expected {
+                return Ok(());
+            }
+        }
+        Err(HandlerError::Downstream(format!(
+            "POST {url} returned {status}: {body}"
+        )))
+    }
+    /// The slug of the step that completed, read off the blocker. The
+    /// completion marker carries only ids, and a block names the step by
+    /// slug — the word an operator types. A step the read does not hold
+    /// is NO ANSWER: guessing would wake the wrong waiters or none, so
+    /// it refuses for redelivery.
+    async fn completed_slug(
+        &self,
+        base: &str,
+        blocker_id: &str,
+        step_id: &str,
+    ) -> Result<String, HandlerError> {
+        let url = format!("{base}/api/jobs/{blocker_id}");
+        let resp = self
+            .client
+            .get(&url)
             .header("x-boss-user", dispatcher_reader_header())
             .header("x-sim-origin", sim_origin_value())
             .send()
             .await
-            .map_err(|e| HandlerError::Downstream(format!("GET {list_url}: {e}")))?;
+            .map_err(|e| HandlerError::Downstream(format!("GET {url}: {e}")))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
             return Err(HandlerError::Downstream(format!(
-                "GET {list_url} returned {status}: {body}"
+                "GET {url} returned {status}: {body}"
             )));
         }
-        let listing: serde_json::Value = resp.json().await.map_err(|e| {
-            HandlerError::Downstream(format!("GET {list_url} response not JSON: {e}"))
-        })?;
-        // A listing with no `data` array is NO ANSWER. Read as zero
-        // waiters it ACKed the close — the one event that will ever wake
-        // them — and every waiter stayed blocked (backlog 37fc5837).
-        let waiters: Vec<serde_json::Value> =
-            super::common::rows_or_refuse(&listing, "the waiter read (GET /api/jobs?waiting_on=)")
-                .map_err(HandlerError::Downstream)?;
-
-        for waiter in waiters {
-            let Some(id) = waiter.get("id").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            // Merge the ONE key through the job merge door (backlog
-            // 9e7000f6). This PUT the whole Job back — the LISTING's
-            // copy with `waiting_on` cleared — and the job PUT replaces
-            // what it is sent, so any write that landed on the waiter
-            // between the listing and the PUT was reverted. The merge
-            // runs server-side against the row as it stands, and wakes
-            // metadata-gated steps exactly as the PUT did. A job that
-            // vanished between list and write 404s into the error path
-            // for a retry.
-            let patch_url = format!("{base}/api/jobs/{id}/metadata");
-            let resp = self
-                .client
-                .patch(&patch_url)
-                .header("content-type", "application/json")
-                .header("x-boss-user", dispatcher_actor_header(&ctx.rule_name))
-                .header("x-sim-origin", sim_origin_value())
-                .json(&json!({ "waiting_on": "" }))
-                .send()
-                .await
-                .map_err(|e| HandlerError::Downstream(format!("PATCH {patch_url}: {e}")))?;
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                return Err(HandlerError::Downstream(format!(
-                    "PATCH {patch_url} returned {status}: {body}"
-                )));
-            }
-        }
-        Ok(())
+        let job: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| HandlerError::Downstream(format!("GET {url} response not JSON: {e}")))?;
+        job.get("steps")
+            .and_then(|s| s.as_array())
+            .into_iter()
+            .flatten()
+            .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(step_id))
+            .and_then(|s| s.get("spec_slug").and_then(|v| v.as_str()))
+            .filter(|slug| !slug.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                HandlerError::Downstream(format!(
+                    "the blocker read (GET {url}) holds no step {step_id} with a slug — \
+                     cannot tell which step-level waiters it wakes"
+                ))
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn ctx(payload: serde_json::Value) -> InvocationContext {
         InvocationContext {
@@ -197,10 +378,354 @@ mod tests {
         let res = h.invoke(&[], &ctx(json!({ "id": "j-1" }))).await;
         assert!(res.is_ok(), "{res:?}; writes {:?}", stub.writes());
         assert_eq!(
-            stub.sent(),
+            clears(&stub),
             vec![(
-                "PATCH /api/jobs/w-1/metadata".to_string(),
-                json!({ "waiting_on": "" })
+                "POST /api/jobs/w-1/metadata/conditional".to_string(),
+                cleared(json!({ "waiting_on": "j-1" }), "j-1 closed")
+            )]
+        );
+    }
+
+    use boss_jobs::block;
+
+    const BLOCKER: &str = "35f828cf-0000-4000-8000-000000000001";
+
+    /// The guarded clear a wake writes for a waiter whose metadata read
+    /// `md`: the merge and the block it must still read as, from the
+    /// shared definitions, so the expected body is not a third copy of
+    /// the key names. The command's idempotency key is fresh per write,
+    /// so it is left out ([`clears`]).
+    fn cleared(md: serde_json::Value, why: &str) -> serde_json::Value {
+        json!({
+            "patch": block::clear_patch(&md, why, "rule:jobs-clear-waiting-on", None),
+            "expected": block::as_read(&md),
+        })
+    }
+
+    /// Every write the stub accepted, as `(path, {patch, expected})`.
+    fn clears(stub: &crate::handlers::listing_stub::Stub) -> Vec<(String, serde_json::Value)> {
+        stub.sent()
+            .into_iter()
+            .map(|(path, body)| {
+                (
+                    path,
+                    json!({ "patch": body["patch"], "expected": body["expected"] }),
+                )
+            })
+            .collect()
+    }
+
+    fn step_ctx(job_id: &str, step_id: &str) -> InvocationContext {
+        InvocationContext {
+            event_timestamp: None,
+            rule_name: "jobs-clear-waiting-on".into(),
+            triggering_event_id: "evt-step-1".into(),
+            triggering_topic: "step.done.task".into(),
+            event_payload: json!({ "job_id": job_id, "step_id": step_id }),
+        }
+    }
+
+    fn waiter(id: &str, step: Option<&str>) -> serde_json::Value {
+        json!({ "id": id, "status": "open",
+                "metadata": block::block_patch(BLOCKER, step, "sequenced after it", "agent-a", "t0") })
+    }
+
+    /// THE STEP-LEVEL WAKE (backlog e6416efa). David, 2026-11-25: the
+    /// item names the step it is blocked on "so that the system can
+    /// automatically trigger the job for readiness when the blocking
+    /// item is done". A completed step ends the block of exactly the
+    /// waiters that named THAT step — not a waiter on another step of
+    /// the same packet, and not a whole-packet waiter, whose block ends
+    /// at the close.
+    #[tokio::test]
+    async fn a_completed_step_wakes_only_the_waiters_on_that_step() {
+        use crate::handlers::listing_stub::serve;
+        let merged_waiter = waiter("w-merged", Some("merged"));
+        let stub = serve(vec![
+            (
+                "/api/jobs?waiting_on=35f828cf-0000-4000-8000-000000000001",
+                json!({ "data": [
+                    merged_waiter.clone(),
+                    waiter("w-proven", Some("proven")),
+                    waiter("w-close", None),
+                ], "total": 3 }),
+            ),
+            (
+                "/api/jobs/35f828cf-0000-4000-8000-000000000001",
+                json!({ "id": BLOCKER, "status": "open", "steps": [
+                    { "id": "s-merged", "spec_slug": "merged", "status": "completed" },
+                    { "id": "s-proven", "spec_slug": "proven", "status": "pending" },
+                ]}),
+            ),
+        ])
+        .await;
+        let h = JobsClearWaiting::new(stub.base.clone());
+        let res = h.invoke(&[], &step_ctx(BLOCKER, "s-merged")).await;
+        assert!(res.is_ok(), "{res:?}; writes {:?}", stub.writes());
+        assert_eq!(
+            clears(&stub),
+            vec![(
+                "POST /api/jobs/w-merged/metadata/conditional".to_string(),
+                cleared(
+                    merged_waiter["metadata"].clone(),
+                    "35f828cf:merged completed"
+                )
+            )]
+        );
+    }
+
+    /// The live payload names the slug (`step.done.*` hoists
+    /// `spec_slug` to its root): the blocker is never read for it.
+    #[tokio::test]
+    async fn a_completion_naming_its_slug_wakes_without_reading_the_blocker() {
+        use crate::handlers::listing_stub::serve;
+        let merged_waiter = waiter("w-merged", Some("merged"));
+        let stub = serve(vec![(
+            "/api/jobs?waiting_on=35f828cf-0000-4000-8000-000000000001",
+            json!({ "data": [merged_waiter.clone(), waiter("w-proven", Some("proven"))],
+                    "total": 2 }),
+        )])
+        .await;
+        let h = JobsClearWaiting::new(stub.base.clone());
+        let mut c = step_ctx(BLOCKER, "s-merged");
+        c.event_payload["spec_slug"] = json!("merged");
+        let res = h.invoke(&[], &c).await;
+        assert!(res.is_ok(), "{res:?}; writes {:?}", stub.writes());
+        assert_eq!(
+            clears(&stub),
+            vec![(
+                "POST /api/jobs/w-merged/metadata/conditional".to_string(),
+                cleared(
+                    merged_waiter["metadata"].clone(),
+                    "35f828cf:merged completed"
+                )
+            )]
+        );
+        assert_eq!(
+            stub.read_count("/api/jobs/35f828cf-0000-4000-8000-000000000001"),
+            0
+        );
+    }
+
+    /// Most completions have no step-level waiter: one listing read, and
+    /// the blocker is never read for its slug.
+    #[tokio::test]
+    async fn a_completion_with_no_step_level_waiter_writes_nothing() {
+        use crate::handlers::listing_stub::serve;
+        let stub = serve(vec![(
+            "/api/jobs?waiting_on=35f828cf-0000-4000-8000-000000000001",
+            json!({ "data": [waiter("w-close", None)], "total": 1 }),
+        )])
+        .await;
+        let h = JobsClearWaiting::new(stub.base.clone());
+        let res = h.invoke(&[], &step_ctx(BLOCKER, "s-merged")).await;
+        assert!(res.is_ok(), "{res:?}");
+        assert!(stub.writes().is_empty(), "{:?}", stub.writes());
+        assert_eq!(
+            stub.read_count("/api/jobs/35f828cf-0000-4000-8000-000000000001"),
+            0
+        );
+    }
+
+    /// A step the blocker read does not hold is no answer: the slug is
+    /// what decides who wakes, so the wake refuses for redelivery rather
+    /// than guess.
+    #[tokio::test]
+    async fn a_completed_step_the_blocker_does_not_hold_refuses() {
+        use crate::handlers::listing_stub::serve;
+        let stub = serve(vec![
+            (
+                "/api/jobs?waiting_on=35f828cf-0000-4000-8000-000000000001",
+                json!({ "data": [waiter("w-merged", Some("merged"))], "total": 1 }),
+            ),
+            (
+                "/api/jobs/35f828cf-0000-4000-8000-000000000001",
+                json!({ "id": BLOCKER, "status": "open", "steps": [] }),
+            ),
+        ])
+        .await;
+        let h = JobsClearWaiting::new(stub.base.clone());
+        let res = h.invoke(&[], &step_ctx(BLOCKER, "s-merged")).await;
+        assert!(matches!(res, Err(HandlerError::Downstream(_))), "{res:?}");
+        assert!(stub.writes().is_empty(), "{:?}", stub.writes());
+    }
+
+    // ------------------------------------------------------------------
+    // Against the REAL jobs router over an in-memory store (review
+    // 9a79128e of car b377a625): its listing pages as the live one does,
+    // and its conditional door judges a write under the row's lock.
+    // ------------------------------------------------------------------
+
+    use boss_jobs::JobsRepository as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn open_job(title: &str, metadata: serde_json::Value) -> boss_core::job::Job {
+        let mut job = boss_core::job::Job::new(
+            "backlog-item",
+            boss_core::job::Subject::new("custom", "/it/backlog"),
+            title,
+            "emp-owner",
+            boss_core::job::Priority::Urgent,
+            chrono::NaiveDate::from_ymd_opt(2026, 11, 26).unwrap(),
+        );
+        job.status = boss_core::job::JobStatus::Open;
+        job.metadata = metadata;
+        job
+    }
+
+    /// Another writer's move between the wake's listing and its write:
+    /// `(waiter, metadata)` lands on the store, once, as the FIRST write
+    /// to that waiter's metadata arrives and before the door handles it.
+    type Drift = Option<(boss_core::job::JobId, serde_json::Value)>;
+
+    async fn served(jobs: Arc<boss_jobs::InMemoryJobs>, drift: Drift) -> String {
+        use boss_policy_client::{Action, FakePolicyClient, PolicyClient, Resource, Scope};
+        let mut policy = FakePolicyClient::builder();
+        for (action, resource) in [
+            (Action::Read, Resource::job()),
+            (Action::Update, Resource::job()),
+            (Action::Update, Resource::step()),
+        ] {
+            policy = policy.allow("platform-admin", action, resource, Scope::All);
+        }
+        let policy: Arc<dyn PolicyClient> = Arc::new(policy.build());
+        let bus = boss_testing::RecordingEventBus::new();
+        let bus_dyn: Arc<dyn boss_core::port::EventBus> = bus.clone();
+        let app = boss_jobs::http::router(boss_jobs::http::JobsApiState::minimal(
+            jobs.clone(),
+            bus,
+            boss_core::publisher::DomainPublisher::new(bus_dyn, "jobs"),
+            policy,
+            Arc::new(boss_clock_client::WallClockClient),
+        ));
+        let fired = Arc::new(AtomicBool::new(false));
+        let app = app.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let jobs = jobs.clone();
+                let fired = fired.clone();
+                let drift = drift.clone();
+                async move {
+                    if let Some((waiter, md)) = drift
+                        && req.method() != axum::http::Method::GET
+                        && req
+                            .uri()
+                            .path()
+                            .starts_with(&format!("/api/jobs/{waiter}/metadata"))
+                        && !fired.swap(true, Ordering::SeqCst)
+                    {
+                        let mut row = jobs.get_job(&waiter).await.unwrap().unwrap();
+                        row.metadata = md;
+                        jobs.update_job(&row).await.unwrap();
+                    }
+                    next.run(req).await
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    }
+
+    fn completed(blocker: &boss_core::job::Job, slug: &str) -> InvocationContext {
+        let mut c = step_ctx(&blocker.id.to_string(), "s-done");
+        c.event_payload["spec_slug"] = json!(slug);
+        c
+    }
+
+    /// EVERY PAGE OF WAITERS IS WOKEN (review 9a79128e, finding 3). The
+    /// wake read ONE page of 100 and filtered it for the slug, so a
+    /// waiter past it stayed blocked on a step that had completed — and
+    /// the completion is the only event that would ever wake it. 520
+    /// waiters on `merged` is more than one page of the shared walk
+    /// (500) and five of the old read; the five on `proven` stay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_completed_step_wakes_its_waiters_on_every_page() {
+        let jobs = Arc::new(boss_jobs::InMemoryJobs::new());
+        let blocker = open_job("the blocker", json!({}));
+        jobs.create_job(&blocker).await.unwrap();
+        let on = blocker.id.to_string();
+        let mut merged = Vec::new();
+        for i in 0..520 {
+            let md = block::block_patch(&on, Some("merged"), "sequenced", "agent-a", "t0");
+            let w = open_job(&format!("waiter {i}"), md);
+            jobs.create_job(&w).await.unwrap();
+            merged.push(w.id);
+        }
+        let mut proven = Vec::new();
+        for i in 0..5 {
+            let md = block::block_patch(&on, Some("proven"), "sequenced", "agent-a", "t0");
+            let w = open_job(&format!("proven waiter {i}"), md);
+            jobs.create_job(&w).await.unwrap();
+            proven.push(w.id);
+        }
+        let base = served(jobs.clone(), None).await;
+        let res = JobsClearWaiting::new(base)
+            .invoke(&[], &completed(&blocker, "merged"))
+            .await;
+        assert!(res.is_ok(), "{res:?}");
+        let mut still = 0;
+        for w in &merged {
+            let md = jobs.get_job(w).await.unwrap().unwrap().metadata;
+            if block::waits_on(&md).is_some() {
+                still += 1;
+            }
+        }
+        assert_eq!(still, 0, "{still} of 520 waiters on `merged` still wait");
+        for w in &proven {
+            let md = jobs.get_job(w).await.unwrap().unwrap().metadata;
+            assert_eq!(block::waits_on_step(&md), Some("proven"), "{md}");
+        }
+    }
+
+    /// A REPLACEMENT DEPENDENCY STAYS INTACT (review 9a79128e, finding
+    /// 2). Between the wake's listing and its write, another writer ended
+    /// the waiter's block on `merged` and blocked it on a different
+    /// packet. The wake judged the listed block, not that one: its write
+    /// must take nothing, and the new block keeps its edge and its why.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_block_replaced_under_the_wake_is_left_as_it_stands() {
+        let jobs = Arc::new(boss_jobs::InMemoryJobs::new());
+        let blocker = open_job("the blocker", json!({}));
+        jobs.create_job(&blocker).await.unwrap();
+        let other = open_job("another blocker", json!({}));
+        jobs.create_job(&other).await.unwrap();
+        let on = blocker.id.to_string();
+        let w = open_job(
+            "a waiter",
+            block::block_patch(&on, Some("merged"), "sequenced", "agent-a", "t0"),
+        );
+        jobs.create_job(&w).await.unwrap();
+        let replacement =
+            block::block_patch(&other.id.to_string(), None, "a new reason", "agent-b", "t1");
+        let base = served(jobs.clone(), Some((w.id, replacement.clone()))).await;
+        let res = JobsClearWaiting::new(base)
+            .invoke(&[], &completed(&blocker, "merged"))
+            .await;
+        assert!(res.is_ok(), "the moved waiter is no failure: {res:?}");
+        let md = jobs.get_job(&w.id).await.unwrap().unwrap().metadata;
+        assert_eq!(md, replacement, "the replacement block is intact");
+    }
+
+    /// The close still wakes every waiter — a step-level one too, since
+    /// a closed packet completes none of its steps again.
+    #[tokio::test]
+    async fn a_close_wakes_step_level_waiters_too() {
+        use crate::handlers::listing_stub::serve;
+        let w = waiter("w-merged", Some("merged"));
+        let stub = serve(vec![(
+            "/api/jobs?waiting_on=35f828cf-0000-4000-8000-000000000001",
+            json!({ "data": [w.clone()], "total": 1 }),
+        )])
+        .await;
+        let h = JobsClearWaiting::new(stub.base.clone());
+        let res = h.invoke(&[], &ctx(json!({ "id": BLOCKER }))).await;
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(
+            clears(&stub),
+            vec![(
+                "POST /api/jobs/w-merged/metadata/conditional".to_string(),
+                cleared(w["metadata"].clone(), "35f828cf closed")
             )]
         );
     }

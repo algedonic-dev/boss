@@ -106,6 +106,7 @@ use std::time::Duration;
 use super::common::{StepEvent, dispatcher_reader_header};
 use super::credential_issuer::{SecretData, SecretStore, WriteAt};
 use super::credential_rotate_forgejo::last_eight;
+use super::credential_subject::{judge_event, judge_packet};
 
 /// The handler's registered name — the `handler = "…"` of both rules.
 pub const HANDLER: &str = "credential.rotate.ops-runner";
@@ -877,7 +878,11 @@ impl CredentialRotateOpsRunner {
         }
     }
 
-    async fn fetch_steps(&self, job_id: &str) -> Result<HashMap<String, StepView>, HandlerError> {
+    async fn fetch_steps(
+        &self,
+        job_id: &str,
+        credential_id: &str,
+    ) -> Result<HashMap<String, StepView>, HandlerError> {
         let url = format!("{}/api/jobs/{job_id}", self.jobs());
         let resp = self
             .client
@@ -897,6 +902,7 @@ impl CredentialRotateOpsRunner {
             .json()
             .await
             .map_err(|e| HandlerError::Downstream(format!("{url}: {e}")))?;
+        judge_packet(&body, credential_id)?;
         Ok(body
             .get("steps")
             .and_then(JsonValue::as_array)
@@ -959,7 +965,7 @@ impl CredentialRotateOpsRunner {
         ev: &StepEvent<'_>,
         d: &Declaration<'_>,
     ) -> Result<(), HandlerError> {
-        let steps = self.fetch_steps(ev.job_id).await?;
+        let steps = self.fetch_steps(ev.job_id, d.credential_id).await?;
         let done = |slug: &str| steps.get(slug).is_some_and(|s| s.status == "completed");
         if ["issue", "install", "verify"].iter().all(|s| done(s)) {
             // Staged and verified, redelivered: the delivery firing does
@@ -1200,7 +1206,7 @@ impl CredentialRotateOpsRunner {
         ev: &StepEvent<'_>,
         d: &Declaration<'_>,
     ) -> Result<(), HandlerError> {
-        let steps = self.fetch_steps(ev.job_id).await?;
+        let steps = self.fetch_steps(ev.job_id, d.credential_id).await?;
         let done = |slug: &str| steps.get(slug).is_some_and(|s| s.status == "completed");
         if done("revoke") {
             return Ok(());
@@ -1508,13 +1514,7 @@ impl Handler for CredentialRotateOpsRunner {
                 "rotation packet identity is not a UUID; nothing read or minted".into(),
             ));
         }
-        if ev.subject_id != d.credential_id {
-            return Err(HandlerError::Permanent(format!(
-                "{} fired for subject {:?}, but its declaration is credential {:?}: nothing is \
-                 read or minted",
-                ctx.rule_name, ev.subject_id, d.credential_id
-            )));
-        }
+        judge_event(&ev, d.credential_id)?;
         match ev.kind {
             SCOPE_KIND => self.stage(&ctx.rule_name, &ev, &d).await,
             DELIVERY_KIND => self.promote(&ctx.rule_name, &ev, &d).await,

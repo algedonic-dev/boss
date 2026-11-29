@@ -8,8 +8,14 @@
 #
 # Two things come back. The verb's STDOUT is the hook's answer — the
 # updatedInput JSON that puts the run section on the agent's prompt
-# when a packet was dispatched, empty otherwise — and is printed here
-# and nowhere else. The verb's STDERR carries one `agent_run=<id>`
+# when a packet was dispatched, a deny when it stops the call, empty
+# otherwise — and it is THIS script's stdout, never captured: a
+# dispatch refused after its claim writes its deny and only then
+# releases the step (design 11b9d856), and a deny held in `$(…)` until
+# the verb had exited reached the harness after that release, or never
+# if this script was stopped first (review cbe998fe of car 97fac683).
+# BOSS_HOOK_ANSWER_IS_HOOK_STDOUT=1 says so to the verb, which releases
+# nothing without it. The verb's STDERR carries one `agent_run=<id>`
 # line, stored under the call's tool_use_id so agent-stop.sh can report
 # the run when the agent returns; every other stderr line goes to the
 # journal. Exit 0 always; see lib.sh.
@@ -26,7 +32,7 @@ mkdir -p "$dir/runs" 2>/dev/null || bail "cannot create $dir/runs"
 # after the claim and the run are filed.
 export BOSS_SESSION_AGENT_DEFINITIONS="$dir/definitions"
 err="$dir/dispatch.$$.err"
-answer=$(printf '%s' "$payload" | boss dispatch "${packet:--}" --from-hook 2>"$err")
+printf '%s' "$payload" | BOSS_HOOK_ANSWER_IS_HOOK_STDOUT=1 boss dispatch "${packet:--}" --from-hook 2>"$err"
 status=$?
 run=$(sed -n 's/^agent_run=//p' "$err" | tr -d '[:space:]')
 while IFS= read -r line; do
@@ -40,5 +46,4 @@ if [ -n "$run" ] && [ -n "$tool_use" ]; then
     *) printf '%s\n' "$run" > "$dir/runs/$tool_use" ;;
   esac
 fi
-[ -n "$answer" ] && printf '%s\n' "$answer"
 exit 0

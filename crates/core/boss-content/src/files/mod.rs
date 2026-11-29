@@ -30,7 +30,7 @@ pub use error::FileError;
 pub use in_memory::{InMemoryFileRepository, InMemoryFileStorage};
 pub use local_disk::LocalDiskStorage;
 pub use port::{FileRepository, FileStorage};
-pub use types::{FileRef, FileRefDraft, ResourceKind, ResourceRef};
+pub use types::{FilePin, FileRef, FileRefDraft, PinOutcome, ResourceKind, ResourceRef};
 
 #[cfg(feature = "postgres")]
 pub use postgres::PgFileRepository;

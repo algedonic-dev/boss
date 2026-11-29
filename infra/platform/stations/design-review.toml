@@ -48,11 +48,12 @@
 # /algedonic/engineering/design, the stage where designs are drafted and
 # decided — one `parent` edit. The retired department label is removed
 # with its floor reader (backlog aa82eb11).
+# Version 9 (backlog 928a69ea): the lens names the Design station.
 # ---------------------------------------------------------------------------
 
 [[station]]
 name = "design-review"
-version = 8
+version = 9
 id = "202dc00d-c5a7-4cde-81f5-d6a6fcd26e6b"
 parent = "cc856b32-3667-4e70-b6cd-667f6fe89007"
 mode = "standing"
@@ -71,7 +72,7 @@ slug = "review"
 status_in = ["ready", "active"]
 
 [station.lens]
-eyebrow = "System Model · Design review"
+eyebrow = "Design station"
 title = "Design review"
 subtitle = "Design docs waiting on a decision — the packet is the doc"
 panels = ["queue", "decided"]

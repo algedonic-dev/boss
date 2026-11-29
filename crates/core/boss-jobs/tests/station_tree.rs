@@ -15,7 +15,7 @@
 //!    every node infra/estate/estate.toml declares, joined to its pool.
 //!
 //! And the pins that keep the bundle one tree: one root, every row in it,
-//! every machine an automation row, every estate node its host pool.
+//! every automation row a station's machine, every estate node its host pool.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -108,6 +108,12 @@ const DECIDED_OWNERS: [(&str, &[&str]); 4] = [
             "page-audit",
             "doc-flatten",
             "browser-renderer-observation",
+            // Not placed by c0ae096f, which predates it: the owner's
+            // passkey approval of an automation row's read tier (backlog
+            // fdc9901d, design 308ccde1 Q1) guards the automation
+            // registry Engineering's tier door writes, as
+            // publish-a-protocol guards the workflow registry.
+            "record-an-automation-tier",
         ],
     ),
     (
@@ -129,6 +135,11 @@ const DECIDED_OWNERS: [(&str, &[&str]); 4] = [
             "reprint-recovery-sheet",
             "break-glass-enrolment",
             "runtime-roster-capture",
+            // Not placed by c0ae096f, which predates it: the weekly
+            // capacity review (design 27c94d85, backlog f75cebe0)
+            // measures the estate Operations runs and asks before any
+            // hardware is bought for it.
+            "capacity-review",
         ],
     ),
     (
@@ -667,7 +678,7 @@ const ENGINEERING_PLACED: [(&str, &str, Placed); 26] = [
 /// leaves this list in the car that places it: the pin refuses an entry
 /// whose step has since been placed, so the list cannot outlive its
 /// reason.
-const ENGINEERING_UNPLACED: [(&str, &str, &str); 57] = [
+const ENGINEERING_UNPLACED: [(&str, &str, &str); 58] = [
     ("pr-train", "deployed", PR_TRAIN_PAST_THE_IMAGE),
     ("pr-train", "converged", PR_TRAIN_PAST_THE_IMAGE),
     (
@@ -797,6 +808,11 @@ const ENGINEERING_UNPLACED: [(&str, &str, &str); 57] = [
     ("enroll-a-managed-agent", "enroll", MOVED_IN_BY_SWEEP_1),
     ("enroll-a-managed-agent", "install", MOVED_IN_BY_SWEEP_1),
     ("enroll-a-managed-agent", "verify", MOVED_IN_BY_SWEEP_1),
+    (
+        "record-an-automation-tier",
+        "approve",
+        "the platform owner's own passkey on the website (design 308ccde1 Q1); a person's seat is no station of the tree yet",
+    ),
 ];
 
 /// Past the merge a train deploys and converges at operations' `deploy`
@@ -938,27 +954,75 @@ fn the_platform_stations_make_one_tree_with_every_row_in_it() {
     }
 }
 
-#[test]
-fn every_machine_a_station_names_is_an_automation_row() {
-    let automations: BTreeSet<String> = boss_jobs::agents::automations::load_automations_dir(
-        Path::new(boss_jobs::agents::automations::platform_automations_path()),
-    )
+fn automations() -> Vec<boss_jobs::agents::AutomationActor> {
+    boss_jobs::agents::automations::load_automations_dir(Path::new(
+        boss_jobs::agents::automations::platform_automations_path(),
+    ))
     .expect("the automation bundle parses")
-    .into_iter()
-    .map(|a| a.id)
-    .collect();
+}
+
+/// A STATION'S MACHINES ARE READ FROM THE AUTOMATION ROWS (backlog
+/// 096a4354, the remainder of 6ecb5480). The automation row names the
+/// station it is provisioned in, so the station's machines are the rows
+/// that name it, and the fact lives once (CLAUDE.md §9a). Until this car
+/// seven station rows also carried a `machines` list, and every list was a
+/// partial copy: deploy's named two of the five automations at deploy, and
+/// estate's nine of sixteen.
+#[test]
+fn a_stations_machines_are_the_automation_rows_that_name_it() {
     let rows = stations();
-    let unknown: Vec<String> = rows
-        .iter()
-        .flat_map(|s| s.machines.iter().map(move |m| (s, m)))
-        .filter(|(_, m)| !automations.contains(*m))
-        .map(|(s, m)| format!("{} names {m}", s.name))
-        .collect();
-    assert!(unknown.is_empty(), "{unknown:?}");
+    let automations = automations();
+    let nodes = subtree(&rows, &automations, ROOT).expect("the root");
+    for node in &nodes {
+        let mut want: Vec<&str> = automations
+            .iter()
+            .filter(|a| a.station.is_some() && a.station == node.station.id)
+            .map(|a| a.id.as_str())
+            .collect();
+        want.sort_unstable();
+        assert_eq!(node.machines, want, "{}", node.station.name);
+    }
+    let machines_of = |name: &str| {
+        nodes
+            .iter()
+            .find(|n| n.station.name == name)
+            .unwrap_or_else(|| panic!("`{name}` stands in the tree"))
+            .machines
+            .clone()
+    };
+    assert_eq!(machines_of("gates"), ["automation:gate-runner"]);
+    assert!(machines_of(ROOT).contains(&"automation:dispatcher".to_string()));
+    // Every automation row stands at exactly one station of the tree.
+    let placed: usize = nodes.iter().map(|n| n.machines.len()).sum();
+    assert_eq!(placed, automations.len());
+}
+
+/// The list is gone from the rows, and a row that still declares one is
+/// refused at the seed's load, naming the key: the bundle TOML denies an
+/// unknown field, so a `machines` list cannot come back as a second copy
+/// that nothing reads.
+#[test]
+fn a_station_row_declaring_machines_is_refused() {
+    let dir = bundle_copy("a-station-row-declaring-machines");
+    let file = dir.join("gates.toml");
+    let text = std::fs::read_to_string(&file).expect("read the row");
     assert!(
-        rows.iter().any(|s| !s.machines.is_empty()),
-        "no station names a machine"
+        !text.lines().any(|l| l.starts_with("machines")),
+        "the bundle's gates row declares no machines"
     );
+    std::fs::write(
+        &file,
+        text.replacen(
+            "mode = \"standing\"\n",
+            "mode = \"standing\"\nmachines = [\"automation:gate-runner\"]\n",
+            1,
+        ),
+    )
+    .expect("write the row");
+    let why = load_stations(&dir)
+        .expect_err("a machines list is refused")
+        .to_string();
+    assert!(why.contains("machines"), "{why}");
 }
 
 /// Design c4854fd4 (backlog 85cb2103): a card's rail is the line its
@@ -1380,19 +1444,16 @@ fn the_engineering_allocations_are_the_manifests_numbers() {
 ///
 /// SINCE BACKLOG 30c1efe8 a station RESERVES what its allocation names
 /// and BORROWS the rest up its line, and a builder's claim is judged
-/// here once the claim door writes version-3 claims (the writer car after
-/// the reader car that brought this row; readers go first, review
-/// 6fdc1391). Build reserves NONE of each robot pool (David sets the
-/// numbers later): every robot claim, wherever it stands, borrows its
-/// slot from the root, first come first served as before — a reservation
-/// here would leave a reviewer's or an analyst's claim the root's
-/// unreserved remainder. So build seats the slots it can borrow, the
-/// robot pools' own capacities, and the slot counts stay the pool rows'
-/// tunables.
+/// here. Build reserves NONE of each robot pool (David sets the numbers
+/// later): every robot claim, wherever it stands, borrows its slot from
+/// the root, first come first served as before — a reservation here
+/// would leave a reviewer's or an analyst's claim the root's unreserved
+/// remainder. So build seats the slots it can borrow, the robot pools'
+/// own capacities, and the slot counts stay the pool rows' tunables.
 ///
-/// It reserves NONE of a host pool either: its builders' vCPU floats in
-/// engineering's share of the build node, all of which is the dev pod's
-/// (`a_run_floats_in_its_owners_share_of_the_build_node`).
+/// It reserves NONE of a host pool either: its builders' vCPU borrows
+/// engineering's floating share of the build node, all of which is the
+/// dev pod's (`a_run_floats_in_its_owners_share_of_the_build_node`).
 #[test]
 fn the_build_station_stands_under_engineering_and_seats_the_robot_slots_it_holds() {
     use boss_jobs::resources::ROBOTS_PREFIX;
@@ -1918,7 +1979,7 @@ fn an_old_build_reads_every_new_station_and_pool_row() {
     let mut tree_keys = 0;
     for row in stations() {
         let wire = serde_json::to_value(&row).expect("a station serializes");
-        tree_keys += ["id", "parent", "mode", "capacity", "machines", "allocation"]
+        tree_keys += ["id", "parent", "mode", "capacity", "allocation"]
             .iter()
             .filter(|k| wire.get(**k).is_some())
             .count();
@@ -1960,7 +2021,9 @@ fn user_header() -> String {
     .expect("a User serialises")
 }
 
-async fn tree_app() -> axum::Router {
+/// The tree read's app, with the automation rows the bundle declares —
+/// or, given `None`, with no agents registry at all.
+async fn tree_app_with(agents: Option<Arc<dyn boss_jobs::agents::AgentsRegistry>>) -> axum::Router {
     let registry = Arc::new(InMemoryStations::new());
     for row in stations() {
         registry.seed(row).expect("seed a station");
@@ -1990,6 +2053,7 @@ async fn tree_app() -> axum::Router {
     let bus_dyn: Arc<dyn EventBus> = bus.clone();
     let state = JobsApiState {
         stations: Some(registry as Arc<dyn StationRegistry>),
+        agents,
         ..JobsApiState::minimal(
             jobs,
             bus,
@@ -1999,6 +2063,70 @@ async fn tree_app() -> axum::Router {
         )
     };
     router(state)
+}
+
+async fn tree_app() -> axum::Router {
+    let agents = Arc::new(boss_jobs::agents::InMemoryAgents::new());
+    boss_jobs::agents::AgentsRegistry::declare_automations(
+        agents.as_ref(),
+        &automations(),
+        &EventStamp::new("jobs", actor()),
+    )
+    .await
+    .expect("declare the automation bundle");
+    tree_app_with(Some(agents)).await
+}
+
+/// THE TREE READ SERVES EACH STATION'S MACHINES, read from the
+/// automation rows (backlog 096a4354): beside the station, never on its
+/// row, because the row no longer carries them. A registry that cannot
+/// be read is a named gap, `machines_unavailable`, and every node's list
+/// is empty rather than guessed.
+#[tokio::test]
+async fn the_tree_read_serves_each_stations_machines_from_the_automation_rows() {
+    let (status, body) = get(&tree_app().await, &format!("/api/stations?under={ROOT}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["machines_unavailable"], serde_json::Value::Null);
+    let rows = body["data"].as_array().expect("a subtree");
+    let node = |name: &str| {
+        rows.iter()
+            .find(|r| r["station"]["name"] == name)
+            .unwrap_or_else(|| panic!("`{name}` is served"))
+    };
+    assert_eq!(
+        node("gates")["machines"],
+        serde_json::json!(["automation:gate-runner"])
+    );
+    assert!(
+        rows.iter().all(|r| r["station"].get("machines").is_none()),
+        "no station row carries a machines list"
+    );
+    let served: usize = rows
+        .iter()
+        .map(|r| r["machines"].as_array().map_or(0, Vec::len))
+        .sum();
+    assert_eq!(served, automations().len(), "every automation row, once");
+
+    let (status, body) = get(
+        &tree_app_with(None).await,
+        &format!("/api/stations?under={ROOT}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["machines_unavailable"]
+            .as_str()
+            .is_some_and(|s| s.contains("automation")),
+        "{body}"
+    );
+    assert!(
+        body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["machines"] == serde_json::json!([])),
+        "{body}"
+    );
 }
 
 async fn get(app: &axum::Router, uri: &str) -> (StatusCode, serde_json::Value) {
@@ -2229,7 +2357,7 @@ async fn the_station_reads_carry_each_placement_and_omit_a_missing_one() {
 #[test]
 fn a_subtree_read_is_bounded_by_the_rows_it_holds() {
     let rows = stations();
-    let nodes = subtree(&rows, ROOT).expect("the root");
+    let nodes = subtree(&rows, &[], ROOT).expect("the root");
     let unique: BTreeSet<&str> = nodes.iter().map(|n| n.station.name.as_str()).collect();
     assert_eq!(unique.len(), nodes.len(), "every station once");
 }

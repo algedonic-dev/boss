@@ -45,7 +45,9 @@ function runs(tab: FinanceTab, m: FinanceModules): boolean {
     case 'approvals':
       return m.warehouse;
     default:
-      // The five statements read the ledger, which every tenant runs.
+      // The five statements and Financial accounts (GET
+      // /api/ledger/financial-accounts, design 02894662) read the
+      // ledger, which every tenant runs.
       return true;
   }
 }
@@ -59,6 +61,13 @@ export function financeTabs(m: FinanceModules): ReadonlyArray<(typeof FINANCE_TA
 /// first tab the tenant does run — so a deep link to ?tab=invoices, or
 /// the default Overview, on a tenant without commerce opens a page that
 /// exists instead of an empty one. The income statement is always there.
+///
+/// Financial accounts is first in the tab order but never the fallback:
+/// it reads an outside-world gauge a tenant may not declare, and its
+/// car meant a bare /finance to stay where it was (car df0ec606, merged
+/// onto these sections by review 14e184be's repair). Asked for by its
+/// address, ?tab=accounts, it opens on every tenant.
 export function tabShown(asked: FinanceTab, m: FinanceModules): FinanceTab {
-  return runs(asked, m) ? asked : (financeTabs(m)[0]?.id ?? 'income-statement');
+  if (runs(asked, m)) return asked;
+  return financeTabs(m).find((t) => t.id !== 'accounts')?.id ?? 'income-statement';
 }

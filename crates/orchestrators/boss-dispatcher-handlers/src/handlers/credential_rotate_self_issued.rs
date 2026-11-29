@@ -164,8 +164,9 @@ use std::time::Duration;
 use super::common::{StepEvent, dispatcher_reader_header, sim_origin_value};
 use super::credential_issuer::SecretStore;
 use super::credential_rotate_cloudflare_tunnel::{
-    ROTATION_KIND, StepView, get_json, is_about_credential, open_rotations, steps_of,
+    ROTATION_KIND, StepView, get_json, open_rotations, steps_of,
 };
+use super::credential_subject::{is_about_credential, judge_event, judge_packet};
 
 /// The handler's registered name — the `handler = "…"` of both rules.
 pub const HANDLER: &str = "credential.rotate.self-issued";
@@ -177,10 +178,16 @@ pub const ADVANCE_PHASE: &str = "advance";
 /// What a verify refusal says when no later firing gets past it. The
 /// packet stays open with install done and revoke not, and `ahead_of`
 /// holds every other rotation of the credential behind that — so the note
-/// names the hand act, and never the clock (review 34313729, F1).
+/// names the hand act, and never the clock (review 34313729, F1). The act
+/// is the workflow's own abandoned procedure: completing the outcome step
+/// alone closes the packet without `metadata.abandoned`, which is the one
+/// thing `how_closed` reads, so the next rotation would be refused
+/// (review 05b75a16, F2).
 const STUCK_NEEDS_A_HAND: &str = "No later firing gets past this, so a hand is needed: close this \
-     packet on its abandoned terminal, the exit for a rotation that is stuck. Until then every \
-     other rotation of this credential is held behind it";
+     packet on its abandoned terminal, by setting its metadata abandoned = \"true\" (PATCH \
+     /api/jobs/<this packet>/metadata) and then completing its abandoned outcome step; a close \
+     without that key leaves the next rotation refused. Until then every other rotation of this \
+     credential is held behind it";
 
 /// The clock rule, named on every deferred step so its reader knows what
 /// acts next, and when.
@@ -1017,6 +1024,27 @@ enum Pass {
     Deferred,
 }
 
+/// Where a defer stands against the condition behind an outstanding
+/// `<step>_refused`: before this firing judged it again, or after
+/// (review 05b75a16, F1).
+enum DeferReason {
+    /// Taken before the judgement, so the refusal still stands and the
+    /// deferral points at it.
+    Waiting(String),
+    /// Taken after this firing judged that condition again and found it
+    /// cleared. The second field says what it found, and the refusal is
+    /// cleared with it.
+    Rejudged(String, &'static str),
+}
+
+/// What an issue wait after the copy check found. Every issue refusal is
+/// the copies' or how a half-promoting packet closed (`copies`,
+/// `how_closed`), or a missing registry row, which is judged only after
+/// the drain: a refusal there means previous had drained, and ahead_of
+/// keeps out every promotion that could fill it again.
+const ISSUE_REJUDGED: &str = "a later firing judged the copies again, and how any packet that \
+     half-promoted a value closed, and nothing there refuses staging";
+
 impl CredentialRotateSelfIssued {
     pub fn new(
         jobs_base: impl Into<String>,
@@ -1205,9 +1233,18 @@ impl CredentialRotateSelfIssued {
 
     // ----- the jobs API -----
 
-    async fn fetch_steps(&self, job_id: &str) -> Result<HashMap<String, StepView>, HandlerError> {
+    /// The packet's steps, of a packet that is this credential's
+    /// ([`judge_packet`]): asked again at every phase, because the clock
+    /// carries a packet on for days after the firing that admitted it.
+    async fn fetch_steps(
+        &self,
+        job_id: &str,
+        credential_id: &str,
+    ) -> Result<HashMap<String, StepView>, HandlerError> {
         let url = format!("{}/api/jobs/{job_id}", self.jobs());
-        Ok(steps_of(&get_json(&self.client, &url).await?))
+        let packet = get_json(&self.client, &url).await?;
+        judge_packet(&packet, credential_id)?;
+        Ok(steps_of(&packet))
     }
 
     async fn record_phase(
@@ -1319,26 +1356,36 @@ impl CredentialRotateSelfIssued {
         job_id: &str,
         steps: &HashMap<String, StepView>,
         slug: &str,
-        why: String,
+        reason: DeferReason,
     ) -> Result<Pass, HandlerError> {
+        let (why, found) = match reason {
+            DeferReason::Waiting(why) => (why, None),
+            DeferReason::Rejudged(why, found) => (why, Some(found)),
+        };
+        let refused = format!("{slug}_refused");
+        let outstanding = steps
+            .get(slug)
+            .and_then(|s| s.metadata.get(&refused))
+            .is_some_and(|note| !note.as_str().is_some_and(|s| s.starts_with("cleared: ")));
         // The clock rule is the declaration's to name: each credential
         // has its own, and a note naming another credential's sends its
         // reader to a rule that will never touch this packet.
+        let follow_up = if outstanding && found.is_none() {
+            format!("see {refused} for the outstanding refusal")
+        } else {
+            "no hand is needed".into()
+        };
         let note = format!(
-            "{why}. The clock rule {} resumes this every fifteen minutes; no hand is needed.",
+            "{why}. The clock rule {} rechecks this every fifteen minutes; {follow_up}.",
             d.advance_rule
         );
         tracing::info!(job_id, slug, %note, "machine token rotation deferred");
         let mut evidence = vec![(format!("{slug}_deferred"), note)];
-        // A refusal an earlier firing recorded no longer holds once a
-        // firing gets as far as deferring, and the step must not go on
-        // asking for a hand (the rule put_step applies at completion).
-        let refused = format!("{slug}_refused");
-        if steps
-            .get(slug)
-            .is_some_and(|s| s.metadata.contains_key(&refused))
-        {
-            evidence.push((refused, "cleared: a later firing deferred".into()));
+        // A wait before the copy check cannot clear a refusal from that
+        // check; one after it has the answer, and keeping the refusal would
+        // send the reader to a hand act already done (review 05b75a16, F1).
+        if outstanding && let Some(found) = found {
+            evidence.push((refused, format!("cleared: {found}")));
         }
         self.put_step(rule, job_id, steps, slug, evidence, false)
             .await?;
@@ -1350,8 +1397,8 @@ impl CredentialRotateSelfIssued {
     /// is for the stop no later firing gets past, so it says what the hand
     /// does and clears a `<step>_deferred` an earlier firing left, which
     /// would otherwise go on saying no hand is needed beside it (review
-    /// 34313729, F1). It is not sticky: every firing judges the state
-    /// again, and a later defer or completion clears it.
+    /// 34313729, F1). Completion clears it, and so does a later defer taken
+    /// after its condition is judged again ([`DeferReason::Rejudged`]).
     async fn refuse(
         &self,
         rule: &str,
@@ -1407,7 +1454,7 @@ impl CredentialRotateSelfIssued {
                 continue;
             };
             let steps = steps_of(row);
-            if id == job_id || !is_about_credential(row, &steps, d.credential_id) {
+            if id == job_id || !is_about_credential(row, d.credential_id) {
                 continue;
             }
             let done = |s: &str| steps.get(s).is_some_and(|v| v.status == "completed");
@@ -1780,7 +1827,7 @@ impl CredentialRotateSelfIssued {
         // it names vouches for the value only if it IS a rotation of this
         // credential (review 1718e070, G4).
         let kind = job.get("kind").and_then(JsonValue::as_str).unwrap_or("");
-        if kind != ROTATION_KIND || !is_about_credential(&job, &steps_of(&job), credential_id) {
+        if kind != ROTATION_KIND || judge_packet(&job, credential_id).is_err() {
             return Ok(Err(format!(
                 "packet {by}, named as the maker of the half-promoted value, is not a rotation of \
                  {credential_id} (kind {kind:?}), so its closing says nothing about that value"
@@ -2052,7 +2099,9 @@ impl CredentialRotateSelfIssued {
         if !primary.next.is_for(job_id)
             && let Some(why) = self.ahead_of(d, job_id).await?
         {
-            return self.defer(rule, d, job_id, steps, "issue", why).await;
+            return self
+                .defer(rule, d, job_id, steps, "issue", DeferReason::Waiting(why))
+                .await;
         }
         let refusal = match self.copies(d, &primary).await? {
             Copies::Agree => None,
@@ -2064,7 +2113,18 @@ impl CredentialRotateSelfIssued {
                         .roll_forward(rule, d, job_id, &primary, &by, &closed_as)
                         .await?
                     {
-                        Err(why) => return self.defer(rule, d, job_id, steps, "issue", why).await,
+                        Err(why) => {
+                            return self
+                                .defer(
+                                    rule,
+                                    d,
+                                    job_id,
+                                    steps,
+                                    "issue",
+                                    DeferReason::Rejudged(why, ISSUE_REJUDGED),
+                                )
+                                .await;
+                        }
                         Ok(rolled) => {
                             self.put_step(
                                 rule,
@@ -2115,10 +2175,13 @@ impl CredentialRotateSelfIssued {
                             job_id,
                             steps,
                             "issue",
-                            format!(
-                                "previous still holds the value an earlier rotation replaced, and \
-                                 a new value is not staged over it until it drains: {}",
-                                held.join("; ")
+                            DeferReason::Rejudged(
+                                format!(
+                                    "previous still holds the value an earlier rotation replaced, \
+                                     and a new value is not staged over it until it drains: {}",
+                                    held.join("; ")
+                                ),
+                                ISSUE_REJUDGED,
                             ),
                         )
                         .await;
@@ -2174,7 +2237,7 @@ impl CredentialRotateSelfIssued {
                 .get("issue")
                 .is_some_and(|s| s.metadata.contains_key(MINT_RECORDED)),
             Origin::Concurrent => self
-                .fetch_steps(job_id)
+                .fetch_steps(job_id, d.credential_id)
                 .await?
                 .get("issue")
                 .is_some_and(|s| s.metadata.contains_key(MINT_RECORDED)),
@@ -2319,11 +2382,11 @@ impl CredentialRotateSelfIssued {
                         job_id,
                         steps,
                         "verify",
-                        format!(
+                        DeferReason::Waiting(format!(
                             "not every gate accepts the staged value as next yet (kubelet refreshes \
                              a mounted Secret about a minute after a write): {}",
                             staged.lagging.join("; ")
-                        ),
+                        )),
                     )
                     .await;
             }
@@ -2395,13 +2458,13 @@ impl CredentialRotateSelfIssued {
                         job_id,
                         steps,
                         "verify",
-                        format!(
+                        DeferReason::Waiting(format!(
                             "next of {}/{} still names this packet but no longer holds the value \
                              the gates were asked about; nothing is promoted and every copy is \
                              left as it was read, and the next firing asks the gates about the \
                              value next holds now",
                             d.secret_namespace, d.secret_name
-                        ),
+                        )),
                     )
                     .await;
             }
@@ -2413,9 +2476,9 @@ impl CredentialRotateSelfIssued {
                         steps,
                         "verify",
                         format!(
-                            "next is no longer the value this packet staged and the gates \
-                             accepted, in {}; it was replaced while the gates were read, so \
-                             nothing is promoted and every copy is left as it was read. \
+                            "next no longer matches the value and origin this packet staged \
+                             and the gates accepted, in {}. This firing promotes nothing and \
+                             leaves every copy as it was read. \
                              {STUCK_NEEDS_A_HAND}",
                             lost.join("; ")
                         ),
@@ -2429,10 +2492,19 @@ impl CredentialRotateSelfIssued {
                 .iter()
                 .find(|(_, _, s)| s.previous.value.is_some())
             {
-                return Err(HandlerError::Permanent(format!(
-                    "Secret {ns}/{name}: previous holds a value, and promoting would drop it \
-                     without its drain; nothing is promoted"
-                )));
+                return Err(self
+                    .refuse(
+                        rule,
+                        job_id,
+                        steps,
+                        "verify",
+                        format!(
+                            "Secret {ns}/{name}: previous holds a value, and promoting would drop \
+                             it without its drain. This firing promotes nothing. Verify never \
+                             drains previous. {STUCK_NEEDS_A_HAND}"
+                        ),
+                    )
+                    .await);
             }
             for (ns, name, s) in unpromoted {
                 let (cur_for, prev_for) = (minted_for_key(SLOTS[0]), minted_for_key(SLOTS[2]));
@@ -2542,9 +2614,12 @@ impl CredentialRotateSelfIssued {
                          a promotion, so no later firing brings the copies together, and a hand is \
                          needed: find what wrote that copy and make the copies agree, and the \
                          first firing after that verifies. If they cannot be made to agree, close \
-                         this packet on its abandoned terminal, the exit for a rotation that is \
-                         stuck — a new rotation stages nothing while the copies disagree. Until \
-                         then every other rotation of this credential is held behind this one",
+                         this packet on its abandoned terminal, by setting its metadata abandoned \
+                         = \"true\" (PATCH /api/jobs/<this packet>/metadata) and then completing \
+                         its abandoned outcome step; a close without that key leaves the next \
+                         rotation refused, and a new rotation stages nothing while the copies \
+                         disagree. Until then every other rotation of this credential is held \
+                         behind this one",
                         astray.join("; ")
                     ),
                 )
@@ -2558,13 +2633,13 @@ impl CredentialRotateSelfIssued {
                     job_id,
                     steps,
                     "verify",
-                    format!(
+                    DeferReason::Waiting(format!(
                         "this packet's value was promoted, but not every named copy could be read, \
                          and a copy not read is not evidence that it holds the value: {}. Nothing \
                          is recorded verified and nothing is revoked until every copy is read \
                          holding it as current",
                         unread.join("; ")
-                    ),
+                    )),
                 )
                 .await;
         }
@@ -2577,11 +2652,14 @@ impl CredentialRotateSelfIssued {
                     job_id,
                     steps,
                     "verify",
-                    format!(
-                        "promoted in {} (next is now current, and the old current is previous); \
-                         waiting for every gate to read the new value as current: {}",
-                        d.paths(),
-                        live.lagging.join("; ")
+                    DeferReason::Rejudged(
+                        format!(
+                            "promoted in {} (next is now current, and the old current is \
+                             previous); waiting for every gate to read the new value as current: {}",
+                            d.paths(),
+                            live.lagging.join("; ")
+                        ),
+                        "every named copy holds this packet's value as current",
                     ),
                 )
                 .await;
@@ -2659,11 +2737,11 @@ impl CredentialRotateSelfIssued {
                         job_id,
                         steps,
                         "revoke",
-                        format!(
+                        DeferReason::Waiting(format!(
                             "previous is not blanked yet, because the gates have not shown that \
                              nothing presents it: {}",
                             held.join("; ")
-                        ),
+                        )),
                     )
                     .await;
             }
@@ -2707,7 +2785,7 @@ impl CredentialRotateSelfIssued {
             ("revoke", "revoke"),
         ];
         for (step, phase) in PHASES {
-            let steps = self.fetch_steps(job_id).await?;
+            let steps = self.fetch_steps(job_id, d.credential_id).await?;
             let done = |s: &str| steps.get(s).is_some_and(|v| v.status == "completed");
             if !done("scope") {
                 return Ok(());
@@ -2735,7 +2813,7 @@ impl CredentialRotateSelfIssued {
             .iter()
             .filter(|row| {
                 let steps = steps_of(row);
-                is_about_credential(row, &steps, d.credential_id)
+                is_about_credential(row, d.credential_id)
                     && steps.get("scope").is_some_and(|s| s.status == "completed")
             })
             .filter_map(|row| {
@@ -2795,6 +2873,7 @@ impl Handler for CredentialRotateSelfIssued {
             }
             None => {
                 let ev = StepEvent::from_payload(&ctx.event_payload)?;
+                judge_event(&ev, d.credential_id)?;
                 self.advance(&ctx.rule_name, &d, ev.job_id).await
             }
         }

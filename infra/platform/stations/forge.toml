@@ -3,8 +3,9 @@
 # 3f58c823; handoff section 1 and its question "Who owns the forge box?":
 # Operations keeps host:forge, Engineering owns this station). The forge
 # CI station (forge-ci.toml) stands in it; Forgejo and the registry are
-# services on the box with no automation row of their own, so the one
-# machine named is the CI runner.
+# services on the box with no automation row of their own; its machines
+# are the automation rows whose `station` is this row's id (backlog
+# 096a4354).
 #
 # A CONTAINER, NOT A QUEUE: the tagged predicate holds no packet (see
 # algedonic.toml). Its footprint on host:forge is not measured, so it
@@ -15,11 +16,17 @@
 # in floor units: the Plan artboard's `train` box (David, 2026-11-19),
 # because the trains run here (forge-ci stands in it), past the loading
 # dock. Nothing else changed.
+#
+# Version 3 (backlog 096a4354; bumped from the LIVE newest, v2, read
+# 2026-11-22 on GET /api/stations/forge/versions): the machines list
+# goes. A station's machines are the automation rows whose station is
+# this row's id, read from them (station_tree::machines_at). Nothing else
+# changed.
 # ---------------------------------------------------------------------------
 
 [[station]]
 name = "forge"
-version = 2
+version = 3
 status = "active"
 title = "Forge — the repository, the registry and CI"
 kind = "group"
@@ -28,7 +35,6 @@ id = "b8f8a23b-f8da-428f-8df2-731be4ae597a"
 parent = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
 mode = "standing"
 placement = { x = 880, y = 120, w = 140, h = 140 }
-machines = ["automation:forge-actions-runner"]
 
 [station.predicate]
 tags_any = ["station:forge"]

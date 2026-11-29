@@ -25,6 +25,14 @@
 # `proof_attempt`, while 1 hand-typed packet carried `proof_note` and
 # none `awaiting_proof`. platform_bundle_protocol_retro.rs holds the
 # reads to CORRECTIONS_KEY, PROOF_ATTEMPT and PROOF_OWED.
+#
+# WHAT CLOSES IT (design 47c74967 Q4, backlog 21679131, 2026-11-29; v13
+# is the version before it). The Monday firing opens one a week whatever
+# is open, and 6 of 11 stood open on 2026-11-28. `superseded` closes one
+# whose next one opened: the daily rule
+# an-earlier-retro-is-superseded-by-the-next-daily writes the newer
+# packet's id as `superseded_by`, with `supersession_translation`. A
+# completed review wins: that retro is recorded.
 # ---------------------------------------------------------------------------
 
 [[workflow]]
@@ -133,3 +141,11 @@ ready_when = "steps.collect.done AND job.metadata.cancelled = \"true\""
 title_template = "Cancelled"
 metadata_defaults = { outcome_kind = "aborted" }
 terminal = { outcome = "cancelled" }
+
+[[workflow.step]]
+title = "superseded"
+kind = "outcome"
+ready_when = "steps.opened.done AND NOT steps.review.done AND job.metadata.superseded_by > \"\" AND job.metadata.supersession_translation > \"\""
+title_template = "Superseded — the next retro opened"
+metadata_defaults = { outcome_kind = "withdrawn" }
+terminal = { outcome = "superseded" }

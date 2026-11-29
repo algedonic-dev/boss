@@ -465,6 +465,20 @@ async fn an_investigation_can_route_the_packet_onward_instead_of_ending_it() {
 /// design --answers <packet>` writes it.
 #[tokio::test]
 async fn routing_to_design_opens_the_draft_first_and_the_review_waits_on_it() {
+    check_feedback_draft_route(None).await;
+}
+
+#[tokio::test]
+async fn an_answered_feedback_draft_closes_as_duplicate() {
+    check_feedback_draft_route(Some("duplicate")).await;
+}
+
+#[tokio::test]
+async fn a_recorded_feedback_draft_opens_build_without_a_review() {
+    check_feedback_draft_route(Some("recorded")).await;
+}
+
+async fn check_feedback_draft_route(disposition: Option<&str>) {
     let app = app();
 
     let (status, job) = send(
@@ -595,18 +609,35 @@ async fn routing_to_design_opens_the_draft_first_and_the_review_waits_on_it() {
         "a draft done without design_id must be refused: {body}"
     );
 
-    // …and once it does, the review opens and nothing else moves.
+    const DESIGN_ID: &str = "5fc71f03-db4f-4be2-9839-484ccf29781a";
+    let mut draft_fields = serde_json::json!({ "design_id": DESIGN_ID });
+    if let Some(disposition) = disposition {
+        draft_fields["disposition"] = disposition.into();
+    }
     let current = read(&app, &job_id).await;
-    complete(
-        &app,
-        &job_id,
-        &current,
-        "draft-design",
-        serde_json::json!({ "design_id": "5fc71f03-db4f-4be2-9839-484ccf29781a" }),
-    )
-    .await;
+    complete(&app, &job_id, &current, "draft-design", draft_fields).await;
     let after = read(&app, &job_id).await;
     let review = step_of(&after, "design-review");
+    if disposition == Some("duplicate") {
+        assert_eq!(review["status"], "skipped");
+        assert_eq!(step_of(&after, "build")["status"], "skipped");
+        // The in-memory router exposes the ready outcome for completion.
+        complete(&app, &job_id, &after, "duplicate", serde_json::json!({})).await;
+        let closed = read(&app, &job_id).await;
+        assert_eq!(closed["status"], "closed");
+        assert_eq!(closed["metadata"]["outcome"], "duplicate");
+        assert_eq!(
+            step_of(&closed, "draft-design")["metadata"]["design_id"],
+            DESIGN_ID
+        );
+        return;
+    }
+    if disposition == Some("recorded") {
+        assert_eq!(review["status"], "skipped");
+        assert_eq!(step_of(&after, "build")["status"], "ready");
+        assert_eq!(after["status"], "open");
+        return;
+    }
     assert!(
         review["status"] == "ready" || review["status"] == "active",
         "the draft is done, so design-review must be actionable — it is `{}`. Steps: {:#?}",

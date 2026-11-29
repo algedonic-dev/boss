@@ -20,6 +20,11 @@
 
 import { readEnvelope } from './shape';
 
+/** A single newest-first window of Jobs. The caller keeps its own response handling. */
+export function jobsWindowUrl(url: `/api/jobs?${string}`, limit: number, options: Readonly<{ full?: true }> = {}): string {
+  return `${url}&limit=${limit}${options.full ? '&full=true' : ''}`;
+}
+
 export type Paged<T> = Readonly<{
   data: ReadonlyArray<T>;
   total: number;

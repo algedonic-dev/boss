@@ -30,6 +30,15 @@ describe('the yard status panel draws the held-cars lane', () => {
     }
   });
 
+  it('shows the owed counts and names the work above the release decision', () => {
+    expect(markup).toContain('heldCarOwedSummary(s.held_cars)');
+    expect(markup).toContain('{owedSummary}</p>');
+    const lane = markup.slice(markup.indexOf('{#each s.held_cars as'));
+    expect(lane).toContain('heldCarOwed(h)');
+    expect(lane.indexOf('{owed}</div>')).toBeGreaterThan(-1);
+    expect(lane.indexOf('{owed}</div>')).toBeLessThan(lane.indexOf('d.refusal'));
+  });
+
   // Backlog ed8e5c85 (David 2026-10-09): a held car is released FROM
   // its row, through the one door `boss release --review` calls, and the
   // row shows what that release rests on. The button is offered on the

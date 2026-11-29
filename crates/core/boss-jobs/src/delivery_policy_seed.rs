@@ -144,6 +144,8 @@ mod tests {
                 blip_cause_budget: 80,
                 ci_host_floor_gb: 40,
                 gate_queue_owner: crate::delivery::legacy_gate_queue_owner(),
+                car_gate_age_bound_mins: crate::delivery::DEFAULT_CAR_GATE_AGE_BOUND_MINS,
+                held_review_bound: crate::delivery::DEFAULT_HELD_REVIEW_BOUND,
                 channels: serde_json::Value::Null,
             },
             created_at: now(),

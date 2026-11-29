@@ -197,13 +197,50 @@
 # Every row is `-` until a reviewed car turns one on: this changes who
 # claims work unattended (trust boundary, mutating-verb).
 #
+# THE CONVERSATION IS ON THE RECORD (backlog 774cc869, car 1). From
+# 2026-11-22 to 2026-11-26 Codex's seat resumed ONE conversation for
+# 1257 turns. Over 2026-11-25 it stopped acting on its rewritten
+# AGENTS.md (21:10Z) and on a replaced `order` key (01:29Z) while three
+# builder slots stood free; restarted fresh at 02:02:13Z, it dispatched
+# two reviews within a minute. Nothing on the record said how old that
+# conversation was or what it had loaded, and the first run on the item
+# (19b3f5a1) rightly refused to renew on a turn counter that restarts
+# with this process and counts pull-only passes. So every CLI turn's
+# beats carry `factory_turn.conversation`, the loop's account of the
+# conversation the turn runs in:
+#   - `id` (null for a fresh codex turn until its header names one),
+#     `origin` — `fresh` when this loop began it, `pinned` when it
+#     resumed an id it did not start (FACTORY_CODEX_SESSION), whose
+#     `since` and `turns` then count from the adoption and are lower
+#     bounds — `since`, and `turns`, the CLI turns run in it (a pass
+#     that runs none is not one);
+#   - `instructions`: the sha256 of each file the seat's CLI loads its
+#     standing instructions from when a conversation begins (codex:
+#     $CODEX_HOME/AGENTS.md and ./AGENTS.md; claude: $CLAUDE_CONFIG_DIR/
+#     CLAUDE.md and ./CLAUDE.md; or FACTORY_INSTRUCTIONS), their digest
+#     now, and the digest when the conversation began;
+#   - `orders`: the digest of the work-session's order keys (`order`,
+#     `david_order_*`, `conductor_order_add_*`), and the conversation
+#     turn it was first read on; null when the read did not answer for
+#     the packet, never the digest of an empty answer;
+#   - `bounds` and `due`: the item's declared bounds (300 turns, 48 h)
+#     and each reason the item names that holds — `instructions-changed`,
+#     `turns-over-bound`, `age-over-bound`. An unacknowledged order is
+#     not judged here: it also needs the seat's acknowledgement, which
+#     this car does not read.
+# A due conversation is SAID (the loop log) and RECORDED, never acted
+# on: renewing one ends a live seat's context, and doing that
+# unattended waits on its own reviewed car and decision.
+#
 # The seams, unset on the pod: FACTORY_CLI (the CLI to run), FACTORY_SLEEP
 # (what waits), FACTORY_MAX_TURNS (stop after n passes, each a turn but
 # a pull seat's pass that runs none; 0 is forever),
 # FACTORY_TURN_PAUSE (seconds between clean turns), FACTORY_TURN_TIMEOUT
 # (seconds before a turn that never returns is killed and counted as
 # failed), FACTORY_PROMPT_FILE, FACTORY_LOG, FACTORY_LOG_MAX_BYTES and
-# FACTORY_LOG_KEEP, and FACTORY_SEATS (the seat list).
+# FACTORY_LOG_KEEP, FACTORY_SEATS (the seat list), and the conversation
+# record's FACTORY_INSTRUCTIONS (the instruction files, space-separated),
+# FACTORY_RENEW_TURNS and FACTORY_RENEW_HOURS (its declared bounds).
 
 set -u
 
@@ -257,12 +294,45 @@ prompt_file=${FACTORY_PROMPT_FILE:-$seat_prompt}
 log=${FACTORY_LOG:-$HOME/.local/state/boss/factory-loop${seat:+-$seat}.log}
 actor=${FACTORY_SESSION_ACTOR:-$seat_actor}
 pause=${FACTORY_TURN_PAUSE:-$seat_pause}
-turn_timeout=${FACTORY_TURN_TIMEOUT:-14400}
+# The kill bound is a BACKSTOP for a turn that never returns, never a
+# budget (backlog ba40cad5): factory-drain.md rules 6-7 never wait on a
+# gate, end a wait-only turn after ~20 minutes, and wait on a builder
+# only until its report (the build, then ~12 minutes past its gate
+# launch), so an obeying turn is done long before it. 14400 s (4 h) killed claude-b-factory turn 111 on
+# 2026-11-22 after four hours of waiting on gates, and both builder
+# subagents it held. 7200 s: in the five seat logs to that day, codex's
+# longest turn was 2321 s and claude-b's p95 7172 s, the latter with its
+# gate waits still inside.
+turn_timeout=${FACTORY_TURN_TIMEOUT:-7200}
 sleep_cmd=${FACTORY_SLEEP:-sleep}
 max_turns=${FACTORY_MAX_TURNS:-0}
 session=${FACTORY_CODEX_SESSION:-}
 log_max=${FACTORY_LOG_MAX_BYTES:-10485760}
 log_keep=${FACTORY_LOG_KEEP:-5}
+
+# A bound must fit both the calculation and the number written to the
+# conversation record (774cc869). Check decimal length before Bash
+# evaluates the value: oversized digits can wrap to zero or negative.
+renewal_bound() {
+  local name=$1 value=$2 fallback=$3 maximum=$4
+  if [[ $value =~ ^[0-9]+$ ]]; then
+    value=${value#"${value%%[!0]*}"}
+    value=${value:-0}
+    # Both maxima have 16 digits, so a value of this length fits in
+    # signed 64-bit arithmetic before we compare it with the maximum.
+    if [[ ${#value} -le ${#maximum} ]] && (( 10#$value <= maximum )); then
+      printf '%s\n' "$value"
+      return 0
+    fi
+  fi
+  printf 'factory-loop: WARNING - %s must be a whole number from 0 to %s; using %s\n' "$name" "$maximum" "$fallback" >&2
+  printf '%s\n' "$fallback"
+}
+
+# Turns use the JSON safe-integer range. Hours must also fit in Bash
+# after multiplication by 3600.
+renew_turns=$(renewal_bound FACTORY_RENEW_TURNS "${FACTORY_RENEW_TURNS:-300}" 300 9007199254740991)
+renew_hours=$(renewal_bound FACTORY_RENEW_HOURS "${FACTORY_RENEW_HOURS:-48}" 48 2562047788015215)
 
 # A claude seat's turns are marked as the seat's, and the hooks' state
 # root is the loop's (see the header): lib.sh reads BOSS_HOOK_STATE
@@ -462,15 +532,156 @@ heartbeat() {
   # claimed-work-is-alarmed ignores as the supervisor's; its handler's
   # pin reads `factory_turn: {` here, so the object stays spelled so and
   # the pull is added after it.
+  # The conversation record (774cc869) rides inside it the same way.
   jq -n --arg at "$now" --arg phase "$phase" --argjson turn "$turn" --arg by "$actor" \
     --arg seat "$seat_name" --arg pull "$pull_outcome" --arg run "$pull_run" \
+    --argjson conv "$conv_json" \
     '{last_active_at: $at,
       factory_turn: {turn: $turn, phase: $phase, seat: $seat, at: $at, by: ($by + " factory-loop")}}
       | if $pull == "" then . else
-          .factory_turn.pull = ({outcome: $pull} + (if $run == "" then {} else {run: $run} end)) end' \
+          .factory_turn.pull = ({outcome: $pull} + (if $run == "" then {} else {run: $run} end)) end
+      | if $conv == null then . else .factory_turn.conversation = $conv end' \
     >"$beat_body"
   if ! boss-api PATCH "/api/jobs/$sid/metadata" "$beat_body" >/dev/null 2>&1; then
     say "heartbeat ($phase) NOT written: PATCH /api/jobs/$sid/metadata refused or unreachable"
+  fi
+}
+
+# The conversation record (backlog 774cc869; see the header). The
+# conversation this process knows of, and what the current turn read.
+conv_id=''
+conv_origin=''
+conv_since=''
+conv_since_s=0
+conv_turns=0
+conv_instr_base=''
+conv_orders=''
+conv_orders_turn=0
+conv_json=null
+turn_at=''
+turn_at_s=0
+turn_instr=''
+turn_orders=''
+instr_lines=''
+
+# The files the seat's CLI loads its standing instructions from when a
+# conversation begins, fixed for this process: the CLI inherits its cwd.
+if [ -n "${FACTORY_INSTRUCTIONS:-}" ]; then
+  read -r -a instr_files <<<"$FACTORY_INSTRUCTIONS"
+elif [ "$kind" = codex ]; then
+  instr_files=("${CODEX_HOME:-$HOME/.codex}/AGENTS.md" "$PWD/AGENTS.md")
+else
+  instr_files=("${CLAUDE_CONFIG_DIR:-$HOME/.claude}/CLAUDE.md" "$PWD/CLAUDE.md")
+fi
+
+# Each instruction file's sha256 now (`absent` or `unreadable` when it
+# has none), one `<sha> <path>` line each, and their digest.
+instructions_now() {
+  local f sha
+  instr_lines=''
+  for f in "${instr_files[@]}"; do
+    if [ ! -e "$f" ]; then
+      sha=absent
+    elif sha=$(sha256sum <"$f" 2>/dev/null); then
+      sha=${sha%% *}
+    else
+      sha=unreadable
+    fi
+    instr_lines+="$sha $f"$'\n'
+  done
+  turn_instr=$(printf '%s' "$instr_lines" | sha256sum)
+  turn_instr=${turn_instr%% *}
+}
+
+# The digest of the work-session's order keys, or empty when the read
+# did not answer FOR that packet (rule 21.2): an answer that names
+# another id, or no metadata object, is not a read of its orders.
+orders_now() {
+  local sid body keys
+  turn_orders=''
+  sid=$(open_session) && [ -n "$sid" ] || return 0
+  body=$(boss-api GET "/api/jobs/$sid" 2>/dev/null) || return 0
+  keys=$(jq -cS --arg id "$sid" '
+    if .id == $id and (.metadata | type) == "object"
+    then .metadata | with_entries(select(.key == "order"
+      or (.key | startswith("david_order_")) or (.key | startswith("conductor_order_add_"))))
+    else empty end' <<<"$body" 2>/dev/null)
+  [ -n "$keys" ] || return 0
+  turn_orders=$(printf '%s' "$keys" | sha256sum)
+  turn_orders=${turn_orders%% *}
+}
+
+# A conversation this turn begins (`fresh`) or adopts (`pinned`).
+conversation_begin() {
+  conv_origin=$1
+  conv_id=$session
+  conv_since=$turn_at
+  conv_since_s=$turn_at_s
+  conv_turns=0
+  conv_instr_base=$turn_instr
+  conv_orders=''
+  conv_orders_turn=0
+}
+
+# Before a CLI turn: count it into its conversation, judge the bounds,
+# and set conv_json, which both of the turn's beats carry. Judged and
+# said, never acted on (see the header).
+conversation_observe() {
+  local files why
+  local -a due=()
+  turn_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  turn_at_s=$(date -u +%s)
+  instructions_now
+  orders_now
+  if [ -z "$resumed" ]; then
+    conversation_begin fresh
+  elif [ "$resumed" != "$conv_id" ]; then
+    conversation_begin pinned
+  fi
+  conv_turns=$((conv_turns + 1))
+  if [ -n "$turn_orders" ] && [ "$turn_orders" != "$conv_orders" ]; then
+    conv_orders=$turn_orders
+    conv_orders_turn=$conv_turns
+  fi
+  [ "$turn_instr" = "$conv_instr_base" ] || due+=(instructions-changed)
+  [ "$conv_turns" -le "$renew_turns" ] || due+=(turns-over-bound)
+  [ $((turn_at_s - conv_since_s)) -lt $((renew_hours * 3600)) ] || due+=(age-over-bound)
+  files=$(printf '%s' "$instr_lines" |
+    jq -Rnc '[inputs | select(length > 0) | capture("^(?<sha256>[^ ]+) (?<path>.*)$") | {path, sha256}]')
+  conv_json=$(jq -nc --arg id "$conv_id" --arg origin "$conv_origin" --arg since "$conv_since" \
+    --argjson turns "$conv_turns" --argjson files "${files:-[]}" --arg digest "$turn_instr" \
+    --arg base "$conv_instr_base" --arg orders "$turn_orders" --argjson oturn "$conv_orders_turn" \
+    --argjson bt "$renew_turns" --argjson bh "$renew_hours" \
+    '{id: (if $id == "" then null else $id end), origin: $origin, since: $since, turns: $turns,
+      instructions: {files: $files, digest: $digest, digest_at_since: $base},
+      orders: (if $orders == "" then {digest: null, first_seen_turn: null}
+        else {digest: $orders, first_seen_turn: $oturn} end),
+      bounds: {turns: $bt, hours: $bh}, due: $ARGS.positional}' --args "${due[@]}")
+  [ -n "$conv_json" ] || conv_json=null
+  if [ "${#due[@]}" -gt 0 ]; then
+    why=$(printf '%s, ' "${due[@]}")
+    say "conversation ${conv_id:-(fresh, not yet named)} of seat $seat_name is due for renewal (${why%, }): recorded on factory_turn.conversation only - this loop does not renew a conversation yet (backlog 774cc869)"
+  fi
+}
+
+# After a codex turn, the id its header named. A fresh conversation is
+# named by it; an id other than the one resumed is a conversation the
+# CLI began THIS turn, so the record starts again from the turn's reads.
+conversation_named() {
+  local seen=$1
+  [ -n "$seen" ] || return 0
+  if [ -z "$conv_id" ]; then
+    conv_id=$seen
+  elif [ "$seen" != "$conv_id" ]; then
+    conv_origin=fresh
+    conv_id=$seen
+    conv_since=$turn_at
+    conv_since_s=$turn_at_s
+    conv_turns=1
+    conv_instr_base=$turn_instr
+    conv_orders=$turn_orders
+    conv_orders_turn=0
+    [ -z "$turn_orders" ] || conv_orders_turn=1
   fi
 }
 
@@ -794,6 +1005,7 @@ while :; do
     cmd=("$cli" exec -c "$policy" -)
   fi
   [ "$kind" = claude ] && own_session
+  conversation_observe
   heartbeat start
   say "turn $turn: ${cmd[*]} < $turn_from"
   timeout --kill-after=60 "$turn_timeout" "${cmd[@]}" <"$turn_from" 2>&1 | tee "$turn_out" | log_turn
@@ -808,6 +1020,7 @@ while :; do
       session=$seen
       resume_failures=0
     fi
+    conversation_named "$seen"
   fi
 
   cli_errors=$(grep -E "$err_re" "$turn_out")

@@ -1,0 +1,7 @@
+{
+  "approval_job": "f1d72b75-8fa9-40df-af25-020f0e087c9a",
+  "approval_step": "92dc19d1-9507-4ef7-8be5-46a0310268de",
+  "reason": "Correct reconciliation",
+  "locked_at": "2026-10-01T00:00:00Z",
+  "locked_checksum": "sha256:lock"
+}

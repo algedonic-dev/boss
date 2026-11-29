@@ -49,10 +49,28 @@ const CURRENCY_SYMBOL: Readonly<Record<string, string>> = {
   JPY: '¥',
 };
 
-/// Zero-decimal currencies (JPY, KRW, CLP, ...) store the amount
-/// as whole units already — no `/100` conversion on display. Kept
-/// narrow; extend as new currencies land.
-const ZERO_DECIMAL: ReadonlySet<string> = new Set(['JPY', 'KRW', 'CLP']);
+/// Zero-decimal currencies store the amount as whole units already —
+/// no `/100` conversion on display. This is Stripe's list
+/// (https://docs.stripe.com/currencies, "Zero-decimal currencies",
+/// read 2026-11-18), because the Finance station's Financial accounts
+/// tab draws every currency Stripe returns: with only JPY, KRW and CLP
+/// here, 10000 VND rendered as "100.00 VND" (review 7001b866, backlog
+/// e955e8e9). UGX is deliberately absent — see below.
+const ZERO_DECIMAL: ReadonlySet<string> = new Set([
+  'BIF', 'CLP', 'DJF', 'GNF', 'JPY', 'KMF', 'KRW', 'MGA',
+  'PYG', 'RWF', 'VND', 'VUV', 'XAF', 'XOF', 'XPF',
+]);
+
+/// Stripe's special cases, same page, "Special cases": ISK and UGX
+/// "transitioned to a zero-decimal currency, but backward compatibility
+/// requires you to represent it as a two-decimal value, where the
+/// decimal amount is always 00" — so the amount is hundredths on the
+/// wire and whole units on screen. (UGX was once on the zero-decimal
+/// list; the special case is what the page states now, and treating
+/// it as zero-decimal would show 5 UGX as 500.) HUF and TWD are NOT
+/// here: Stripe treats them as zero-decimal for payouts only, and a
+/// balance of HUF 10.45 is two-decimal, so they take the default.
+const TWO_DECIMAL_WHOLE_UNITS: ReadonlySet<string> = new Set(['ISK', 'UGX']);
 
 /// `'auto'` precision flips to whole-units at this threshold.
 /// 100 dollars / euros / etc. — anything bigger, lose the cents.
@@ -75,12 +93,14 @@ export function formatMoney(
   const currency = m.currency.toUpperCase();
   const symbol = CURRENCY_SYMBOL[currency] ?? '';
   const isZeroDecimal = ZERO_DECIMAL.has(currency);
+  // Whole units on screen whatever the precision asked for.
+  const wholeOnly = isZeroDecimal || TWO_DECIMAL_WHOLE_UNITS.has(currency);
 
   // Accounting style is the auditor convention — keep cents always.
   // Other styles default to 'auto' (whole at ≥ $100, cents below).
   const requested = opts.precision ?? (style === 'accounting' ? 'cents' : 'auto');
   const showMinor =
-    !isZeroDecimal &&
+    !wholeOnly &&
     (requested === 'cents' ||
       (requested === 'auto' &&
         Math.abs(m.amount_cents) < AUTO_PRECISION_THRESHOLD_CENTS));
@@ -95,7 +115,7 @@ export function formatMoney(
     : showMinor
       ? Math.floor(magnitude / 100)
       : Math.round(magnitude / 100);
-  const minor = isZeroDecimal || !showMinor ? 0 : magnitude % 100;
+  const minor = showMinor ? magnitude % 100 : 0;
 
   // COMPACT tiers on MAJOR units — dollars, or whole yen for a
   // zero-decimal currency — never on the raw cents. The two hand-rolled
@@ -113,7 +133,7 @@ export function formatMoney(
   const amountStr =
     requested === 'compact'
       ? compact()
-      : isZeroDecimal || !showMinor
+      : !showMinor
         ? majorStr
         : `${majorStr}.${minor.toString().padStart(2, '0')}`;
 

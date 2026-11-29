@@ -9,6 +9,7 @@
 //! back from the directory until `propagate`, which is kubelet's 60-90 s.
 
 use super::*;
+use crate::handlers::credential_subject::stub::{About, steerings};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -185,6 +186,7 @@ struct Jobs {
     /// What each phase post presented in the broker-stage header, in
     /// order (design 6e28ed42) — `None` when the header was absent.
     stage_tokens: Arc<Mutex<Vec<Option<String>>>>,
+    about: About,
 }
 
 impl Jobs {
@@ -240,6 +242,8 @@ async fn jobs(dir: PathBuf, step_statuses: &[(&str, &str)]) -> Jobs {
     let writes: Captured = Default::default();
     let rotations: Captured = Default::default();
     let slug_of = |sid: &str| sid.trim_start_matches("step-").to_string();
+    let about = About::of(CREDENTIAL);
+    let about_get = about.clone();
     let (st_get, st_put) = (steps.clone(), steps.clone());
     let (w_put, w_merge) = (writes.clone(), writes.clone());
     let rot = rotations.clone();
@@ -263,6 +267,7 @@ async fn jobs(dir: PathBuf, step_statuses: &[(&str, &str)]) -> Jobs {
             rotation_policy: "on-demand".into(),
             rotated_at: None,
             notes: String::new(),
+            retired_at: None,
         },
     ]));
     let delivery_registry = registry.clone();
@@ -282,7 +287,7 @@ async fn jobs(dir: PathBuf, step_statuses: &[(&str, &str)]) -> Jobs {
         .route(
             "/api/jobs/{id}",
             get(move |Path(id): Path<String>| {
-                let st = st_get.clone();
+                let (st, ab) = (st_get.clone(), about_get.clone());
                 let by = by_get.lock().unwrap().clone();
                 async move {
                     let steps: Vec<JsonValue> = st
@@ -294,7 +299,7 @@ async fn jobs(dir: PathBuf, step_statuses: &[(&str, &str)]) -> Jobs {
                             json!({"id": format!("step-{slug}"), "spec_slug": slug, "status": status, "completed_by": completed_by})
                         })
                         .collect();
-                    Json(json!({"id": id, "metadata": {}, "steps": steps}))
+                    Json(ab.stamp(json!({"id": id, "metadata": {}, "steps": steps})))
                 }
             }),
         )
@@ -425,6 +430,7 @@ async fn jobs(dir: PathBuf, step_statuses: &[(&str, &str)]) -> Jobs {
         registry_response,
         canonical_registry_row,
         stage_tokens,
+        about,
     }
 }
 
@@ -519,7 +525,11 @@ fn ctx(kind: &str, metadata: JsonValue) -> InvocationContext {
     ctx_for(JOB, kind, metadata)
 }
 
-fn ctx_for(job: &str, kind: &str, metadata: JsonValue) -> InvocationContext {
+fn ctx_for(job: &str, kind: &str, mut metadata: JsonValue) -> InvocationContext {
+    // The scope step restates the Subject unless the test says otherwise.
+    if kind == "credential-rotation" && metadata.get("credential").is_none() {
+        metadata["credential"] = json!(CREDENTIAL);
+    }
     InvocationContext {
         event_timestamp: None,
         rule_name: "broker-rotates-the-ops-runner-credential-on-the-forge".into(),
@@ -839,6 +849,11 @@ async fn an_undeclared_registry_row_mints_nothing() {
     let jobs = jobs(secrets.dir.clone(), FRESH).await;
     let mut c = scope();
     c.event_payload["subject_id"] = json!("ops-runner-credential-w-1");
+    c.event_payload["metadata"]["credential"] = json!("ops-runner-credential-w-1");
+    jobs.about.set(
+        "ops-runner-credential-w-1",
+        json!("ops-runner-credential-w-1"),
+    );
     let err = handler(&jobs, &secrets)
         .invoke(&args_for("ops-runner-credential-w-1", "w-1"), &c)
         .await
@@ -848,6 +863,55 @@ async fn an_undeclared_registry_row_mints_nothing() {
         "{err}"
     );
     assert_eq!(secrets.writes(), 0);
+}
+
+/// Backlog fb38a691. The packet's Subject is the credential: a scope step
+/// edited to name another one, or another Subject's scope step naming this
+/// host's, stages nothing and promotes nothing.
+#[tokio::test]
+async fn a_packet_steered_off_its_subject_stages_nothing_and_promotes_nothing() {
+    for (subject, restated) in steerings(CREDENTIAL) {
+        // As the firing carries it, and as the record holds it.
+        for on_the_packet in [false, true] {
+            let secrets = MountedSecret::new("steered-stage");
+            secrets.seed("forge.current", OLD);
+            let jobs = jobs(secrets.dir.clone(), FRESH).await;
+            let mut c = scope();
+            if on_the_packet {
+                jobs.about.set(&subject, restated.clone());
+            } else {
+                c.event_payload["subject_id"] = json!(subject);
+                c.event_payload["metadata"]["credential"] = restated.clone();
+            }
+            let r = handler(&jobs, &secrets).invoke(&args(), &c).await;
+            let why = format!("{subject} restated {restated}, on_the_packet {on_the_packet}");
+            assert!(
+                r.as_ref().is_err_and(HandlerError::is_permanent),
+                "{why}: {r:?}"
+            );
+            assert_eq!(secrets.writes(), 0, "{why}");
+            assert!(jobs.phases().is_empty(), "{why}");
+        }
+
+        let (jobs, secrets, value) = staged("steered-promote").await;
+        let before = secrets.writes();
+        jobs.about.set(&subject, restated.clone());
+        let r = handler(&jobs, &secrets)
+            .invoke(
+                &args(),
+                &ctx(
+                    "credential-delivery",
+                    json!({"delivered_last_eight": last_eight(&value)}),
+                ),
+            )
+            .await;
+        assert!(
+            r.as_ref().is_err_and(HandlerError::is_permanent),
+            "{subject} restated {restated}: {r:?}"
+        );
+        assert_eq!(secrets.writes(), before, "nothing promoted: {subject}");
+        assert_eq!(secrets.get("forge.current").as_deref(), Some(OLD));
+    }
 }
 
 #[tokio::test]

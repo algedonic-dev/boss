@@ -22,13 +22,263 @@
 //! Every test names its own layout: a gate pod hands BOSS_GATE_PGDATA to
 //! every process in it, these tests included.
 
-use boss_testing::{repo_root, scratch_dir};
+use boss_testing::{feed_stdin, repo_root, scratch_dir};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 fn helper() -> PathBuf {
     repo_root().join("infra/gate-runner/runtime-evidence.py")
+}
+
+const GATE_RUN: &str = "166fbc57-3591-4225-b3f2-138228ef89b8";
+const POD_UID: &str = "acae5f22-8d09-42b1-924f-92099d62bffd";
+const CONTAINER: &str =
+    "containerd://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const TEST_FINISH: &str = "2026-10-08T00:00:59.100000001Z";
+const SIDECAR_LIMIT: u64 = 9 * (1 << 30);
+const SIDECAR_PEAK: u64 = 8 * (1 << 30);
+
+fn sidecar_sample() -> Value {
+    json!({
+        "gate_run": GATE_RUN, "pod_uid": POD_UID, "container_id": CONTAINER,
+        "container": "postgres", "restart_count": 0,
+        "captured_at": "2026-10-08T00:00:59.100000002Z",
+        "cgroup": {
+            "memory.peak": format!("{SIDECAR_PEAK}\n"),
+            "memory.max": format!("{SIDECAR_LIMIT}\n"),
+        }
+    })
+}
+
+fn width_trial() -> Value {
+    let head = "a".repeat(40);
+    let rows = [
+        ("A", 4, 2, 100, 10_000),
+        ("A", 4, 2, 100, 12_000),
+        ("B", 6, 2, 150, 9_350),
+        ("B", 6, 2, 150, 9_350),
+        ("C", 4, 4, 100, 9_300),
+        ("C", 4, 4, 100, 9_300),
+    ];
+    json!({
+        "branch": "trial/width", "head": head,
+        "runs": rows.iter().enumerate().map(|(i, (arm, binaries, threads, db_cap, duration))| json!({
+            "arm": arm, "gate_run": format!("a0000000-0000-0000-0000-{i:012x}"),
+            "receipt_sha256": format!("{:064x}", i + 1),
+            "branch": "trial/width", "head": head, "frozen_seed_head": head,
+            "mode": "full", "test_roster_sha256": "e".repeat(64),
+            "test_binaries": binaries, "test_threads": threads, "max_connections": db_cap,
+            "cpu_request_millicores": 4000, "cpu_limit_millicores": 20000, "cargo_jobs": 20,
+            "test_ms": duration, "total_ms": 20_000, "gate_cpu_peak_millicores": 1000,
+            "gate_memory_peak_bytes": 2_u64 << 30, "postgres_peak_bytes": 8_u64 << 30,
+            "postgres_limit_bytes": 9_u64 << 30, "other_gates": 2,
+            "io_some_avg10_hundredths": 6499, "io_full_avg10_hundredths": 2500,
+            "verdict": "green", "baseline_regressions": 0
+        })).collect::<Vec<_>>()
+    })
+}
+
+fn width_trial_report(trial: &Value) -> Value {
+    let mut child = Command::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo_root().join("infra/gate-runner/trial-width-decision.py"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    feed_stdin(&mut child, trial.to_string().as_bytes());
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn width_trial_applies_d4_to_both_repeats_and_names_the_faster_qualifier() {
+    let mut trial = width_trial();
+    let decision = width_trial_report(&trial);
+    assert_eq!(decision["arm"], "C");
+    assert_eq!(decision["follow_up"], true);
+
+    trial["runs"][5]["baseline_regressions"] = json!(1);
+    let decision = width_trial_report(&trial);
+    assert_eq!(decision["arm"], "B");
+    assert_eq!(decision["follow_up"], false);
+
+    trial["runs"][3]["test_ms"] = json!(9351);
+    trial["runs"][3]["io_some_avg10_hundredths"] = json!(6500);
+    trial["runs"][3]["postgres_peak_bytes"] = json!((8_u64 << 30) + 1);
+    let decision = width_trial_report(&trial);
+    assert_eq!(decision["arm"], "A");
+    assert_eq!(
+        decision["candidates"]["B"][1],
+        json!(["test-time", "drive-pressure", "sidecar-headroom"])
+    );
+}
+
+#[test]
+fn width_trial_keeps_baseline_when_receipts_are_incomparable_or_tied() {
+    for (field, value) in [
+        ("frozen_seed_head", json!("b".repeat(40))),
+        ("test_roster_sha256", json!("b".repeat(64))),
+        ("mode", json!("auto")),
+        ("max_connections", json!(100)),
+        ("cargo_jobs", json!(21)),
+        ("io_full_avg10_hundredths", Value::Null),
+    ] {
+        let mut trial = width_trial();
+        trial["runs"][2][field] = value;
+        assert_eq!(
+            width_trial_report(&trial)["state"],
+            "inconclusive",
+            "{field}"
+        );
+    }
+
+    let mut trial = width_trial();
+    trial["runs"][1]["gate_run"] = trial["runs"][0]["gate_run"].clone();
+    assert_eq!(width_trial_report(&trial)["state"], "inconclusive");
+
+    let mut trial = width_trial();
+    trial["runs"][4]["test_ms"] = json!(9350);
+    trial["runs"][5]["test_ms"] = json!(9350);
+    assert_eq!(width_trial_report(&trial)["state"], "inconclusive");
+}
+
+fn sidecar_report(raw: &str, expected_exit: i32) -> Value {
+    let mut child = Command::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo_root().join("infra/gate-runner/postgres-sidecar-evidence.py"))
+        .args([GATE_RUN, POD_UID, CONTAINER, TEST_FINISH])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    feed_stdin(&mut child, raw.as_bytes());
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(expected_exit),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn sidecar_lifetime_peak_is_measured_when_it_covers_the_tests() {
+    let mut sample = sidecar_sample();
+    let measured = sidecar_report(&sample.to_string(), 0);
+    assert_eq!(measured["state"], "measured");
+    assert_eq!(measured["gate_run"], GATE_RUN);
+    assert_eq!(measured["pod_uid"], POD_UID);
+    assert_eq!(measured["container_id"], CONTAINER);
+    assert_eq!(measured["peak_bytes"], SIDECAR_PEAK);
+    assert_eq!(measured["limit_bytes"], SIDECAR_LIMIT);
+    assert_eq!(measured["headroom_bytes"], 1 << 30);
+    assert_eq!(measured["meets_width_trial_memory_requirement"], true);
+    assert_eq!(measured["method"], "cgroup v2 memory.peak and memory.max");
+
+    sample["cgroup"]["memory.peak"] = json!((SIDECAR_PEAK + 1).to_string());
+    let over = sidecar_report(&sample.to_string(), 0);
+    assert_eq!(over["state"], "measured");
+    assert_eq!(over["meets_width_trial_memory_requirement"], false);
+
+    sample["cgroup"]["memory.peak"] = json!("0\n");
+    let zero = sidecar_report(&sample.to_string(), 0);
+    assert_eq!(zero["state"], "measured");
+    assert_eq!(zero["peak_bytes"], 0);
+}
+
+#[test]
+fn sidecar_working_set_wrong_lifetime_and_early_samples_are_unavailable() {
+    let sample = sidecar_sample();
+    for (key, wrong, reason) in [
+        (
+            "container",
+            json!("gate"),
+            "not the expected PostgreSQL sidecar",
+        ),
+        (
+            "gate_run",
+            json!(POD_UID),
+            "not the expected PostgreSQL sidecar",
+        ),
+        (
+            "pod_uid",
+            json!(GATE_RUN),
+            "not the expected PostgreSQL sidecar",
+        ),
+        (
+            "container_id",
+            json!(format!("containerd://{}", "a".repeat(64))),
+            "not the expected PostgreSQL sidecar",
+        ),
+        ("restart_count", json!(1), "restart count"),
+        ("restart_count", json!(false), "restart count"),
+        (
+            "captured_at",
+            json!("2026-10-08T00:00:59.100000000Z"),
+            "before test completion",
+        ),
+        ("captured_at", json!("2026-02-30T00:00:59Z"), "timestamp"),
+        (
+            "cgroup",
+            json!({"workingSetBytes": SIDECAR_PEAK, "memory.max": SIDECAR_LIMIT.to_string()}),
+            "memory.peak",
+        ),
+        (
+            "cgroup",
+            json!({"memory.peak":"1", "memory.max":"max"}),
+            "memory.max",
+        ),
+        (
+            "cgroup",
+            json!({"memory.peak":"18446744073709551616", "memory.max": SIDECAR_LIMIT.to_string()}),
+            "memory.peak",
+        ),
+        (
+            "cgroup",
+            json!({"memory.peak":"1", "memory.max":"2147483648"}),
+            "9 GiB",
+        ),
+    ] {
+        let mut invalid = sample.clone();
+        invalid[key] = wrong;
+        let report = sidecar_report(&invalid.to_string(), 75);
+        assert_eq!(report["state"], "unavailable", "{key}: {report}");
+        assert!(
+            report["reason"].as_str().unwrap().contains(reason),
+            "{key}: {report}"
+        );
+        assert!(report.get("peak_bytes").is_none(), "{key}: {report}");
+    }
+}
+
+#[test]
+fn sidecar_evidence_is_bounded_and_never_guesses_on_missing_input() {
+    let sample = sidecar_sample().to_string();
+    let duplicate = format!("{{\"container\":\"postgres\",{}", &sample[1..]);
+    for (input, reason) in [
+        ("".to_owned(), "no sidecar sample"),
+        ("{}".to_owned(), "not the expected PostgreSQL sidecar"),
+        (duplicate, "malformed or ambiguous"),
+        (format!("{sample}{}", " ".repeat(4096)), "byte bound"),
+    ] {
+        let report = sidecar_report(&input, 75);
+        assert_eq!(report["state"], "unavailable", "{report}");
+        assert!(
+            report["reason"].as_str().unwrap().contains(reason),
+            "{report}"
+        );
+    }
 }
 
 /// The collector, with no data volume and the host's real cgroup unless

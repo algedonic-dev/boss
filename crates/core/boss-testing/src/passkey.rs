@@ -13,7 +13,7 @@
 //! The key is a FIXTURE value, never the deployment's: the real one
 //! lives in the boss-session-key Secret and appears in no repo,
 //! transcript or test. A jobs API under test is handed it as
-//! `PresenceKey::fixed(TEST_GATEWAY_KEY.to_vec())`.
+//! `FixtureGatewayVerifier::new(TEST_GATEWAY_KEY.to_vec())`.
 
 use boss_core::job::Step;
 use boss_core::presence::{HEADER, PresenceTicket, now_epoch};

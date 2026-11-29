@@ -129,6 +129,17 @@ fn delegated_child_id(parent_step_id: &str) -> String {
     .to_string()
 }
 
+/// Is this refusal body the open-subject fence's "already occupied"
+/// (backlog 66304b06)? Read off its `code`, never its prose: any other
+/// 409 stays the error it is.
+fn occupied(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("code").and_then(|c| c.as_str()).map(str::to_owned))
+        .as_deref()
+        == Some(boss_jobs::open_subject::OCCUPIED)
+}
+
 #[async_trait]
 impl Handler for JobsSpawn {
     fn name(&self) -> &'static str {
@@ -155,6 +166,25 @@ impl Handler for JobsSpawn {
                 return Err(HandlerError::BadArgType {
                     arg: "parent_step_id".to_string(),
                     expected: "string",
+                    got: other.kind(),
+                });
+            }
+        };
+
+        // ONE OPEN PACKET PER SUBJECT (backlog 66304b06). A rule passing
+        // `if_no_open_subject = true` has its packet admitted under the
+        // jobs API's open-subject fence, the same fence `boss job early`
+        // files through — so a `when` guard's READ is no longer the only
+        // thing between this firing and a second open packet. A subject
+        // already occupied is this firing SUPPRESSED, exactly as the
+        // guard would have suppressed it, never an error to redeliver.
+        let fenced = match arg(args, boss_jobs::open_subject::SPAWN_ARG) {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            Some(other) => {
+                return Err(HandlerError::BadArgType {
+                    arg: boss_jobs::open_subject::SPAWN_ARG.to_string(),
+                    expected: "bool",
                     got: other.kind(),
                 });
             }
@@ -234,7 +264,15 @@ impl Handler for JobsSpawn {
             map.insert("id".to_string(), json!(delegated_child_id(psid)));
         }
 
-        let url = format!("{}/api/jobs", self.jobs_base.trim_end_matches('/'));
+        let url = if fenced {
+            format!(
+                "{}/api/jobs?{}=true",
+                self.jobs_base.trim_end_matches('/'),
+                boss_jobs::open_subject::QUERY_PARAM
+            )
+        } else {
+            format!("{}/api/jobs", self.jobs_base.trim_end_matches('/'))
+        };
         // The spawned Job inherits the triggering event's sim-ness.
         // Without this header jobs-api sees no sim chain and records
         // the Job as real — and because a Job's `simulated` bit is
@@ -251,11 +289,48 @@ impl Handler for JobsSpawn {
             .send()
             .await
             .map_err(|e| HandlerError::Downstream(format!("POST {url}: {e}")))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
+        let status = resp.status();
+        if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
+            if fenced && status == reqwest::StatusCode::CONFLICT && occupied(&body) {
+                tracing::info!(
+                    rule = %ctx.rule_name,
+                    %kind,
+                    %subject,
+                    %body,
+                    "jobs.spawn suppressed: an open packet already names this subject",
+                );
+                return Ok(());
+            }
             return Err(HandlerError::Downstream(format!(
                 "POST {url} returned {status}: {body}"
+            )));
+        }
+        let created: Option<serde_json::Value> =
+            if fenced || parent_step_id.is_some() {
+                Some(resp.json().await.map_err(|e| {
+                    HandlerError::Downstream(format!("spawn response not JSON: {e}"))
+                })?)
+            } else {
+                None
+            };
+        // A fenced admission answers that it was fenced. An older jobs
+        // API ignores the query parameter and admits unfenced, and that
+        // is said here rather than counted as the fence (66304b06). A
+        // 200 is the already-admitted answer for an id the caller sent,
+        // which admitted nothing now.
+        if fenced
+            && status == reqwest::StatusCode::CREATED
+            && created
+                .as_ref()
+                .and_then(|c| c.get("admission"))
+                .and_then(|a| a.as_str())
+                != Some(boss_jobs::open_subject::ADMITTED)
+        {
+            return Err(HandlerError::Permanent(format!(
+                "POST {url} admitted a packet without the open-subject fence it was asked \
+                 for (answer {created:?}): the jobs API predates it, so this rule's packet \
+                 was filed unfenced"
             )));
         }
 
@@ -265,10 +340,9 @@ impl Handler for JobsSpawn {
         // entirely for ordinary spawns (no parent_step_id arg).
         if let Some(parent_step_id) = parent_step_id {
             // Parse `{ "id": "<uuid>" }` out of the create-job response.
-            let created: serde_json::Value = resp
-                .json()
-                .await
-                .map_err(|e| HandlerError::Downstream(format!("spawn response not JSON: {e}")))?;
+            let created = created.ok_or_else(|| {
+                HandlerError::Downstream("spawn response was not read".to_string())
+            })?;
             let child_job_id = created
                 .get("id")
                 .and_then(|v| v.as_str())
@@ -705,5 +779,129 @@ mod tests {
             )
             .await;
         assert!(matches!(res, Err(HandlerError::BadArgType { .. })));
+    }
+
+    /// A jobs API that answers every create with one scripted reply and
+    /// records the query string each create was sent with.
+    async fn serve_scripted(
+        status: axum::http::StatusCode,
+        reply: serde_json::Value,
+    ) -> (String, Arc<std::sync::Mutex<Vec<Option<String>>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = seen.clone();
+        let app = axum::Router::new().route(
+            "/api/jobs",
+            axum::routing::post(move |uri: axum::http::Uri| {
+                let capture = capture.clone();
+                let reply = reply.clone();
+                async move {
+                    capture.lock().unwrap().push(uri.query().map(str::to_owned));
+                    (status, axum::Json(reply))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn fenced_args(fence: Value) -> Vec<(String, Value)> {
+        vec![
+            (
+                "kind".to_string(),
+                Value::String("publish-to-github".into()),
+            ),
+            ("subject_kind".to_string(), Value::String("custom".into())),
+            ("subject".to_string(), Value::String("github-mirror".into())),
+            (boss_jobs::open_subject::SPAWN_ARG.to_string(), fence),
+        ]
+    }
+
+    fn clock_ctx() -> InvocationContext {
+        InvocationContext {
+            event_timestamp: None,
+            rule_name: "publish-to-github-daily".into(),
+            triggering_event_id: "evt-1".into(),
+            triggering_topic: "schedule".into(),
+            event_payload: serde_json::json!({}),
+        }
+    }
+
+    /// Backlog 66304b06: a rule passing `if_no_open_subject = true`
+    /// asks the create route for the fence, and an occupied subject is
+    /// the firing SUPPRESSED (Ok, nothing to redeliver), as the `when`
+    /// guard would have suppressed it.
+    #[tokio::test]
+    async fn a_fenced_spawn_asks_for_the_fence_and_an_occupied_subject_is_suppressed() {
+        let (base, seen) = serve_scripted(
+            axum::http::StatusCode::CONFLICT,
+            json!({"code": boss_jobs::open_subject::OCCUPIED, "open": ["held"]}),
+        )
+        .await;
+        JobsSpawn::new(base)
+            .invoke(&fenced_args(Value::Bool(true)), &clock_ctx())
+            .await
+            .expect("an occupied subject suppresses the firing");
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            [Some(format!(
+                "{}=true",
+                boss_jobs::open_subject::QUERY_PARAM
+            ))]
+        );
+    }
+
+    /// Any OTHER 409 stays an error: only the fence's own code is a
+    /// suppression.
+    #[tokio::test]
+    async fn another_conflict_is_still_an_error() {
+        let (base, _) =
+            serve_scripted(axum::http::StatusCode::CONFLICT, json!({"error": "other"})).await;
+        let res = JobsSpawn::new(base)
+            .invoke(&fenced_args(Value::Bool(true)), &clock_ctx())
+            .await;
+        assert!(matches!(res, Err(HandlerError::Downstream(_))), "{res:?}");
+    }
+
+    /// An older jobs API ignores the query parameter and admits
+    /// unfenced; the 201 then lacks `admission`, and that is said.
+    #[tokio::test]
+    async fn an_unfenced_admission_is_not_counted_as_the_fence() {
+        let (base, _) =
+            serve_scripted(axum::http::StatusCode::CREATED, json!({"id": "minted"})).await;
+        let res = JobsSpawn::new(base)
+            .invoke(&fenced_args(Value::Bool(true)), &clock_ctx())
+            .await;
+        assert!(matches!(res, Err(HandlerError::Permanent(_))), "{res:?}");
+        let (base, _) = serve_scripted(
+            axum::http::StatusCode::CREATED,
+            json!({"id": "minted", "admission": boss_jobs::open_subject::ADMITTED}),
+        )
+        .await;
+        JobsSpawn::new(base)
+            .invoke(&fenced_args(Value::Bool(true)), &clock_ctx())
+            .await
+            .expect("a fenced admission");
+    }
+
+    /// Unasked, the create goes out as it always has, and a fence arg
+    /// that is not a bool is an authoring mistake, refused.
+    #[tokio::test]
+    async fn an_unfenced_spawn_sends_no_query_and_a_wrong_fence_type_is_refused() {
+        let (base, seen) =
+            serve_scripted(axum::http::StatusCode::CREATED, json!({"id": "minted"})).await;
+        JobsSpawn::new(base.clone())
+            .invoke(&fenced_args(Value::Bool(false)), &clock_ctx())
+            .await
+            .expect("unfenced");
+        assert_eq!(seen.lock().unwrap().as_slice(), [None]);
+        let res = JobsSpawn::new(base)
+            .invoke(&fenced_args(Value::String("true".into())), &clock_ctx())
+            .await;
+        assert!(
+            matches!(res, Err(HandlerError::BadArgType { .. })),
+            "{res:?}"
+        );
     }
 }

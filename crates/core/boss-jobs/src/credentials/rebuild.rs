@@ -80,10 +80,41 @@ pub async fn rebuild_credentials(pool: &PgPool) -> Result<u64, CredentialsError>
     .await
     .map_err(CredentialsError::Storage)?;
     let rows: Vec<(uuid::Uuid, chrono::DateTime<chrono::Utc>, String, String, serde_json::Value)> =
-        sqlx::query_as("SELECT event_id,timestamp,source,kind,payload FROM audit_log WHERE kind IN ('credential.declared','credential.minted','credential.installed','credential.verified','credential.revoked') ORDER BY id")
+        sqlx::query_as("SELECT event_id,timestamp,source,kind,payload FROM audit_log WHERE kind IN ('credential.declared','credential.minted','credential.installed','credential.verified','credential.revoked','credential.retired') ORDER BY id")
         .fetch_all(&mut *tx).await.map_err(|e| CredentialsError::Storage(e.to_string()))?;
     let count = rows.len() as u64;
     for (id, timestamp, source, kind, payload) in rows {
+        // A retirement (backlog eb88a82a) replays as the door wrote it:
+        // `retired_at` is the fact's own timestamp. COALESCE keeps a row
+        // already retired as it is — a re-run, or the one retirement the
+        // migration backfilled — and an absent row is refused like any
+        // phase fact's: no fact may detach from the row it annotates.
+        if kind == super::types::CREDENTIAL_RETIRED {
+            if source != "jobs" {
+                return Err(CredentialsError::ObservationConflict);
+            }
+            let event = Event {
+                id,
+                timestamp,
+                source,
+                kind,
+                payload,
+            };
+            let credential = super::port::retired_id(&event)?;
+            let n = sqlx::query(
+                "UPDATE credentials SET retired_at = COALESCE(retired_at, $2) WHERE id = $1",
+            )
+            .bind(credential)
+            .bind(event.timestamp)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CredentialsError::Storage(e.to_string()))?
+            .rows_affected();
+            if n == 0 {
+                return Err(CredentialsError::UnknownCredential(credential.into()));
+            }
+            continue;
+        }
         if kind == super::types::CREDENTIAL_DECLARED {
             if source != "jobs" {
                 return Err(CredentialsError::ObservationConflict);

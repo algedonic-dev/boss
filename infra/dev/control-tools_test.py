@@ -283,6 +283,12 @@ class PublishedDoors(unittest.TestCase):
         data = {
             "BOSS_SESSION_AGENT_DEFINITIONS": "/work/home/.boss/sessions/s-1/definitions",
             "BOSS_COMMIT_TRAILER": "Co-Authored-By: Example <noreply@example.invalid>",
+            # Backlog 02654d45: the session a dispatched run records.
+            "CLAUDE_CODE_SESSION_ID": "82b21cd0-0df7-4124-ae68-70f9136cd8c4",
+            # Backlog 5c58d393 (S2): a Codex shell's own thread id, the
+            # variable the harness roster's codex row declares. A fixture,
+            # never a real thread's.
+            "CODEX_THREAD_ID": "thr_fixture-0001",
         }
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -301,6 +307,36 @@ class PublishedDoors(unittest.TestCase):
                 with self.subTest(worker=tool, args=args):
                     _, env = self.mod.tool_plan(root, tool, args, dict(data))
                     self.assertEqual([k for k in data if k in env], [])
+
+    def test_the_trusted_cli_reads_the_trust_areas_its_own_generation_ships(self):
+        # Backlog 05e0bccd (measured 2026-11-20, run a718b1b3): a triage
+        # with --trust-boundary run from a scratch directory was refused
+        # for want of infra/platform/trust-areas.toml, and a caller's
+        # BOSS_TREE was dropped here. The generation ships the list and
+        # the trusted CLI is handed the generation as its tree, set over
+        # a caller's: the caller does not choose the list that judges its
+        # own mark, so BOSS_TREE is no SESSION_ENV name. No other door
+        # reads the list, so none is handed it. The end-to-end pin, real
+        # CLI and real packed generation, is boss-cli's
+        # tests/the_published_door_reads_its_own_trust_areas.rs.
+        roster = Path(__file__).with_name("control-files.txt").read_text().splitlines()
+        self.assertEqual(roster.count("infra/platform/trust-areas.toml"), 1)
+        self.assertNotIn("BOSS_TREE", self.mod.SESSION_ENV)
+        forged = {"BOSS_TREE": "/caller/forged-tree"}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "infra/dev").mkdir(parents=True)
+            (root / "infra/dev/machine-token-dir").write_text("/fake-owned-control/machine\n")
+            (root / "infra/dev/sor-url").write_text("http://control.invalid:7900\n")
+            (root / "infra/dev/sor-read-url").write_text("http://read.invalid:7900\n")
+            (root / "artifact.json").write_text('{"commit":"' + "a" * 40 + '"}')
+            self.kubeconfig(root)
+            _, env = self.mod.tool_plan(root, "boss", ["triage"], dict(forged))
+            self.assertEqual(env["BOSS_TREE"], str(root))
+            for tool, args in (("boss-api", ["GET", "/api/jobs"]), ("wt-cargo", []), ("wt-web", []), ("dev-build", ["start"]), ("boss", ["--built", "triage"])):
+                with self.subTest(door=tool, args=args):
+                    _, env = self.mod.tool_plan(root, tool, args, dict(forged))
+                    self.assertNotIn("BOSS_TREE", env)
 
     RUN = {"BOSS_AGENT_RUN": "d5f6346d-8bd9-46f6-bbd0-7f5d558c52f1"}
 

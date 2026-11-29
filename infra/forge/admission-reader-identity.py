@@ -57,6 +57,28 @@ METHODS = {
     "identity_bootstrap": "admission-identity-bootstrap.py",
 }
 HEX = r"[0-9a-f]{64}"
+
+
+class MethodChanged(Unavailable):
+    """identity_method_changed, naming the METHODS keys whose files moved.
+
+    Design eaf0772b (backlog ff502049): no rule re-opens the read when a
+    car lands a changed METHODS file; this refusal is the mechanism, so it
+    says WHICH keys moved and the packet recording it names what to re-read.
+    Only fixed METHODS keys, sorted and distinct, ever ride here: never a
+    path, a hash or a byte of what the container reported.
+    """
+
+    def __init__(self, moved):
+        super().__init__("identity_method_changed")
+        self.moved_methods = sorted(set(moved) & set(METHODS))
+
+
+def moved_shape(value):
+    return (isinstance(value, list) and value and all(isinstance(key, str) for key in value)
+            and value == sorted(set(value)) and set(value) <= set(METHODS))
+
+
 CLIENT_PATTERNS = {
     "version": r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?",
     "revision": r"[0-9a-f]{7,40}",
@@ -118,8 +140,9 @@ def method_hashes(inside=False):
 
 def _compiled_guard(captured):
     def require(captures):
-        need(captured is not None and captures["identity"] == captured,
-             "identity_method_changed")
+        need(captured is not None, "identity_method_changed")
+        if captures["identity"] != captured:
+            raise MethodChanged(["identity"])
     return require
 
 
@@ -140,10 +163,14 @@ def validate_report(raw, image, methods):
     except (ValueError, UnicodeError):
         raise Unavailable("identity_report_unavailable") from None
     if isinstance(value, dict) and value.get("state") == "unavailable":
-        need(set(value) == {"schema", "scope", "state", "history_verdict", "reason"}
+        envelope = {"schema", "scope", "state", "history_verdict", "reason"}
+        need(set(value) in (envelope, envelope | {"moved_methods"})
              and value["schema"] == SCHEMA and value["scope"] == "installed_reader_identity"
              and value["history_verdict"] == "unavailable"
              and isinstance(value["reason"], str) and value["reason"] in REASONS,
+             "identity_report_unavailable")
+        need("moved_methods" not in value or (value["reason"] == "identity_method_changed"
+                                              and moved_shape(value["moved_methods"])),
              "identity_report_unavailable")
         return value
     need(isinstance(value, dict) and set(value) == {
@@ -156,9 +183,16 @@ def validate_report(raw, image, methods):
          and value["image_id"] == image, "identity_image_changed")
     need(isinstance(value["talos_sha256"], str) and re.fullmatch(HEX, value["talos_sha256"]),
          "identity_report_unavailable")
-    need(value["methods"] == methods and set(methods) == set(METHODS)
-         and all(isinstance(item, str) and re.fullmatch(HEX, item) for item in methods.values()),
-         "identity_method_changed")
+    reported = value["methods"]
+    # Review c89e18a4: a methods field that is not exactly the METHODS keys,
+    # each a sha256 digest, is a malformed report and supplies no comparison
+    # evidence, so it names no moved method. Only a well-formed digest that
+    # differs from the host's own is an observed move, and only its key rides.
+    need(isinstance(reported, dict) and set(reported) == set(METHODS)
+         and all(isinstance(item, str) and re.fullmatch(HEX, item) for item in reported.values()),
+         "identity_report_unavailable")
+    if reported != methods:
+        raise MethodChanged([key for key in METHODS if reported[key] != methods.get(key)])
     client = value["client"]
     need(isinstance(client, dict) and set(client) == set(CLIENT_PATTERNS)
          and all(isinstance(client[key], str) and re.fullmatch(pattern, client[key])
@@ -170,9 +204,10 @@ def inside():
     captures = method_snapshots(True)
     require_compiled_identity(captures)
     methods = {key: value["sha256"] for key, value in captures.items()}
-    need(methods["source"] == NATIVE_SHA
-         and methods["identity"] == fingerprint(HERE / "admission-reader-identity.py", 1024 * 1024),
-         "identity_method_changed")
+    executed = {"source": NATIVE_SHA,
+                "identity": fingerprint(HERE / "admission-reader-identity.py", 1024 * 1024)}
+    if any(methods[key] != sha for key, sha in executed.items()):
+        raise MethodChanged([key for key, sha in executed.items() if methods[key] != sha])
     binary = snapshot(pathlib.Path("/talosctl"), 256 * 1024 * 1024)
     # Official talosctl CLI: --client prints only the client version.
     # /dev/null prevents config discovery; the container has no network.
@@ -189,7 +224,8 @@ def host():
     captures = method_snapshots()
     require_compiled_identity(captures)
     methods = {key: value["sha256"] for key, value in captures.items()}
-    need(methods["source"] == NATIVE_SHA, "identity_method_changed")
+    if methods["source"] != NATIVE_SHA:
+        raise MethodChanged(["source"])
     image = os.environ.get("BOSS_READER_IMAGE", "")
     need(image and len(image) <= 256 and re.fullmatch(r"[A-Za-z0-9._:/-]+", image),
          "operator_image_unavailable")
@@ -221,6 +257,8 @@ def host():
                  "/identity/admission-identity-bootstrap.py", "--inside"])
     result = validate_report(port.read_bytes(argv), immutable, methods)
     if result["state"] == "unavailable":
+        if "moved_methods" in result:
+            raise MethodChanged(result["moved_methods"])
         raise Unavailable(result["reason"])
     need(result["talos_sha256"] == binary["sha256"]
          and binary == snapshot(binary_path, 256 * 1024 * 1024)
@@ -230,7 +268,7 @@ def host():
 
 
 def main():
-    reason = "identity_runtime_unavailable"
+    reason, moved = "identity_runtime_unavailable", []
     try:
         need(sys.argv[1:] in ([], ["--inside"]), "unexpected_arguments")
         result = inside() if sys.argv[1:] else host()
@@ -239,11 +277,16 @@ def main():
     except Unavailable as error:
         if str(error) in REASONS:
             reason = str(error)
+            moved = getattr(error, "moved_methods", [])
     except (OSError, ValueError, TypeError):
         pass
-    print(json.dumps({"schema": SCHEMA, "scope": "installed_reader_identity", "state": "unavailable",
-                      "history_verdict": "unavailable", "reason": reason},
-                     separators=(",", ":"), sort_keys=True))
+    envelope = {"schema": SCHEMA, "scope": "installed_reader_identity", "state": "unavailable",
+                "history_verdict": "unavailable", "reason": reason}
+    # Absent, not empty, when the keys are unknown: an empty list would
+    # read as "nothing moved" on a refusal that says something did.
+    if moved:
+        envelope["moved_methods"] = moved
+    print(json.dumps(envelope, separators=(",", ":"), sort_keys=True))
     # Internal exit0 acknowledges only a valid bounded envelope. Its parsed
     # state remains unavailable; the no-argument host door still exits4.
     # Native nonzero/stderr handling in the shared streaming reader is unchanged.

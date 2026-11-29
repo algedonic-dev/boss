@@ -29,11 +29,9 @@
 //!   skipped while a gate ran is covered by the next one.
 //! - AFTER CONVERGE: nothing launches while a merged train has not yet
 //!   converged — the gate then tests what the cluster will serve.
-//! - IT YIELDS. It runs inside the gate bound and goes LAST: every
-//!   queued car gate, every waiting train, every dock claim stands ahead
-//!   of it, and it launches only when a bay would still stand free after
-//!   it ([`SPARE_BAYS`]). An unreadable claim is a yield, never a launch:
-//!   a car's gate may guess in its own favour; this one is optional.
+//! - IT YIELDS UNTIL OVERDUE (design 11a51786 Q1). A waiting train
+//!   always goes ahead. During the ordinary window, queued cars and
+//!   dock claims also go ahead and main leaves [`SPARE_BAYS`] free.
 //! - ON RED: ONE urgent item naming the failing checks and the trains
 //!   merged since the last green full gate on main. A later red in the
 //!   same streak with the same failing checks files nothing new; it is
@@ -81,10 +79,17 @@ pub const LOST_LIMIT: usize = 2;
 /// for; this gate is the one that can wait.
 pub const SPARE_BAYS: usize = 1;
 
+/// The longest ordinary wait after a full verdict. Design 11a51786 Q1
+/// bounds the number of train merges a later full-gate failure can implicate.
+pub const PROOF_BOUND_HOURS: i64 = 8;
+pub const OVERDUE_PLACE: &str = "main's full gate is overdue, next for a bay after waiting trains";
+
 /// How many main gate-runs one read takes, newest first. Attribution
 /// needs only back to the last green; a red whose last green is further
 /// back than this says so rather than guessing.
 pub const PAGE: usize = 50;
+/// Enough recent arrived trains to include the newest converged merge.
+pub const ARRIVALS_PAGE: usize = 30;
 
 /// The marks a main gate-run is filed with.
 pub fn marks() -> Value {
@@ -213,9 +218,8 @@ pub struct Bays {
     pub max: usize,
     /// Car gate-runs waiting for a slot.
     pub queued: usize,
-    /// Waiting trains plus the dock's claims, or why they could not be
-    /// read.
-    pub claims: Result<usize, String>,
+    pub train_claims: Result<usize, String>,
+    pub dock_claims: Result<usize, String>,
 }
 
 /// PURE: how many car gate-runs among the OPEN gate-runs wait for a slot
@@ -252,7 +256,93 @@ pub struct LaunchFacts<'a> {
     pub newer: &'a BTreeSet<String>,
     /// A train merged into main but not yet converged, named.
     pub in_transit: Option<&'a str>,
+    pub overdue: Option<&'a Overdue>,
     pub bays: Bays,
+}
+
+/// A converged train's merge head is waiting for a full gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Overdue {
+    pub head: String,
+    pub since: DateTime<Utc>,
+}
+
+impl Overdue {
+    pub fn matches_head(&self, head: &str) -> bool {
+        same_commit(&self.head, head)
+    }
+}
+
+/// Project one overdue place from the same main gate and train records
+/// the conductor and the display read. A lost gate does not reset the
+/// clock, and the existing hand-back after repeated loss frees the place.
+pub fn overdue(runs: &[Value], trains: &[Value], now: DateTime<Utc>) -> Option<Overdue> {
+    let gates = main_gates(runs);
+    if gates
+        .iter()
+        .any(|gate| standing(gate) == Standing::InFlight)
+    {
+        return None;
+    }
+    let last = gates
+        .iter()
+        .find(|gate| matches!(standing(gate), Standing::Green | Standing::Red(_)))?;
+    let last_at = opened_at(last)?;
+    let since = last_at.checked_add_signed(chrono::Duration::hours(PROOF_BOUND_HOURS))?;
+    let is_head = |head: &str| head.len() >= 12 && head.bytes().all(|b| b.is_ascii_hexdigit());
+    if now <= since || !is_head(sha(last)) {
+        return None;
+    }
+    let mut latest: Option<(DateTime<Utc>, &str)> = None;
+    for train in trains {
+        let Some(merged) = completed_step(train, "merged", "Merged into main") else {
+            continue;
+        };
+        // An observed merge with unavailable convergence or time cannot
+        // cede to an older train and make an earlier head look current.
+        let at = merged
+            .get("completed_at")
+            .and_then(Value::as_str)
+            .and_then(|at| DateTime::parse_from_rfc3339(at).ok())?
+            .with_timezone(&Utc);
+        if at <= last_at {
+            continue;
+        }
+        completed_step(train, "converged", "Cluster converged")?;
+        let head = text(merged.get("metadata"), "merge_ref")?;
+        if at > now || !is_head(head) {
+            return None;
+        }
+        match latest {
+            Some((latest_at, latest_head))
+                if latest_at == at && !same_commit(latest_head, head) =>
+            {
+                return None;
+            }
+            Some((latest_at, _)) if latest_at >= at => {}
+            _ => latest = Some((at, head)),
+        }
+    }
+    let (merged_at, head) = latest?;
+    if gates.iter().any(|gate| {
+        same_commit(sha(gate), head) && matches!(standing(gate), Standing::Green | Standing::Red(_))
+    }) || gates
+        .iter()
+        .filter(|gate| same_commit(sha(gate), head))
+        .count()
+        >= LOST_LIMIT
+    {
+        return None;
+    }
+    Some(Overdue {
+        head: head.to_owned(),
+        since: since.max(merged_at),
+    })
+}
+
+fn completed_step<'a>(job: &'a Value, slug: &str, title: &str) -> Option<&'a Value> {
+    crate::car::find_step(job, slug, title)
+        .filter(|step| step["status"].as_str() == Some("completed"))
 }
 
 /// What a pass does about main's full gate.
@@ -318,10 +408,24 @@ pub fn launch(f: &LaunchFacts<'_>) -> Launch {
         ));
     }
     let b = &f.bays;
-    let claims = match &b.claims {
+    let trains = match &b.train_claims {
+        Ok(n) => *n,
+        Err(why) => return Launch::Yield(format!("the train claims are unreadable ({why})")),
+    };
+    let dock = match &b.dock_claims {
         Ok(n) => *n,
         Err(why) => return Launch::Yield(format!("the claims ahead are unreadable ({why})")),
     };
+    if f.overdue.is_some_and(|overdue| overdue.matches_head(main)) {
+        return if b.live.saturating_add(trains) < b.max {
+            Launch::Launch {
+                sha: main.to_owned(),
+            }
+        } else {
+            Launch::Yield(OVERDUE_PLACE.into())
+        };
+    }
+    let claims = trains.saturating_add(dock);
     if b.queued > 0 {
         return Launch::Yield(format!(
             "{} car gate(s) are queued for a slot and go first",
@@ -811,7 +915,8 @@ mod tests {
             live: 0,
             max: 3,
             queued: 0,
-            claims: Ok(0),
+            train_claims: Ok(0),
+            dock_claims: Ok(0),
         }
     }
 
@@ -822,6 +927,7 @@ mod tests {
             runs,
             newer: &newer,
             in_transit: transit,
+            overdue: None,
             bays,
         })
     }
@@ -902,6 +1008,60 @@ mod tests {
     }
 
     #[test]
+    fn overdue_main_uses_the_last_bay_ahead_of_waiting_cars() {
+        let runs = [gate("g1", OLD, 0, Some("green"), None)];
+        let train = json!({"steps": [
+            {"spec_slug": "merged", "status": "completed", "completed_at": at(60),
+             "metadata": {"merge_ref": MAIN}},
+            {"spec_slug": "converged", "status": "completed"}
+        ]});
+        let trains = [train.clone()];
+        let schedule = |min, trains: &[Value], train_claims| {
+            let priority = overdue(&runs, trains, base() + chrono::Duration::minutes(min));
+            launch(&LaunchFacts {
+                main_sha: MAIN,
+                runs: &runs,
+                newer: &BTreeSet::new(),
+                in_transit: None,
+                overdue: priority.as_ref(),
+                bays: Bays {
+                    live: 2,
+                    queued: 1,
+                    dock_claims: Ok(1),
+                    train_claims,
+                    ..free()
+                },
+            })
+        };
+        let bound = PROOF_BOUND_HOURS * 60;
+        let later = bound + 60;
+        assert!(matches!(
+            schedule(bound - 60, &trains, Ok(0)),
+            Launch::Yield(_)
+        ));
+        assert!(matches!(schedule(bound, &trains, Ok(0)), Launch::Yield(_)));
+        assert_eq!(
+            schedule(later, &trains, Ok(0)),
+            Launch::Launch { sha: MAIN.into() }
+        );
+        assert_eq!(
+            schedule(later, &trains, Ok(1)),
+            Launch::Yield(OVERDUE_PLACE.into())
+        );
+        assert!(matches!(
+            schedule(later, &trains, Err("unread".into())),
+            Launch::Yield(_)
+        ));
+        assert!(matches!(schedule(later, &[], Ok(0)), Launch::Yield(_)));
+        let mut unverified = train;
+        unverified["steps"][1]["status"] = json!("pending");
+        assert!(matches!(
+            schedule(later, &[unverified], Ok(0)),
+            Launch::Yield(_)
+        ));
+    }
+
+    #[test]
     fn it_launches_only_leaving_a_bay_free() {
         // 1 running of 3: the main gate takes one, one stands free.
         let one = Bays { live: 1, ..free() };
@@ -915,7 +1075,7 @@ mod tests {
         // A waiting train or a dock claim counts as running.
         let claimed = Bays {
             live: 1,
-            claims: Ok(1),
+            dock_claims: Ok(1),
             ..free()
         };
         assert!(matches!(decide(&[], &[], None, claimed), Launch::Yield(_)));
@@ -935,7 +1095,7 @@ mod tests {
     #[test]
     fn unreadable_claims_yield_rather_than_guess() {
         let bays = Bays {
-            claims: Err("the dock did not answer".into()),
+            dock_claims: Err("the dock did not answer".into()),
             ..free()
         };
         assert!(

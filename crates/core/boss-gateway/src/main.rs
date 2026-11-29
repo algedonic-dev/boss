@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use axum::extract::State;
+use futures::FutureExt;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
@@ -25,7 +26,7 @@ mod visits;
 
 // perf + timing live in the library so a test can drive the real
 // request timer and read what it logs (backlog d9f64c4a).
-use boss_gateway::{perf, timing};
+use boss_gateway::{perf, session_verifier, timing};
 use perf::PerfCollector;
 
 use boss_gateway::local_auth::{self, CredentialStore, GuestAccess, LocalAuthState};
@@ -74,36 +75,28 @@ pub(crate) struct AppState {
 /// Auth-event staging (docs/architecture-decisions.md §Policy &
 /// auth). The URL is the service database's
 /// (`boss_gateway::audit::AUDIT_SINK_URL_VAR`, which says why it is no
-/// longer a variable of its own). Absent → the disabled emitter,
-/// whose record is the structured warn line.
+/// longer a variable of its own). One bounded pool serves the audit
+/// recorder and the native one-use code port. Absent storage disables
+/// native issuance and redemption; ordinary login keeps its warn backstop.
 /// `connect_lazy` on purpose: the edge must come up whether or not
-/// the database is reachable, and a failed INSERT already degrades
-/// to the warn backstop.
-fn build_auth_audit() -> boss_gateway::audit::AuthAudit {
+/// the database is reachable. Native grants refuse a failed write.
+fn build_auth_pool() -> Option<sqlx::PgPool> {
     match boss_gateway::audit::audit_sink_url(|k| std::env::var(k).ok()) {
         None => {
             tracing::info!(
                 var = boss_gateway::audit::AUDIT_SINK_URL_VAR,
                 "no audit sink URL — auth events degrade to warn lines"
             );
-            boss_gateway::audit::AuthAudit::disabled()
+            None
         }
         Some(url) => match sqlx::postgres::PgPoolOptions::new()
             .max_connections(2)
             .connect_lazy(&url)
         {
-            Ok(pool) => {
-                // The drain task stamps each event with wall time —
-                // sim time is retired from the record (David,
-                // 2026-08-22, packet a7a4cae5); an auth decision is
-                // real-world activity in any clock mode.
-                boss_gateway::audit::AuthAudit::spawn(Arc::new(
-                    boss_events::outbox::PgOutboxRecorder::new(pool),
-                ))
-            }
+            Ok(pool) => Some(pool),
             Err(e) => {
                 tracing::warn!(error = %e, "audit DB URL unusable — auth events degrade to warn lines");
-                boss_gateway::audit::AuthAudit::disabled()
+                None
             }
         },
     }
@@ -159,6 +152,15 @@ async fn main() -> Result<()> {
     let auth_provider = AuthProvider::from_env();
     tracing::info!(provider = ?auth_provider, "auth provider selected");
 
+    let auth_pool = build_auth_pool();
+    let auth_audit = auth_pool
+        .clone()
+        .map(|pool| {
+            boss_gateway::audit::AuthAudit::spawn(Arc::new(
+                boss_events::outbox::PgOutboxRecorder::new(pool),
+            ))
+        })
+        .unwrap_or_else(boss_gateway::audit::AuthAudit::disabled);
     let local_auth_state = if auth_provider == AuthProvider::LocalAuth {
         let auth_file = std::env::var("BOSS_AUTH_FILE")
             .unwrap_or_else(|_| "/var/lib/boss/auth/credentials.toml".into());
@@ -181,7 +183,7 @@ async fn main() -> Result<()> {
             )
             .context("local-auth machine client")?,
             classes_timeout: boss_core::http_client::CLIENT_TIMEOUT,
-            audit: build_auth_audit(),
+            audit: auth_audit,
             // One flag, one question: does this deployment hand out
             // a read-only session to anyone who asks?
             //
@@ -217,6 +219,7 @@ async fn main() -> Result<()> {
         None
     };
 
+    let verifier = session_verifier::router(session_key.clone().into());
     let state = Arc::new(AppState {
         session_key,
         proxy_client,
@@ -276,7 +279,7 @@ async fn main() -> Result<()> {
         boss_policy_client::role_service::unrecorded_tally("gateway", mode.clone()),
     );
     let app = gateway_http_router(
-        build_router(local_auth_state.clone(), &public_reads),
+        build_router_with_pool(local_auth_state.clone(), &public_reads, auth_pool),
         wiring.inventory,
     );
 
@@ -347,19 +350,33 @@ async fn main() -> Result<()> {
 
     tracing::info!(listen = %listen, static_dir = %static_files::static_dir(), "boss-gateway starting");
     let listener = TcpListener::bind(&listen).await?;
+    let verifier_listener = TcpListener::bind(session_verifier::loopback_addr())
+        .await
+        .context("binding the gateway loopback credential verifier")?;
+    let shutdown = boss_policy_client::role_service::shutdown_signal().shared();
+    // Keep verification on this separate loopback socket for the same
+    // lifetime as the gateway, outside the public router and its proxy.
+    let verify = axum::serve(verifier_listener, verifier).with_graceful_shutdown(shutdown.clone());
     // With the peer address on every request: the inquiry door's
     // rate limit falls back to it when the tunnel sends no
     // `CF-Connecting-IP`.
-    boss_policy_client::role_service::serve_with_refresh(
+    let public = boss_policy_client::role_service::serve_with_refresh(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         roles,
         source,
         mode,
         boss_policy_client::role_service::REFRESH_CADENCE,
-        boss_policy_client::role_service::shutdown_signal(),
-    )
-    .await?;
+        shutdown,
+    );
+    tokio::try_join!(
+        async { public.await.context("serving the gateway") },
+        async {
+            verify
+                .await
+                .context("serving the loopback credential verifier")
+        },
+    )?;
 
     Ok(())
 }
@@ -384,9 +401,18 @@ fn gateway_http_router<S: Clone + Send + Sync + 'static>(
 ///
 /// Middleware layers and `.with_state` stay in `main`: they need the
 /// live `AppState`, and tests supply their own.
+#[cfg(test)]
 fn build_router(
     local_auth_state: Option<Arc<LocalAuthState>>,
     public_reads: &public_reads::PublicReads,
+) -> axum::Router<Arc<AppState>> {
+    build_router_with_pool(local_auth_state, public_reads, None)
+}
+
+fn build_router_with_pool(
+    local_auth_state: Option<Arc<LocalAuthState>>,
+    public_reads: &public_reads::PublicReads,
+    auth_pool: Option<sqlx::PgPool>,
 ) -> axum::Router<Arc<AppState>> {
     // `/health` is NOT here: the gateway's own liveness answer is a
     // sessionless read like any other, so it is a row in
@@ -558,6 +584,12 @@ fn build_router(
         )
         .route(
             "/api/claims",
+            axum::routing::get(|s, r| proxy::handle(s, r, &proxy::JOBS)),
+        )
+        // The same authenticated full job-read scope as claims; the
+        // upstream judges it before answering the complete ledger snapshot.
+        .route(
+            "/api/claims/capacity",
             axum::routing::get(|s, r| proxy::handle(s, r, &proxy::JOBS)),
         )
         // A pool's claim line, in order (claims_console.rs `waiting`):
@@ -959,6 +991,19 @@ fn build_router(
     // CredentialStore + the session_key + an http client for
     // bootstrap_email lookups against boss-people-api).
     if let Some(la) = local_auth_state {
+        let declaration = std::env::var_os("BOSS_NATIVE_CLIENTS_FILE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new("/opt/boss")
+                    .join(boss_gateway::native_auth::registry::DECLARATION_PATH)
+            });
+        let native = Arc::new(boss_gateway::native_auth::NativeAuthState::new(
+            la.session_key.clone(),
+            Arc::new(boss_gateway::native_auth::registry::FileClientRegistry::new(declaration)),
+            auth_pool,
+            la.audit.clone(),
+        ));
+        let app = app.merge(boss_gateway::native_auth::native_router(native));
         // Passkey ceremony (docs/design/presence.md, packet 7218c3f1):
         // best-effort mount — a malformed BOSS_PUBLIC_URL must degrade
         // to "no passkey routes", never crash the front door. The route
@@ -1113,7 +1158,7 @@ fn build_router(
 
 /// The body limit on the sessionless local-auth doors, in bytes (see
 /// where `build_router` mounts them).
-const AUTH_BODY_LIMIT: usize = 8 * 1024;
+const AUTH_BODY_LIMIT: usize = local_auth::AUTH_BODY_LIMIT;
 
 /// Anything under `/api` that matched no service above is a routing
 /// miss, and says so in JSON.
@@ -1260,6 +1305,23 @@ mod routing_tests {
     /// down also answers 404-ish, and the question here is *which
     /// handler ran*, not what it thought of the request.
     const MISS: &str = "no such API route";
+
+    #[tokio::test]
+    async fn gateway_verifier_is_unrouted_at_the_public_edge() {
+        let response = app_with(None)
+            .oneshot(
+                Request::post(boss_gateway::session_verifier::VERIFY_PATH)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"kind":"session","value":"fixture"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], MISS);
+    }
 
     fn app_with(local_auth: Option<Arc<LocalAuthState>>) -> axum::Router {
         app_declaring(local_auth, &public_reads::PublicReads::none())
@@ -1759,6 +1821,36 @@ fetch(`/api/${service}/items`);
         })
     }
 
+    #[tokio::test]
+    async fn native_complete_requires_the_browsers_session_on_the_production_router() {
+        let app = app_with(Some(empty_local_auth()));
+        let (control_status, control_body) = get(app.clone(), "/api/auth/oidc/available").await;
+        assert_eq!(control_status, StatusCode::OK);
+        assert!(
+            !control_body.contains(MISS),
+            "the same auth router is mounted"
+        );
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/native/complete")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
     /// The list above, derived — not remembered. `/api/stations` (#10),
     /// `/api/yard/status` (#192), `/api/agent-runs` (#294) and
     /// `/api/yard/regions` (#475) each shipped on the jobs upstream,
@@ -1891,6 +1983,87 @@ fetch(`/api/${service}/items`);
                 "write-only door must remain unmounted: {path}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn claims_capacity_keeps_the_existing_session_gate() {
+        for path in [
+            "/api/claims/capacity",
+            "/api/claims/capacity?station=engineering",
+        ] {
+            let (status, body) = get(app_declaring(None, &demo()), path).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {body}");
+            assert!(!body.contains(MISS));
+        }
+    }
+
+    #[tokio::test]
+    async fn claims_capacity_forwards_the_exact_read_and_upstream_refusal() {
+        // An explicit local HTTP proxy intercepts the real jobs proxy's
+        // request without changing its process-global upstream or contacting
+        // any service. This drives the production router and forwarding path.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream = axum::Router::new().fallback(|request: Request<Body>| async move {
+            (
+                StatusCode::FORBIDDEN,
+                axum::Json(serde_json::json!({
+                    "method": request.method().as_str(),
+                    "path": request.uri().path_and_query().unwrap().as_str(),
+                    "reason": "full job-read scope required",
+                })),
+            )
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, upstream).await });
+        let state = Arc::new(AppState {
+            session_key: vec![0; 32],
+            proxy_client: reqwest::Client::builder()
+                .no_proxy()
+                .proxy(reqwest::Proxy::all(format!("http://{address}")).unwrap())
+                .build()
+                .unwrap(),
+            perf: Arc::new(PerfCollector::new()),
+            machine_token: Default::default(),
+            machine: boss_gateway::machine_client::MachineClient::unstamped(
+                reqwest::Client::builder(),
+            )
+            .unwrap(),
+        });
+        let app = build_router(None, &public_reads::PublicReads::none()).with_state(state);
+        let cookie = boss_gateway::session::Session::new("capacity-reader", 60).encode(&[0; 32]);
+        let path = "/api/claims/capacity?station=assembly%20line";
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("cookie", format!("boss_session={cookie}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["method"], "GET");
+        assert_eq!(body["path"], path);
+        assert_eq!(body["reason"], "full job-read scope required");
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("cookie", format!("boss_session={cookie}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        server.abort();
     }
 
     #[tokio::test]

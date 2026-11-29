@@ -1,0 +1,12 @@
+[[step_plugin]]
+kind = "ledger-period-write"
+version = 1
+status = "active"
+label = "Write the reviewed ledger period"
+description = "Read the packet's approved period, perform its ledger lock or reviewed reopening, and wait for the ledger event to advance the packet."
+category = "coordination"
+frontend_url = "ledger-period-write.js"
+owning_team = "platform"
+
+[step_plugin.metadata_schema]
+type = "object"

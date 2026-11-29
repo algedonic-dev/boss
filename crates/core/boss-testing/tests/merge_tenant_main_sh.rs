@@ -237,6 +237,96 @@ fn main_sha(f: &Forge) -> String {
 }
 
 #[test]
+fn an_export_effect_matches_only_the_exact_first_push_in_the_plan_header() {
+    let f = forge();
+    let main = main_sha(&f);
+    let branch = format!("export/prod/{}", &main[..12]);
+    let commit = git(&f.bare, &["rev-parse", "refs/heads/merge/ops-marketing"]);
+    git(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "forge",
+            &format!("{commit}:refs/heads/{branch}"),
+        ],
+    );
+    let (code, plan, err) = run(&f, &["--plan", "prod", &branch]);
+    assert_eq!(code, 0, "{err}");
+
+    let repo = "david/algedonic-llc";
+    let effect = format!("export-tenant: {repo} {branch} is {commit}");
+    let matches = |plan: &str, effect: &str| {
+        let out = Command::new("jq")
+            .args(["-cn", "-L"])
+            .arg(repo_root().join("infra/ops"))
+            .args(["--arg", "plan", plan, "--arg", "effect", effect])
+            .arg(r#"include "tenant-export-first-push"; tenant_export_first_push_matches($plan; $effect)"#)
+            .output()
+            .expect("jq runs");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout == b"true\n" || out.stdout == b"false\n");
+        out.stdout == b"true\n"
+    };
+    assert!(matches(&plan, &effect));
+    for bad in [
+        format!("{effect} — it already held this export, so nothing was pushed"),
+        format!(
+            "export-tenant: prod holds nothing this export may write onto {repo}@{main} — nothing exported, no branch pushed"
+        ),
+        effect.replace(repo, "david/another-tenant"),
+        effect.replace(&branch, &format!("export/other/{}", &main[..12])),
+        effect.replace(&commit, &main),
+        effect.replace(&commit, &commit[..12]),
+        format!("{effect}\n{effect}"),
+    ] {
+        assert!(!matches(&plan, &bad), "{bad:?}");
+    }
+
+    let wrong_header = plan.replacen(
+        &format!("lands as: {commit}"),
+        &format!("lands as: {main}"),
+        1,
+    );
+    let decoy_body = format!("{wrong_header}\nlands as: {commit}\n");
+    assert!(!matches(&decoy_body, &effect));
+    assert!(!matches(
+        &plan.replacen("instance: prod", "instance: other", 1),
+        &effect
+    ));
+    assert!(!matches(&plan.replacen("tree: ", "lands as: ", 1), &effect));
+    assert_eq!(main_sha(&f), main, "rendering moved the fixture's main");
+}
+
+#[test]
+fn tenant_merge_distinguishes_a_git_failure_from_a_missing_remote() {
+    let mut f = forge();
+    let main = main_sha(&f);
+
+    git(&f.boss, &["remote", "remove", "forgejo"]);
+    let (code, out, err) = plan(&f);
+    assert_eq!(code, 1, "{err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("has no forgejo remote"), "{err}");
+
+    f.boss = f.root.join("not-a-repository");
+    std::fs::create_dir(&f.boss).unwrap();
+    let (code, out, err) = plan(&f);
+    assert_eq!(code, 1, "{err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(
+        err.contains("git could not read the forgejo remote"),
+        "{err}"
+    );
+    assert!(!err.contains("has no forgejo remote"), "{err}");
+    assert_eq!(main_sha(&f), main);
+}
+
+#[test]
 fn the_plan_names_the_shas_the_resolution_and_the_check_verdict() {
     let f = forge();
     let (code, out, err) = plan(&f);

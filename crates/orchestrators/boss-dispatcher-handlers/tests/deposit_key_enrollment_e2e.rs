@@ -32,7 +32,7 @@ use boss_dispatcher_handlers::handlers::broker_transport_key::{
     CredentialPrepareSshDeposit, IssuedKey, KeyIssuer, authorize_preparation, authorized_keys_line,
 };
 use boss_dispatcher_handlers::handlers::credential_issuer::{SecretData, SecretStore, WriteAt};
-use boss_jobs::http::{JobsApiState, PresenceKey, router};
+use boss_jobs::http::{FixtureGatewayVerifier, JobsApiState, router};
 use boss_jobs::{InMemoryJobs, InMemoryWorkflows, WorkflowRegistry};
 use boss_policy_client::{Action, FakePolicyClient, PolicyClient, Resource, Scope};
 use boss_testing::RecordingEventBus;
@@ -342,7 +342,7 @@ async fn serve() -> Api {
     let app = router(JobsApiState {
         kind_registry: Some(kinds as Arc<dyn WorkflowRegistry>),
         roster: Some(Arc::new(Roster)),
-        presence_key: Some(Arc::new(PresenceKey::fixed(PRESENCE.to_vec()))),
+        gateway_verifier: Some(Arc::new(FixtureGatewayVerifier::new(PRESENCE.to_vec()))),
         agent_budget: Some(Arc::new(boss_jobs::agent_budget::BudgetDoor {
             agents,
             runs: Arc::new(boss_jobs::agent_runs::InMemoryAgentRuns::new(vec![])),

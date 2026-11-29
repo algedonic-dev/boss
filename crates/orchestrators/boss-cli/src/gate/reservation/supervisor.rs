@@ -809,6 +809,13 @@ async fn pass_line(
     report
         .reads
         .push(json!({"operation":"current-gate-queue-policy","policy":policy}));
+    // The car gates' age bound rides on the same strictly read row
+    // (backlog 7c2ad89b); a row served before the column existed reads
+    // the registry's own default, never a second literal here.
+    let bound_mins = i64::from(
+        serde_json::from_value::<boss_jobs::delivery::DeliveryPolicyRow>(policy.clone())?
+            .car_gate_age_bound_mins,
+    );
     // The capacity is the gates station's bays (item 0a78f8f8), read as
     // strictly as the policy: unreadable is UNKNOWN, never a compiled
     // fallback admission.
@@ -820,6 +827,22 @@ async fn pass_line(
         .push(json!({"operation":"current-gate-bays","station":gates_row}));
     let trains = pages(http, "kind=pr-train&status=open", report).await?;
     let cars = pages(http, "kind=ship-a-change&status=open", report).await?;
+    let main_ahead = if hold.is_none() {
+        use boss_jobs::full_gate_on_main as full;
+        let mains = crate::gate::main_gate_history_path();
+        let arrivals = crate::gate::arrived_train_history_path();
+        let (mains, arrivals) = tokio::try_join!(
+            api(http, reqwest::Method::GET, &mains, None),
+            api(http, reqwest::Method::GET, &arrivals, None),
+        )
+        .context("reading main's full-gate priority")?;
+        let mut merged = crate::gate::gate_priority_rows(arrivals, full::ARRIVALS_PAGE)?;
+        merged.extend(trains.iter().cloned());
+        let mains = crate::gate::gate_priority_rows(mains, full::PAGE)?;
+        full::overdue(&mains, &merged, now).is_some()
+    } else {
+        false
+    };
     // A failed or stale priority read cannot be demoted to zero. A train
     // whose own original gate-run is in `gates` already stands in the
     // line as that packet's native reservation, which the census below
@@ -939,23 +962,16 @@ async fn pass_line(
             report.retained.push(json!({"packet":row["id"],"reason":format!("possible native occupancy retained: {error:#}")}));
         }
     }
-    let legacy: Vec<_> = gates
-        .iter()
-        .filter(|row| row.pointer("/metadata/gate_submission").is_none())
-        .cloned()
-        .collect();
-    // ONE LINE, BOTH OWNERS (backlog b56bfc29): a legacy place is ahead
-    // of a resident request only when it was taken before that request's
-    // original acceptance — the comparison a legacy waiter makes the
-    // other way round (`mixed_line`). Counting the whole legacy line
-    // ahead of every resident let gates queued later take freed bays.
-    // Since 64d960e7 that comparison is made within a tier
-    // (`line_order::legacy_ahead`).
-    let legacy = queue_places(&legacy, now, QUEUE_PLACE_TTL_SECS);
     // THE BAY LINE'S ORDER (backlog 64d960e7): behind the trains' and the
     // dock's claims, urgent work and anything past the age cap first, then
     // cars released at the dock, then the rest by age — each request's
     // standing read off its own packet, its car and the item it answers.
+    //
+    // ONE OWNER, ONE LINE (backlog 7d9fdff2). The line is `accepted`
+    // alone. Until the legacy waiter was retired, a live process-held
+    // place counted ahead of a resident request when it sorted ahead of it
+    // (b56bfc29, within a tier since 64d960e7); no process holds a place
+    // now, so that term is gone rather than kept at zero.
     let row_of = |packet: &str| {
         gates
             .iter()
@@ -964,30 +980,28 @@ async fn pass_line(
     let ranked_rows: Vec<&Value> = accepted
         .iter()
         .map(|(_, packet, _)| packet.as_str())
-        .chain(legacy.iter().map(|(_, packet)| packet.as_str()))
         .filter_map(row_of)
         .collect();
     let ranks = item_ranks_on(http, &ranked_rows, &cars, report).await;
     let standing_of = |packet: &str, at: chrono::DateTime<chrono::Utc>| match row_of(packet) {
-        Some(row) => super::line_order::standing(row, &cars, &ranks, at, now),
+        Some(row) => super::line_order::standing(row, &cars, &ranks, at, now, bound_mins),
         None => super::line_order::Standing {
             tier: super::line_order::Tier::Arrival,
             why: "its packet was not in this pass's read, so by age".into(),
         },
     };
-    let legacy: Vec<_> = legacy
-        .into_iter()
-        .map(|(at, packet)| (standing_of(&packet, at).tier, at, packet))
-        .collect();
     let mut line: Vec<_> = accepted
         .into_iter()
         .map(|(at, packet, submission)| (standing_of(&packet, at), at, packet, submission))
         .collect();
     line.sort_by(|a, b| (a.0.tier, a.1, &a.2).cmp(&(b.0.tier, b.1, &b.2)));
     for (standing, accepted_at, packet, submission) in line {
-        let earlier =
-            super::line_order::legacy_ahead(&legacy, (standing.tier, accepted_at, &packet));
-        let ahead = train_claims.len() + dock + earlier;
+        // A request that has waited past the bound counts no dock claim
+        // ahead of itself; a waiting train still does (backlog 7c2ad89b).
+        // The same bound put it in the front tier above, so the requests
+        // that pass the dock are exactly the ones at the head of the line.
+        let dock_ahead = super::line_order::dock_ahead_of(dock, accepted_at, now, bound_mins);
+        let ahead = train_claims.len() + usize::from(main_ahead) + dock_ahead;
         let mut launch_recorded = false;
         let attempt: Result<bool> = async {
             let current = read_on(http, &packet).await?;
@@ -1076,13 +1090,17 @@ async fn pass_line(
                 // Waiting only for a bay: its place and why, for its packet.
                 let before = report.waiting.len();
                 let position = ahead + before + 1;
-                let reason = super::line_order::place_text(
+                let mut reason = super::line_order::place_text(
                     position,
                     train_claims.len(),
-                    dock,
-                    earlier + before,
+                    dock_ahead,
+                    before,
                     &standing.why,
                 );
+                if main_ahead {
+                    reason.push_str("; ");
+                    reason.push_str(boss_jobs::full_gate_on_main::OVERDUE_PLACE);
+                }
                 report
                     .waiting
                     .push(json!({"packet": packet, "position": position, "reason": reason}));

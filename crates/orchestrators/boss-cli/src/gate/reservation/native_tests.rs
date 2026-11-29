@@ -136,6 +136,24 @@ fn isolated_native_worker() {
             .unwrap();
             return;
         }
+        if matches!(
+            input.operation.as_str(),
+            "conductor-regate" | "conductor-delta"
+        ) {
+            let output = std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let head = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+            let manifest = input.manifest.as_deref().unwrap();
+            if input.operation == "conductor-regate" {
+                crate::train::qualification_regate(&input.jobs, manifest, "fixture", &head).await;
+            } else {
+                crate::train::qualification_delta(&input.jobs, manifest, "fixture", &head).await;
+            }
+            return;
+        }
         if input.operation == "conductor" {
             crate::train::qualification_launch(
                 &input.jobs,
@@ -1736,152 +1754,6 @@ async fn run_less_resident_pass(
     (report, receipt, original)
 }
 
-/// What one resident pass and one legacy waiter each read of a single
-/// line: an accepted resident request and a live legacy place taken
-/// `legacy_after` from the resident's original acceptance, at a bound of
-/// one bay. Returns the pass's launches, the resident packet, its
-/// acceptance instant, and the resident places the waiter reads after
-/// the pass.
-async fn resident_beside_a_legacy_place(
-    legacy_after: chrono::Duration,
-) -> (
-    Vec<String>,
-    String,
-    chrono::DateTime<chrono::Utc>,
-    Vec<(chrono::DateTime<chrono::Utc>, String)>,
-) {
-    let fixture = Fixture::new().await;
-    let checkout = fixture._files.path().join("mixed-line-clone");
-    std::fs::create_dir(&checkout).unwrap();
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .current_dir(&checkout)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap().trim().to_owned()
-    };
-    git(&["init", "--initial-branch=fixture"]);
-    git(&["config", "user.email", "fixture@example.invalid"]);
-    git(&["config", "user.name", "Fixture"]);
-    git(&[
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "--allow-empty",
-        "-m",
-        "Fixture",
-    ]);
-    git(&["remote", "add", "origin", checkout.to_str().unwrap()]);
-    let head = git(&["rev-parse", "HEAD"]);
-    let original = fixture
-        .repo
-        .get_job(&boss_core::job::JobId::from_uuid(
-            Uuid::parse_str(&fixture.input.packet).unwrap(),
-        ))
-        .await
-        .unwrap()
-        .unwrap();
-    let client =
-        crate::machine_http::MachineClient::unstamped(reqwest::Client::builder().no_proxy())
-            .unwrap();
-    let doors = qualification_doors(&client, &fixture.input);
-    let now = model::instant("2026-10-16T13:00:00Z").unwrap();
-    let packet = fixture.input.packet.clone();
-    renew_on(&doors, &packet, now).await.unwrap();
-    api(
-        &doors,
-        reqwest::Method::PATCH,
-        &format!("/api/jobs/{packet}/metadata"),
-        Some(json!({"sha":head})),
-    )
-    .await
-    .unwrap();
-    let (intent, _) = prepare_on(
-        &doors,
-        &packet,
-        "fixture",
-        &head,
-        "full",
-        &fixture_manifest(&packet, ""),
-    )
-    .await
-    .unwrap();
-    let receipt = submission::submit_on(
-        &doors,
-        &intent,
-        &json!({"branch":"fixture","sha":head,"worktree":"fixture-original-checkout"}),
-    )
-    .await
-    .unwrap();
-    // A legacy waiter's place: its own `queued_at`, and a beat inside
-    // the TTL at the instant the pass reads the line.
-    let mut legacy = original.clone();
-    legacy.id = boss_core::job::JobId::from_uuid(Uuid::new_v4());
-    legacy.metadata = json!({"branch":"legacy","sha":head,
-        "queued_at": stamp(receipt.applied_at + legacy_after),
-        "queue_heartbeat_at": stamp(now)});
-    fixture.repo.create_job(&legacy).await.unwrap();
-    let mut input = fixture.input.clone();
-    input.operation = "supervise".into();
-    let resident = qualification_doors(&client, &input);
-    let report = supervisor::pass_on(&resident, &checkout, "fixture", 1, now)
-        .await
-        .unwrap();
-    fixture.record_artifacts("mixed-line").await;
-    // The rows a legacy waiter polls, and the resident places it reads.
-    let open = rows(
-        api(
-            &doors,
-            reqwest::Method::GET,
-            "/api/jobs?kind=gate-run&status=open&limit=100",
-            None,
-        )
-        .await
-        .unwrap(),
-    )
-    .unwrap();
-    let residents = resident_places_on(&doors, &open, "fixture").await.unwrap();
-    (report.launched, packet, receipt.applied_at, residents)
-}
-
-/// Backlog b56bfc29. Resident dec70bf9 was accepted at 05:42:37Z on
-/// 2026-10-19 and still waited at 06:50Z while legacy gates took freed
-/// bays: the pass counted EVERY live legacy place ahead of every
-/// resident request, whenever that place was taken. A legacy place taken
-/// after the resident's acceptance is behind it; one taken before is
-/// ahead. One line, both owners, ordered by when each place was taken.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_legacy_place_taken_after_a_resident_acceptance_does_not_overtake_it() {
-    let (launched, packet, _, residents) =
-        resident_beside_a_legacy_place(chrono::Duration::seconds(5)).await;
-    assert_eq!(
-        launched,
-        vec![packet],
-        "a legacy place taken after the acceptance is not ahead of it"
-    );
-    assert!(
-        residents.is_empty(),
-        "a launched resident holds a bay, not a place: {residents:?}"
-    );
-    let (launched, packet, applied_at, residents) =
-        resident_beside_a_legacy_place(-chrono::Duration::seconds(5)).await;
-    assert!(
-        launched.is_empty(),
-        "a legacy place taken before the acceptance keeps the bay: {launched:?}"
-    );
-    // The other half of one line: the legacy waiter reads the waiting
-    // resident at its original acceptance — the instant the pass orders
-    // it by — so the two owners can never each count the other ahead and
-    // hold one free bay between them.
-    assert_eq!(residents, vec![(applied_at, packet)]);
-}
-
 /// Backlog 443023a4 (reviewer run 26423804 of car 05fde6de). The cadence
 /// records each pass's observation on the train-reconcile firing, and
 /// while a train waits the NEXT pass reads that firing for the train's
@@ -2125,6 +1997,139 @@ async fn resident_pass_conserves_pages_and_uses_original_acceptance_order() {
             receipt
         );
     }
+}
+
+/// THE PASS KEEPS THE TIERED ORDER (backlog 64d960e7) THROUGH THE WAITER'S
+/// RETIREMENT (7d9fdff2). Car 8d299f6a first retired the legacy waiter
+/// against a base whose line was original acceptance alone; merged with
+/// main, that resolution would have walked `accepted` in acceptance order
+/// again and dropped the tiers. One bay, two residents: the later one is
+/// an urgent gate-run, so it takes the bay, and the older first gate waits
+/// with its place and why on the pass report — the reason its packet
+/// carries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resident_pass_puts_a_later_urgent_request_before_an_older_first_gate() {
+    let fixture = Fixture::new().await;
+    let checkout = fixture._files.path().join("tiered-resident-clone");
+    std::fs::create_dir(&checkout).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&checkout)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--initial-branch=fixture"]);
+    git(&["config", "user.email", "fixture@example.invalid"]);
+    git(&["config", "user.name", "Fixture"]);
+    git(&[
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "Fixture",
+    ]);
+    git(&["remote", "add", "origin", checkout.to_str().unwrap()]);
+    let head = git(&["rev-parse", "HEAD"]);
+    let original = fixture
+        .repo
+        .get_job(&boss_core::job::JobId::from_uuid(
+            Uuid::parse_str(&fixture.input.packet).unwrap(),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut urgent = original.clone();
+    urgent.id = boss_core::job::JobId::from_uuid(Uuid::new_v4());
+    urgent.priority = boss_core::job::Priority::Urgent;
+    urgent.metadata = json!({"branch":"fixture","sha":head,"worktree":"fixture-original-checkout"});
+    fixture.repo.create_job(&urgent).await.unwrap();
+    let packets = [fixture.input.packet.clone(), urgent.id.to_string()];
+    let client =
+        crate::machine_http::MachineClient::unstamped(reqwest::Client::builder().no_proxy())
+            .unwrap();
+    let doors = qualification_doors(&client, &fixture.input);
+    let now = model::instant("2026-10-16T13:00:00Z").unwrap();
+    let mut receipts = Vec::new();
+    for packet in &packets {
+        renew_on(&doors, packet, now).await.unwrap();
+        api(
+            &doors,
+            reqwest::Method::PATCH,
+            &format!("/api/jobs/{packet}/metadata"),
+            Some(json!({"sha":head})),
+        )
+        .await
+        .unwrap();
+        let (intent, _) = prepare_on(
+            &doors,
+            packet,
+            "fixture",
+            &head,
+            "full",
+            &fixture_manifest(packet, ""),
+        )
+        .await
+        .unwrap();
+        receipts.push(
+            submission::submit_on(
+                &doors,
+                &intent,
+                &json!({"branch":"fixture","sha":head,"worktree":"fixture-original-checkout"}),
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    // The premise: acceptance alone would launch the first gate, and
+    // neither request has waited past the age bound (which would put both
+    // in the front tier, by acceptance).
+    assert!(receipts[0].applied_at < receipts[1].applied_at);
+    let bound = boss_jobs::delivery::DEFAULT_CAR_GATE_AGE_BOUND_MINS as i64;
+    assert!(
+        !crate::gate::past_the_bound(receipts[0].applied_at, now, bound),
+        "the fixture's first gate must be inside the bound"
+    );
+    let mut input = fixture.input.clone();
+    input.operation = "supervise".into();
+    let resident = qualification_doors(&client, &input);
+    let report = supervisor::pass_on(&resident, &checkout, "fixture", 1, now)
+        .await
+        .unwrap();
+    fixture.record_artifacts("resident-tiered-order").await;
+    assert_eq!(
+        report.launched,
+        vec![packets[1].clone()],
+        "the urgent request takes the one bay: {report:?}"
+    );
+    assert_eq!(fixture.native.accepted.load(Ordering::SeqCst), 1);
+    let waiting: Vec<_> = report
+        .waiting
+        .iter()
+        .map(|w| {
+            (
+                w["packet"].clone(),
+                w["position"].clone(),
+                w["reason"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        waiting,
+        vec![(
+            json!(packets[0]),
+            json!(1),
+            json!("position 1: next for a free gate; a first gate, by age")
+        )],
+        "the older first gate waits, with its place and why: {report:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2854,30 +2859,61 @@ async fn a_launched_gate_records_the_bay_and_the_bound_it_was_admitted_under() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn accepted_native_create_with_parent_deadline_is_confirmed_without_resending() {
     let fixture = Fixture::new().await;
     fixture.native.behavior.store(4, Ordering::SeqCst);
-    let mut child = fixture.spawn("parent-deadline");
-    fixture.started(&mut child, "parent-deadline").await;
-    tokio::time::timeout(WORKER_BACKSTOP, fixture.native.reached.notified())
-        .await
-        .unwrap();
+    let client =
+        crate::machine_http::MachineClient::unstamped(reqwest::Client::builder().no_proxy())
+            .unwrap();
+    let doors = qualification_doors(&client, &fixture.input);
+    let now = model::instant("2026-10-15T13:00:00Z").unwrap();
+    renew_on(&doors, &fixture.input.packet, now).await.unwrap();
+    let manifest = fixture_manifest(&fixture.input.packet, "");
+    let (intent, bytes) = prepare_on(
+        &doors,
+        &fixture.input.packet,
+        "fixture",
+        FIXTURE_HEAD,
+        "full",
+        &manifest,
+    )
+    .await
+    .unwrap();
+    let create = create_on(&doors, &intent, &bytes, now);
+    tokio::pin!(create);
+    tokio::time::pause();
+    let backstop = std::time::Instant::now();
+    while fixture.native.accepted.load(Ordering::SeqCst) != 1 {
+        tokio::select! {
+            result = &mut create => panic!("create ended before acceptance: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert!(
+            backstop.elapsed() < WORKER_BACKSTOP,
+            "native acceptance fixture did not answer"
+        );
+    }
     let accepted = fixture.native.jobs.lock().await.clone();
-    assert_eq!(fixture.native.accepted.load(Ordering::SeqCst), 1);
-    // Use the actual production 45-second parent bound and real client.
-    // The controlled server accepted the request but never replies.
-    let status = tokio::time::timeout(std::time::Duration::from_secs(60), child.wait())
-        .await
-        .unwrap()
-        .unwrap();
-    fixture
-        .record_child("parent-deadline", &status.to_string())
-        .await;
-    assert!(
-        status.success(),
-        "the exact native read confirms the accepted object after the parent deadline"
-    );
+    // The real native subprocess has accepted the POST. Move the clock
+    // that owns its unchanged 45-second parent deadline, not a separate
+    // reexec runtime's clock. Keep yielding while real kill/reap and the
+    // confirming HTTP read finish, so idle clock advancement cannot
+    // turn OS scheduling into another deadline assertion.
+    tokio::time::advance(std::time::Duration::from_secs(46)).await;
+    let confirmed = loop {
+        tokio::select! {
+            result = &mut create => break result,
+            _ = tokio::task::yield_now() => {}
+        }
+        assert!(
+            backstop.elapsed() < WORKER_BACKSTOP,
+            "native confirmation did not finish"
+        );
+    };
+    tokio::time::resume();
+    fixture.record_artifacts("parent-deadline").await;
+    confirmed.unwrap();
     assert!(
         model::read(&fixture.metadata().await)
             .unwrap()
@@ -3357,11 +3393,12 @@ async fn actual_conductor_cannot_demote_an_unknown_train_priority_read_to_no_tra
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ordinary_cli_commits_resident_default_and_explicit_staged_submissions_without_sending() {
     // Fault 0 is the bundle's own row, resident since v10 (e1943ef0); 7
-    // forces resident and 8 forces legacy, so each owner is named here.
+    // forces resident. A row naming legacy is refused since the waiter
+    // was retired (7d9fdff2), pinned beside the rollout skew below.
     for (operation, owner, selection, expected) in [
         ("ordinary", 0, "resident-default", "resident"),
         ("ordinary", 7, "resident-default", "resident"),
-        ("ordinary-submit", 8, "explicit-submit", "legacy"),
+        ("ordinary-submit", 7, "explicit-submit", "resident"),
     ] {
         let fixture = Fixture::configured(None, true).await;
         let input = fixture.ordinary_input(operation);
@@ -3447,7 +3484,7 @@ async fn an_origin_that_is_not_the_estate_forge_is_refused_before_any_packet() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn ordinary_cli_rollout_skew_is_visible_and_legacy_runs_only_after_complete_policy_read() {
+async fn ordinary_cli_rollout_skew_is_visible_and_a_declared_legacy_owner_is_refused() {
     let fixture = Fixture::configured(Some(json!({})), true).await;
     let input = fixture.ordinary_input("ordinary");
     fixture.native.policy_fault.store(1, Ordering::SeqCst);
@@ -3461,7 +3498,10 @@ async fn ordinary_cli_rollout_skew_is_visible_and_legacy_runs_only_after_complet
         std::fs::read_to_string(fixture._files.path().join("ordinary-skew.stderr")).unwrap();
     let before = fixture.native.accepted.load(Ordering::SeqCst);
     // A complete row that DECLARES legacy, named rather than inherited
-    // from the bundle (e1943ef0).
+    // from the bundle (e1943ef0). Until 7d9fdff2 this launched the
+    // process-held waiter; that path is retired, so the verb refuses
+    // and says why, rather than filing anything under a policy that
+    // names an owner no code is.
     fixture.native.policy_fault.store(8, Ordering::SeqCst);
     let legacy_ok = fixture
         .finish(
@@ -3469,17 +3509,20 @@ async fn ordinary_cli_rollout_skew_is_visible_and_legacy_runs_only_after_complet
             "ordinary-legacy",
         )
         .await;
+    let legacy_diag =
+        std::fs::read_to_string(fixture._files.path().join("ordinary-legacy.stderr")).unwrap();
     assert!(
         !skew_ok
             && before == 0
             && skew_diag.contains("gate_queue_owner")
-            && legacy_ok
-            && fixture.native.accepted.load(Ordering::SeqCst) == 1,
-        "actual ordinary handler must diagnose old API ownership as unknown, then select declared legacy after the new full read; skew_ok={skew_ok} before={before} legacy_ok={legacy_ok} diag={skew_diag}"
+            && !legacy_ok
+            && legacy_diag.contains("7d9fdff2")
+            && fixture.native.accepted.load(Ordering::SeqCst) == 0,
+        "actual ordinary handler must diagnose old API ownership as unknown, then refuse a declared legacy owner; skew_ok={skew_ok} before={before} legacy_ok={legacy_ok} diag={skew_diag} legacy={legacy_diag}"
     );
     assert!(
         fixture.metadata().await.get(model::SUBMISSION).is_none(),
-        "legacy is never called packet-owned"
+        "a refused legacy row files no submission"
     );
 }
 
@@ -5088,6 +5131,395 @@ async fn the_actual_conductor_binds_a_server_defaulted_gate_job_on_one_native_po
     }
 }
 
+/// BACKLOG 09530543. The dock filed a re-gate only when a bay stood free,
+/// and the resident line takes every bay that frees: on 2026-11-29 seven
+/// released cars had missed three or four trains each behind eight queued
+/// gate-runs. The re-gate takes a place in that line — a durable
+/// submission with the dock's marks and park intent in its immutable
+/// source, nothing sent to the cluster by the dock — and the resident
+/// launches it in its turn, as it does a builder's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dock_re_gate_takes_a_place_in_the_line_and_the_resident_launches_it() {
+    let fixture = Fixture::configured(None, true).await;
+    let mut input = fixture.ordinary_input("conductor-regate");
+    let queued = fixture
+        .finish(fixture.spawn_input("dock-regate", &input), "dock-regate")
+        .await;
+    let diag = std::fs::read_to_string(fixture._files.path().join("dock-regate.stderr"))
+        .unwrap_or_default();
+    assert!(queued, "the dock files its re-gate: {diag}");
+    assert_eq!(
+        fixture.native.accepted.load(Ordering::SeqCst),
+        0,
+        "the dock sends nothing: the place in the line launches"
+    );
+    let client =
+        crate::machine_http::MachineClient::unstamped(reqwest::Client::builder().no_proxy())
+            .unwrap();
+    let rows = api(
+        &qualification_doors(&client, &input),
+        reqwest::Method::GET,
+        "/api/jobs?kind=gate-run&status=open&full=true&limit=50",
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let filed: Vec<_> = rows["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row.pointer("/metadata/dock_regate").is_some())
+        .collect();
+    assert_eq!(filed.len(), 1, "one re-gate, one packet");
+    let metadata = &filed[0]["metadata"];
+    let submission = model::submission(metadata)
+        .unwrap()
+        .expect("a durable place in the gate line");
+    assert_eq!(submission.supervisor, identity::CONDUCTOR);
+    assert_eq!(submission.intent.mode, "--auto");
+    assert_eq!(submission.source["park_summary"], "the car");
+    assert_eq!(submission.source["dock_regate"]["car"], "fixture-car");
+    assert_eq!(submission.source["gate_queue_selection"], "dock-regate");
+    assert!(model::waiting_for_native(metadata));
+    assert!(
+        metadata.get(boss_jobs::yard::LAUNCHED_AT).is_none(),
+        "a place in the line is not a launch"
+    );
+    input.operation = "supervise".into();
+    input.packet = filed[0]["id"].as_str().unwrap().to_owned();
+    assert!(
+        fixture
+            .finish(
+                fixture.spawn_input("dock-regate-resident", &input),
+                "dock-regate-resident"
+            )
+            .await
+    );
+    assert_eq!(fixture.native.accepted.load(Ordering::SeqCst), 1);
+}
+
+/// BACKLOG 09530543: a lint delta takes a place in the line too, and it
+/// gates the head its car is green at — the one request the supervisor's
+/// twin guard would otherwise withdraw as already decided. It carries the
+/// reason that guard reads off the immutable source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lint_delta_takes_a_place_the_twin_guard_does_not_withdraw() {
+    let fixture = Fixture::configured(None, true).await;
+    let input = fixture.ordinary_input("conductor-delta");
+    let queued = fixture
+        .finish(fixture.spawn_input("dock-delta", &input), "dock-delta")
+        .await;
+    let diag = std::fs::read_to_string(fixture._files.path().join("dock-delta.stderr"))
+        .unwrap_or_default();
+    assert!(queued, "the dock files its delta: {diag}");
+    assert_eq!(fixture.native.accepted.load(Ordering::SeqCst), 0);
+    let client =
+        crate::machine_http::MachineClient::unstamped(reqwest::Client::builder().no_proxy())
+            .unwrap();
+    let rows = api(
+        &qualification_doors(&client, &input),
+        reqwest::Method::GET,
+        "/api/jobs?kind=gate-run&status=open&full=true&limit=50",
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let run = rows["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row.pointer("/metadata/dock_delta").is_some())
+        .expect("the delta's gate-run");
+    let submission = model::submission(&run["metadata"])
+        .unwrap()
+        .expect("a durable place in the gate line");
+    assert!(submission.source.get("park_summary").is_none());
+    let head = submission.intent.head.as_str();
+    let cars = [
+        json!({"id": "car-1", "kind": "ship-a-change", "status": "open",
+        "metadata": {"branch": "fixture", "train": "t-1",
+            "regate_receipt": {"verdict": "green", "head": head, "mode": "full"}}}),
+    ];
+    let judged = |reason: Option<&str>| gated_car_guard("fixture", head, &cars, reason);
+    assert!(
+        matches!(judged(None), GatedGuard::Refuse(_)),
+        "control: the guard would withdraw it without a reason"
+    );
+    let reason = submission
+        .source
+        .get("force_regate_reason")
+        .and_then(Value::as_str);
+    assert!(
+        matches!(judged(reason), GatedGuard::Forced(_)),
+        "{reason:?}"
+    );
+}
+
+/// ONE ORDER, NOW THAT THE DOCK'S RE-GATE IS A RESIDENT REQUEST. Design
+/// 11a51786 (backlog 70588cf4): past its bound main's full gate takes the
+/// next bay, ahead of queued car gates AND dock re-gates, behind a waiting
+/// train. Its supervisor term was written when the dock waited outside
+/// this line, so this holds the order over both: the train, then main,
+/// then the line, with the dock's re-gate (09530543) in its tier there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_resident_keeps_a_train_then_overdue_main_then_the_line_with_the_dock_in_it() {
+    use boss_jobs::full_gate_on_main as full;
+    let fixture = Fixture::new().await;
+    let checkout = fixture._files.path().join("overdue-main-clone");
+    std::fs::create_dir(&checkout).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&checkout)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--initial-branch=fixture"]);
+    git(&["config", "user.email", "fixture@example.invalid"]);
+    git(&["config", "user.name", "Fixture"]);
+    git(&[
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "Fixture",
+    ]);
+    git(&["branch", "stale"]);
+    git(&["remote", "add", "origin", checkout.to_str().unwrap()]);
+    let head = git(&["rev-parse", "HEAD"]);
+    let now = model::instant("2026-10-16T13:00:00Z").unwrap();
+    let hours = |n: i64| now - chrono::Duration::hours(n);
+    let job_id = |id: &str| boss_core::job::JobId::from_uuid(Uuid::parse_str(id).unwrap());
+    let original = fixture
+        .repo
+        .get_job(&job_id(&fixture.input.packet))
+        .await
+        .unwrap()
+        .unwrap();
+    let row = |kind: &str, status: boss_core::job::JobStatus, metadata: Value| {
+        let mut job = original.clone();
+        job.id = boss_core::job::JobId::from_uuid(Uuid::new_v4());
+        job.kind = kind.into();
+        job.status = status;
+        job.metadata = metadata;
+        job
+    };
+    use boss_core::job::JobStatus::{Closed, Open};
+    let step = |job: &boss_core::job::Job, slug: &str, title: &str, order: i32| {
+        let mut step = boss_core::job::Step::new(job.id, "task", title, order);
+        step.spec_slug = Some(slug.into());
+        step.status = boss_core::job::StepStatus::Completed;
+        step
+    };
+
+    // The builder's first gate, and after it the dock's re-gate of a car
+    // released at the dock.
+    let regate = row(
+        "gate-run",
+        Open,
+        json!({"branch":"stale","sha":head,"worktree":"fixture-original-checkout"}),
+    );
+    fixture.repo.create_job(&regate).await.unwrap();
+    let car = row(
+        "ship-a-change",
+        Open,
+        json!({"branch":"stale","summary":"the car"}),
+    );
+    fixture.repo.create_job(&car).await.unwrap();
+    let gated = step(&car, "gate", "Gate", 1);
+    fixture.repo.add_step(&gated).await.unwrap();
+    let mut review = step(&car, "review", "Open for review", 2);
+    review.status = boss_core::job::StepStatus::Ready;
+    fixture.repo.add_step(&review).await.unwrap();
+    let first_gate = fixture.input.packet.clone();
+    let regate = regate.id.to_string();
+    let client =
+        crate::machine_http::MachineClient::unstamped(reqwest::Client::builder().no_proxy())
+            .unwrap();
+    let doors = qualification_doors(&client, &fixture.input);
+    for (packet, branch) in [(&first_gate, "fixture"), (&regate, "stale")] {
+        renew_on(&doors, packet, now).await.unwrap();
+        api(
+            &doors,
+            reqwest::Method::PATCH,
+            &format!("/api/jobs/{packet}/metadata"),
+            Some(json!({"sha":head})),
+        )
+        .await
+        .unwrap();
+        let (intent, _) = prepare_on(
+            &doors,
+            packet,
+            "fixture",
+            &head,
+            "full",
+            &fixture_manifest(packet, ""),
+        )
+        .await
+        .unwrap();
+        let mut source = json!({"branch":branch,"sha":head,"worktree":"fixture-original-checkout"});
+        if packet == &regate {
+            source["dock_regate"] = json!({"car":car.id.to_string(),"main":head});
+            source["gate_queue_selection"] = json!("dock-regate");
+        }
+        submission::submit_on(&doors, &intent, &source)
+            .await
+            .unwrap();
+    }
+
+    // Main was last judged nine hours ago, and a train has landed since.
+    let main = "a".repeat(40);
+    let mut judged = row(
+        "gate-run",
+        Closed,
+        json!({"branch": full::BRANCH, "sha": "b".repeat(40), full::MARK: true, "verdict": "green"}),
+    );
+    judged.opened_at = Some(hours(9));
+    fixture.repo.create_job(&judged).await.unwrap();
+    let mut verdict = step(&judged, "record-verdict", "Record the receipt", 1);
+    verdict.metadata = json!({"verdict": "green"});
+    fixture.repo.add_step(&verdict).await.unwrap();
+    let landed = row("pr-train", Closed, json!({"outcome": "arrived"}));
+    fixture.repo.create_job(&landed).await.unwrap();
+    let mut merged = step(&landed, "merged", "Merged into main", 1);
+    merged.completed_at = Some(hours(8));
+    merged.metadata = json!({"merge_ref": &main[..12]});
+    fixture.repo.add_step(&merged).await.unwrap();
+    let converged = step(&landed, "converged", "Cluster converged", 2);
+    fixture.repo.add_step(&converged).await.unwrap();
+
+    // Two of the three bays run other gates, and a train waits for one.
+    for name in ["gate-other-a", "gate-other-b"] {
+        fixture.native.jobs.lock().await.insert(
+            name.into(),
+            stored_gate_job(name, &Uuid::new_v4().to_string()),
+        );
+    }
+    let waiting_train = row(
+        "pr-train",
+        Open,
+        json!({ crate::train_gate::KEY_BOUND_WAIT: "every bay is occupied" }),
+    );
+    fixture.repo.create_job(&waiting_train).await.unwrap();
+    *fixture.native.last_firing.lock().await = Some(json!({
+        "firing_id":"cadence:train-reconcile:2026-10-16T12:59Z",
+        "fired_at":"2026-10-16T12:59:00Z","rc":0}));
+    let mut input = fixture.input.clone();
+    input.operation = "supervise".into();
+    let resident = qualification_doors(&client, &input);
+    let pass = || supervisor::pass_on(&resident, &checkout, "fixture", 3, now);
+    let line = |report: &supervisor::Report| -> Vec<(String, u64)> {
+        report
+            .waiting
+            .iter()
+            .map(|w| {
+                let place = w["position"].as_u64().unwrap();
+                (w["packet"].as_str().unwrap().to_owned(), place)
+            })
+            .collect()
+    };
+    // What main's own launch decides on these same records: the dock's
+    // request counts among the queued car gates and main passes both.
+    let main_launch = |trains: usize, live: usize| {
+        let (doors, main) = (&doors, &main);
+        async move {
+            let read = |path: String| async move {
+                crate::train::rows(api(doors, reqwest::Method::GET, &path, None).await.unwrap())
+                    .unwrap()
+            };
+            let runs = read(crate::gate::main_gate_history_path()).await;
+            let landed = read(crate::gate::arrived_train_history_path()).await;
+            let open =
+                read("/api/jobs?kind=gate-run&status=open&full=true&limit=50".to_string()).await;
+            let overdue = full::overdue(&runs, &landed, now);
+            full::launch(&full::LaunchFacts {
+                main_sha: main,
+                runs: &runs,
+                newer: &Default::default(),
+                in_transit: None,
+                overdue: overdue.as_ref(),
+                bays: full::Bays {
+                    live,
+                    max: 3,
+                    queued: full::car_gates_queued(&open),
+                    train_claims: Ok(trains),
+                    dock_claims: Ok(0),
+                },
+            })
+        }
+    };
+
+    // The train takes the free bay: main yields to it, and the line stands
+    // behind both.
+    assert_eq!(
+        main_launch(1, 2).await,
+        full::Launch::Yield(full::OVERDUE_PLACE.into())
+    );
+    let report = pass().await.unwrap();
+    assert!(report.launched.is_empty(), "{report:?}");
+    assert_eq!(
+        line(&report),
+        vec![(regate.clone(), 3), (first_gate.clone(), 4)],
+        "the re-gate stands in the line by its tier: {report:?}"
+    );
+
+    // No train waits: the free bay is main's, and neither the re-gate nor
+    // the builder's gate may take it.
+    api(
+        &doors,
+        reqwest::Method::PATCH,
+        &format!("/api/jobs/{}/metadata", waiting_train.id),
+        Some(json!({ crate::train_gate::KEY_BOUND_WAIT: null })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        main_launch(0, 2).await,
+        full::Launch::Launch { sha: main.clone() }
+    );
+    let report = pass().await.unwrap();
+    assert!(report.launched.is_empty(), "{report:?}");
+    assert_eq!(
+        line(&report),
+        vec![(regate.clone(), 2), (first_gate.clone(), 3)],
+        "{report:?}"
+    );
+    for waiting in &report.waiting {
+        let reason = waiting["reason"].as_str().unwrap();
+        assert!(reason.contains(full::OVERDUE_PLACE), "{reason}");
+    }
+
+    // Two bays free: one stays main's, and the line's front, the re-gate,
+    // takes the other.
+    fixture.native.jobs.lock().await.remove("gate-other-b");
+    let report = pass().await.unwrap();
+    assert_eq!(report.launched, vec![regate.clone()], "{report:?}");
+    assert_eq!(line(&report), vec![(first_gate.clone(), 2)], "{report:?}");
+
+    // Main's gate judged, and the last bay is the line's: the control.
+    let mut done = row(
+        "gate-run",
+        Closed,
+        json!({"branch": full::BRANCH, "sha": main, full::MARK: true, "verdict": "green"}),
+    );
+    done.opened_at = Some(now - chrono::Duration::minutes(1));
+    fixture.repo.create_job(&done).await.unwrap();
+    let mut verdict = step(&done, "record-verdict", "Record the receipt", 1);
+    verdict.metadata = json!({"verdict": "green"});
+    fixture.repo.add_step(&verdict).await.unwrap();
+    let report = pass().await.unwrap();
+    assert_eq!(report.launched, vec![first_gate], "{report:?}");
+}
+
 /// The same defaults on the packet-owned path consume the original intent
 /// and record its observation; a value at a defaulted site that is NOT the
 /// default stays a refusal, is never consumed, and a restarted launcher
@@ -5142,7 +5574,8 @@ enum Forge {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Beside {
     Nothing,
-    /// A live legacy place taken before its acceptance holds the one bay.
+    /// Another gate's live Job holds the one bay (until 7d9fdff2 retired
+    /// the waiter, a live legacy place taken before the acceptance did).
     BayTaken,
     /// Its immutable source names another head than its immutable
     /// request (backlog 48b1b7b4).
@@ -5233,7 +5666,7 @@ async fn a_resident_request_whose_forge_answers(
     } else {
         head.clone()
     };
-    let receipt = submission::submit_on(
+    submission::submit_on(
         &doors,
         &intent,
         &json!({"branch":"fixture","sha":source_sha,"worktree":"fixture-original-checkout"}),
@@ -5268,14 +5701,12 @@ async fn a_resident_request_whose_forge_answers(
     match beside {
         Beside::Nothing | Beside::SourceNamesAnotherHead => {}
         Beside::BayTaken => {
-            // A live legacy place taken BEFORE the acceptance: ahead of the
-            // resident under every line rule, so the one bay is its.
-            let mut legacy = fixture.repo.get_job(&id).await.unwrap().unwrap();
-            legacy.id = boss_core::job::JobId::from_uuid(Uuid::new_v4());
-            legacy.metadata = json!({"branch":"legacy","sha":head,
-                "queued_at": stamp(receipt.applied_at - chrono::Duration::seconds(5)),
-                "queue_heartbeat_at": stamp(now)});
-            fixture.repo.create_job(&legacy).await.unwrap();
+            // Another gate's Job, live in the namespace: the census counts
+            // it, so the one bay is taken and the resident waits.
+            fixture.native.jobs.lock().await.insert(
+                "gate-bay-holder".into(),
+                stored_gate_job("gate-bay-holder", &Uuid::new_v4().to_string()),
+            );
         }
         Beside::CarVouches => {
             // A car aboard a train, its receipt green at the accepted head:
@@ -5412,37 +5843,6 @@ async fn a_resident_waiting_for_a_bay_is_not_settled() {
     );
     assert_eq!(verdict_step(&fixture).await["status"], "ready");
     assert!(fixture.metadata().await.get("gate_orphan_claim").is_none());
-    assert_eq!(
-        waiter_places(&fixture).await,
-        vec![fixture.input.packet.clone()],
-        "a request waiting only for a bay keeps its place in a legacy waiter's line"
-    );
-}
-
-/// The resident places a legacy waiter reads after the pass, as it
-/// polls them (`wait_for_slot`).
-async fn waiter_places(fixture: &Fixture) -> Vec<String> {
-    let client =
-        crate::machine_http::MachineClient::unstamped(reqwest::Client::builder().no_proxy())
-            .unwrap();
-    let doors = qualification_doors(&client, &fixture.input);
-    let open = rows(
-        api(
-            &doors,
-            reqwest::Method::GET,
-            "/api/jobs?kind=gate-run&status=open&limit=100",
-            None,
-        )
-        .await
-        .unwrap(),
-    )
-    .unwrap();
-    resident_places_on(&doors, &open, "fixture")
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|(_, packet)| packet)
-        .collect()
 }
 
 /// Backlog 48b1b7b4. After 5db91d0e the supervisor settled a resident
@@ -5455,7 +5855,7 @@ async fn waiter_places(fixture: &Fixture) -> Vec<String> {
 /// request (both immutable), and a car already green at this exact head
 /// (the withdrawal `gated_car_guard` itself prescribes).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_permanent_refusal_is_settled_with_its_cause_and_holds_no_place() {
+async fn a_permanent_refusal_is_settled_with_its_cause() {
     for (beside, cause, operation) in [
         (
             Beside::SourceNamesAnotherHead,
@@ -5486,20 +5886,14 @@ async fn a_permanent_refusal_is_settled_with_its_cause_and_holds_no_place() {
         assert!(because.contains(cause), "{beside:?}: {because}");
         assert_eq!(receipt["settled_by"], "resident-supervisor", "{receipt}");
         assert_eq!(receipt["evidence"]["operation"], operation, "{receipt}");
-        assert!(
-            waiter_places(&fixture).await.is_empty(),
-            "{beside:?}: a settled request holds no place"
-        );
     }
 }
 
 /// Backlog 48b1b7b4. A packet whose verdict is already recorded cannot be
-/// withdrawn (`withdraw_refusal`), so the supervisor retains it; but the
-/// supervisor will never launch it either, so a legacy waiter must not
-/// count it ahead of itself. The waiter reads the same refusal the
-/// supervisor reads off the packet, so the two cannot disagree.
+/// withdrawn (`withdraw_refusal`), so the supervisor retains it, and
+/// launches nothing for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_resident_the_supervisor_refuses_off_its_packet_holds_no_place() {
+async fn a_resident_the_supervisor_refuses_off_its_packet_is_retained_unlaunched() {
     let (fixture, report, _) =
         a_resident_request_whose_forge_answers(Forge::Unmoved, Beside::VerdictRecorded).await;
     assert!(report.launched.is_empty(), "{report:?}");
@@ -5510,10 +5904,6 @@ async fn a_resident_the_supervisor_refuses_off_its_packet_holds_no_place() {
             .iter()
             .any(|r| r["packet"] == fixture.input.packet.as_str()),
         "{report:?}"
-    );
-    assert!(
-        waiter_places(&fixture).await.is_empty(),
-        "a request the supervisor will not launch holds no place"
     );
 }
 
@@ -5540,13 +5930,6 @@ async fn an_unreadable_forge_answer_holds_the_request_unsettled() {
         );
         assert_eq!(verdict_step(&fixture).await["status"], "ready", "{forge:?}");
         assert!(fixture.metadata().await.get("gate_orphan_claim").is_none());
-        // UNKNOWN is not never: the next pass may launch it, so a legacy
-        // waiter still counts it (backlog 48b1b7b4).
-        assert_eq!(
-            waiter_places(&fixture).await,
-            vec![fixture.input.packet.clone()],
-            "{forge:?}"
-        );
     }
 }
 

@@ -9,6 +9,7 @@ pub mod event;
 pub mod evidence;
 pub mod gate_evidence;
 pub mod gate_window;
+pub mod gateway_verifier;
 pub mod http_client;
 pub mod id;
 pub mod integration;

@@ -117,7 +117,7 @@ async fn seed() -> (Router, Arc<InMemoryJobs>) {
     let bus = RecordingEventBus::new();
     let bus_dyn: Arc<dyn EventBus> = bus.clone();
     let state = JobsApiState {
-        presence_key: Some(Arc::new(boss_jobs::http::PresenceKey::fixed(
+        gateway_verifier: Some(Arc::new(boss_jobs::http::FixtureGatewayVerifier::new(
             PRESENCE_KEY.to_vec(),
         ))),
         ..JobsApiState::minimal(

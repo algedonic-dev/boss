@@ -45,8 +45,11 @@ impl LeaseBudget {
     }
     /// Started at the operation's own transaction, not at its call: a
     /// discharge verifies its evidence first, outside the budget.
+    pub(crate) fn deadline(self) -> tokio::time::Instant {
+        (self.clock)() + self.budget
+    }
     fn start(self) -> StatementBudget {
-        StatementBudget::until((self.clock)() + self.budget)
+        StatementBudget::until(self.deadline())
     }
 }
 

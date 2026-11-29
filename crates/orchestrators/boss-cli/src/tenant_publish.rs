@@ -228,6 +228,8 @@ struct BatchAnswer {
     updated: Vec<UpdatedRow>,
     #[serde(default)]
     unchanged: usize,
+    #[serde(default)]
+    insert_conflicts: Vec<String>,
 }
 
 impl BatchAnswer {
@@ -246,6 +248,10 @@ impl BatchAnswer {
         if !kept.is_empty() {
             s.push_str("; ");
             s.push_str(&kept);
+        }
+        if !self.insert_conflicts.is_empty() {
+            s.push_str("; kept after a concurrent insert: ");
+            s.push_str(&self.insert_conflicts.join(", "));
         }
         s
     }
@@ -1536,11 +1542,7 @@ fn send(client: &BlockingMachineClient, bases: &Bases, door: &Door, take: &Take)
                 &format!("POST {u}"),
             )?;
             let body: Value = resp.json().unwrap_or(Value::Null);
-            Ok(format!(
-                "received {}, inserted {}",
-                body.get("received").and_then(Value::as_u64).unwrap_or(0),
-                body.get("inserted").and_then(Value::as_u64).unwrap_or(0)
-            ))
+            Ok(credentials_summary(&body))
         }
         Door::Sensors { tenant_id, rows } => {
             let u = url(&bases.jobs, "/api/sensors/batch");
@@ -1601,6 +1603,30 @@ fn rules_outcome(resp: reqwest::blocking::Response, u: &str) -> Result<String> {
         line.push_str(&out.differs.join("; "));
     }
     Ok(line)
+}
+
+/// The credentials door's answer as one line. A declared id the
+/// registry holds retired is kept retired by the door and NAMED, so a
+/// seed still declaring a credential the record says nothing reads is
+/// seen at publish rather than absorbed as one more kept row (backlog
+/// eb88a82a). An answer without `kept_retired` (a server from before
+/// it) reads as none.
+fn credentials_summary(body: &Value) -> String {
+    let kept_retired: Vec<&str> = body
+        .get("kept_retired")
+        .and_then(Value::as_array)
+        .map(|ids| ids.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut line = format!(
+        "received {}, inserted {}",
+        body.get("received").and_then(Value::as_u64).unwrap_or(0),
+        body.get("inserted").and_then(Value::as_u64).unwrap_or(0)
+    );
+    if !kept_retired.is_empty() {
+        line.push_str("; kept retired, the seed still declares: ");
+        line.push_str(&kept_retired.join(", "));
+    }
+    line
 }
 
 /// One rule through the dispatcher's authoring door (backlog
@@ -2877,8 +2903,38 @@ mod tests {
     use boss_testing::scratch::scratch_dir;
     use std::sync::{Arc, Mutex};
 
+    #[test]
+    fn a_department_insert_conflict_is_named_without_a_fabricated_field() {
+        let old_reply = json!({"received": 1, "inserted": 1});
+        let old: BatchAnswer = serde_json::from_value(old_reply).unwrap();
+        assert_eq!(old.line(Some("departments")), "received 1, inserted 1");
+
+        let raced_reply = json!({"received": 1, "inserted": 0, "insert_conflicts": ["product"]});
+        let raced: BatchAnswer = serde_json::from_value(raced_reply).unwrap();
+        assert_eq!(
+            raced.line(Some("departments")),
+            "received 1, inserted 0; kept after a concurrent insert: product"
+        );
+    }
+
     /// One actor in two spellings: the header every door sees and the
     /// id the stamp records.
+    /// Backlog eb88a82a: the credentials door names a declared id it
+    /// kept retired, and the publish line says so; an older server's
+    /// answer, with no such key, reads as before.
+    #[test]
+    fn a_credential_kept_retired_is_named_on_the_publish_line() {
+        assert_eq!(
+            credentials_summary(&json!({"received": 2, "inserted": 1,
+                                        "kept_retired": ["dauld-github-token"]})),
+            "received 2, inserted 1; kept retired, the seed still declares: dauld-github-token"
+        );
+        assert_eq!(
+            credentials_summary(&json!({"received": 2, "inserted": 2})),
+            "received 2, inserted 2"
+        );
+    }
+
     #[test]
     fn the_seed_actor_is_the_seed_users_id() {
         let user: Value = serde_json::from_str(SEED_USER).unwrap();

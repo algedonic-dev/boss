@@ -75,6 +75,8 @@ export type DispatcherRules = Readonly<{
   rules: ReadonlyArray<DispatcherRule>;
   /** handler name → event kinds it causes to be emitted (empty = sink). */
   handler_emits: Readonly<Record<string, ReadonlyArray<string>>>;
+  /** Registered on this dispatcher. Null when no runtime roster is available. */
+  handler_names?: ReadonlyArray<string> | null;
   system_edges: ReadonlyArray<SystemEdge>;
   /** `null` when the rules query itself failed (see `error`). */
   authored_registry?: AuthoredRegistry | null;

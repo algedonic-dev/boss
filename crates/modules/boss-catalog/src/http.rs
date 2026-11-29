@@ -14,6 +14,7 @@ use boss_classes_client::ClassesClient;
 use boss_clock_client::ClockClient;
 use boss_core::primitives::ClassRef;
 use boss_core::publisher::DomainPublisher;
+use boss_policy_client::CurrentUser;
 
 use crate::port::{KbError, KbRepository};
 use crate::types::{AssetModel, DeviceCategory, Document};
@@ -234,7 +235,7 @@ async fn create_model<R: KbRepository + 'static>(
 }
 
 /// Resolve the outbox event stamp for this request. Kb handlers
-/// carry no CurrentUser extractor; the publisher's `default_actor`
+/// use the publisher's `default_actor`, which
 /// resolves the request identity from the task-local context (else
 /// `automation:kb`), and its clock probe settles `_simulated` — the
 /// same envelope the retired post-commit emits carried (outbox
@@ -274,6 +275,7 @@ async fn update_model<R: KbRepository + 'static>(
 async fn delete_model<R: KbRepository + 'static>(
     State(state): State<Arc<KbApiState<R>>>,
     Path(sku): Path<String>,
+    CurrentUser(caller): CurrentUser,
 ) -> Response {
     // Cross-service guard: ask assets whether any active devices
     // (anything not decommissioned) still reference this SKU.
@@ -281,7 +283,11 @@ async fn delete_model<R: KbRepository + 'static>(
     // is rare and destructive, and quietly deleting without
     // verifying safety is worse than a loud 503. See the account
     // delete guard in boss-people for the same pattern.
-    match state.assets_client.active_asset_count_for_sku(&sku).await {
+    match state
+        .assets_client
+        .active_asset_count_for_sku(&caller, &sku)
+        .await
+    {
         Ok(0) => {}
         Ok(n) => {
             return (
@@ -394,12 +400,14 @@ mod tests {
     impl boss_assets_client::AssetsClient for StubAssetsClient {
         async fn open_ticket_count_for_account(
             &self,
+            _caller: &boss_policy_client::User,
             _account_id: &str,
         ) -> Result<u64, boss_assets_client::AssetsClientError> {
             Ok(0)
         }
         async fn active_asset_count_for_sku(
             &self,
+            _caller: &boss_policy_client::User,
             _sku: &str,
         ) -> Result<u64, boss_assets_client::AssetsClientError> {
             Ok(0)

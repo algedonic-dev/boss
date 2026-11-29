@@ -324,6 +324,7 @@ impl Journal {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn claim_next_at(
     http: &crate::machine_http::MachineClient,
     base: &str,
@@ -332,14 +333,35 @@ pub(crate) async fn claim_next_at(
     registered: Option<&str>,
     request_id: uuid::Uuid,
 ) -> Result<Option<SelectionReceipt>> {
+    let none = std::collections::BTreeSet::new();
+    claim_next_declining_at(http, base, station, actor, registered, request_id, &none).await
+}
+
+/// One `claim-next`, passing over the packets in `declined` — the ones
+/// this pull's own dispatch door already refused as carried by a car
+/// (backlog 96d3dd84). An empty list sends the request every caller sent
+/// before the field, so a server without it still answers the first try.
+pub(crate) async fn claim_next_declining_at(
+    http: &crate::machine_http::MachineClient,
+    base: &str,
+    station: &str,
+    actor: &str,
+    registered: Option<&str>,
+    request_id: uuid::Uuid,
+    declined: &std::collections::BTreeSet<String>,
+) -> Result<Option<SelectionReceipt>> {
     let requested_station = station;
     let station = percent_encoding::utf8_percent_encode(station, crate::job::QUERY_VALUE);
+    let mut body = serde_json::json!({"request_id": request_id});
+    if !declined.is_empty() {
+        body["declined"] = serde_json::json!(declined);
+    }
     let (status, bytes) = crate::sor_client::api_response_at_signed_with(
         http,
         base,
         reqwest::Method::POST,
         &format!("/api/stations/{station}/claim-next"),
-        Some(serde_json::json!({"request_id": request_id})),
+        Some(body),
         crate::identity::Signature::As(actor.to_owned()),
         &[],
     )

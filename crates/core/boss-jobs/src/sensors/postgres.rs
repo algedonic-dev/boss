@@ -10,8 +10,8 @@ use sqlx::{PgPool, Row};
 
 use super::port::{Sensors, SensorsError};
 use super::types::{
-    BatchOutcome, NewReading, PUSH_ONLY_SOURCES, PollStamp, Reading, ReadingsWindow, SensorInput,
-    SensorRow,
+    BatchOutcome, GAUGE_SOURCES, NewReading, PUSH_ONLY_SOURCES, PollStamp, Reading, ReadingsWindow,
+    SensorInput, SensorRow,
 };
 
 const SENSOR_COLUMNS: &str = "id, source, credential, every_minutes, opens_kind, subject_kind, selector, \
@@ -165,6 +165,27 @@ impl Sensors for PgSensors {
         rows.iter().map(reading_of).collect()
     }
 
+    async fn latest(&self, sensor_id: &str) -> Result<Option<Reading>, SensorsError> {
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sensors WHERE id = $1)")
+            .bind(sensor_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(storage)?;
+        if !exists {
+            return Err(SensorsError::UnknownSensor(sensor_id.to_string()));
+        }
+        let row = sqlx::query(
+            "SELECT sensor_id, external_id, observed_at, payload, packet_id \
+             FROM sensor_readings WHERE sensor_id = $1 \
+             ORDER BY observed_at DESC, external_id COLLATE \"C\" DESC LIMIT 1",
+        )
+        .bind(sensor_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage)?;
+        row.as_ref().map(reading_of).transpose()
+    }
+
     async fn window(
         &self,
         sensor_id: &str,
@@ -276,16 +297,22 @@ impl Sensors for PgSensors {
 
     async fn sweep(&self, before: DateTime<Utc>) -> Result<u64, SensorsError> {
         // A polled sensor's reading goes once it is stamped; a
-        // push-only sensor's reading (PUSH_ONLY_SOURCES) owes no
-        // packet and goes by age alone — the page views (0b5c5081)
+        // push-only sensor's reading (PUSH_ONLY_SOURCES) or a gauge's
+        // (GAUGE_SOURCES) owes no packet and goes by age alone — the
+        // page views (0b5c5081) and the balance readings (e955e8e9)
         // would otherwise outlive every retention.
+        let unowed: Vec<&str> = PUSH_ONLY_SOURCES
+            .iter()
+            .chain(GAUGE_SOURCES)
+            .copied()
+            .collect();
         let res = sqlx::query(
             "DELETE FROM sensor_readings r USING sensors s \
              WHERE r.sensor_id = s.id AND r.observed_at < $1 \
              AND (r.packet_id IS NOT NULL OR s.source = ANY($2))",
         )
         .bind(before)
-        .bind(PUSH_ONLY_SOURCES)
+        .bind(unowed)
         .execute(&self.pool)
         .await
         .map_err(storage)?;

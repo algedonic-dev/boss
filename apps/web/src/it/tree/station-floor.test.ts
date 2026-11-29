@@ -247,6 +247,24 @@ describe('the floor', () => {
     expect(unread.notes).toContain('The flow read failed, so no route is judged: /api/stations/flow: HTTP 503');
   });
 
+  test('a group’s admission is judged by its subtree’s arrivals, never dashed while its parts move (backlog 42fed52a)', () => {
+    // The live read of 2026-11-21, engineering-shaped: the group's own
+    // predicate matched nothing, but its row is now the distinct steps
+    // that arrived anywhere in its subtree — fewer than the parts' sum,
+    // because a step two parts admit arrived once.
+    const live = flowOf([['engineering', 240, 322], ['gates', 179, 269], ['loading-dock', 2, 0], ['design', 0, 0], ['forge', 18, 18], ['probe-shed', 25, 22]]);
+    const m = floorModel(tree(), 'engineering', reads({ flow: live }), NOW);
+    const admission = m.routes.filter((r) => r.key.startsWith('admission>'));
+    expect(admission.map((r) => r.key)).toEqual(['admission>design', 'admission>forge', 'admission>gates']);
+    expect(admission.every((r) => !r.dashed && !r.unread)).toBe(true);
+    expect(admission[0]!.title).toBe('240 arrivals anywhere in engineering in the last day');
+    // Zero is still a fact the route draws, and says where it counted.
+    const still = floorModel(tree(), 'engineering', reads({ flow: flowOf([['engineering', 0, 0], ['gates', 0, 0]]) }), NOW);
+    const quiet = still.routes.find((r) => r.key === 'admission>gates')!;
+    expect(quiet.dashed).toBe(true);
+    expect(quiet.title).toBe('nothing arrived anywhere in engineering in the last day, so nothing crossed here');
+  });
+
   test('every failed read is said where it would have drawn', () => {
     const m = floorModel(tree(), 'engineering', reads({
       claims: { kind: 'failed', error: '/api/claims: HTTP 503' },

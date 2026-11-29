@@ -42,6 +42,14 @@
 //! `.revoked` event (declared in `event_kinds`, source `jobs`), and
 //! the install phase stamps `rotated_at` in the same transaction.
 //!
+//! RETIREMENT IS A FACT (backlog eb88a82a, 2026-11-21). A credential
+//! nothing reads any more is retired through `POST /api/credentials/
+//! {id}/retire`, which sets `retired_at` and records one
+//! `credential.retired` in the same transaction; the rebuild replays it.
+//! Until then the one retirement on record (dauld-github-token,
+//! 20260930234959) was prose in `notes`, which the log could not rebuild
+//! and the tenant export wrote back into the seed as live.
+//!
 //! Hexagonal: port trait + Pg adapter + in-memory adapter + HTTP
 //! door, the same shape as `delivery` and `cadence`.
 
@@ -59,11 +67,11 @@ pub mod seed;
 pub mod types;
 
 pub use in_memory::InMemoryCredentials;
-pub use port::{CredentialsError, CredentialsRegistry, declared_event};
+pub use port::{CredentialsError, CredentialsRegistry, declared_event, retired_event, retired_id};
 #[cfg(feature = "postgres")]
 pub use postgres::PgCredentials;
 pub use seed::{load_credentials_toml, parse_credentials_toml};
 pub use types::{
-    CredentialBatch, CredentialInput, CredentialRow, CredentialsBatchOutcome, RotationPhase,
-    validate_credential,
+    CredentialBatch, CredentialInput, CredentialRow, CredentialsBatchOutcome, Retirement,
+    RotationPhase, validate_credential,
 };

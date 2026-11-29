@@ -96,7 +96,7 @@ fn app_with_guard(
         role_guards: guard,
         // The gateway's key: `decide` and `widen` are human-only, and a
         // human-only step completes on a passkey (item 570c66e9).
-        presence_key: Some(Arc::new(boss_jobs::http::PresenceKey::fixed(
+        gateway_verifier: Some(Arc::new(boss_jobs::http::FixtureGatewayVerifier::new(
             boss_testing::passkey::TEST_GATEWAY_KEY.to_vec(),
         ))),
         kind_registry: Some(kinds as Arc<dyn WorkflowRegistry>),

@@ -71,6 +71,84 @@ existing to take them.
 refuses any other top-level row with no line, or one naming a token the
 stylesheet does not declare (design c4854fd4, backlog 85cb2103).
 
+**Every station has an admission queue, and a row never declares one**
+(R13 of `docs/design/factory-taxonomy-v2.md`, David 2026-11-08 on design
+689d1f7f, backlog 72912818). The queue is where a packet whose current
+step is addressed to the station waits until the station admits it, and
+`GET /api/stations/<name>/queue` answers it for every station
+`GET /api/stations` lists. Membership is derived from the record, never
+written, and a packet is a member by any one of three paths
+(`at_station` in `crates/core/boss-jobs/src/http/stations.rs`, which the
+queue and the claim door both ask). First, the row's `predicate` matches
+the packet. The other two hold only for a station in the tree. Second,
+the packet's current step (its Active step, else its Ready ones) is
+addressed inside the station's subtree (`station_queue::addressed_here`).
+Third, any Ready or Active step's claim station resolves inside that
+subtree. The third path resolves the step against EVERY active tree
+row, the way the claim door places it, and only then asks whether the
+station it found lies in the subtree, by id (as of 2026-11-26 on
+origin/main `e279e348`: `http/stations.rs:1303` hands `list_active()` to
+`claim_station` at `:1386`, and `:1388-1396` checks the answer's id
+against the subtree). `station_tree::claim_station`
+(`station_tree.rs:659`, resolved by `resolve_claim_station` at `:677`)
+answers, in order: the step's declared `at` (its recorded one, else its
+protocol step's default), which decides alone and is no placement when
+it names no active tree row (`:694-704`); else the deepest of all tree
+rows, outside the generated `q.`/`a.` names and the per-actor rows,
+whose predicate matches the packet on that step or whose subtree that
+step is addressed inside, a depth tie going to the first by name
+(`:707-731`); else, for a protocol with no `owner`, the single root
+(`:733-748`, `root-fallback`). So a deeper row outside the subtree that
+holds the step wins, and the packet is then NOT in this station's queue
+by the third path. The third path also reads more steps than the second,
+so a packet can stand in a station's queue when its predicate does not
+match and the current step's declared address lies outside.
+**`discipline`** only orders that
+queue. It is optional and defaults to `["priority", "age"]`
+(`station_queue::default_discipline`, which both this bundle's loader and
+`StationSpec` take). A row declares one to reorder its own queue, and
+as of 2026-11-26 all 25 rows here declare it: sixteen the default, seven
+`["age"]` and two `["recency"]`.
+`crates/core/boss-jobs/tests/every_station_answers_its_admission_queue.rs`
+pins three things: every listed station answers its queue with its row's
+discipline, a row that declares none is loaded with the default
+discipline `["priority", "age"]` while a declared one overrides it, and
+a name nothing lists is refused 404. That pin checks the discipline a
+row carries; it does not queue packets. The order the default produces
+(emergency before urgent before standard, older first within each) is
+checked by `default_discipline_is_priority_then_age` in
+`crates/core/boss-jobs/src/station_queue.rs`.
+
+**Finishing a step sends the packet on** (rule (2) of R13). Completing a
+step whose next address is another station is a SEND, and a send is ONE
+recorded act that does two things together: the packet joins that
+station's admission queue, and the sending station releases EVERY
+allocation it granted to the step: its seats, bays and pool draws, not
+only the step's own claim. Queuing the packet and releasing part of the
+allocation, or releasing it in a later write, does not meet the rule.
+The sender sends the packet and gives up its work. It does not track,
+wait for or judge what the receiver does, and the receiver admits from
+its queue by its discipline when its seats, bays or pools allow. No row
+field DECIDES where a packet goes next: the send's address is on the
+next step. A row may declare `edges`, its outbound routes by station
+name (`StationSpec.edges`, `crates/core/boss-jobs/src/stations.rs:409-421`
+on origin/main `e279e348`, as of 2026-11-26), and four rows here do
+(`gates.toml:110`, `loading-dock.toml:77`, `repair.toml:55`,
+`design-review.toml:63`). The seed and the publish door refuse an edge
+naming no active station (`validate_station_edges`, `stations.rs:579`)
+and the viability lint a name declared twice (`station_lint.rs:575`),
+but the only readers that use it draw the floor
+(`apps/web/src/it/tree/station-floor.ts:307`,
+`apps/web/src/it/tree/tree-layout.ts:188`); nothing routes a packet by
+it. As of 2026-11-26 the rule is decided and the send is NOT
+built: no single act both queues the packet and releases everything the
+sender granted. A step's own flow-resource claim is released in the
+transaction that takes the step out of Active
+(`flow_resources::exit_event`), the arrival is the derived membership
+above, and each of today's four handoffs sends and releases in its own
+way. The taxonomy doc's §Admission queues and sends lists them and who
+owns each.
+
 **`placement`** is where a station stands on its PARENT's floor:
 `placement = { x = 590, y = 120, w = 230, h = 170 }`, a box in floor
 units. Every floor is 1440 x 900 units (`FLOOR_WIDTH` and `FLOOR_HEIGHT`

@@ -463,3 +463,198 @@ async fn the_default_basis_counts_the_step_stamps_and_replays_nothing() {
         .expect("the same evaluated station is on the map");
     assert_ne!(machine["state"], "unknown", "judged: {machine}");
 }
+
+// A GROUP IS COUNTED OVER ITS SUBTREE (backlog 42fed52a). The live floor
+// judged /it/tree/engineering by engineering's own row, and that row was
+// engineering's predicate alone — `tags_any: [station:engineering]`,
+// which matched almost nothing — so on 2026-11-21 it read 0 arrived while
+// gates inside it read 179, and every admission route was dashed "nothing
+// crossed here". The queue read already holds a tree station's packets
+// when its own predicate matches OR the step is addressed inside its
+// subtree; the flow read now asks the same of the same tree.
+
+const ENGINEERING: &str = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5";
+const GATES: &str = "a426acd5-4c77-4ec9-9686-c96cd59b53d7";
+const VERDICTS: &str = "ebbae18b-5bee-468e-8be7-53aa54a91e87";
+
+fn tree_station(
+    name: &str,
+    id: &str,
+    parent: Option<&str>,
+    predicate: StationPredicate,
+) -> StationSpec {
+    let mut s = StationSpec::draft(name, name, StationKind::Group, predicate, Utc::now());
+    s.id = Some(id.into());
+    s.parent = parent.map(Into::into);
+    s.status = boss_jobs::registry::WorkflowStatus::Active;
+    s
+}
+
+/// Engineering, whose own predicate matches nothing here, holding
+/// `gates` (every step of an open gate-run) and, when asked, `verdicts`
+/// (the gate-run's verdict step) — so the verdict step is matched by
+/// BOTH children. A backlog item's step is addressed `at: gates` and is
+/// matched by no predicate at all.
+async fn tree_app(with_verdicts: bool) -> axum::Router {
+    let jobs = Arc::new(InMemoryJobs::new());
+    let stations = Arc::new(InMemoryStations::new());
+    let mut rows = vec![
+        tree_station(
+            "engineering",
+            ENGINEERING,
+            None,
+            StationPredicate {
+                tags_any: vec!["station:engineering".into()],
+                ..Default::default()
+            },
+        ),
+        tree_station(
+            "gates",
+            GATES,
+            Some(ENGINEERING),
+            StationPredicate {
+                kind: Some("gate-run".into()),
+                status: Some(JobStatus::Open),
+                ..Default::default()
+            },
+        ),
+    ];
+    if with_verdicts {
+        rows.push(tree_station(
+            "verdicts",
+            VERDICTS,
+            Some(ENGINEERING),
+            StationPredicate {
+                kind: Some("gate-run".into()),
+                step: Some(StepMatch {
+                    slug: Some("record-verdict".into()),
+                    status_in: vec![StepStatus::Ready, StepStatus::Active],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ));
+    }
+    for spec in rows {
+        stations.seed(spec).expect("station row lands");
+    }
+    let now = Utc::now();
+    let run = Job {
+        status: JobStatus::Open,
+        ..Job::new(
+            "gate-run",
+            Subject::new("custom", "fix/a-branch"),
+            "a gate-run",
+            "emp-david",
+            Priority::Standard,
+            NaiveDate::from_ymd_opt(2026, 11, 21).unwrap(),
+        )
+    };
+    let item = Job {
+        status: JobStatus::Open,
+        ..Job::new(
+            "backlog-item",
+            Subject::new("custom", "bosspipeline"),
+            "an item built at the gates",
+            "emp-david",
+            Priority::Standard,
+            NaiveDate::from_ymd_opt(2026, 11, 21).unwrap(),
+        )
+    };
+    // Each step becomes ready and is served inside the day.
+    for (job, slug, metadata, ready, done) in [
+        (&run, "launched", serde_json::json!({}), 4, 3),
+        (&run, "record-verdict", serde_json::json!({}), 3, 2),
+        (&item, "build", serde_json::json!({"at": "gates"}), 3, 1),
+    ] {
+        if jobs.get_job(&job.id).await.expect("read").is_none() {
+            jobs.create_job_at(job, now - Duration::hours(30), &[])
+                .await
+                .expect("packet lands");
+        }
+        let ready_step = Step {
+            spec_slug: Some(slug.into()),
+            status: StepStatus::Ready,
+            metadata,
+            ..Step::new(job.id, "task", slug, 0)
+        };
+        jobs.add_step_at(&ready_step, now - Duration::hours(ready), &[])
+            .await
+            .expect("step lands");
+        let served = Step {
+            status: StepStatus::Completed,
+            completed_at: Some(now - Duration::hours(done)),
+            ..ready_step
+        };
+        jobs.update_step_at(&served, now - Duration::hours(done), &[])
+            .await
+            .expect("the step is served");
+    }
+
+    let policy: Arc<dyn PolicyClient> = Arc::new(
+        FakePolicyClient::builder()
+            .allow("operator", Action::Read, Resource::job(), Scope::All)
+            .build(),
+    );
+    let bus = RecordingEventBus::new();
+    let bus_dyn: Arc<dyn EventBus> = bus.clone();
+    router(JobsApiState {
+        stations: Some(stations),
+        ..JobsApiState::minimal(
+            jobs,
+            bus,
+            DomainPublisher::new(bus_dyn, "jobs"),
+            policy,
+            Arc::new(boss_clock_client::FixedClockClient::new(
+                boss_clock_client::ClockNow {
+                    now,
+                    simulated: false,
+                    epoch_start: None,
+                    epoch_end: None,
+                    paused: false,
+                    restart_in_progress: false,
+                    warp_factor: None,
+                },
+            )),
+        )
+    })
+}
+
+fn moved(row: &serde_json::Value) -> (u64, u64) {
+    (
+        row["arrived"].as_u64().unwrap_or_else(|| panic!("{row}")),
+        row["departed"].as_u64().unwrap_or_else(|| panic!("{row}")),
+    )
+}
+
+/// The group whose own predicate matches nothing reads what crossed its
+/// child, plus the step addressed inside it — never the 0 that dashed
+/// every admission route on the floor.
+#[tokio::test]
+async fn a_group_whose_own_predicate_matches_nothing_counts_its_childs_steps() {
+    let app = tree_app(false).await;
+    let body = counted(&app, "?window_hours=24").await;
+    let gates = row(&body, "gates");
+    // THE LEAF IS UNCHANGED: its own predicate alone, as before this car
+    // — both gate-run steps, and not the item addressed to it.
+    assert_eq!(moved(gates), (2, 2), "{gates}");
+    let engineering = row(&body, "engineering");
+    assert_eq!(engineering["basis"], "step-window-v1", "{engineering}");
+    assert!(engineering["unavailable_reason"].is_null());
+    // gates' two steps, and the item's step addressed `at: gates`.
+    assert_eq!(moved(engineering), (3, 3), "{engineering}");
+    assert_eq!(engineering["served"], 3);
+    assert_eq!(engineering["net"], 0);
+}
+
+/// A step two children both admit crossed the group once. A client sum
+/// of the children's rows would read four; the record says three.
+#[tokio::test]
+async fn a_step_matched_by_two_children_is_counted_once_at_the_group() {
+    let app = tree_app(true).await;
+    let body = counted(&app, "?window_hours=24").await;
+    assert_eq!(moved(row(&body, "gates")), (2, 2));
+    assert_eq!(moved(row(&body, "verdicts")), (1, 1));
+    let engineering = row(&body, "engineering");
+    assert_eq!(moved(engineering), (3, 3), "{engineering}");
+}

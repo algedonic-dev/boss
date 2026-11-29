@@ -519,7 +519,7 @@ async fn run_server<R: JobsRepository + 'static>(
         claims_history: Some(claims_history),
         claims_history_clock,
         completion_contracts,
-        release_actors: Some(agents.clone()),
+        agents: Some(agents.clone()),
         job_edges,
         stations: stations.clone(),
         // The live pools door (`/api/pools`, backlog f399458f): the same
@@ -555,11 +555,11 @@ async fn run_server<R: JobsRepository + 'static>(
         dispatcher_firings,
         schema_ledger,
         schema_read_timeout: boss_jobs::schema_level::READ_TIMEOUT,
-        // Presence tickets verify HERE, with the gateway's own key read
-        // from the file the gateway signs with (backlog 72fe3640): this
-        // door is reachable without the gateway, so a header it did not
-        // check is a header anyone with the machine token could write.
-        presence_key: Some(Arc::new(boss_jobs::http::PresenceKey::from_env().await)),
+        // The gateway alone verifies cookies and tickets. This client
+        // reaches its dedicated listener on the pod's shared loopback.
+        gateway_verifier: Some(Arc::new(
+            boss_core::gateway_verifier::HttpGatewayVerifier::local()?,
+        )),
         agent_budget: agent_runs.as_ref().map(|log| {
             Arc::new(boss_jobs::agent_budget::BudgetDoor {
                 agents: agents.clone(),

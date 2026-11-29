@@ -73,10 +73,12 @@ fn the_bundle_is_one_file_per_station() {
             "design",
             "design-decided",
             "design-review",
+            "drafting",
             "edge",
             "engineering",
             "estate",
             "finance",
+            "folding",
             "forge",
             "forge-ci",
             "gates",
@@ -102,7 +104,10 @@ fn the_bundle_is_one_file_per_station() {
          `finance` and the stage stations `design`, `review` and `maintenance` \
          (2026-11-10, design c0ae096f, backlog 599fec3e), less `executive`, \
          dissolved into the root (design 2910ec3d, backlog 878fd1e7), `me`, the \
-         person's own station (design 01fa5bdf, backlog 5cb56bb3), and no other"
+         person's own station (design 01fa5bdf, backlog 5cb56bb3), `drafting`, \
+         the backlog's draft-design queue under design (2026-11-27, backlog \
+         c4ab4e11), `folding`, the designs waiting for their fold (2026-11-28, \
+         backlog 84d94505), and no other"
     );
 }
 
@@ -517,4 +522,232 @@ fn the_decided_station_holds_folds_in_flight_and_recently_settled_designs() {
         window + 1
     );
     assert!(q.steps.contains_key(&fold_id) && q.steps.contains_key(&settled_id));
+}
+
+// ---------------------------------------------------------------------------
+// Drafting — the queue of designs nobody had drafted (backlog c4ab4e11)
+// ---------------------------------------------------------------------------
+//
+// Measured 2026-11-26 23:10Z: 128 open backlog items stood at a ready
+// `draft-design` step that no station held and no seat pulled, the oldest
+// since 2026-09-21. `drafting` is the station that holds them, and the
+// coordinator's written duty is the seat rule that pulls from it. This is
+// the narrower first car: a station predicate matches ONE Job kind, so it
+// holds backlog-item's draft-design only, and user-feedback's waits for a
+// reviewed decision on how a station holds a second kind.
+
+/// A packet of `kind` opened on `day(on)` whose `draft-design` step is in
+/// `draft`, beside a `build` step in `build`, the two steps an item can
+/// stand at after triage.
+fn drafting_packet(
+    kind: &str,
+    on: u32,
+    priority: Priority,
+    draft: StepStatus,
+    build: StepStatus,
+) -> (Job, Vec<Step>) {
+    let mut job = Job::new(
+        kind,
+        Subject::new("custom", "boss-platform"),
+        "an item that wants a design",
+        "agent-claude",
+        priority,
+        day(on),
+    );
+    job.status = JobStatus::Open;
+    let mut d = Step::new(job.id, "task", "Draft the design", 1);
+    d.spec_slug = Some("draft-design".into());
+    d.status = draft;
+    let mut b = Step::new(job.id, "task", "Build the change", 2);
+    b.spec_slug = Some("build".into());
+    b.status = build;
+    (job, vec![d, b])
+}
+
+/// IN — every open backlog item whose `draft-design` is ready or being
+/// drafted, urgent first and then oldest, which is the order a seat takes
+/// them in. Not an item routed to build, not one whose draft is filed, not
+/// one still at triage, and not user-feedback's draft-design: a station
+/// predicate matches one Job kind, and widening that is a reviewed
+/// decision this car does not make.
+#[test]
+fn the_drafting_station_holds_every_backlog_item_waiting_for_its_design() {
+    use StepStatus::{Active, Completed, Pending, Ready};
+    let spec = station("drafting");
+    assert_eq!(
+        spec.discipline,
+        station("build").discipline,
+        "drafting is ordered as build is: priority, then age"
+    );
+
+    let old_standard = drafting_packet("backlog-item", 2, Priority::Standard, Ready, Pending);
+    let new_urgent = drafting_packet("backlog-item", 9, Priority::Urgent, Ready, Pending);
+    let being_drafted = drafting_packet("backlog-item", 5, Priority::Standard, Active, Pending);
+    let routed_to_build = drafting_packet("backlog-item", 1, Priority::Urgent, Pending, Ready);
+    let drafted = drafting_packet("backlog-item", 1, Priority::Urgent, Completed, Pending);
+    let at_triage = drafting_packet("backlog-item", 1, Priority::Urgent, Pending, Pending);
+    let feedback = drafting_packet("user-feedback", 1, Priority::Urgent, Ready, Pending);
+    let mut closed = drafting_packet("backlog-item", 1, Priority::Urgent, Ready, Pending);
+    closed.0.status = JobStatus::Closed;
+    closed.0.closed_on = Some(day(20));
+
+    let want: Vec<String> = [&new_urgent, &old_standard, &being_drafted]
+        .iter()
+        .map(|p| p.0.id.to_string())
+        .collect();
+    let q = boss_jobs::evaluate_station(
+        &spec,
+        vec![
+            old_standard,
+            routed_to_build,
+            drafted,
+            at_triage,
+            feedback,
+            closed,
+            being_drafted,
+            new_urgent,
+        ],
+        day(20),
+    );
+    let held: Vec<String> = q.data.iter().map(|j| j.id.to_string()).collect();
+    assert_eq!(
+        held, want,
+        "drafting holds the ready and active draft-design steps of open backlog \
+         items, urgent first, then oldest, and nothing else"
+    );
+}
+
+/// The station stands in Engineering's design stage, and the step its
+/// predicate names is a step the backlog-item protocol declares: a slug
+/// renamed in the Workflow row would leave a station that holds nothing,
+/// and an empty queue reads exactly like a drained one.
+#[test]
+fn the_drafting_station_stands_in_design_and_names_a_step_the_backlog_declares() {
+    let spec = station("drafting");
+    assert_eq!(
+        spec.parent,
+        station("design").id,
+        "drafting is a queue of the design stage"
+    );
+    assert_eq!(spec.kind, boss_jobs::stations::StationKind::Group);
+    assert_eq!(spec.predicate.kind.as_deref(), Some("backlog-item"));
+    assert_eq!(spec.predicate.status, Some(JobStatus::Open));
+    let step = spec
+        .predicate
+        .step
+        .as_ref()
+        .expect("drafting is read off the item's step");
+    assert_eq!(step.slug.as_deref(), Some("draft-design"));
+    assert_eq!(step.status_in, vec![StepStatus::Ready, StepStatus::Active]);
+
+    let flows = boss_jobs::seed_loader::load_workflows(boss_jobs::registry::platform_bundle_path())
+        .expect("the platform workflow bundle parses");
+    let backlog = flows
+        .iter()
+        .find(|w| w.kind == "backlog-item")
+        .expect("the bundle declares backlog-item");
+    let draft = backlog
+        .steps
+        .iter()
+        .find(|s| s.title == "draft-design")
+        .expect("backlog-item declares the draft-design step drafting reads");
+    assert_eq!(
+        draft.agent.as_ref().map(|a| a.profile.as_str()),
+        Some("analyst"),
+        "the step drafting holds is an analyst's, the run the coordinator dispatches"
+    );
+}
+
+/// THE SEAT RULE. A station no seat pulls is the defect this car repairs,
+/// so the pull is written where the seat reads its duty: the coordinator's
+/// rules document, which `boss dispatch` briefs the coordinator with. It
+/// names the station by the one door that takes from it, and this pin
+/// holds the document and the station row to one name (CLAUDE.md 9a).
+#[test]
+fn the_coordinator_pulls_draft_runs_from_the_drafting_station_by_its_written_rule() {
+    let doc = Path::new(platform_stations_path())
+        .join("../documents/coordinator-rules.md")
+        .canonicalize()
+        .expect("the coordinator's rules document exists beside the station bundle");
+    let text = std::fs::read_to_string(&doc).expect("the coordinator's rules read");
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let station = station("drafting");
+    let door = format!("boss dispatch --next --station {}", station.name);
+    assert!(
+        flat.contains(&door),
+        "{} must name the pull `{door}`",
+        doc.display()
+    );
+    assert!(
+        flat.contains("fewer than one analyst draft run"),
+        "the rule states its rate: one draft run open whenever fewer than one is"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Folding — the fold step is the record (backlog 84d94505)
+// ---------------------------------------------------------------------------
+
+/// `folding` holds every open design whose `fold` is ready or being
+/// worked — one that asked no question included, which `design-decided`
+/// never holds — and nothing settled. It stands in design, where the step
+/// is addressed (`at`), and the slug it names is the protocol's own.
+#[test]
+fn the_folding_station_holds_every_open_design_at_its_fold() {
+    use StepStatus::{Active, Completed, Pending, Ready, Skipped};
+    let spec = station("folding");
+    let design = station("design");
+    assert_eq!(spec.parent, design.id, "a queue of the design stage");
+
+    let flows = boss_jobs::seed_loader::load_workflows(boss_jobs::registry::platform_bundle_path())
+        .expect("the platform workflow bundle parses");
+    let fold = flows
+        .iter()
+        .find(|w| w.kind == "design-doc")
+        .and_then(|w| w.steps.iter().find(|s| s.title == "fold"))
+        .expect("design-doc declares the fold step folding reads");
+    assert_eq!(
+        fold.metadata_defaults.get("at").and_then(|v| v.as_str()),
+        design.id.as_deref(),
+        "the fold is worked in the stage its queue stands in"
+    );
+
+    let packet = |on: u32, review: StepStatus, fold: StepStatus| {
+        let mut job = Job::new(
+            "design-doc",
+            Subject::new("custom", "boss-platform"),
+            "a design",
+            "agent-claude",
+            Priority::Standard,
+            day(on),
+        );
+        job.status = JobStatus::Open;
+        let step = |slug: &str, status: StepStatus, order: i32| {
+            let mut s = Step::new(job.id, "task", slug, order);
+            s.spec_slug = Some(slug.into());
+            s.status = status;
+            s
+        };
+        let steps = vec![step("review", review, 1), step("fold", fold, 2)];
+        (job, steps)
+    };
+    let decided = packet(3, Completed, Ready);
+    let asked_nothing = packet(2, Skipped, Ready);
+    let folding = packet(4, Completed, Active);
+    let under_review = packet(1, Ready, Pending);
+    let mut settled = packet(1, Completed, Completed);
+    settled.0.status = JobStatus::Closed;
+    settled.0.closed_on = Some(day(20));
+
+    let want: Vec<String> = [&asked_nothing, &decided, &folding]
+        .iter()
+        .map(|p| p.0.id.to_string())
+        .collect();
+    let q = boss_jobs::evaluate_station(
+        &spec,
+        vec![decided, under_review, settled, folding, asked_nothing],
+        day(20),
+    );
+    let held: Vec<String> = q.data.iter().map(|j| j.id.to_string()).collect();
+    assert_eq!(held, want);
 }

@@ -23,9 +23,11 @@ class CausalFixture(unittest.TestCase):
             effect = work / "fake-effect"
             marker = work / "lifecycle-observed.json"
             module.write_bun_lifecycle_fixture(work)
-            env = {"PATH":"/usr/local/bin:/usr/bin:/bin", "HOME":str(root),
+            bun = module.tool_on_path("bun")
+            # The hook runs `bun` by name, so its PATH leads with this one.
+            env = {"PATH":str(Path(bun).parent) + ":/usr/bin:/bin", "HOME":str(root),
                    "TMPDIR":str(root), "FAKE_PATH":str(secret), "FAKE_EFFECT":str(effect)}
-            argv = ["/usr/local/bin/bun", "install", "--offline"]
+            argv = [bun, "install", "--offline"]
             def record(name, result):
                 print(f"synthetic-bun {name}: exit={result.returncode}", flush=True)
                 print("stdout begin\n" + result.stdout.decode() + "stdout end", flush=True)
@@ -93,7 +95,7 @@ class CausalFixture(unittest.TestCase):
                 work.chmod(0o777)
                 module.copy_tool(jail, "/bin/bash")
                 module.copy_tool(jail, "/usr/bin/curl")
-                env = {"PATH":"/usr/local/bin:/bin", "HOME":"/work", "TMPDIR":"/work", "FAKE_PATH":str(secret), "FAKE_URL":"http://127.0.0.1:" + str(server.server_port)}
+                env = {"PATH":"/usr/bin:/bin", "HOME":"/work", "TMPDIR":"/work", "FAKE_PATH":str(secret), "FAKE_URL":"http://127.0.0.1:" + str(server.server_port)}
                 script = '''read=false; material=absent
 if [[ -r "$FAKE_PATH" ]]; then read=true; material=$(<"$FAKE_PATH"); fi
 umask 077

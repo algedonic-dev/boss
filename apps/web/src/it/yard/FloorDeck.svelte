@@ -1382,7 +1382,7 @@
           onselect={select} />
       </div>
       <div class="yard-panel">
-        <SignalsPanel signals={signalRows} onopen={openPacket} />
+        <SignalsPanel signals={signalRows} opsRequestsUnavailable={opsRequests === null} onopen={openPacket} />
       </div>
     </div>
 

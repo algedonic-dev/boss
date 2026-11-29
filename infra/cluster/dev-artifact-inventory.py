@@ -94,6 +94,8 @@ written); 65 the report was written and the action was refused or met a
 conflict a person must read; 73 the report or ring could not be written.
 """
 import argparse
+import base64
+import binascii
 import fcntl
 import gzip
 import io
@@ -101,13 +103,16 @@ import hashlib
 import json
 import os
 import re
+import selectors
 import stat
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import tomllib
 import zlib
+import uuid
 from datetime import datetime, timezone
 from urllib.parse import urlsplit, urlunsplit
 from pathlib import Path, PurePosixPath
@@ -124,7 +129,8 @@ FIELDS = {
 }
 # Version 2's optional keys. Version 1 knows none of them.
 OPTIONAL = {"completion": str, "action": str, "archive_budget_mb": int, "archive_store": str,
-            "unit_pattern": str}
+            "unit_pattern": str, "inventory_join": str}
+INVENTORY_JOINS = ("controller-receipts", "opaque-receipt-archives")
 READERS = ("plain-path", "unmeasured")
 COMPLETIONS = ("agent-run",)
 ACTIONS = ("archive",)
@@ -188,6 +194,18 @@ WORK_MARGIN = 16 << 20
 CHUNK = 1 << 20
 OPEN_PAGE = 200
 OPEN_PAGES_MAX = 50
+DOCUMENT_BYTES = 4 << 20
+# A page carries up to OPEN_PAGE documents; the observed 200-row response
+# exceeded 6 MiB (review cc09f6bf B1). Keep private document reads at 4 MiB,
+# while bounding the shared HTTP envelope separately and naming a refusal.
+RESPONSE_BYTES = 64 << 20
+INDEX_MAX_PAGES = 65536
+OWNER_CACHE = 256
+WALK_DEPTH = 16
+CONTROLLER_SESSION = re.compile(r"dev-build-[0-9a-f]{16}")
+CONTROLLER_RUN = re.compile(r"run-worker-([0-9a-f-]{36})\.json")
+EXEC_FILE = re.compile(r"(dev-build-[0-9a-f]{16})\.exec-([0-9a-f]{32})(\.started)?\.json")
+OBS_FILE = re.compile(r"(dev-build-[0-9a-f]{16})\.observation-[0-9a-f]{32}\.json")
 
 
 class PolicyError(ValueError):
@@ -196,6 +214,514 @@ class PolicyError(ValueError):
 
 class LifecycleError(RuntimeError):
     pass
+
+
+class AccountingError(RuntimeError):
+    pass
+
+
+class AccountingIndex:
+    """Disposable derived state, never an ownership ledger. A flat million-file
+    store must not become a million-inode heap set (1dd336c9). The private
+    temporary has a 256MiB page bound and 1MiB cache; exhaustion refuses exact
+    accounting rather than evicting a hardlink identity and counting it twice.
+    """
+    def __init__(self):
+        self.temp, self.db, self.error = None, None, None
+        try:
+            self.temp = tempfile.TemporaryDirectory(prefix="artifact-inventory-index-")
+            self.db = sqlite3.connect(str(Path(self.temp.name) / "index.sqlite"))
+            self.db.execute("PRAGMA page_size=4096")
+            self.db.execute("PRAGMA journal_mode=OFF")
+            self.db.execute("PRAGMA synchronous=OFF")
+            self.db.execute("PRAGMA cache_size=-1024")
+            self.db.execute(f"PRAGMA max_page_count={INDEX_MAX_PAGES}")
+            self.db.execute("CREATE TABLE inodes(device TEXT, inode TEXT, PRIMARY KEY(device,inode)) WITHOUT ROWID")
+            self.db.execute("CREATE TABLE bindings(session TEXT PRIMARY KEY, run TEXT, body TEXT, source TEXT, signature TEXT, conflict INTEGER)")
+        except (OSError, sqlite3.Error) as error:
+            self.error = f"bounded accounting index unavailable: {type(error).__name__}"
+
+    def query(self, sql, args=()):
+        if self.error:
+            raise AccountingError(self.error)
+        try:
+            return self.db.execute(sql, args)
+        except sqlite3.Error as error:
+            self.error = f"bounded accounting index exhausted or unreadable: {type(error).__name__}"
+            raise AccountingError(self.error) from None
+
+    def __contains__(self, key):
+        return self.query("SELECT 1 FROM inodes WHERE device=? AND inode=?", tuple(map(str, key))).fetchone() is not None
+
+    def add(self, key):
+        self.query("INSERT OR IGNORE INTO inodes VALUES(?,?)", tuple(map(str, key)))
+
+    def close(self):
+        if self.db is not None:
+            self.db.close()
+        if self.temp is not None:
+            self.temp.cleanup()
+
+
+def canonical_uuid(value):
+    try:
+        return isinstance(value, str) and str(uuid.UUID(value)) == value and uuid.UUID(value).int != 0
+    except (ValueError, AttributeError):
+        return False
+
+
+def native_identity(value):
+    if not isinstance(value, dict) or not CONTROLLER_SESSION.fullmatch(str(value.get("job", ""))):
+        return None
+    if not all(canonical_uuid(value.get(key)) for key in ("job_uid", "pod_uid")):
+        return None
+    if (not isinstance(value.get("pod"), str) or len(value["pod"]) > 253
+            or not value["pod"].startswith(value["job"] + "-")):
+        return None
+    if value.get("volume_uid") is not None and not canonical_uuid(value["volume_uid"]):
+        return None
+    container = value.get("container_id")
+    if container is not None and (not isinstance(container, str) or not 1 <= len(container) <= 256):
+        return None
+    head = value.get("source_head")
+    if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
+        return None
+    return {k: value.get(k) for k in ("job", "job_uid", "pod", "pod_uid", "source_head", "volume_uid", "container_id")}
+
+
+def receipt_signature(st):
+    return ident(st) + (st.st_mode, st.st_uid, st.st_gid, st.st_nlink, st.st_blocks)
+
+
+def unique_json_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def invalid_json_constant(_value):
+    raise ValueError("non-finite JSON constant")
+
+
+def strict_json(raw):
+    return json.loads(raw, object_pairs_hook=unique_json_pairs, parse_constant=invalid_json_constant)
+
+
+def private_document(directory, name, planned=None):
+    """Read one complete bounded private controller record, without atime
+    changes. A prefix, changed inode or permission mismatch proves no owner.
+    Never decode or print an arbitrary stream to infer its filename's run.
+    """
+    fd = None
+    try:
+        noatime = getattr(os, "O_NOATIME", 0)
+        if not noatime:
+            return None
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | noatime, dir_fd=directory)
+        st = os.fstat(fd)
+        signature = receipt_signature(st)
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077
+                or st.st_size > DOCUMENT_BYTES or (planned is not None and signature != receipt_signature(planned))):
+            return None
+        chunks, size = [], 0
+        while size <= DOCUMENT_BYTES:
+            chunk = os.read(fd, min(CHUNK, DOCUMENT_BYTES + 1 - size))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        if (size != st.st_size or receipt_signature(os.fstat(fd)) != signature
+                or receipt_signature(os.stat(name, dir_fd=directory, follow_symlinks=False)) != signature):
+            return None
+        raw = b"".join(chunks)
+        body = strict_json(raw)
+        return (body, signature) if isinstance(body, dict) else None
+    except (OSError, ValueError, RecursionError):
+        return None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def controller_bindings(directory, index):
+    """Canonical private admission + independent run-owner record, read once.
+    The file name locates a record; both bodies and registered native UIDs
+    must still agree before any receipt can be affiliated with that run.
+    """
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            match = CONTROLLER_RUN.fullmatch(entry.name)
+            if not match or not canonical_uuid(match[1]):
+                continue
+            read = private_document(directory, entry.name)
+            if read is None:
+                continue
+            body, signature = read
+            native = native_identity(body.get("native"))
+            if (type(body.get("schema")) is not int or body["schema"] != 1 or body.get("run") != match[1] or native is None
+                    or body.get("session") != native["job"] or body.get("source_head") != native["source_head"]
+                    or not isinstance(body.get("local_root"), str)):
+                continue
+            owner = private_document(directory, native["job"] + ".run-owner.json")
+            expected = {k: body[k] for k in ("run", "session", "local_root")}
+            if owner is None or owner[0] != expected:
+                continue
+            safe = {**expected, "schema": 1, "source_head": body["source_head"], "native": native,
+                    "owner_signature": owner[1]}
+            old = index.query("SELECT body FROM bindings WHERE session=?", (native["job"],)).fetchone()
+            encoded = json.dumps(safe, sort_keys=True)
+            if old is not None and old[0] != encoded:
+                index.query("UPDATE bindings SET conflict=1 WHERE session=?", (native["job"],))
+            else:
+                index.query("INSERT OR IGNORE INTO bindings VALUES(?,?,?,?,?,0)",
+                            (native["job"], body["run"], encoded, entry.name, json.dumps(signature)))
+
+
+def registered_controller_runs(index, record, max_reads):
+    """Bounded sanitized join cache. A CLOSED parent is not a binding. The
+    exact agent-run's worker_session must name the same full native identity.
+    Open references are protection only; absence never qualifies a reader.
+    """
+    joins, reads = {}, 0
+    if record is None:
+        return joins, reads
+    rows = index.query("SELECT session,run,body FROM bindings WHERE conflict=0 ORDER BY run")
+    for session, run, encoded in rows:
+        if reads >= min(max_reads, OWNER_CACHE):
+            break
+        reads += 1
+        code, body = record("/api/jobs/" + run)
+        if code != 200 or not isinstance(body, dict) or body.get("id") != run or body.get("kind") != "agent-run":
+            continue
+        binding = json.loads(encoded)
+        metadata = body.get("metadata")
+        declared = metadata.get("worker_session") if isinstance(metadata, dict) else None
+        if (not isinstance(declared, dict) or type(declared.get("schema")) is not int
+                or declared["schema"] != 1 or declared.get("run") != run
+                or declared.get("session") != session or native_identity(declared.get("native")) != binding["native"]):
+            continue
+        steps = body.get("steps")
+        if not isinstance(steps, list) or len(steps) > 4096:
+            continue
+        reported = [s for s in steps if isinstance(s, dict) and s.get("spec_slug") == "reported"]
+        if len(reported) > 1:
+            continue
+        done = bool(reported and reported[0].get("status") == "completed")
+        status = body.get("status")
+        if status not in ("open", "closed"):
+            continue
+        joins[session] = {"run": run, "reason": "run-open" if status != "closed" else
+                          ("run-unreported" if not done else "reader-unqualified"),
+                          "record": {"id": run, "status": status, "reported": done}}
+    if not joins:
+        return joins, reads
+    # Keep pages, not the whole open population. Full UUID token equality,
+    # not an eight-character prefix or a closed parent's label, protects it.
+    by_run = {j["run"]: j for j in joins.values()}
+    by_session = {session: join["run"] for session, join in joins.items()}
+    seen, offset, total, complete = set(), 0, None, False
+    for _ in range(OPEN_PAGES_MAX):
+        code, body = record(f"/api/jobs?terminal=false&full=true&limit={OPEN_PAGE}&offset={offset}")
+        if (code != 200 or not isinstance(body, dict) or type(body.get("total")) is not int
+                or not isinstance(body.get("data"), list) or len(body["data"]) > OPEN_PAGE
+                or body["total"] < 0 or (total is not None and total != body["total"])):
+            break
+        total = body["total"]
+        page = body["data"]
+        invalid = False
+        for row in page:
+            if not isinstance(row, dict) or not canonical_uuid(row.get("id")) or row["id"] in seen:
+                invalid = True
+                break
+            seen.add(row["id"])
+            text = json.dumps(row, sort_keys=True)
+            if len(text) > DOCUMENT_BYTES:
+                invalid = True
+                break
+            tokens = set(re.findall(r"(?<![0-9a-f-])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-f-])", text))
+            sessions = set(re.findall(r"(?<![a-z0-9])dev-build-[0-9a-f]{16}(?![0-9a-f])", text))
+            protected = (tokens & by_run.keys()) | {by_session[s] for s in sessions & by_session.keys()}
+            for run in protected:
+                refs = by_run[run].setdefault("referenced_by", [])
+                if len(refs) < SAMPLE:
+                    refs.append(row["id"])
+        if invalid:
+            break
+        offset += len(page)
+        if offset == total:
+            complete = True
+            break
+        if not page or offset > total:
+            break
+    for join in joins.values():
+        if not complete:
+            join.update(reason="owner-unread", why="open evidence dependencies were not read whole")
+        elif join.get("referenced_by"):
+            join["referenced_by"].sort()
+            join["reason"] = "referenced-by-open-record"
+    return joins, reads
+
+
+def inventory_root(work_mount, relative):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_NOATIME", 0)
+    if os.path.realpath(work_mount) != os.path.abspath(work_mount):
+        raise OSError("the work mount is not a canonical directory")
+    fd = os.open(work_mount, flags)
+    try:
+        for part in PurePosixPath(relative).parts:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def controller_owner(directory, name, planned, index, joins):
+    """Affiliation only. Native execution judgment stays with the published
+    receipt reader; this inventory never reconstructs a competing outcome.
+    """
+    binding_name = CONTROLLER_RUN.fullmatch(name)
+    execution, observation = EXEC_FILE.fullmatch(name), OBS_FILE.fullmatch(name)
+    if binding_name:
+        row = index.query("SELECT session,signature FROM bindings WHERE source=? AND conflict=0", (name,)).fetchone()
+        if row is None or tuple(json.loads(row[1])) != receipt_signature(planned):
+            return None, "binding", None
+        session = row[0]
+    else:
+        session = execution[1] if execution else observation[1] if observation else None
+    if session is None and name.endswith(".run-owner.json"):
+        session = name.removesuffix(".run-owner.json")
+    if session is None or not CONTROLLER_SESSION.fullmatch(session):
+        return None, "unsupported", None
+    row = index.query("SELECT body,source,signature FROM bindings WHERE session=? AND conflict=0", (session,)).fetchone()
+    if row is None or session not in joins:
+        return None, "unjoined", None
+    binding = json.loads(row[0])
+    def still_bound():
+        try:
+            return (receipt_signature(os.stat(row[1], dir_fd=directory, follow_symlinks=False)) == tuple(json.loads(row[2]))
+                    and receipt_signature(os.stat(session + ".run-owner.json", dir_fd=directory, follow_symlinks=False))
+                    == tuple(binding["owner_signature"]))
+        except OSError:
+            return False
+    if not still_bound():
+        return None, "changed-binding", None
+    if binding_name:
+        return joins.get(session), "binding", None
+    document = private_document(directory, name, planned)
+    if document is None or not still_bound():
+        return None, "unread", None
+    body = document[0]
+    if execution:
+        native = native_identity(body.get("session"))
+        if (body.get("run") != binding["run"] or body.get("id") != execution[2]
+                or native != binding["native"]
+                or body.get("completion") not in ("started", "observed", "interrupted", "unproven")):
+            return None, "native-mismatch", "unknown"
+        # Even an observed terminal alone is not this inventory's proof of
+        # the complete original pair. LOST/active/unjudged are never free.
+        return joins[session], "execution", "unknown"
+    if observation:
+        try:
+            raw = body.get("stdout_base64")
+            if (body.get("completion") != "observed" or type(body.get("exit")) is not int
+                    or body["exit"] != 0 or not isinstance(raw, str)):
+                return None, "observation-unproven", None
+            native = binding["native"]
+            targets = {"job": ("Job", native["job"], native["job_uid"]),
+                       "pod": ("Pod", native["pod"], native["pod_uid"]),
+                       "pvc": ("PersistentVolumeClaim", native["job"], native["volume_uid"])}
+            argv = body.get("argv")
+            if not isinstance(argv, list) or len(argv) != 5 or argv[0] != "get" or argv[1] not in targets:
+                return None, "observation-unbound", None
+            kind, expected_name, uid = targets[argv[1]]
+            if argv != ["get", argv[1], expected_name, "-o", "json"] or not canonical_uuid(uid):
+                return None, "observation-unbound", None
+            payload = strict_json(base64.b64decode(raw, validate=True))
+            metadata = payload.get("metadata") if isinstance(payload, dict) else None
+            if (not isinstance(metadata, dict) or payload.get("kind") != kind
+                    or metadata.get("uid") != uid or metadata.get("name") != expected_name):
+                return None, "observation-native-mismatch", None
+            return joins[session], "observation", None
+        except (ValueError, TypeError, binascii.Error, RecursionError):
+            return None, "observation-unread", None
+    expected = {key: binding[key] for key in ("run", "session", "local_root")}
+    return (joins[session], "run-owner", None) if body == expected else (None, "owner-mismatch", None)
+
+
+def controller_paths(directory, root_dev, out, uncertainty, parts=()):
+    """Depth-bounded descriptor walk, one entry at a time, no sorted store
+    listing or path-following race. Unexpected nested files are counted but
+    cannot acquire a flat controller record's ownership interpretation.
+    """
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                try:
+                    st = os.stat(entry.name, dir_fd=directory, follow_symlinks=False)
+                    path = (*parts, entry.name)
+                    if stat.S_ISDIR(st.st_mode):
+                        if len(path) >= WALK_DEPTH or st.st_dev != root_dev:
+                            out["scan_complete"] = False
+                            uncertainty["unreadable_dirs"] += 1
+                            continue
+                        child = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                                        | getattr(os, "O_NOATIME", 0), dir_fd=directory)
+                        try:
+                            if receipt_signature(os.fstat(child)) != receipt_signature(st):
+                                out["scan_complete"] = False
+                                uncertainty["vanished"] += 1
+                                continue
+                            yield from controller_paths(child, root_dev, out, uncertainty, path)
+                        finally:
+                            os.close(child)
+                    else:
+                        yield directory, entry.name, path, st
+                except OSError:
+                    out["scan_complete"] = False
+                    uncertainty["unreadable_dirs"] += 1
+    except OSError:
+        out["scan_complete"] = False
+        uncertainty["unreadable_dirs"] += 1
+
+
+def walk_controller_family(fam, work_mount, live, now, seen, uncertainty, record, max_reads):
+    out = {"name": fam["name"], "root": fam["root"], "owner": fam["owner"], "reader": fam["reader"],
+           "reader_evidence": fam["reader_evidence"], "settle_hours": fam["settle_hours"],
+           "completion": None, "action": None, "inventory_join": fam["inventory_join"],
+           "status": "read", "scan_complete": True, "preservation": "all retained; inventory only",
+           "execution_outcome_contract": "not judged here; the original native receipt reader remains authoritative",
+           "files": 0, "links": 0, "logical_bytes": 0, "allocated_bytes": 0, "hardlinked_paths": 0,
+           "by_primary_reason": {}, "units": [],
+           "units_omitted": {"units": 0, "files": 0, "logical_bytes": 0, "allocated_bytes": 0},
+           "samples": [], "_units": {}, "_partials": [], "_archives": 0, "_record_reads": 0}
+    root_fd = None
+    try:
+        root_fd = inventory_root(work_mount, fam["root"])
+        root_stat = os.fstat(root_fd)
+        trusted = root_stat.st_uid == os.getuid() and not root_stat.st_mode & 0o077
+        joins = {}
+        if fam["inventory_join"] == "controller-receipts" and trusted:
+            controller_bindings(root_fd, seen)
+            joins, out["_record_reads"] = registered_controller_runs(seen, record, max_reads)
+            bindings = seen.query("SELECT count(*) FROM bindings WHERE conflict=0").fetchone()[0]
+            out["controller_owner_reads"] = {
+                "budget": min(max(0, max_reads), OWNER_CACHE),
+                "attempted": out["_record_reads"],
+                "unattempted_bindings": max(0, bindings - out["_record_reads"])}
+        units = out["_units"]
+        for directory, name, parts, st in controller_paths(root_fd, root_stat.st_dev, out, uncertainty):
+            join, kind, outcome = None, "opaque", None
+            key = (st.st_dev, st.st_ino)
+            regular = stat.S_ISREG(st.st_mode)
+            allocated = 0
+            if regular:
+                if key in seen:
+                    out["hardlinked_paths"] += 1
+                else:
+                    seen.add(key)
+                    allocated = st.st_blocks * 512
+                if fam["inventory_join"] == "controller-receipts" and trusted and len(parts) == 1:
+                    join, kind, outcome = controller_owner(directory, name, st, seen, joins)
+            stable = receipt_signature(os.stat(name, dir_fd=directory, follow_symlinks=False)) == receipt_signature(st)
+            if not stable:
+                join, kind = None, "changed-during-read"
+                out["scan_complete"] = False
+                uncertainty["vanished"] += 1
+            unit_name = join["run"] if join else "unknown"
+            unit = units.setdefault(unit_name, {"unit": unit_name, "files": 0, "logical_bytes": 0,
+                                                "allocated_bytes": 0, "open_files": 0, "writers": [],
+                                                "newest_change": 0.0, "primary_reasons": {}, "_pending": [],
+                                                "execution_outcomes": {}, "record_kinds": {}})
+            if join:
+                unit["join"] = dict(join)
+            if not regular:
+                reason = "symlink-not-followed" if stat.S_ISLNK(st.st_mode) else "not-a-regular-file"
+                out["links"] += 1
+                account(out, unit, reason, 0, 0)
+                continue
+            changed = max(st.st_mtime, st.st_ctime)
+            writers = live["open_by"].get(key, [])
+            if writers:
+                reason = "open-writer"
+                unit["open_files"] += 1
+                for writer in writers:
+                    if writer not in unit["writers"] and len(unit["writers"]) < SAMPLE:
+                        unit["writers"].append(writer)
+            elif not live["complete"]:
+                reason = "liveness-unknown"
+            elif not stable:
+                reason = "owner-unread"
+            elif join:
+                reason = join["reason"]
+            elif fam["inventory_join"] == "opaque-receipt-archives":
+                reason = "reader-unqualified"
+            else:
+                reason = "owner-unjoined"
+            if not live["complete"]:
+                uncertainty["liveness_unknown_files"] += 1
+                uncertainty["liveness_unknown_bytes"] += allocated
+            for target in (out, unit):
+                target["files"] += 1
+                target["logical_bytes"] += st.st_size
+                target["allocated_bytes"] += allocated
+            unit["newest_change"] = max(unit["newest_change"], changed)
+            unit["record_kinds"][kind] = unit["record_kinds"].get(kind, 0) + 1
+            if outcome:
+                unit["execution_outcomes"][outcome] = unit["execution_outcomes"].get(outcome, 0) + 1
+            account(out, unit, reason, st.st_size, allocated)
+            sample = {"path": "/".join(parts), "kind": kind, "reason": reason}
+            out["samples"].append(sample)
+            out["samples"].sort(key=lambda s: s["path"])
+            del out["samples"][SAMPLE:]
+        current_fd = inventory_root(work_mount, fam["root"])
+        try:
+            current_root = receipt_signature(os.fstat(current_fd))
+        finally:
+            os.close(current_fd)
+        if (current_root != receipt_signature(root_stat)
+                or receipt_signature(os.fstat(root_fd)) != receipt_signature(root_stat)):
+            out["scan_complete"] = False
+            out["refusal"] = "controller directory changed during non-atomic inventory; no complete snapshot claimed"
+    except FileNotFoundError:
+        out["status"] = "absent" if root_fd is None else "incomplete"
+        out["scan_complete"] = root_fd is None
+    except (OSError, AccountingError) as error:
+        out.update(status="incomplete", scan_complete=False,
+                   refusal=f"inventory incomplete: {type(error).__name__}; uncounted bytes remain UNKNOWN")
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
+    if not out["scan_complete"]:
+        out["status"] = "incomplete"
+        # A descriptor may still name an old tree after a canonical ancestor
+        # moved. Retain the observed byte prefix, but withdraw its ownership
+        # claims rather than rendering historical group labels as current runs.
+        units = list(out["_units"].values())
+        if units:
+            unknown = {"unit": "unknown", "files": out["files"], "logical_bytes": out["logical_bytes"],
+                       "allocated_bytes": out["allocated_bytes"], "open_files": sum(u["open_files"] for u in units),
+                       "writers": sorted({w["pid"]: w for u in units for w in u["writers"]}.values(),
+                                         key=lambda w: w["pid"])[:SAMPLE],
+                       "newest_change": max(u["newest_change"] for u in units),
+                       "primary_reasons": {"owner-unread": sum(sum(u["primary_reasons"].values()) for u in units)},
+                       "_pending": [], "execution_outcomes": {}, "record_kinds": {}}
+            for unit in units:
+                for field in ("execution_outcomes", "record_kinds"):
+                    for key, count in unit[field].items():
+                        unknown[field][key] = unknown[field].get(key, 0) + count
+            out["_units"] = {"unknown": unknown}
+            out["by_primary_reason"] = {"owner-unread": {"files": out["files"] + out["links"],
+                                                       "logical_bytes": out["logical_bytes"],
+                                                       "allocated_bytes": out["allocated_bytes"]}}
+            for sample in out["samples"]:
+                sample["reason"] = "owner-unread"
+    return out
 
 
 def load_policy(path):
@@ -256,9 +782,15 @@ def load_policy(path):
         for key in ("owner", "reader_evidence"):
             if not fam[key].strip():
                 raise PolicyError(f"{where}: '{key}' is blank")
+        completion, action = fam.get("completion"), fam.get("action")
+        if "inventory_join" in fam:
+            if fam["inventory_join"] not in INVENTORY_JOINS:
+                raise PolicyError(f"{where}: unknown inventory-only join")
+            if fam["reader"] != "unmeasured" or any(
+                    key in fam for key in ("completion", "action", "archive_budget_mb", "archive_store")):
+                raise PolicyError(f"{where}: inventory-only joins grant no completion or archive action/budget")
         if "archive_store" in fam and (fam["archive_store"] != "filestore" or fam.get("action") != "archive"):
             raise PolicyError(f"{where}: archive_store must be filestore and needs action = archive")
-        completion, action = fam.get("completion"), fam.get("action")
         if completion is not None and completion not in COMPLETIONS:
             raise PolicyError(f"{where}: completion must be one of {', '.join(COMPLETIONS)}, got {completion!r}")
         if action is not None:
@@ -391,9 +923,11 @@ def account(out, unit, reason, logical, allocated):
     unit["primary_reasons"][reason] = unit["primary_reasons"].get(reason, 0) + 1
 
 
-def walk_family(fam, work_mount, live, now, seen, uncertainty):
+def walk_family(fam, work_mount, live, now, seen, uncertainty, record=None, max_reads=200):
     """Walk one family. Files whose reason waits on the completion join
     are held in `_pending` (per unit) and accounted after it."""
+    if fam.get("inventory_join"):
+        return walk_controller_family(fam, work_mount, live, now, seen, uncertainty, record, max_reads)
     out = {
         "name": fam["name"], "root": fam["root"], "owner": fam["owner"], "reader": fam["reader"],
         "reader_evidence": fam["reader_evidence"], "settle_hours": fam["settle_hours"],
@@ -402,6 +936,8 @@ def walk_family(fam, work_mount, live, now, seen, uncertainty):
         "by_primary_reason": {}, "units": [], "units_omitted": {"units": 0, "files": 0, "allocated_bytes": 0},
         "_units": {}, "_partials": [], "_archives": 0,
     }
+    if fam.get("inventory_join"):
+        out["inventory_join"] = fam["inventory_join"]
     here = Path(work_mount)
     for part in PurePosixPath(fam["root"]).parts:
         here = here / part
@@ -466,12 +1002,16 @@ def walk_family(fam, work_mount, live, now, seen, uncertainty):
                 account(out, unit, reason, 0, 0)
                 continue
             key = (st.st_dev, st.st_ino)
-            if key in seen:
-                allocated = 0
-                out["hardlinked_paths"] += 1
-            else:
-                seen.add(key)
-                allocated = st.st_blocks * 512
+            try:
+                if key in seen:
+                    allocated = 0
+                    out["hardlinked_paths"] += 1
+                else:
+                    seen.add(key)
+                    allocated = st.st_blocks * 512
+            except AccountingError:
+                out.update(status="incomplete", refusal="bounded inode accounting unavailable; uncounted bytes UNKNOWN")
+                return out
             changed = max(st.st_mtime, st.st_ctime)
             writers = live["open_by"].get(key)
             if not unit_allowed(fam, name):
@@ -523,19 +1063,41 @@ def curl_reader(curl, url, user, header=None, timeout=120):
     """A GET through the reclaim pass's own curl helper (boss-api-curl.sh,
     which waits out a deploy roll), signed as the pass and carrying its
     machine-token header file. Answers (http code, JSON body or None),
-    or (None, None) when nothing answered."""
+    (size refusal, None) at the response bound, or (None, None) when
+    nothing answered. A bound is not a server that answered nothing."""
     def read(path):
         argv = [curl, "-sS", "-H", f"x-boss-user: {user}"]
         if header:
             argv += ["-H", header]
         argv += ["-w", "\n%{http_code}", url.rstrip("/") + path]
+        process = None
         try:
-            done = subprocess.run(argv, capture_output=True, timeout=timeout)
+            process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            chunks, size, deadline = [], 0, time.monotonic() + timeout
+            with selectors.DefaultSelector() as ready:
+                ready.register(process.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not ready.select(remaining):
+                        return None, None
+                    chunk = os.read(process.stdout.fileno(), min(CHUNK, RESPONSE_BYTES + 1 - size))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    size += len(chunk)
+                    if size > RESPONSE_BYTES:
+                        return f"response exceeds {RESPONSE_BYTES} bytes", None
+            if process.wait(timeout=max(0.001, deadline - time.monotonic())) != 0:
+                return None, None
+            body, _, code = b"".join(chunks).rpartition(b"\n")
         except (OSError, subprocess.TimeoutExpired):
             return None, None
-        if done.returncode != 0:
-            return None, None
-        body, _, code = done.stdout.rpartition(b"\n")
+        finally:
+            if process is not None:
+                if process.poll() is None:
+                    process.kill()
+                process.wait()
+                process.stdout.close()
         try:
             code = int(code.strip())
         except ValueError:
@@ -1323,6 +1885,7 @@ def rank_units(out, units, unit_limit):
         out["units_omitted"]["units"] += 1
         out["units_omitted"]["files"] += u["files"]
         out["units_omitted"]["allocated_bytes"] += u["allocated_bytes"]
+        out["units_omitted"]["logical_bytes"] = out["units_omitted"].get("logical_bytes", 0) + u["logical_bytes"]
 
 
 def mount_reading(work_mount, reserve_bytes):
@@ -1338,17 +1901,34 @@ def mount_reading(work_mount, reserve_bytes):
     return reading
 
 
-def run_inventory(policy, work_mount, proc_root, now, reserve_bytes, unit_limit=40, record=None,
-                  manifest=None, act=False, max_reads=200, archive_store=None):
+def _inventory_pass(policy, work_mount, proc_root, now, reserve_bytes, unit_limit=40, record=None,
+                    manifest=None, act=False, max_reads=200, archive_store=None, seen=None):
     work_mount = Path(work_mount)
     live = read_liveness(proc_root)
     uncertainty = {"liveness_unknown_files": 0, "liveness_unknown_bytes": 0, "unreadable_dirs": 0,
                    "unreadable_sample": [], "vanished": 0, "other_filesystem": 0}
-    seen = set()
-    families = [walk_family(f, work_mount, live, now, seen, uncertainty) for f in policy["families"]]
+    seen = set() if seen is None else seen
+    families, inventory_families = [], []
+    for family in policy["families"]:
+        if family.get("inventory_join"):
+            inventory_families.append(family)
+        else:
+            families.append(walk_family(family, work_mount, live, now, seen, uncertainty,
+                                        record=record, max_reads=max_reads))
     waiting = [(fam["name"], name) for fam in families for name, u in fam["_units"].items() if u["_pending"]]
     joined, reads = join_units({name for _, name in waiting}, record, max_reads) if waiting else ({}, 0)
     joins = {(fam_name, name): joined[name] for fam_name, name in waiting}
+    # Inventory-only ownership must not consume the existing completion
+    # join's budget first (review cc09f6bf B2). It uses only the remainder;
+    # an exhausted budget keeps its ownership unknown, without extra reads.
+    controller_reads = 0
+    for family in inventory_families:
+        out = walk_family(family, work_mount, live, now, seen, uncertainty,
+                          record=record, max_reads=max(0, max_reads - reads - controller_reads))
+        controller_reads += out.get("_record_reads", 0)
+        families.append(out)
+    walked = {family["name"]: family for family in families}
+    families = [walked[family["name"]] for family in policy["families"]]
     plan, candidates = [], []
     by_name = {f["name"]: f for f in policy["families"]}
     for fam in families:
@@ -1366,11 +1946,17 @@ def run_inventory(policy, work_mount, proc_root, now, reserve_bytes, unit_limit=
             for key in into:
                 into[key] += t[key]
     acting = [f for f in policy["families"] if f.get("action") == "archive"]
+    accounting_complete = (not getattr(seen, "error", None)
+                           and all(f["status"] in ("read", "absent") and f.get("scan_complete", True) for f in families)
+                           and not any(uncertainty[k] for k in ("unreadable_dirs", "vanished", "other_filesystem")))
     policy_id = {"path": policy["path"], "version": policy["version"], "sha256": policy["sha256"]}
     report = {
         "schema": SCHEMA,
         "mode": "dry-run",
         "mutated": False,
+        "accounting_complete": accounting_complete,
+        "byte_scope": "regular-file observations; directory overhead excluded" if accounting_complete else
+                      "known partial regular-file observations; uncounted bytes UNKNOWN",
         "actions": ("none: " + (INVENTORY_ONLY if policy["version"] == 1 else "no family grants an action")
                     if not acting else "archive: " + ", ".join(f["name"] for f in acting)
                     + ("" if act else " (granted, but this is a dry run)")),
@@ -1388,7 +1974,7 @@ def run_inventory(policy, work_mount, proc_root, now, reserve_bytes, unit_limit=
         "totals": totals,
         "candidates": sorted(candidates, key=lambda c: (c["family"], c["unit"])),
         "candidate_bytes": sum(c["allocated_bytes"] for c in candidates),
-        "record_reads": reads,
+        "record_reads": reads + controller_reads,
         "uncertainty": uncertainty,
         "reasons": REASONS,
     }
@@ -1403,11 +1989,29 @@ def run_inventory(policy, work_mount, proc_root, now, reserve_bytes, unit_limit=
         archives_seen = sum(f["_archives"] for f in families)
         partials = [p for f in families if f["name"] in acting_names for p in f["_partials"]]
         report["mode"] = "act"
-        report["act"] = act_pass(ctx, fam_plan, archives_seen, partials, record, max_reads, proc_root)
+        if accounting_complete:
+            report["act"] = act_pass(ctx, fam_plan, archives_seen, partials, record, max_reads, proc_root)
+        else:
+            report["act"] = {"status": "refused", "refusal": "inventory incomplete; every original retained",
+                             "archived_files": 0, "logical_bytes": 0, "allocated_bytes_before": 0,
+                             "archive_allocated_bytes": 0, "saved_allocated_bytes": 0, "budget_bytes": 0,
+                             "refused": {}, "refused_sample": [], "archived_sample": [], "recovered": 0,
+                             "partials_cleared": 0, "conflicts": [], "manifest": str(manifest) if manifest else None}
         a = report["act"]
         report["mutated"] = bool(a["archived_files"] or a["recovered"] or a["partials_cleared"])
     report["retention"] = retention(report, {f["name"] for f in acting})
     return report
+
+
+def run_inventory(policy, work_mount, proc_root, now, reserve_bytes, unit_limit=40, record=None,
+                  manifest=None, act=False, max_reads=200, archive_store=None):
+    index = AccountingIndex() if any(f.get("inventory_join") for f in policy["families"]) else None
+    try:
+        return _inventory_pass(policy, work_mount, proc_root, now, reserve_bytes, unit_limit, record,
+                               manifest, act, max_reads, archive_store, seen=index)
+    finally:
+        if index is not None:
+            index.close()
 
 
 def retention(report, acting):
@@ -1448,6 +2052,8 @@ def retention(report, acting):
     rest = len(rows) - SAYS_ROWS
     says = (f"{reading}; {may}; retained, largest first: {named or 'nothing'}"
             + (f"; {rest} more in the report" if rest > 0 else ""))
+    if not report.get("accounting_complete", True):
+        says = "INCOMPLETE inventory, uncounted bytes UNKNOWN; " + says
     return {"shortfall_bytes": short, "freeable_bytes": freeable, "met": met, "retained": rows, "says": says}
 
 
@@ -1500,6 +2106,8 @@ def summary(report):
                   f"{len(a['conflicts'])} conflicts; ")
     else:
         head = "artifact-inventory: dry run, inventory only — "
+    if not report.get("accounting_complete", True):
+        head += "INCOMPLETE accounting, uncounted bytes UNKNOWN — "
     return (head + f"{t['files']} files, {gib(t['allocated_bytes'])} allocated "
             f"in {len(report['families'])} families; {len(report['candidates'])} candidates "
             f"({gib(report['candidate_bytes'])}); retained by reason: "

@@ -68,6 +68,71 @@ pub struct FileRef {
     /// `list_for` but still exists for audit. Bytes get GC'd
     /// separately (see Session 3).
     pub deleted_at: Option<DateTime<Utc>>,
+    /// Set when a packet's metadata names these bytes as evidence
+    /// (design 6ab85352 car 3, backlog 4f8783fb): a pinned row refuses
+    /// its detach and the GC sweep keeps its bytes. Absent on the
+    /// `content.file.attached` payload — a row is attached unpinned and
+    /// pinned by its own `content.file.pinned` event — so an older
+    /// payload or reader sees exactly the shape it always did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<FilePin>,
+}
+
+/// Who holds a file as evidence: the packet whose metadata references
+/// its bytes through `$evidence`, the key that reference sits under,
+/// and who recorded the pin when. A pin is never released — evidence is
+/// permanent — so the FIRST pin is the one a row keeps, and a second
+/// referrer's pin is an idempotent no-op (`PinOutcome::AlreadyPinned`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilePin {
+    pub packet: String,
+    pub key: String,
+    pub pinned_by: String,
+    pub pinned_at: DateTime<Utc>,
+}
+
+impl FilePin {
+    /// Both adapters refuse a pin naming no packet or no key before
+    /// writing anything: a pin nobody can trace to its reference is
+    /// the unexplained hold the pin exists to replace.
+    pub fn validate(&self) -> Result<(), crate::files::error::FileError> {
+        if self.packet.trim().is_empty() || self.key.trim().is_empty() {
+            return Err(crate::files::error::FileError::Validation(
+                "a pin names the packet and the metadata key that reference the bytes".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// What `FileRepository::pin` did: pinned the row now (one
+/// `content.file.pinned` event), or found it already pinned (no event;
+/// the row answers the pin it already had).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinOutcome {
+    Pinned(FileRef),
+    AlreadyPinned(FileRef),
+}
+
+/// The words of a refused detach of a pinned row, spelled once so the
+/// two adapters cannot word it differently (CLAUDE.md §9a). It names
+/// the referencing packet and key, which is what a person needs to go
+/// read why the bytes are held.
+pub fn pinned_refusal(id: uuid::Uuid, pin: &FilePin) -> String {
+    format!(
+        "file {id} is pinned as evidence: packet {} references its bytes under key {} \
+         (pinned {} by {}); evidence bytes are never detached",
+        pin.packet,
+        pin.key,
+        pin.pinned_at.to_rfc3339(),
+        pin.pinned_by
+    )
+}
+
+/// The words of a refused pin on a detached row: bytes already on
+/// their way to the GC sweep cannot become evidence.
+pub fn detached_pin_refusal(id: uuid::Uuid) -> String {
+    format!("file {id} is detached; a detached file cannot be pinned as evidence")
 }
 
 /// Pre-insert shape — the caller (Session 2's HTTP handler) fills
@@ -124,6 +189,7 @@ impl FileRefDraft {
             uploaded_by: self.uploaded_by,
             uploaded_at: self.uploaded_at,
             deleted_at: None,
+            pin: None,
         }
     }
 }

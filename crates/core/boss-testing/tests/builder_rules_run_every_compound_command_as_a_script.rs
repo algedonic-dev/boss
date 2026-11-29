@@ -167,22 +167,48 @@ fn rule_zero_names_the_words_that_send_a_boss_verb_to_a_script() {
     }
 }
 
-/// A command the rules show outside rule 0 must not carry a runner word:
-/// the guard refuses it as one command, so it belongs in a script, and
-/// rule 0 is the one place the word may stand (backlog a057aa5d).
+/// Every agent rules document follows the same command-shape contract.
+/// The builder's rule 0 describes the refused forms. Inline and fenced
+/// examples elsewhere show invocations and must pass the runner-word check.
 #[test]
 fn no_command_the_rules_show_carries_a_word_the_guard_reads_as_a_runner() {
-    let text = rules();
-    let zero = rule_zero(&text).unwrap_or_default();
-    let judged = text.replacen(zero, "", 1);
-    let refused: Vec<String> = spans(&judged)
-        .into_iter()
-        .filter(|span| carries_a_runner_word(span))
-        .map(|span| format!("`{span}`"))
+    let mut documents: Vec<_> = std::fs::read_dir(repo_root().join("infra/platform/documents"))
+        .expect("agent rules directory is readable")
+        .map(|entry| {
+            entry
+                .expect("agent rules directory entry is readable")
+                .path()
+        })
+        .filter(|path| path.to_string_lossy().ends_with("-rules.md"))
         .collect();
+    documents.sort();
+    let mut refused = Vec::new();
+    for path in documents {
+        let text = std::fs::read_to_string(&path).expect("agent rules document is readable");
+        let judged = if path.ends_with("builder-rules.md") {
+            text.replacen(rule_zero(&text).expect("builder rule 0 is present"), "", 1)
+        } else {
+            text
+        };
+        // Indented Markdown templates are script contents. Inline spans and
+        // fenced command examples are presented to the reader as invocations.
+        for (index, part) in judged.split("```").enumerate() {
+            let examples = if index % 2 == 0 {
+                spans(part)
+            } else {
+                part.lines().skip(1).collect()
+            };
+            refused.extend(
+                examples
+                    .into_iter()
+                    .filter(|span| carries_a_runner_word(span))
+                    .map(|span| format!("{}: `{span}`", path.display())),
+            );
+        }
+    }
     assert!(
         refused.is_empty(),
-        "{RULES} shows a command carrying `complete` or `eval` as a whole word, \
+        "Agent rules show a command carrying `complete` or `eval` as a whole word, \
          which the worktree guard refuses even as ONE command — show it as a \
          script written with the Write tool and run by absolute path (rule 0, \
          backlog a057aa5d):\n  {}",
@@ -343,4 +369,37 @@ fn no_command_the_rules_show_is_a_shape_the_worktree_guard_refuses() {
          the Write tool and run by absolute path (rule 0, backlog 68535488):\n  {}",
         refused.join("\n  ")
     );
+}
+
+/// Rule 7 names the one route a scratch probe takes into the worker:
+/// `dev-build exec --stdin <session> -- bash -s < <scratch>/probe.sh`.
+/// MEASURED 2026-11-21 (backlog e5ac0174, analyst run 5191b631): with no
+/// route named, builders put the probe into `target/` (refused, exit 75,
+/// run ce41d7bd) or at an untracked source path (the next pre-flight
+/// refused it, 980e6936 and 4479e235), and of 11 runs that said where
+/// they rehearsed, none named the command and no two used the same one.
+#[test]
+fn rule_seven_rehearses_a_probe_in_the_worker_through_exec_stdin() {
+    let text = rules();
+    let start = text.find("\n7. ").map(|i| i + 1).unwrap_or_default();
+    let end = text[start..]
+        .find("\n8. ")
+        .map(|i| i + start)
+        .unwrap_or(text.len());
+    let seven = &text[start..end];
+    for phrase in [
+        "exec --stdin <session> -- bash -s < <scratch>/probe.sh",
+        "probe-main.sh",
+        "sha256",
+        "target/",
+        "infra/dev/probe-rehearsal",
+        "stand-in",
+    ] {
+        assert!(
+            seven.contains(phrase),
+            "rule 7 of {RULES} must say `{phrase}`: a scratch probe rehearses in the \
+             worker through dev-build exec --stdin, with nothing put into its tree \
+             (backlog e5ac0174):\n{seven}"
+        );
+    }
 }

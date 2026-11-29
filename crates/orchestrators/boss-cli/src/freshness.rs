@@ -1021,13 +1021,25 @@ fn replay_once(repo: &Path, branch: &str) -> anyhow::Result<Replay> {
     } else {
         vec!["push", "-q", &lease, "origin", &target]
     };
-    let push = crate::git_auth::command()
-        .arg("-C")
-        .arg(&tmp_str)
-        .args(&push_args)
-        .output()
-        .context("pushing the replayed branch")?;
+    // No hook of this push is handed a credential. The checkout's own
+    // (infra/git-hooks/pre-push, tree code) do not run at all: no git
+    // `git_auth` builds runs one, and the gate this replay is for runs
+    // the checks (backlog 954b9a08). The hooks of a remote that is a path
+    // do run, under this command, so the header goes only to an http
+    // remote, and the machine token's directory is an empty one (backlog
+    // ffd4454a) that lives until the push has exited.
+    let url = git(&["remote", "get-url", "--push", "origin"])
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    let pushed = crate::door_env::NoTokenInReach::new().and_then(|no_token| {
+        let mut push = crate::git_auth::command_to(url.as_deref().unwrap_or_default());
+        push.arg("-C").arg(&tmp_str).args(&push_args);
+        no_token
+            .unrouted(&mut push)
+            .output()
+            .context("pushing the replayed branch")
+    });
     cleanup(&git);
+    let push = pushed?;
     let short = |s: &str| s[..8.min(s.len())].to_string();
     let how = if merge_forward {
         "as a fast-forward of"
@@ -1699,6 +1711,163 @@ mod tests {
             1,
             "the temporary worktree is gone: {wts}"
         );
+    }
+
+    /// NO HOOK OF THE PUSH IS HANDED A CREDENTIAL (backlog 954b9a08, and
+    /// ffd4454a before it). `git push` runs the checkout's `pre-push`,
+    /// and infra/git-hooks/pre-push runs the pre-flight — every lint and
+    /// pin of the tree — whenever `core.hooksPath` names it; the replay's
+    /// own worktree, pick and merge run others. Handed this process's
+    /// environment, that tree code could read the forge WRITE header out
+    /// of `GIT_CONFIG_VALUE_n`, and reach the machine token.
+    ///
+    /// The forge is a local bare repository, and the replay runs in a
+    /// child of this test, holding synthetic credentials the way the
+    /// conductor holds its own. Every hook here records its name, whether
+    /// any of those values is in its environment, and what it would find
+    /// in the token directory: never a value.
+    #[test]
+    fn no_hook_of_the_rebase_push_is_handed_a_credential() {
+        const INNER: &str = "BOSS_REBASE_HOOKS_INNER";
+        const MARK: &str = "synthetic-rebase-credential";
+        const CLIENT: [&str; 8] = [
+            "pre-push",
+            "post-checkout",
+            "pre-commit",
+            "prepare-commit-msg",
+            "commit-msg",
+            "post-commit",
+            "reference-transaction",
+            "post-index-change",
+        ];
+        if let Some(clone) = std::env::var_os(INNER) {
+            // The forge itself, an http remote, is still handed the header.
+            let carries = |url| {
+                let git = crate::git_auth::command_to(url);
+                git.get_envs().any(|(k, _)| k == "GIT_CONFIG_COUNT")
+            };
+            assert!(carries("http://forge.test/david/boss.git"));
+            assert!(!carries("/srv/boss.git"));
+            rebase_onto_main(Path::new(&clone), "car/disjoint").expect("a disjoint car replays");
+            return;
+        }
+        let f = Forge::build("boss-cli-freshness-rebase-push-hook");
+        // Beside the clone, not in it: nothing of the test's own is left
+        // untracked in the checkout the verb replays from.
+        let root = f.clone.parent().expect("the fixture root");
+        let path = |p: &Path| p.to_str().expect("utf8 path").to_string();
+        let (bare, hooks) = (root.join("forge.git"), root.join("client-hooks"));
+        let (client, server) = (root.join("client-saw"), root.join("server-saw"));
+        let origin = path(&root.join("forge"));
+        Forge::git(root, &["clone", "-q", "--bare", &origin, &path(&bare)]);
+        Forge::git(&f.clone, &["config", "remote.origin.url", &path(&bare)]);
+        let recorder = |hook: &str, seen: &Path| {
+            format!(
+                "#!/bin/sh\nleak=no\ncase \"$(env)\" in *{MARK}*) leak=yes ;; esac\n\
+                 d=\"$BOSS_MACHINE_TOKEN_DIR\"\n[ -d \"$d\" ] && e=yes || e=no\n\
+                 n=$(ls -A \"$d\" 2>/dev/null | wc -l | tr -d ' ')\n\
+                 printf '%s leak=%s dir=%s entries=%s hosts=%s\\n' {hook} \"$leak\" \"$e\" \"$n\" \
+                 \"${{BOSS_MACHINE_TOKEN_HOSTS-unset}}\" >> '{}'\n",
+                seen.display()
+            )
+        };
+        boss_testing::scratch::create_dir(&hooks);
+        for hook in CLIENT {
+            boss_testing::scratch::write_exec(&hooks.join(hook), &recorder(hook, &client));
+        }
+        for hook in ["pre-receive", "update", "post-receive"] {
+            boss_testing::scratch::write_exec(
+                &bare.join("hooks").join(hook),
+                &recorder(hook, &server),
+            );
+        }
+        // Set in the clone's own config, so an operator's global
+        // hooksPath (f1fc2f9a) cannot send the push to another hook.
+        Forge::git(&f.clone, &["config", "core.hooksPath", &path(&hooks)]);
+        // The credentials a holder has: the forge token file, the machine
+        // token's directory and its old variable, and a parent's own
+        // `GIT_CONFIG_*` entry.
+        let tokens = root.join("machine-token");
+        boss_testing::scratch::create_dir(&tokens);
+        boss_testing::scratch::write_file(&tokens.join("current"), MARK);
+        boss_testing::scratch::write_file(&root.join("forge.token"), MARK);
+        let holding = |cmd: &mut std::process::Command| {
+            cmd.env("BOSS_TRAIN_FORGE_TOKEN_FILE", root.join("forge.token"))
+                .env("BOSS_TRAIN_FORGE_URL", "http://forge.test")
+                .env(boss_core::machine_token::TOKEN_DIR_ENV, &tokens)
+                .env(boss_core::machine_token::HOSTS_ENV, "192.0.2.34")
+                .env("BOSS_MACHINE_TOKEN", MARK)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1");
+        };
+        let saw = |seen: &Path| {
+            let text = std::fs::read_to_string(seen).unwrap_or_default();
+            let _ = std::fs::remove_file(seen);
+            text
+        };
+        let _ = (saw(&client), saw(&server));
+
+        // The control: a plain git holding the header the way this verb's
+        // did. Both hooks run and both see it, so this fixture can fail.
+        let auth = crate::git_auth::ForgeAuth {
+            forge: "http://forge.test/".to_string(),
+            value: format!("Authorization: token {MARK}"),
+        };
+        let mut control = std::process::Command::new("git");
+        holding(&mut control);
+        control.env_remove("BOSS_MACHINE_TOKEN");
+        crate::git_auth::apply_at(&mut control, &auth, 0);
+        let out = control
+            .arg("-C")
+            .arg(&f.clone)
+            .args(["push", "-q", "origin", "HEAD:refs/heads/control"])
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "the control's push failed");
+        for (hook, seen) in [("pre-push", saw(&client)), ("post-receive", saw(&server))] {
+            assert!(
+                seen.contains(&format!("{hook} leak=yes dir=yes entries=1")),
+                "the control's {hook} saw no credential, so this fixture catches none: {seen}"
+            );
+        }
+
+        let name = module_path!()
+            .split_once("::")
+            .map(|(_, m)| format!("{m}::no_hook_of_the_rebase_push_is_handed_a_credential"))
+            .expect("a crate's module");
+        let before = Forge::forge_head(&bare, "car/disjoint");
+        let mut inner =
+            std::process::Command::new(std::env::current_exe().expect("this test's binary"));
+        holding(&mut inner);
+        let out = inner
+            .args(["--exact", &name, "--nocapture"])
+            .env(INNER, &f.clone)
+            .output()
+            .expect("re-run this test");
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            out.status.success() && said.contains("1 passed"),
+            "{said}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_ne!(
+            Forge::forge_head(&bare, "car/disjoint"),
+            before,
+            "the replay was pushed, so its hooks had their chance"
+        );
+        assert_eq!(saw(&client), "", "a hook of the checkout ran");
+        // The forge's own hooks do run, here, under the push.
+        let seen = saw(&server);
+        assert!(
+            seen.contains("post-receive "),
+            "the forge's hook ran: {seen}"
+        );
+        for line in seen.lines() {
+            assert!(
+                line.ends_with("leak=no dir=yes entries=0 hosts=unset"),
+                "a hook of the push was handed a credential: {seen}"
+            );
+        }
     }
 
     impl Forge {

@@ -7,7 +7,11 @@ widened by `202609030800` and `202609031000`, narrowed by
 `20260918102236`): `name`, `version`, `status`, `max_red_trains`,
 `stall_hours`, `consist_budget_secs`, `consist_output_budget`,
 `consist_files_named`, `skip_reason_file_budget`, `blip_cause_budget`,
-`ci_host_floor_gb`, `gate_max_concurrent`, and `channels`. There is one policy,
+`ci_host_floor_gb`, `gate_max_concurrent`, `car_gate_age_bound_mins` (since
+v13, backlog 7c2ad89b: minutes a car gate waits before it goes before the
+dock's re-gates), `held_review_bound` (since v16, backlog 544984e5: cars
+held for review at or over which `boss dispatch` judges a review owed on a
+car as urgent work), and `channels`. There is one policy,
 `train-conductor`, because there is one delivery pipeline; **the
 version is what moves.** Changing the policy is bumping its `version`.
 

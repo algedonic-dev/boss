@@ -217,7 +217,7 @@ fn the_push_waits_for_an_exit_zero() {
 fn the_preflight_says_how_it_outlives_the_foreground_bound() {
     let text = rules();
     let sixteen = rule(&text, 16);
-    for want in ["preflight.rc", "600", "background", "no verdict"] {
+    for want in ["preflight-N.rc", "600", "background", "no verdict"] {
         assert!(
             sixteen.contains(want),
             "rule 16 of {RULES} must say how the pre-flight outlives the harness's \
@@ -230,4 +230,124 @@ fn the_preflight_says_how_it_outlives_the_foreground_bound() {
         "rule 9 of {RULES} forbids background tasks and must name rule 16's \
          pre-flight as the one it allows: {nine}"
     );
+}
+
+/// Rule 16 names the one way a builder waits on a pre-flight that
+/// outlives the foreground bound — the rc file its own script writes,
+/// the handle its harness gave it, or a PID its own shell still holds —
+/// and forbids the pattern wait by name, with the reason it never ends.
+///
+/// MEASURED 2026-11-09 19:45Z (backlog 7680717f): about 40 bash
+/// processes in the dev pod, 11 to 46 hours old, each a `pgrep -f`
+/// loop on `run-<id>/preflight.sh` or `infra/gate.sh --lint`. The
+/// loop's own command line carries the pattern, so pgrep matched the
+/// loop and it never ended; the harness refused the conductor's kill.
+/// The rule told builders to wait for the harness's notice and said
+/// nothing about a wait sooner than that, so each invented one.
+#[test]
+fn the_preflight_is_waited_on_by_what_the_run_wrote_never_by_a_pattern() {
+    let sixteen = rule(&rules(), 16);
+    for want in [
+        "7680717f",
+        "pgrep -f",
+        "own command line",
+        "preflight-N.rc",
+        "FOREGROUND",
+        "handle",
+        "wait $pid",
+        "tail --pid",
+    ] {
+        assert!(
+            sixteen.contains(want),
+            "rule 16 of {RULES} must name how a builder waits on its pre-flight \
+             and forbid the self-matching pattern wait (`{want}`; backlog \
+             7680717f): {sixteen}"
+        );
+    }
+}
+
+/// The foreground wait ENDS, and what it reads is the CURRENT attempt's.
+///
+/// Review fe6173e1 (car 88c2ef9e, 2026-11-26) held the first wording:
+/// it said to run the waiter again on its 75 with no point at which the
+/// 75s stop, so a pre-flight that lost its client before writing its rc
+/// file had no exit; it did not tell the waiter's own timeout from the
+/// pre-flight's 75 (an exec-auto refusal); and one fixed `preflight.rc`
+/// for the whole run let a first attempt that outlived its waiter write
+/// 0 after a second was launched, so the second's waiter read the first
+/// one's zero as its own verdict, which is not what rule 6 lets a push
+/// stand on. So each attempt writes its own numbered file, the cutoff is
+/// the harness's notice that the attempt ended or a fixed bound, and a
+/// cutoff without a number is a stop with one further attempt at most.
+#[test]
+fn the_preflight_wait_ends_and_reads_only_its_own_attempt() {
+    let sixteen = rule(&rules(), 16);
+    assert!(
+        !sixteen.contains("preflight.rc"),
+        "rule 16 of {RULES} names one unnumbered rc file for every attempt, so a \
+         waiter can read an older attempt's 0 as its own (review fe6173e1): {sixteen}"
+    );
+    for want in [
+        // the completion file is bound to one attempt
+        "preflight-N.sh",
+        "preflight-N.rc",
+        "older attempt",
+        // the waiter's 75 is not the pre-flight's result
+        "waiter's own timeout",
+        "run the waiter again, not the pre-flight",
+        // a finite overall wait, cut off by the harness's terminal state
+        "cutoff",
+        "notice that attempt N ended",
+        "45 min",
+        // an explicit stop on a missing result at that cutoff
+        "attempt N+1 once",
+        "STOP",
+        "do not push",
+    ] {
+        assert!(
+            sixteen.contains(want),
+            "rule 16 of {RULES} must end the pre-flight wait and bind its verdict \
+             to the attempt it judges (`{want}`; review fe6173e1): {sixteen}"
+        );
+    }
+}
+
+/// No text a brief renders shows `pgrep` except to forbid it: every
+/// sentence naming it in a rules document, or in the boss-cli source
+/// that renders a brief, says never. One example of the loop is what a
+/// builder copies (backlog 7680717f).
+#[test]
+fn no_brief_text_shows_a_pattern_wait() {
+    let docs = repo_root().join("infra/platform/documents");
+    let src = repo_root().join("crates/orchestrators/boss-cli/src");
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&docs)
+        .expect("the rules documents are readable")
+        .chain(std::fs::read_dir(&src).expect("the boss-cli source is readable"))
+        .map(|e| e.expect("a directory entry").path())
+        .filter(|p| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            name.ends_with(".md")
+                || name == "documents.rs"
+                || (name.ends_with(".rs")
+                    && (name.starts_with("brief") || name.starts_with("dispatch")))
+        })
+        .collect();
+    files.sort();
+    assert!(
+        files.iter().any(|p| p.ends_with("builder-rules.md"))
+            && files.iter().any(|p| p.ends_with("brief.rs")),
+        "the scan must reach the builder rules and brief.rs, else it proves \
+         nothing: {files:?}"
+    );
+    for path in files {
+        let text = std::fs::read_to_string(&path).expect("a brief source is readable");
+        for sentence in text.split(['\n', '.']) {
+            assert!(
+                !sentence.contains("pgrep") || sentence.to_lowercase().contains("never"),
+                "{} shows `pgrep` without forbidding it — a pattern wait matches \
+                 its own command line and never ends (backlog 7680717f): {sentence}",
+                path.display()
+            );
+        }
+    }
 }

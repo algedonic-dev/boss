@@ -61,7 +61,7 @@ fn build_app(policy: Arc<dyn PolicyClient>) -> (Router, Arc<InMemoryJobs>) {
     let step_registry = Arc::new(StepRegistry::v1());
     let state = JobsApiState {
         step_registry,
-        presence_key: Some(Arc::new(boss_jobs::http::PresenceKey::fixed(
+        gateway_verifier: Some(Arc::new(boss_jobs::http::FixtureGatewayVerifier::new(
             PRESENCE_KEY.to_vec(),
         ))),
         ..JobsApiState::minimal(

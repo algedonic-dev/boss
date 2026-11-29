@@ -2,9 +2,12 @@
 # triggers — see disk-floor-sweep.sh for the exact order and the hard
 # bounds:
 #   * EVERY run prunes the SYSTEM daemon's per-train `boss-ci:<sha>`
-#     images older than six hours (keeping the newest three). Nothing
-#     else ever removes one, and until 2026-09-10 only a below-floor run
-#     did: 81GB of them on 2026-09-05 (backlog e5dc60e4).
+#     images older than six hours (keeping the newest three). Until
+#     2026-09-10 only a below-floor run did: 81GB of them on 2026-09-05
+#     (backlog e5dc60e4). CI has tagged by recipe stamp, not by commit,
+#     since 2026-10-18 (backlog 399ee6c3), so this pass now collects only
+#     sha tags left from before; a retired recipe's `boss-ci:<stamp>`
+#     image is unused, and the below-floor pass takes it.
 #   * BELOW BOSS_DISK_FLOOR_GB it goes on to the emergency remediations,
 #     regenerable caches only, stopping as soon as the floor is met.
 # An unmet floor after every bounded remediation is a FAILED unit,

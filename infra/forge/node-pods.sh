@@ -17,6 +17,8 @@
 #
 #   pod <namespace>/<name> <phase> image <image>[,<image>…] [init <image>[,…]] owner <kind name>
 #
+# then each counted pod's request and, beside it, what the kubelet says
+# it uses (both blocks are described where they are printed, below),
 # and a closing line counting them by phase. The list is the API server's
 # own filter (`--field-selector spec.nodeName=<node>`) and never a scan.
 #
@@ -36,6 +38,8 @@ ME=node-pods
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=infra/forge/cluster-node-lib.sh
 . "$HERE/cluster-node-lib.sh"
+# shellcheck source=infra/lib/jq.sh
+. "$HERE/../lib/jq.sh"
 
 [ $# -eq 1 ] || node_refuse "usage: node-pods.sh <node> — the node and nothing else"
 NODE="$1"
@@ -109,7 +113,7 @@ echo
 # quantity this reader cannot parse, is CANNOT ANSWER and exit 1 — never
 # a sum that counted the unread as nothing.
 # shellcheck disable=SC2016 # jq's $vars, not the shell's
-REQ_JQ='
+DEFS_JQ='
 def qty:
   if . == null then 0
   else (tostring) as $t
@@ -130,13 +134,17 @@ def effective($r):
   | ([$i.init, $main + $i.side] | max) + ((.spec.overhead // {})[$r] | qty);
 def r2: (. * 100 | round) / 100;
 def gib: . / 1073741824 | r2;
-($node[0].status.allocatable // {}) as $a
-| if ($a.cpu == null or $a.memory == null) then error("the Node \($name) reports no allocatable cpu and memory") else . end
-| [.items[]
+def counted: [.items[]
    | select((.status.phase // "Unknown") as $p | $p != "Succeeded" and $p != "Failed")
    | {ref: "\(.metadata.namespace)/\(.metadata.name)", phase: (.status.phase // "Unknown"),
       cpu: effective("cpu"), mem: effective("memory")}]
-| sort_by([-.cpu, .ref]) as $pods
+  | sort_by([-.cpu, .ref]);
+'
+# shellcheck disable=SC2016 # jq's $vars, not the shell's
+REQ_JQ="$DEFS_JQ"'
+($node[0].status.allocatable // {}) as $a
+| if ($a.cpu == null or $a.memory == null) then error("the Node \($name) reports no allocatable cpu and memory") else . end
+| counted as $pods
 | ($pods | map(.cpu) | add // 0) as $cpu
 | ($pods | map(.mem) | add // 0) as $mem
 | ($a.cpu | qty) as $acpu | ($a.memory | qty) as $amem
@@ -151,5 +159,108 @@ if ! jq -r --slurpfile node "$WORK/node.json" --arg name "$NODE" "$REQ_JQ" \
 fi
 echo "== requests on $NODE (the pods the scheduler counts; largest CPU first) =="
 cat "$WORK/requests"
+echo
+
+# WHAT THE PODS USE, BESIDE WHAT THEY ASK (backlog 3469d336). A dev-build
+# worker asks 2.5 vCPU and 5Gi (its worker 2 / 4Gi and its postgres
+# 500m / 1Gi, infra/dev/dev-build.py), and w-1 admits four of them by that
+# request (engineering.toml v9) — a number no one ever compared with what
+# a worker uses, because no door read it: this verb printed requests
+# only, and the kubelet's /stats/summary, which the forge's door reads
+# for disks (node-disk-usage) and for the stack (read-stack-memory), was
+# never read for the pods a request is charged to. So, for every pod the
+# scheduler counts, in the order above:
+#
+#   uses <namespace>/<name> <phase> cpu now <cores> avg <cores> request <cores> memory now <GiB>Gi request <GiB>Gi
+#   used cpu now <sum> of <sum> requested, memory now <sum>Gi of <sum>Gi requested, on <k> of <n> pod(s) read
+#
+# `cpu now` is the kubelet's usageNanoCores (a rate over its last
+# housekeeping window); `avg` is the pod cgroup's cumulative
+# usageCoreNanoSeconds over its age (cpu.time less startTime), so one
+# read carries a whole build's mean; `memory now` is the working set.
+# The working set is NOT a peak, and the header says so: memory.peak is
+# a cgroup file the summary does not carry, so a peak needs readings
+# taken through a build, not one. The sums put the read pods' use beside
+# the READ pods' request, so a Pending gate the kubelet has no reading
+# for cannot make the box look idle.
+#
+# NO EVIDENCE IS NOT A ZERO: a pod the summary holds no reading for is a
+# `uses … unread` line, never a 0, and is left out of both sums; a kubelet
+# that does not answer, or a summary that is not this node's, prints the
+# block as `(unread)` with the reason and no sum at all. The requests above
+# stand either way — they are the API server's answer, and join-a-node,
+# which reads this verb for a node's pods, does not need the kubelet.
+# shellcheck disable=SC2016 # jq's $vars, not the shell's
+USE_JQ="$DEFS_JQ"'
+def secs: if . == null then null else (tostring | sub("\\.[0-9]+Z$"; "Z") | try fromdateiso8601 catch null) end;
+# Keep both source clocks for subsequent worker evidence. The display
+# rows above this evidence still serve older name-based readers; only
+# the separately prefixed records have a matching inventory UID.
+def evidence_time:
+  strings | select(test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"))
+  | sub("\\.[0-9]+Z$"; "Z") as $second
+  | select(try (($second | fromdateiso8601 | todateiso8601) == $second) catch false);
+def evidence_count:
+  numbers | select(. >= 0 and . <= 9007199254740991 and floor == .);
+def pod_key: "\(.namespace)/\(.name)";
+def unique_by_key(key):
+  group_by(key) | map(select(length == 1) | {key: (.[0] | key), value: .[0]}) | from_entries;
+def worker_samples($summary):
+  [.items[] | .metadata + {phase: .status.phase, node: .spec.nodeName}] as $inventory
+  | [$inventory[] | select(.namespace == "boss-dev" and .phase == "Running"
+      and .node == $summary.node.nodeName and .labels["boss.dev/purpose"] == "isolated-build")] as $workers
+  | if ($workers | length) > 32 then "pod samples unread — isolated worker census exceeds 32 rows"
+    else
+      ($inventory | unique_by_key(pod_key)) as $pod_names
+      | ([$inventory[] | select(.uid | strings | length > 0)] | unique_by_key(.uid)) as $pod_uids
+      | ($summary.pods | unique_by_key(.podRef | pod_key)) as $samples
+      | $workers[] as $worker
+      | ($worker | pod_key) as $key
+      | select($worker.uid | strings | length > 0)
+      | select($pod_names[$key] != null and $pod_uids[$worker.uid] != null)
+      | $samples[$key] as $sample
+      | select($sample.podRef.uid == $worker.uid)
+      | ($sample.cpu.time | evidence_time) as $cpu_at
+      | ($sample.memory.time | evidence_time) as $memory_at
+      | ($sample.cpu.usageNanoCores | evidence_count) as $cpu
+      | ($sample.memory.workingSetBytes | evidence_count) as $memory
+      | {node: $worker.node, namespace: $worker.namespace, name: $worker.name, uid: $worker.uid,
+          cpu: {time: $cpu_at, usageNanoCores: $cpu},
+          memory: {time: $memory_at, workingSetBytes: $memory}}
+      | "pod-sample-v1 \(tojson)"
+    end;
+($summary[0]) as $s
+| ([$s.pods[]? | {key: "\(.podRef.namespace)/\(.podRef.name)", value: .}] | from_entries) as $by
+| [counted[] | $by[.ref] as $p
+   | . + {held: ($p != null),
+          now: ($p.cpu.usageNanoCores // null | if . == null then null else . / 1e9 end),
+          ws: ($p.memory.workingSetBytes // null),
+          avg: (($p.cpu.time | secs) as $t | ($p.startTime | secs) as $st | ($p.cpu.usageCoreNanoSeconds // null) as $u
+                | if $t == null or $st == null or $u == null or $t <= $st then null else $u / 1e9 / ($t - $st) end)}] as $rows
+| [$rows[] | select(.now != null and .ws != null)] as $read
+| ($rows[]
+   | if .now == null or .ws == null
+     then "uses \(.ref) \(.phase) unread — the kubelet holds no \(if .held then "CPU and working-set reading for it" else "reading for this pod" end); its request is cpu \(.cpu | r2) memory \(.mem | gib)Gi"
+     else "uses \(.ref) \(.phase) cpu now \(.now | r2) avg \(if .avg == null then "unread" else (.avg | r2) end) request \(.cpu | r2) memory now \(.ws | gib)Gi request \(.mem | gib)Gi" end),
+  "used cpu now \([$read[].now] | add // 0 | r2) of \([$read[].cpu] | add // 0 | r2) requested, memory now \([$read[].ws] | add // 0 | gib)Gi of \([$read[].mem] | add // 0 | gib)Gi requested, on \($read | length) of \($rows | length) pod(s) read",
+  (try worker_samples($s) catch "pod samples unread — invalid worker sample evidence")
+'
+SUMMARY="/api/v1/nodes/$NODE/proxy/stats/summary?only_cpu_and_memory=true"
+# shellcheck disable=SC2086 # K is one line the door prints to be word-split
+if ! $K get --raw "$SUMMARY" --request-timeout=20s > "$WORK/summary.json" 2> "$WORK/summary.err"; then
+    echo "== use on $NODE (unread) =="
+    echo "use unread — $SUMMARY: $(tr '\n' ' ' < "$WORK/summary.err")"
+elif ! jq_doc_file "$WORK/summary.json" \
+        || ! jq -e --arg n "$NODE" '.node.nodeName == $n and (.pods | type == "array")' "$WORK/summary.json" >/dev/null 2>&1; then
+    echo "== use on $NODE (unread) =="
+    echo "use unread — $SUMMARY did not read back as $NODE's summary (its first 200 bytes: '$(head -c 200 "$WORK/summary.json" | tr '\n' ' ')')"
+elif ! jq -r --slurpfile summary "$WORK/summary.json" "$USE_JQ" "$WORK/pods.json" > "$WORK/use" 2> "$WORK/use.jq"; then
+    echo "== use on $NODE (unread) =="
+    echo "use unread — the summary would not parse: $(sed 's/^jq: error ([^)]*): //' "$WORK/use.jq" | tr '\n' ' ')"
+else
+    at="$(jq -r '.node.cpu.time // "an unread time"' "$WORK/summary.json")"
+    echo "== use on $NODE (the kubelet's /stats/summary at $at: CPU now and averaged since the pod started; memory is the working set now, not a peak) =="
+    cat "$WORK/use"
+fi
 echo
 echo "node-pods: $NODE — $n pod(s): ${summary:-none}"

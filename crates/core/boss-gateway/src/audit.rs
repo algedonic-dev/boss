@@ -176,10 +176,9 @@ type Staged = (&'static str, serde_json::Value);
 #[derive(Clone)]
 pub struct AuthAudit {
     tx: Option<tokio::sync::mpsc::Sender<Staged>>,
-    /// The same recorder the drain task owns, for the one emission that
-    /// must be RECORDED before the act it describes may happen — a
-    /// session elevation (review of car 0bde9b99, L2: no silent grant).
-    /// Every other emission stays fire-and-forget.
+    /// The same recorder the drain task owns, for session elevation
+    /// and native redemption: record before returning a session.
+    /// Ordinary login emissions retain their background channel.
     recorder: Option<Arc<dyn EventRecorder>>,
 }
 
@@ -391,6 +390,31 @@ impl AuthAudit {
             );
             format!("outbox insert failed: {e}")
         })
+    }
+
+    pub(crate) async fn native_session_redeemed(
+        &self,
+        session: &crate::session::Session,
+        client: &str,
+        version: u32,
+    ) -> Result<(), String> {
+        let recorder = self
+            .recorder
+            .as_ref()
+            .ok_or("native session audit unavailable")?;
+        let event = Event::new(
+            "gateway",
+            "auth.native.session_redeemed",
+            json!({
+                "employee_id":session.employee_id,"client":client,"client_version":version,
+                "access_tier":session.access_tier(),"elevated_at":session.elevated_at(),"expires_at":session.expiry,
+            }),
+            boss_clock_client::wall_now(),
+        );
+        recorder
+            .record(&event)
+            .await
+            .map_err(|_| "native session audit outcome unconfirmed; restart sign-in".into())
     }
 
     fn emit(&self, kind: &'static str, payload: serde_json::Value) {

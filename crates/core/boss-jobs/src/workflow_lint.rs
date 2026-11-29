@@ -38,7 +38,11 @@
 //!   beside a disagreeing legacy `authority_role` is two answers to
 //!   "who is this for"; an audience shape nothing derives a selector
 //!   from yet (`department`, until f5ebd2e1 car 2) would publish a step
-//!   no queue holds. Both refused, naming the step.
+//!   no queue holds. Both refused, naming the step. And at a door that
+//!   holds the station roster ([`gate_active_at`]), a `station` audience
+//!   naming no active station, and an `owner` that is no active standing
+//!   station, are refused too — the same orphan by another spelling
+//!   (backlog e9bb77b3).
 //! - **Phase 8 — an agent block is runnable, and an agent-workable
 //!   step has one.** `agent = { … }` names a model the rate card
 //!   prices (else a run of it could not be costed) and a positive
@@ -70,6 +74,7 @@
 //! name the problem the whole time, and publish never asked it.
 
 use crate::registry::{StepSpec, WorkflowSpec, predicate_refs_job_metadata, predicate_step_refs};
+use crate::stations::StationSpec;
 use crate::step_registry::{StepRegistry, field_type_problem, validate_field_type};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -99,8 +104,26 @@ impl std::fmt::Display for WorkflowLintError {
 
 /// Validate a single WorkflowSpec. Returns every violation found; an
 /// empty Vec means the Workflow is viable.
+///
+/// STATION-BLIND: with no roster in hand, whether a named station exists
+/// is not judged here — the seed loader and the boot quarantine read a
+/// spec before any station row is seeded. Every publish door judges it,
+/// through [`gate_active_at`].
 pub fn validate_workflow(spec: &WorkflowSpec, registry: &StepRegistry) -> Vec<WorkflowLintError> {
+    validate_workflow_against(spec, registry, None)
+}
+
+fn validate_workflow_against(
+    spec: &WorkflowSpec,
+    registry: &StepRegistry,
+    stations: Option<&[StationSpec]>,
+) -> Vec<WorkflowLintError> {
     let mut errs = Vec::new();
+    // The same inert reader serves authoring and every publication door.
+    // A declaration supplies structure, never permission to execute it.
+    if let Err(why) = crate::packet_translation::declaration::read(spec, registry) {
+        errs.push(err(spec, "", why));
+    }
     // Phase 0 — metadata default value shapes.
     for step in &spec.steps {
         check_field_types_are_known(spec, step, &mut errs);
@@ -112,6 +135,7 @@ pub fn validate_workflow(spec: &WorkflowSpec, registry: &StepRegistry) -> Vec<Wo
         check_metadata_defaults_values(spec, step, registry, &mut errs);
         check_item_keys_name_an_array(spec, step, &mut errs);
         check_covers_names_an_array_on_the_same_step(spec, step, &mut errs);
+        check_optional_when_names_a_sibling_enum(spec, step, &mut errs);
         if crate::human_only::declared(&step.metadata_defaults)
             && let Err(why) =
                 crate::human_presentation::HumanPresentation::read(&step.metadata_defaults)
@@ -130,9 +154,13 @@ pub fn validate_workflow(spec: &WorkflowSpec, registry: &StepRegistry) -> Vec<Wo
     check_decisions_leave_a_record(spec, registry, &mut errs);
     // Phase 6 — a job-metadata-gated terminal must hold on create.
     check_terminals_hold_on_create(spec, &mut errs);
-    // Phase 7 — a step declares its audience once.
+    // Phase 7 — a step declares its audience once, and a station the
+    // row names is one that exists.
     for step in &spec.steps {
-        check_audience_is_declared_once(spec, step, &mut errs);
+        check_audience_is_declared_once(spec, step, stations, &mut errs);
+    }
+    if let Some(stations) = stations {
+        check_owner_is_a_standing_station(spec, stations, &mut errs);
     }
     // Phase 8 — an agent block is runnable.
     for step in &spec.steps {
@@ -238,14 +266,44 @@ fn check_agent_block_is_runnable(
 ///   the station registry. Admitting it would publish a step no queue
 ///   will ever hold — precisely the orphan this design exists to make
 ///   impossible — so it is refused, naming the car that lifts it.
+/// - **Declared at a station that does not exist** — judged only when
+///   the caller holds the active station rows (`stations` is `Some`;
+///   [`gate_active_at`]). `selectors_for` maps ANY station name to a
+///   selector, so the shape test above never fires for one; but a tree
+///   queue holds the step only where that name is inside its subtree
+///   (`station_queue::addressed_here`), and a name no row carries is
+///   inside none, the root's included. Found by tenant run ad88fe8f
+///   (2026-11-13): four steps declaring `{ station = "marketing" }`
+///   passed `boss tenant check` with no marketing station anywhere, and
+///   would have published steps no queue holds and `boss dispatch
+///   --next` never reaches (backlog e9bb77b3). A station matches by
+///   `name` or by tree `id`, the two spellings `addressed_here` reads.
 fn check_audience_is_declared_once(
     spec: &WorkflowSpec,
     step: &StepSpec,
+    stations: Option<&[StationSpec]>,
     errs: &mut Vec<WorkflowLintError>,
 ) {
     let Some(audience) = &step.audience else {
         return;
     };
+    if let (crate::audience::Audience::Station(name), Some(stations)) = (audience, stations)
+        && !stations.iter().any(|s| {
+            s.status == crate::registry::WorkflowStatus::Active
+                && (s.name == *name || s.id.as_deref() == Some(name.as_str()))
+        })
+    {
+        errs.push(err(
+            spec,
+            &step.title,
+            format!(
+                "declares `audience = {{ station = \"{name}\" }}` and no active station is \
+                 named `{name}` — published, the step would sit in no queue: no station's \
+                 subtree holds it and it has no assignee. Declare the station first, or name \
+                 one that exists."
+            ),
+        ));
+    }
     let derived = crate::audience::selectors_for(audience);
     if derived.is_empty() {
         errs.push(WorkflowLintError {
@@ -280,6 +338,44 @@ fn check_audience_is_declared_once(
             ),
         });
     }
+}
+
+/// Phase 7, the protocol's half: an `owner` the row names is an active
+/// standing station of the tree. The judgement is
+/// [`crate::station_tree::validate_protocol_owners`]' — one definition,
+/// which until backlog e9bb77b3 only a test over the platform bundle
+/// called, so no door asked it.
+///
+/// Only a row that NAMES an owner is judged. The same function refuses
+/// a row naming none, and that half is the platform bundle's pin
+/// (`every_platform_protocol_names_a_standing_owner_station`), not a
+/// door's: every tenant row and every fixture written before T6 names
+/// no owner, and a step with no placement and no owner is the case the
+/// role and individual audiences already route.
+fn check_owner_is_a_standing_station(
+    spec: &WorkflowSpec,
+    stations: &[StationSpec],
+    errs: &mut Vec<WorkflowLintError>,
+) {
+    if crate::station_tree::protocol_owner(spec).is_none() {
+        return;
+    }
+    for why in crate::station_tree::validate_protocol_owners(std::slice::from_ref(spec), stations) {
+        errs.push(err(spec, "", why));
+    }
+}
+
+/// Whether `spec` names a station anywhere this lint judges — a
+/// `station` audience on a step, or an `owner`. A door with no station
+/// roster refuses exactly these (no evidence is not a pass) and judges
+/// every other spec as it always has: one that names no station makes
+/// no claim a roster could refute.
+pub fn names_a_station(spec: &WorkflowSpec) -> bool {
+    crate::station_tree::protocol_owner(spec).is_some()
+        || spec
+            .steps
+            .iter()
+            .any(|s| matches!(s.audience, Some(crate::audience::Audience::Station(_))))
 }
 
 /// Phase 5: a decision must leave a record.
@@ -485,6 +581,19 @@ pub fn gate_active(spec: &WorkflowSpec) -> Result<(), Vec<WorkflowLintError>> {
     gate_active_with(spec, &StepRegistry::v1())
 }
 
+/// [`gate_active`] judged against the ACTIVE station rows as well: a
+/// `station` audience must name one, and an `owner` must be an active
+/// standing one (backlog e9bb77b3). What every publish door and the
+/// editor's dry run call when they hold the station registry, and what
+/// `boss tenant check` calls over the platform station bundle. `stations`
+/// may carry retired rows; only active ones answer.
+pub fn gate_active_at(
+    spec: &WorkflowSpec,
+    stations: &[StationSpec],
+) -> Result<(), Vec<WorkflowLintError>> {
+    gate_active_against(spec, &StepRegistry::v1(), Some(stations))
+}
+
 /// [`gate_active`] against a caller-supplied registry — for the
 /// batch paths that would otherwise rebuild the StepType registry
 /// once per spec.
@@ -492,8 +601,49 @@ pub fn gate_active_with(
     spec: &WorkflowSpec,
     registry: &StepRegistry,
 ) -> Result<(), Vec<WorkflowLintError>> {
-    let errs = validate_workflow(spec, registry);
+    gate_active_against(spec, registry, None)
+}
+
+fn gate_active_against(
+    spec: &WorkflowSpec,
+    registry: &StepRegistry,
+    stations: Option<&[StationSpec]>,
+) -> Result<(), Vec<WorkflowLintError>> {
+    let mut errs = validate_workflow_against(spec, registry, stations);
+    errs.extend(scratch_binding_problems(spec));
     if errs.is_empty() { Ok(()) } else { Err(errs) }
+}
+
+/// Viability for an idempotent publication replay of an existing row.
+pub(crate) fn gate_viability_at(
+    spec: &WorkflowSpec,
+    stations: Option<&[StationSpec]>,
+) -> Result<(), Vec<WorkflowLintError>> {
+    let errs = validate_workflow_against(spec, &StepRegistry::v1(), stations);
+    if errs.is_empty() { Ok(()) } else { Err(errs) }
+}
+
+/// Apply only to prospective publication. Historically pinned specs
+/// and exact replays keep the declaration recorded with their version.
+pub(crate) fn scratch_binding_problems(spec: &WorkflowSpec) -> Vec<WorkflowLintError> {
+    let mut problems = Vec::new();
+    for declaration in ["immutable_fields", "guarded_fields"] {
+        let Some(fields) = spec.metadata_schema[declaration].as_array() else {
+            continue;
+        };
+        for key in fields.iter().filter_map(Value::as_str) {
+            if crate::scratch::is_scratch(key) {
+                problems.push(err(
+                    spec,
+                    "",
+                    format!(
+                        "metadata_schema.{declaration} declares `{key}`, but scratch.* is purged at close"
+                    ),
+                ));
+            }
+        }
+    }
+    problems
 }
 
 /// The wire shape for a list of lint problems: `[{step, reason,
@@ -1242,6 +1392,13 @@ fn check_writers_are_resolvable(
     resolvable: &[&str],
     errs: &mut Vec<WorkflowLintError>,
 ) {
+    if let Err(reason) = crate::qualified_slice::validate_declaration(&step.metadata_defaults) {
+        errs.push(WorkflowLintError {
+            workflow: spec.kind.clone(),
+            step: step.title.clone(),
+            reason,
+        });
+    }
     if step
         .metadata_defaults
         .get(crate::credential_executor::KEY)
@@ -1477,6 +1634,83 @@ fn check_covers_names_an_array_on_the_same_step(
     }
 }
 
+/// `optional_when` (design 5415496a Q1; backlog 7c0fd1e3) lifts a
+/// required field for explicitly declared values of a sibling enum on the
+/// SAME step. Every shape below would be stored and then checked
+/// vacuously or never, so the spec is refused: an exception on a field
+/// that is not required lifts nothing; one naming itself is circular;
+/// one naming a field the step does not declare, or one that is not an
+/// enum, could never hold or could hold for any text; an empty set lifts
+/// nothing; and a value outside the sibling's enum could never be
+/// written, so it reads as an exit the step does not have.
+fn check_optional_when_names_a_sibling_enum(
+    spec: &WorkflowSpec,
+    step: &StepSpec,
+    errs: &mut Vec<WorkflowLintError>,
+) {
+    for field in &step.fields {
+        let Some(when) = &field.optional_when else {
+            continue;
+        };
+        let sibling = step.fields.iter().find(|f| f.name == when.field);
+        let mut reasons = Vec::new();
+        if !field.required {
+            reasons.push(format!(
+                "field '{}' declares optional_when but is not required — the exception lifts \
+                 nothing",
+                field.name
+            ));
+        }
+        if when.field == field.name {
+            reasons.push(format!(
+                "field '{}' declares optional_when on itself — an exception must name a sibling \
+                 field",
+                field.name
+            ));
+        } else {
+            match sibling {
+                None => reasons.push(format!(
+                    "field '{}' declares optional_when on '{}', but this step has no field of that \
+                     name — the exception is judged against a field on the SAME step",
+                    field.name, when.field
+                )),
+                Some(s) if !s.field_type.contains('|') => reasons.push(format!(
+                    "field '{}' declares optional_when on '{}', which is a '{}', not an enum — \
+                     the exception names explicit enum values",
+                    field.name, when.field, s.field_type
+                )),
+                Some(s) => {
+                    let members: Vec<&str> = s.field_type.split('|').map(str::trim).collect();
+                    let outside: Vec<&str> = when
+                        .values
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|v| !members.contains(v))
+                        .collect();
+                    if !outside.is_empty() {
+                        reasons.push(format!(
+                            "field '{}' declares optional_when values {outside:?} that '{}' \
+                             cannot hold — its enum is {members:?}",
+                            field.name, when.field
+                        ));
+                    }
+                }
+            }
+        }
+        if when.values.is_empty() {
+            reasons.push(format!(
+                "field '{}' declares optional_when with no values — the exception lifts nothing",
+                field.name
+            ));
+        }
+        errs.extend(reasons.into_iter().map(|reason| WorkflowLintError {
+            workflow: spec.kind.clone(),
+            step: step.title.clone(),
+            reason,
+        }));
+    }
+}
+
 fn is_placeholder_default(field_type: &str, value: &Value) -> bool {
     match (field_type, value) {
         ("date" | "date-time" | "uri", Value::String(s)) => s.is_empty(),
@@ -1607,6 +1841,28 @@ mod tests {
     }
 
     #[test]
+    fn publishing_reserves_scratch_against_durable_bindings() {
+        for field in ["immutable_fields", "guarded_fields"] {
+            let mut spec = viable_spec("scratch-binding");
+            spec.metadata_schema = json!({(field): ["scratch.checkpoint"]});
+            for problems in [gate_active(&spec), gate_active_at(&spec, &[])] {
+                let problems = problems.expect_err("a durable declaration in scratch must fail");
+                assert_eq!(problems.len(), 1, "{problems:?}");
+                assert!(problems[0].reason.contains(field), "{problems:?}");
+                assert!(
+                    problems[0].reason.contains("scratch.checkpoint"),
+                    "{problems:?}"
+                );
+            }
+            assert!(validate_workflow(&spec, &StepRegistry::v1()).is_empty());
+
+            spec.metadata_schema = json!({(field): ["scratch", "notes.scratch.checkpoint"]});
+            assert_eq!(gate_active(&spec), Ok(()));
+            assert_eq!(gate_active_at(&spec, &[]), Ok(()));
+        }
+    }
+
+    #[test]
     fn non_empty_string_defaults_share_the_runtime_scalar_contract() {
         use boss_core::job::StepField;
         let reg = StepRegistry::v1();
@@ -1720,6 +1976,40 @@ mod tests {
         let errs = validate_workflow(&spec, &reg);
         assert_eq!(errs.len(), 1, "{errs:?}");
         assert_eq!(errs[0].step, "finish");
+    }
+
+    /// Backlog e9bb77b3: with the roster in hand, a station audience must
+    /// name an ACTIVE station, by name or by tree id — the two spellings
+    /// `station_queue::addressed_here` reads. Station-blind
+    /// `validate_workflow` above admits all three; the door does not.
+    #[test]
+    fn at_a_door_holding_the_roster_a_station_audience_names_an_active_station() {
+        use crate::audience::Audience;
+        let rows = crate::seed_loader::load_stations(crate::station_seed::platform_stations_path())
+            .expect("the platform station bundle parses");
+        let review = rows
+            .iter()
+            .find(|s| s.name == "design-review")
+            .expect("the bundle declares design-review")
+            .clone();
+        let by_name = with_audience(Audience::Station("design-review".into()), None);
+        assert_eq!(gate_active_at(&by_name, &rows), Ok(()));
+        if let Some(id) = review.id.clone() {
+            let by_id = with_audience(Audience::Station(id), None);
+            assert_eq!(gate_active_at(&by_id, &rows), Ok(()));
+        }
+
+        let missing = with_audience(Audience::Station("marketing".into()), None);
+        assert!(validate_workflow(&missing, &StepRegistry::v1()).is_empty());
+        let errs = gate_active_at(&missing, &rows).expect_err("no marketing station");
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert_eq!(errs[0].step, "finish");
+        assert!(errs[0].reason.contains("`marketing`"), "{}", errs[0].reason);
+
+        // A retired row is history, not a station a queue is drawn from.
+        let mut retired = review;
+        retired.status = crate::registry::WorkflowStatus::Retired;
+        assert!(gate_active_at(&by_name, &[retired]).is_err());
     }
 
     #[test]
@@ -2082,6 +2372,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_slice_contract_is_strictly_opt_in_and_cannot_default_a_qualification() {
+        let mut spec = viable_spec("slice-contract");
+        let reg = StepRegistry::v1();
+        assert!(validate_workflow(&spec, &reg).is_empty());
+        spec.steps[1].metadata_defaults =
+            serde_json::json!({"claim_contract":"qualified-slice-v1"});
+        assert!(validate_workflow(&spec, &reg).is_empty());
+        for defaults in [
+            serde_json::json!({"claim_contract":null}),
+            serde_json::json!({"claim_contract":"other"}),
+            serde_json::json!({"slice_qualification":{"generation":1}}),
+        ] {
+            spec.steps[1].metadata_defaults = defaults;
+            assert!(
+                validate_workflow(&spec, &reg)
+                    .iter()
+                    .any(|e| e.reason.contains("claim_contract")
+                        || e.reason.contains("slice_qualification"))
+            );
+        }
+    }
+
     /// Factory taxonomy M3 (item 0a78f8f8): `executor` also names an
     /// executor KIND — `role:`, `model:` or `equipment:` — and such a
     /// declaration is not a credential principal, so the resolvable
@@ -2112,6 +2425,104 @@ mod tests {
         let mut spec = viable_spec("execute");
         spec.steps[1].executor = Some("runner:osp".into());
         assert!(!validate_workflow(&spec, &reg).is_empty());
+    }
+
+    /// `optional_when` (design 5415496a Q1) must name a sibling enum on
+    /// the same step and only values it can hold, on a required field;
+    /// each way it can fail to is refused by name, and the intended
+    /// shape — draft-design's — passes.
+    #[test]
+    fn optional_when_must_name_declared_values_of_a_sibling_enum() {
+        let reg = StepRegistry::v1();
+        let field = |name: &str, field_type: &str| boss_core::job::StepField {
+            required: false,
+            ..boss_core::job::StepField::new(name, field_type)
+        };
+        let excepted = |required: bool, on: &str, values: &[&str]| boss_core::job::StepField {
+            required,
+            optional_when: Some(boss_core::job::OptionalWhen {
+                field: on.into(),
+                values: values.iter().map(|v| v.to_string()).collect(),
+            }),
+            ..boss_core::job::StepField::new("design_id", "string")
+        };
+        let spec_with = |fields: Vec<boss_core::job::StepField>| {
+            WorkflowSpec::platform_seed(
+                "item",
+                "item",
+                "test",
+                vec!["custom".into()],
+                vec![
+                    StepSpec {
+                        title: "filed".into(),
+                        kind: "trigger".into(),
+                        ready_when: "true".into(),
+                        metadata_defaults: serde_json::json!({
+                            "trigger_kind": "operator", "trigger_name": "t"
+                        }),
+                        ..Default::default()
+                    },
+                    StepSpec {
+                        title: "draft".into(),
+                        kind: "task".into(),
+                        ready_when: "steps.filed.done".into(),
+                        fields,
+                        terminal: Some(Terminal {
+                            outcome: "drafted".into(),
+                        }),
+                        ..Default::default()
+                    },
+                ],
+            )
+        };
+        let errs = |fields| {
+            validate_workflow(&spec_with(fields), &reg)
+                .into_iter()
+                .filter(|e| e.reason.contains("optional_when"))
+                .map(|e| e.reason)
+                .collect::<Vec<_>>()
+        };
+        let enum_sibling = || field("disposition", "duplicate|filed|recorded|stale|decline");
+
+        assert!(
+            errs(vec![
+                excepted(true, "disposition", &["stale", "decline"]),
+                enum_sibling()
+            ])
+            .is_empty(),
+            "the intended shape passes"
+        );
+        let e = errs(vec![
+            excepted(false, "disposition", &["stale"]),
+            enum_sibling(),
+        ]);
+        assert!(e.iter().any(|r| r.contains("not required")), "{e:?}");
+        let e = errs(vec![
+            excepted(true, "design_id", &["stale"]),
+            enum_sibling(),
+        ]);
+        assert!(e.iter().any(|r| r.contains("on itself")), "{e:?}");
+        let e = errs(vec![excepted(true, "disposition", &["stale"])]);
+        assert!(
+            e.iter().any(|r| r.contains("no field of that name")),
+            "{e:?}"
+        );
+        let e = errs(vec![
+            excepted(true, "disposition", &["stale"]),
+            field("disposition", "string"),
+        ]);
+        assert!(e.iter().any(|r| r.contains("not an enum")), "{e:?}");
+        let e = errs(vec![
+            excepted(true, "disposition", &["stael"]),
+            enum_sibling(),
+        ]);
+        assert!(
+            e.iter()
+                .any(|r| r.contains("\"stael\"") && r.contains("cannot hold")),
+            "{e:?}"
+        );
+        let e = errs(vec![excepted(true, "disposition", &[]), enum_sibling()]);
+        assert!(e.iter().any(|r| r.contains("no values")), "{e:?}");
     }
 
     /// `covers` must relate two array fields on the same step; each way

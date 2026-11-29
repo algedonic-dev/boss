@@ -159,9 +159,11 @@ CI_IMAGE_FLOOR_AGE_HOURS=4
 # The newest few survive whatever their age: they are what a job that is
 # starting right now pulls. Same keep-N idiom as the registry-tag loop.
 CI_IMAGE_KEEP_NEWEST="${BOSS_CI_IMAGE_KEEP_NEWEST:-3}"
-# The per-train CI image repo (.forgejo/workflows/ci.yml stamps
-# `boss-ci:${GITHUB_SHA}` on every train's build-image job) is
-# CI_IMAGE_REPO, resolved above.
+# The CI image repo is CI_IMAGE_REPO, resolved above. Its per-train
+# `boss-ci:${GITHUB_SHA}` tags stopped on 2026-10-18 (backlog 399ee6c3):
+# .forgejo/workflows/ci.yml now tags one `boss-ci:<stamp>` per recipe,
+# which this pass never takes (prune-ci-images.lib.sh says why), so it
+# collects only the sha tags left from before.
 # HOW MANY TRAIN PACKETS TO READ. A limit is not a filter: this is a
 # window on the newest packets, not the whole record, and an image whose
 # train is older than the window resolves to nothing and falls to the age
@@ -319,8 +321,10 @@ done_at() { # step-name
 # docker daemons (reap-dead-ci-jobs header): david's rootless one, where
 # the converge built and which every step below pruned, and the SYSTEM
 # one that Forgejo Actions jobs run in — the one daemon now, where the
-# converge builds too. Every train's build-image job leaves a
-# 10.20.0.15:3000/david/boss-ci:<sha> tag in the system daemon and
+# converge builds too. Every train's build-image job left a
+# 10.20.0.15:3000/david/boss-ci:<sha> tag in the system daemon (until
+# 2026-10-18; since then one boss-ci:<stamp> per recipe, and a retired
+# recipe's is an unused image this step takes) and
 # nothing ever removed one: measured 2026-09-05 03:19 (disk-report),
 # 68 images, 85.88GB, 83.28GB reclaimable (96%) — the bulk of a 228GB
 # disk with 71GB free, while this script pruned the rootless daemon

@@ -61,6 +61,7 @@ fn startup_case(selected: &str) {
                 .env("BOSS_GATE_DF_CMD", &df)
                 .env("BOSS_GATE_MIN_FREE_GB", "12")
                 .env("GITHUB_ACTIONS", actions)
+                .env_remove("BOSS_GATE_ANNOTATION_OWNER")
                 .output()
                 .unwrap();
             let text = format!(

@@ -65,6 +65,20 @@
 //!     spelling list would have named. A mount of a plain script costs a
 //!     log nobody reads; a mount of a key missed costs the key.
 //!
+//! WHAT IT DELIBERATELY DOES NOT READ (design eaf0772b, backlog
+//! ff502049, 2026-11-25):
+//!   - MARKDOWN. infra/forge/OPERATIONS.md carried a hand-typed
+//!     `docker run … kubectl … rollout undo` beside the `rollback-to` ops
+//!     verb it duplicated. The copy was deleted and the page names the
+//!     verb and infra/forge/rollback-to.sh as the one lever: a docs
+//!     scanner would pin a copy that should not exist (CLAUDE.md 9a).
+//!   - A SECOND SPELLING. Only `--log-driver=none` counts; the space form
+//!     is reported missing, because one spelling cannot drift from itself.
+//!   - AN ARRAY EXPANSION. A run whose docker options come from an array
+//!     (reap-terminated-pods.sh's KDEL, built from its KUBECTL) is held
+//!     where the line is defined: `ops_kubectl` in
+//!     infra/estate/ops-credentials.sh, which this scan reads.
+//!
 //! tree-wide pin — it scans infra/, which no changed-file map
 //! attributes to this crate, so every scoped gate runs it whatever its
 //! scope (`tree_wide_pins` in infra/gate.sh).

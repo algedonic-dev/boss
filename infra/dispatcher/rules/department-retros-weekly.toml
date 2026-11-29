@@ -74,16 +74,24 @@
 # args (`cadence_roster::clock_cadences` reads `retro.open` the way it
 # reads `jobs.spawn`); the per-department half is tenant data and is
 # not on the roster by construction, the sensors-poll argument.
+# The same weekly firing checks the open retros left by earlier weeks
+# against that live roster and ends those whose department is absent
+# through their declared superseded terminal, or the cancelled one on a
+# packet pinned before it (backlog d8c0d47b; design 47c74967 Q4). A retro
+# whose NEXT one opened is closed by its own daily rule,
+# an-earlier-retro-is-superseded-by-the-next-daily (backlog 21679131).
 [[rule]]
 name = "department-retros-weekly"
 why = """
 A TIMER, the standing exemption: no packet causes "a week passed", so no
 Workflow definition can declare it — a retro's whole point is to run
-when the week's work is done, whether or not anything fired. It adds no
-routing: one firing opens one department-retro per department the
+when the week's work is done, whether or not anything fired. One firing
+opens one department-retro per department the
 departments registry holds that declares a protocol (and the platform's
-protocol-retro, carrying the departments it skipped), and what
-happens next is those protocols' own rows. The department list is READ
+protocol-retro, carrying the departments it skipped). It also checks for
+earlier open retros whose department withdrew from the roster. Their own
+superseded terminal (cancelled, on a packet pinned before it) records
+the stop. The department list is READ
 from the registry at fire time rather than declared here, which is why
 this is one rule and not one per department.
 """
@@ -92,8 +100,12 @@ this is one rule and not one per department.
 # content edit is a version bump.
 # v3 (backlog ab6861a1, 2026-10-01): `open_without_protocol` deleted —
 # IT declares protocols now, so it opens like every other department.
-version = 3
+# v4 (backlog d8c0d47b): reconcile earlier open retros against the roster.
+version = 4
 schedule = { cadence = "weekly", anchor_date = "2026-09-21" }
 [[rule.do]]
 handler = "retro.open"
 args = { department_kind = "\"department-retro\"", platform_kind = "\"protocol-retro\"", platform_subject = "\"infra/protocol-retro\"" }
+
+[[rule.do]]
+handler = "retro.cancel_absent"

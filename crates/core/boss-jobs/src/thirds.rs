@@ -203,14 +203,18 @@ const NO_RUNS: &str = "the agent-run packets could not be read";
 const NO_DEPARTURES: &str = "the agent-run packets could not be read, so when a packet was taken off the queue cannot be told";
 
 /// The inbound packets that are queue management's to count: every
-/// inbound row but the kinds a region of their own reads.
+/// inbound row but the kinds a region of their own reads, and but the
+/// alarms — its net is the backlog's growth, and a watch that fires is
+/// not the backlog growing (design 47c74967 D3, backlog 40cbb7ec). Both
+/// edges read this one population, so an alarm is out of both; what
+/// arrived of them is receiving's `alarms` measure.
 fn queued<'a>(inputs: &RegionInputs<'a>) -> Result<Vec<&'a Job>, &'static str> {
     Ok(inputs
         .inbound
         .ok_or(NO_INBOUND)?
         .iter()
         .map(|(j, _)| j)
-        .filter(|j| !own_region_kind(&j.kind))
+        .filter(|j| !own_region_kind(&j.kind) && !crate::alarm_items::is_alarm_item(j))
         .collect())
 }
 
@@ -609,7 +613,25 @@ mod tests {
             ),
             run(&old_run_before, "2026-09-19T10:00:00Z", None),
         ]);
-        let mut inbound = rows(&[fresh, old_twice_run, old_run_before, triaged_away, waiting]);
+        // An alarm rule's items are on neither edge (backlog 40cbb7ec):
+        // one filed in the window, and one closed in it.
+        let alarm = |opened: &str, closed: Option<&str>| {
+            let mut j = packet("backlog-item", opened, closed);
+            j.metadata["opened_by"] = json!("automation:rule:estate-alarm-on-comparison");
+            j.metadata["input_channel"] = json!("telemetry/monitoring");
+            j
+        };
+        let rang = alarm("2026-09-19T08:00:00Z", None);
+        let cleared = alarm("2026-09-18T01:00:00Z", Some("2026-09-19T01:00:00Z"));
+        let mut inbound = rows(&[
+            fresh,
+            old_twice_run,
+            old_run_before,
+            triaged_away,
+            waiting,
+            rang,
+            cleared,
+        ]);
         // A run is an inbound kind by the registry's rule; it is the shop
         // floor's, not intake.
         inbound.extend(runs.iter().cloned());

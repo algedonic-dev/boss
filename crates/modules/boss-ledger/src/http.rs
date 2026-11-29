@@ -216,6 +216,44 @@ async fn require_ledger_read(
     }
 }
 
+/// `GET /api/ledger/financial-accounts` — `{"as_of", "data": [account]}`,
+/// each account projected at the clock's `now` (stale and unreadable
+/// judged against it). A record that cannot be read is a 502 naming
+/// why, never an empty list: no evidence is not a pass.
+async fn financial_accounts(
+    state: &LedgerApiState,
+    accounts: &dyn crate::financial_accounts::FinancialAccounts,
+) -> Response {
+    let now = boss_clock_client::now_from(&state.clock).await;
+    match accounts.accounts(now).await {
+        Ok(rows) => Json(serde_json::json!({ "as_of": now, "data": rows })).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+    }
+}
+
+/// The reader [`router`] wires when none is given: every read refused,
+/// naming the omission.
+struct Unwired;
+
+#[async_trait::async_trait]
+impl crate::financial_accounts::FinancialAccounts for Unwired {
+    async fn accounts(
+        &self,
+        _now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<
+        Vec<crate::financial_accounts::FinancialAccount>,
+        crate::financial_accounts::FinancialAccountsError,
+    > {
+        Err(
+            crate::financial_accounts::FinancialAccountsError::Unreachable(
+                "this ledger surface was built without a financial-accounts reader \
+                 (boss_ledger::http::router_with wires one)"
+                    .into(),
+            ),
+        )
+    }
+}
+
 /// Build the enrichment stamp for in-tx event recording (outbox
 /// phase 2): the caller's actor + the authoritative timestamp, with
 /// `_simulated` resolved by the publisher's clock probe when one is
@@ -266,10 +304,47 @@ async fn authorize_declaration(
     Ok(stamp_as(state, actor).await)
 }
 
+/// The surface with neither port wired: the Financial accounts route
+/// answers 502 naming the omission, so a binary that forgot to wire one
+/// is loud rather than an empty "no accounts", and a month reopening
+/// answers 503 rather than trusting its body. Every test that builds
+/// the ledger for another door takes this; `boss-ledger-api` wires both
+/// real adapters through [`router_with`].
 pub fn router(state: LedgerApiState) -> Router {
+    router_with(
+        state,
+        Arc::new(Unwired),
+        Arc::new(crate::reopening::UnavailableApprovals),
+    )
+}
+
+/// [`router`] with its two ports given: `accounts`, the Financial
+/// accounts reader (design 02894662, backlog e955e8e9), and `approvals`,
+/// the reader of the signed packet a month reopening consumes (backlog
+/// e536e91a). Two cars each added one port by making `router` a wrapper
+/// over a function of their own (ab273923, df0ec606), so either side of
+/// their merge dropped the other's; one function holding every route
+/// takes both, and the carrier rides them as one car (review f56f4f9e
+/// B1).
+pub fn router_with(
+    state: LedgerApiState,
+    accounts: Arc<dyn crate::financial_accounts::FinancialAccounts>,
+    approvals: Arc<dyn crate::reopening::ReopenApprovals>,
+) -> Router {
     let shared = Arc::new(state);
     Router::new()
         .route("/api/ledger/health", get(health))
+        // Money held outside BOSS as the world states it — the Stripe
+        // balance, projected from its gauge sensor's newest reading
+        // (design 02894662). A read like every other here, behind the
+        // router-wide `ledger` read gate below.
+        .route(
+            "/api/ledger/financial-accounts",
+            get(move |State(state): State<Arc<LedgerApiState>>| {
+                let accounts = accounts.clone();
+                async move { financial_accounts(&state, accounts.as_ref()).await }
+            }),
+        )
         .route("/api/ledger/accounts", get(list_accounts))
         .route(
             "/api/ledger/accounts/batch",
@@ -417,6 +492,7 @@ pub fn router(state: LedgerApiState) -> Router {
             shared.clone(),
             require_ledger_read,
         ))
+        .layer(axum::Extension(approvals))
         .with_state(shared)
 }
 
@@ -512,5 +588,202 @@ mod tests {
         );
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(String::from_utf8_lossy(&body), "policy-unreachable");
+    }
+
+    fn state_at(now: &str) -> LedgerApiState {
+        let now = chrono::DateTime::parse_from_rfc3339(now)
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        LedgerApiState {
+            pool: PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap(),
+            publisher: None,
+            clock: Arc::new(boss_clock_client::FixedClockClient::new(
+                boss_clock_client::ClockNow {
+                    now,
+                    simulated: false,
+                    epoch_start: None,
+                    epoch_end: None,
+                    paused: false,
+                    restart_in_progress: false,
+                    warp_factor: None,
+                },
+            )),
+            policy: Arc::new(boss_policy_client::PermissivePolicyClient),
+        }
+    }
+
+    async fn get_json(app: Router, path: &str) -> (StatusCode, String) {
+        let resp = app
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// The Finance station's balance (design 02894662, backlog
+    /// e955e8e9): the door serves every account the reader projects AT
+    /// THE CLOCK'S NOW, so a reading 31 minutes old reads stale.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_financial_accounts_door_projects_at_the_clocks_now() {
+        use crate::financial_accounts::{
+            GaugeState, InMemoryFinancialAccounts, LatestReading, account_source,
+        };
+        let at = |s: &str| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+        };
+        let reader = Arc::new(InMemoryFinancialAccounts::new(vec![GaugeState {
+            sensor_id: "stripe-balance".into(),
+            source: account_source("stripe-balance").unwrap(),
+            every_minutes: 15,
+            last_polled_at: Some(at("2026-11-18T02:00:00Z")),
+            latest: Some(LatestReading {
+                observed_at: at("2026-11-18T02:00:00Z"),
+                payload: serde_json::json!({
+                    "available": [{"currency": "usd", "amount_cents": 50_000}],
+                    "pending": [{"currency": "usd", "amount_cents": 0}]
+                }),
+            }),
+        }]));
+        let (status, body) = get_json(
+            router_with(
+                state_at("2026-11-18T02:10:00Z"),
+                reader.clone(),
+                Arc::new(crate::reopening::UnavailableApprovals),
+            ),
+            "/api/ledger/financial-accounts",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["data"][0]["id"], "stripe-balance", "{v}");
+        assert_eq!(v["data"][0]["provider"], "stripe", "{v}");
+        assert_eq!(
+            v["data"][0]["balances"][0]["available_cents"], 50_000,
+            "{v}"
+        );
+        assert_eq!(v["data"][0]["stale"], false, "{v}");
+        assert_eq!(v["data"][0]["unreadable"], serde_json::Value::Null, "{v}");
+
+        let (_, body) = get_json(
+            router_with(
+                state_at("2026-11-18T02:31:00Z"),
+                reader,
+                Arc::new(crate::reopening::UnavailableApprovals),
+            ),
+            "/api/ledger/financial-accounts",
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["data"][0]["stale"], true, "{v}");
+    }
+
+    /// The reopening reader a test hands the router: it refuses every
+    /// packet, so an unlock that reaches it answers 403 naming the
+    /// refusal, while one whose router never layered the reader in fails
+    /// axum's extension extraction instead (500).
+    struct RefusingApprovals;
+
+    #[async_trait::async_trait]
+    impl crate::reopening::ReopenApprovals for RefusingApprovals {
+        async fn read(
+            &self,
+            _: uuid::Uuid,
+            _: uuid::Uuid,
+        ) -> Result<crate::reopening::ApprovalEvidence, crate::reopening::ApprovalError> {
+            Err(crate::reopening::ApprovalError::Refused(
+                "the test reader refuses every packet".into(),
+            ))
+        }
+    }
+
+    /// Review f56f4f9e B1: two cars each made `router` a wrapper over a
+    /// function of their own, one taking the Financial accounts reader
+    /// (df0ec606) and one the reopening approvals reader (ab273923), so
+    /// either side of their merge dropped the other's port. ONE router
+    /// serves both: the accounts read answers from the reader it was
+    /// given, and an unlock on the same router reaches the approvals
+    /// reader it was given (403, its refusal) rather than failing to find
+    /// it (500).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_router_serves_both_the_accounts_reader_and_the_reopening_reader() {
+        use crate::financial_accounts::{
+            GaugeState, InMemoryFinancialAccounts, LatestReading, account_source,
+        };
+        let observed = chrono::DateTime::parse_from_rfc3339("2026-11-18T02:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let accounts = Arc::new(InMemoryFinancialAccounts::new(vec![GaugeState {
+            sensor_id: "stripe-balance".into(),
+            source: account_source("stripe-balance").unwrap(),
+            every_minutes: 15,
+            last_polled_at: Some(observed),
+            latest: Some(LatestReading {
+                observed_at: observed,
+                payload: serde_json::json!({
+                    "available": [{"currency": "usd", "amount_cents": 50_000}],
+                    "pending": [{"currency": "usd", "amount_cents": 0}]
+                }),
+            }),
+        }]));
+        let app = router_with(
+            state_at("2026-11-18T02:10:00Z"),
+            accounts,
+            Arc::new(RefusingApprovals),
+        );
+
+        let (status, body) = get_json(app.clone(), "/api/ledger/financial-accounts").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["data"][0]["id"], "stripe-balance", "{v}");
+
+        let user = serde_json::json!({
+            "id": "emp-books", "role": "platform-admin", "access_tier": "user",
+            "territory_account_ids": [], "direct_report_ids": [], "department": "finance",
+        });
+        let reopen = serde_json::json!({
+            "approval_job": uuid::Uuid::new_v4(),
+            "approval_step": uuid::Uuid::new_v4(),
+            "reason": "Correct the bank reconciliation",
+            "locked_at": "2026-11-01T00:00:00Z",
+            "locked_checksum": "abc123",
+        });
+        let resp = app
+            .oneshot(
+                Request::post(format!(
+                    "/api/ledger/periods/{}/unlock",
+                    uuid::Uuid::new_v4()
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-boss-user", user.to_string())
+                .body(Body::from(reopen.to_string()))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body.contains("the test reader refuses every packet"),
+            "{body}"
+        );
+    }
+
+    /// A surface built with no reader refuses the read by name — never
+    /// an empty list a page would draw as "no accounts".
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unwired_reader_is_a_502_naming_the_omission() {
+        let (status, body) = get_json(
+            router(state_at("2026-11-18T02:10:00Z")),
+            "/api/ledger/financial-accounts",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert!(body.contains("router_with"), "{body}");
     }
 }

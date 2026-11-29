@@ -132,6 +132,15 @@ COPY infra/platform/automations/dispatcher.toml ./infra/platform/automations/dis
 # judges a tenant's sensor references offline, with no registry to ask
 # (b8d8c928).
 COPY infra/platform/workflows ./infra/platform/workflows
+# ... and the platform station bundle, the same way: a tenant workflow's
+# station audience and owner are judged against it offline, since a
+# tenant declares no stations file (backlog e9bb77b3).
+COPY infra/platform/stations ./infra/platform/stations
+# ... and the harness roster: `boss dispatch` reads each CLI family's
+# session variable from the roster build.rs compiles in, because the
+# published dev-control generation ships no copy of the directory
+# (backlog 5c58d393, S2).
+COPY infra/platform/harnesses ./infra/platform/harnesses
 # The attended qualifier compiles the fixed public asset/suite contract;
 # its owning equality tests read the same whole public bundle bytes.
 COPY infra/step-plugins ./infra/step-plugins

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import tarfile
+import types
 import unittest
 import uuid
 
@@ -36,6 +37,27 @@ NONCE = "a" * 64
 HEAD = "b" * 40
 HELPER = "c" * 64
 DIGEST = "d" * 64
+
+# How long any client here waits on the receiver. It bounds a hang and
+# measures nothing: each test's verdict is what the receiver answered and
+# recorded. The receiver answers only after its own fsyncs, and after its
+# 5 s read timeout when a body never ends. The 3, 5 and 7 s these clients
+# used to wait were lost to a loaded worker, so a pre-flight failed on
+# code it had not changed (backlog daf01784, 2026-11-28, and run 45b1dace
+# at receiver.controls' 5 s).
+CLIENT_DEADLINE = 60
+
+
+class PatientConnection(http.client.HTTPConnection):
+    """A client that waits CLIENT_DEADLINE, whatever timeout its caller names."""
+    def __init__(self, host, port, timeout=None):
+        super().__init__(host, port, timeout=CLIENT_DEADLINE)
+
+
+# receiver.controls is a client too, and its 5 s is written inside a
+# published control file. Only this process's loaded copy is replaced.
+receiver.http = types.SimpleNamespace(client=types.SimpleNamespace(
+    HTTPConnection=PatientConnection, HTTPException=http.client.HTTPException))
 
 
 def plan():
@@ -504,6 +526,23 @@ class ForgePortControls(unittest.TestCase):
                 native.get(kind, target)
 
 class ReceiverControls(unittest.TestCase):
+    def test_every_client_outwaits_the_server_read_timeout(self):
+        # The server's 5 s is a literal in the published receiver, so the
+        # two deadlines are held apart here: whoever raises that one, or
+        # gives receiver.controls another client, hears it by name.
+        connection = receiver.http.client.HTTPConnection("127.0.0.1", 1, timeout=5)
+        self.assertEqual(connection.timeout, CLIENT_DEADLINE)
+        root = SCRATCH / str(uuid.uuid4())
+        server = receiver.Server(("127.0.0.1", 0), root, REQUEST, NONCE, 9999999999, "pod-fixture")
+        try:
+            with socket.create_connection(("127.0.0.1", server.server_port), timeout=CLIENT_DEADLINE):
+                accepted, _ = server.get_request()
+                with accepted:
+                    self.assertIsNotNone(accepted.gettimeout())
+                    self.assertLessEqual(accepted.gettimeout() + 50, CLIENT_DEADLINE)
+        finally:
+            server.server_close()
+
     def test_received_malformed_values_are_whole_refusals_without_effects(self):
         for attempt, proof in ((str(uuid.uuid4()), "é"), (17, "0" * 64)):
             with self.subTest(attempt=attempt, proof=proof):
@@ -511,7 +550,7 @@ class ReceiverControls(unittest.TestCase):
                 server = receiver.Server(("127.0.0.1", 0), root, REQUEST, NONCE, 9999999999, "pod-fixture")
                 thread = threading.Thread(target=server.serve_forever)
                 thread.start()
-                connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+                connection = PatientConnection("127.0.0.1", server.server_port)
                 try:
                     controls = receiver.controls(server.server_port, root, REQUEST, NONCE, "pod-fixture")
                     body = receiver.encoded({"nonce": NONCE, "marker": "synthetic-only", "attempt": attempt})
@@ -556,7 +595,7 @@ class ReceiverControls(unittest.TestCase):
         server = receiver.Server(("127.0.0.1", 0), root, REQUEST, NONCE, 9999999999, "pod-fixture")
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
-        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+        connection = PatientConnection("127.0.0.1", server.server_port)
         try:
             controls = receiver.controls(server.server_port, root, REQUEST, NONCE, "pod-fixture")
             def fail(*args):
@@ -581,7 +620,7 @@ class ReceiverControls(unittest.TestCase):
         thread.start()
         try:
             controls = receiver.controls(server.server_port, root, REQUEST, NONCE, "pod-fixture")
-            with socket.create_connection(("127.0.0.1", server.server_port), timeout=7) as stream:
+            with socket.create_connection(("127.0.0.1", server.server_port), timeout=CLIENT_DEADLINE) as stream:
                 stream.sendall(b"POST /api/jobs HTTP/1.1\r\nHost: synthetic\r\nContent-Length: 12\r\n\r\n{}")
                 self.assertEqual(stream.recv(4096), b"")
             self.assertEqual(server.snapshot()["effects"], controls["effects"])
@@ -659,7 +698,7 @@ class ReceiverControls(unittest.TestCase):
         try:
             for route in receiver.ROUTES:
                 body = json.dumps({"nonce": NONCE, "marker": "synthetic-only", "attempt": str(uuid.uuid4())}).encode()
-                connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+                connection = PatientConnection("127.0.0.1", server.server_port)
                 connection.request("POST", route, body=body, headers={"x-boss-user": '{"id":"emp-david","role":"platform-admin"}',
                                                                          "x-boss-machine-token": "SYNTHETIC-FORGED"})
                 response = connection.getresponse()

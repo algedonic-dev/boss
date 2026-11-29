@@ -29,6 +29,9 @@ import { pageAt } from '../fixtures/station-tree';
 
 const PATH = pageAt('finance');
 
+// Financial accounts reads boss-ledger (design 02894662), which every
+// tenant runs, so it stands first on every tenant's page.
+const ACCOUNTS_TAB = 'Financial accounts';
 const LEDGER_TABS = ['Income statement', 'Balance sheet', 'Cash flow', 'Trial Balance', 'Tax liability'];
 
 async function shape(page: Page, modules: Readonly<Record<string, boolean>>): Promise<string[]> {
@@ -57,7 +60,7 @@ test(`as live (recorded ${LIVE_MANIFEST_RECORDED_AT}): no commerce or inventory 
   // The default Overview has no section left, so the page opens on the
   // first tab the tenant runs, and the URL says which.
   await expect(tab(page, 'Income statement')).toHaveAttribute('aria-selected', 'true');
-  await expect(tabs(page)).toHaveText(LEDGER_TABS);
+  await expect(tabs(page)).toHaveText([ACCOUNTS_TAB, ...LEDGER_TABS]);
   await expect(page).toHaveURL(/[?&]tab=income-statement/);
   await expect(page.getByRole('link', { name: '+ New journal entry' })).toBeVisible();
   await expect(page.getByRole('link', { name: '+ New invoice' })).toHaveCount(0);
@@ -76,7 +79,7 @@ test(`as live (recorded ${LIVE_MANIFEST_RECORDED_AT}): no commerce or inventory 
 test('a tenant running commerce and warehouse (the brewery) keeps every section', async ({ page }) => {
   const reads = await shape(page, { ...MODULES_LIVE, commerce: true, warehouse: true });
   await mountPage(page, PATH);
-  await expect(tabs(page)).toHaveText(['Overview', 'Invoices', 'PO Approvals', ...LEDGER_TABS]);
+  await expect(tabs(page)).toHaveText([ACCOUNTS_TAB, 'Overview', 'Invoices', 'PO Approvals', ...LEDGER_TABS]);
   await expect(tab(page, 'Overview')).toHaveAttribute('aria-selected', 'true');
   await expect(panel(page).locator('h3')).toHaveText([
     'Accounts receivable aging',
@@ -94,7 +97,7 @@ test('a tenant running commerce and warehouse (the brewery) keeps every section'
 test('commerce without warehouse keeps receivables and margin, and drops payables and PO Approvals unread', async ({ page }) => {
   const reads = await shape(page, { ...MODULES_LIVE, commerce: true, warehouse: false });
   await mountPage(page, PATH);
-  await expect(tabs(page)).toHaveText(['Overview', 'Invoices', ...LEDGER_TABS]);
+  await expect(tabs(page)).toHaveText([ACCOUNTS_TAB, 'Overview', 'Invoices', ...LEDGER_TABS]);
   await expect(panel(page).locator('h3')).toHaveText([
     'Accounts receivable aging',
     'Gross margin by product line (trailing 12 months)',
@@ -107,7 +110,7 @@ test('commerce without warehouse keeps receivables and margin, and drops payable
 test('warehouse without commerce keeps payables and PO Approvals, and drops receivables, margin and Invoices unread', async ({ page }) => {
   const reads = await shape(page, { ...MODULES_LIVE, commerce: false, warehouse: true });
   await mountPage(page, PATH);
-  await expect(tabs(page)).toHaveText(['Overview', 'PO Approvals', ...LEDGER_TABS]);
+  await expect(tabs(page)).toHaveText([ACCOUNTS_TAB, 'Overview', 'PO Approvals', ...LEDGER_TABS]);
   await expect(panel(page).locator('h3')).toHaveText(['Accounts payable aging']);
   await expect(page.getByRole('link', { name: '+ New invoice' })).toHaveCount(0);
   expect(reads.filter((p) => p.startsWith('/api/commerce/'))).toEqual([]);

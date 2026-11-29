@@ -253,7 +253,7 @@
   }
   .perspective-more-item {
     padding: 7px 10px;
-    border-radius: 4px;
+    border-radius: var(--radius);
     font-size: 13px;
     color: var(--static);
     text-decoration: none;

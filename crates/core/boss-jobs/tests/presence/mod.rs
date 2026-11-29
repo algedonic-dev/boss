@@ -51,7 +51,7 @@ pub use boss_core::job::{
 pub use boss_core::port::EventBus;
 pub use boss_core::presence::PresenceTicket;
 pub use boss_core::publisher::DomainPublisher;
-pub use boss_jobs::http::{JobsApiState, PresenceKey, router};
+pub use boss_jobs::http::{FixtureGatewayVerifier, JobsApiState, router};
 pub use boss_jobs::{InMemoryJobs, JobsRepository};
 pub use boss_policy_client::{
     AccessTier, Action, FakePolicyClient, PolicyClient, Resource, Scope, User,
@@ -138,7 +138,10 @@ pub async fn seed(key: Option<&[u8]>) -> (Router, Arc<InMemoryJobs>) {
     let bus = RecordingEventBus::new();
     let bus_dyn: Arc<dyn EventBus> = bus.clone();
     let state = JobsApiState {
-        presence_key: key.map(|k| Arc::new(PresenceKey::fixed(k.to_vec()))),
+        gateway_verifier: key.map(|k| {
+            Arc::new(FixtureGatewayVerifier::new(k.to_vec()))
+                as Arc<dyn boss_core::gateway_verifier::GatewayVerifier>
+        }),
         ..JobsApiState::minimal(
             jobs.clone(),
             bus,

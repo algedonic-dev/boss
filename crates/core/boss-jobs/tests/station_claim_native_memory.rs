@@ -635,6 +635,51 @@ async fn fixture() -> Fixture {
 }
 
 #[tokio::test]
+async fn native_slice_unknown_writes_nothing_and_legacy_still_claims() {
+    let mut f = fixture().await;
+    f.step.metadata = serde_json::json!({"claim_contract":"qualified-slice-v1", "slice_qualification":{"generation":1}});
+    f.repo
+        .update_step_at(&f.step, f.stamp.timestamp, &[])
+        .await
+        .unwrap();
+    f.context.validated_step = f.step.clone();
+    admit(&mut f).await.unwrap();
+    let before = Owners::read(&f).await;
+    let result = claim_answer(&mut f).await;
+    assert!(
+        matches!(result, Err(JobsError::SelectionConflict(ref cause)) if cause.contains("slice readiness UNKNOWN"))
+    );
+    assert_eq!(Owners::read(&f).await, before);
+
+    let mut legacy = fixture().await;
+    assert!(matches!(
+        claim_answer(&mut legacy).await.unwrap(),
+        SelectionResult::Claimed { .. }
+    ));
+}
+
+#[tokio::test]
+async fn native_original_replay_is_not_replaced_by_later_slice_uncertainty() {
+    let mut f = fixture().await;
+    let SelectionResult::Claimed { receipt, .. } = claim_answer(&mut f).await.unwrap() else {
+        panic!("claim")
+    };
+    let mut changed = f.repo.get_step(&f.step.id).await.unwrap().unwrap();
+    changed.metadata["claim_contract"] = serde_json::json!("qualified-slice-v1");
+    changed.metadata["slice_qualification"] = serde_json::json!({"generation":1});
+    f.repo
+        .update_step_at(&changed, f.stamp.timestamp, &[])
+        .await
+        .unwrap();
+    let before = Owners::read(&f).await;
+    let SelectionResult::Replayed(original) = claim_answer(&mut f).await.unwrap() else {
+        panic!("replay")
+    };
+    assert_eq!(original, receipt);
+    assert_eq!(Owners::read(&f).await, before);
+}
+
+#[tokio::test]
 async fn an_actual_automation_row_prepares_without_becoming_an_agent_candidate() {
     let agents = Arc::new(InMemoryAgents::new());
     let stamp = boss_core::publisher::EventStamp::new(

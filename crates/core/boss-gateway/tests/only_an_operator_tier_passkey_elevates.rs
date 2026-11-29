@@ -370,3 +370,258 @@ async fn an_owner_with_no_operator_tier_key_cannot_begin() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert!(body.contains("operator-tier"), "{body}");
 }
+
+/// Native transfer must follow THIS handoff's real begin/finish, not
+/// merely an operator cookie or a challenge consumed for another run.
+/// This fixture keeps the exact rows the real begin minted, consumes
+/// each once, and uses the same P-256 authenticator as the controls above.
+async fn native_people(creds: Value) -> String {
+    let challenges = Arc::new(Mutex::new(
+        std::collections::BTreeMap::<String, Value>::new(),
+    ));
+    let app = Router::new().fallback(move |method: Method, uri: Uri, bytes: axum::body::Bytes| {
+        let creds = creds.clone();
+        let challenges = challenges.clone();
+        async move {
+            let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            let path = uri.path();
+            let reply = if path == "/api/people" {
+                json!([{"id":OWNER,"hire_date":"2026-01-05"}])
+            } else if path.ends_with("/webauthn-credentials") {
+                creds
+            } else if path == "/api/people/presence-challenges" && method == Method::POST {
+                let id = body["id"].as_str().unwrap().to_string();
+                assert!(
+                    challenges
+                        .lock()
+                        .unwrap()
+                        .insert(id, body.clone())
+                        .is_none()
+                );
+                body
+            } else if let Some(id) = path
+                .strip_prefix("/api/people/presence-challenges/")
+                .and_then(|p| p.strip_suffix("/consume"))
+            {
+                challenges.lock().unwrap().remove(id).unwrap_or(Value::Null)
+            } else {
+                json!({})
+            };
+            axum::Json(reply)
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+async fn native_request(
+    router: &Router,
+    method: Method,
+    path: &str,
+    cookies: &str,
+    body: Value,
+) -> axum::response::Response {
+    router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, cookies)
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+async fn native_body(response: axum::response::Response) -> Value {
+    serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap()
+}
+fn cookie_pairs(response: &axum::response::Response) -> Vec<String> {
+    response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().split(';').next().unwrap().to_string())
+        .collect()
+}
+async fn native_pending(router: &Router) -> String {
+    let r = native_request(router,Method::GET,"/api/auth/native/begin?client=fixture&challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&state=s", "",Value::Null).await;
+    assert_eq!(r.status(), StatusCode::FOUND);
+    cookie_pairs(&r)
+        .into_iter()
+        .find(|c| c.starts_with("boss_native_pending="))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn native_operator_transfer_requires_the_same_handoffs_verified_ceremony() {
+    use boss_gateway::native_auth::{NativeAuthState, native_router, registry::ClientDeclarations};
+    let db = boss_testing::TestDb::new().await;
+    let operator = SoftKey::new(b"native-operator-key");
+    let events = Arc::new(Captured::default());
+    let registry = Arc::new(
+        ClientDeclarations::parse(
+            r#"format_version=1
+[[client]]
+client="fixture"
+version=1
+redirect="fixture-client://auth"
+display_name="Fixture app"
+"#,
+        )
+        .unwrap(),
+    );
+    let r = router(
+        native_people(json!([operator.row("operator", "operator key")])).await,
+        events.clone(),
+    )
+    .merge(native_router(Arc::new(NativeAuthState::new(
+        KEY.to_vec(),
+        registry.clone(),
+        Some(db.pool.clone()),
+        AuthAudit::spawn(events.clone()),
+    ))));
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    for scenario in [
+        "positive",
+        "other-handoff",
+        "other-challenge",
+        "missing-start",
+        "different-session",
+        "wrong-signature",
+    ] {
+        let pending = native_pending(&r).await;
+        let browser = owners_session();
+        let browser_cookie = format!("boss_session={}", browser.encode(KEY));
+        let begin_cookie = format!("{pending}; {browser_cookie}");
+        let started = native_request(&r, Method::POST, BEGIN_PATH, &begin_cookie, json!({})).await;
+        assert_eq!(started.status(), StatusCode::OK);
+        let starts = cookie_pairs(&started);
+        let mut data = native_body(started).await;
+        if scenario == "other-challenge" {
+            let other =
+                native_request(&r, Method::POST, BEGIN_PATH, &begin_cookie, json!({})).await;
+            assert_eq!(other.status(), StatusCode::OK);
+            data = native_body(other).await;
+        }
+        let challenge = URL_SAFE_NO_PAD
+            .decode(data["publicKey"]["challenge"].as_str().unwrap())
+            .unwrap();
+        let mut finish_cookies = vec![pending.clone(), browser_cookie];
+        if scenario != "missing-start" {
+            finish_cookies.extend(starts);
+        }
+        if scenario == "different-session" {
+            let mut changed = browser.clone();
+            changed.expiry -= 1;
+            finish_cookies[1] = format!("boss_session={}", changed.encode(KEY));
+        }
+        let assertion = if scenario == "wrong-signature" {
+            operator.assertion_signed_by(&SoftKey::new(b"wrong-key"), &challenge)
+        } else {
+            operator.assertion(&challenge)
+        };
+        let finished = native_request(
+            &r,
+            Method::POST,
+            FINISH_PATH,
+            &finish_cookies.join("; "),
+            json!({"challenge_id":data["challenge_id"],"credential":assertion}),
+        )
+        .await;
+        if scenario == "wrong-signature" {
+            assert_eq!(finished.status(), StatusCode::UNAUTHORIZED);
+            assert!(cookie_pairs(&finished).is_empty());
+            continue;
+        }
+        assert_eq!(finished.status(), StatusCode::OK);
+        let finished_cookies = cookie_pairs(&finished);
+        let elevated_value = finished_cookies
+            .iter()
+            .find_map(|p| p.strip_prefix("boss_session="))
+            .unwrap();
+        let elevated = Session::decode(elevated_value, KEY).unwrap();
+        assert_eq!(elevated.access_tier(), "operator");
+        let handoff = if scenario == "other-handoff" {
+            native_pending(&r).await
+        } else {
+            pending
+        };
+        let mut consent_cookies = vec![handoff];
+        consent_cookies.extend(finished_cookies);
+        let completed = native_request(
+            &r,
+            Method::POST,
+            "/api/auth/native/complete",
+            &consent_cookies.join("; "),
+            json!({}),
+        )
+        .await;
+        if scenario != "positive" {
+            assert_eq!(
+                completed.status(),
+                StatusCode::FORBIDDEN,
+                "scenario {scenario}"
+            );
+            continue;
+        }
+        assert_eq!(completed.status(), StatusCode::FOUND);
+        let url = Url::parse(completed.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+        let code = url
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .unwrap()
+            .1
+            .into_owned();
+        let redeemed = native_request(
+            &r,
+            Method::POST,
+            "/api/auth/native/redeem",
+            "",
+            json!({"code":code,"verifier":verifier}),
+        )
+        .await;
+        assert_eq!(redeemed.status(), StatusCode::OK);
+        let result = native_body(redeemed).await;
+        let native = Session::decode(result["session"].as_str().unwrap(), KEY).unwrap();
+        assert_eq!(native.native_client(), Some("fixture"));
+        assert_eq!(native.user_json(), elevated.user_json());
+        assert_eq!(native.expiry, elevated.expiry);
+        assert_eq!(native.elevated_at(), elevated.elevated_at());
+        // The returned session uses the existing current session key.
+        assert!(
+            Session::decode(
+                result["session"].as_str().unwrap(),
+                b"rotated-native-test-key"
+            )
+            .is_err()
+        );
+    }
+    let issued: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM event_outbox WHERE kind='auth.native.code_issued'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        issued, 1,
+        "only the same-handoff real assertion may issue a code"
+    );
+    let recorded = events.0.lock().unwrap();
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|e| e.kind == "auth.native.session_redeemed")
+            .count(),
+        1
+    );
+}

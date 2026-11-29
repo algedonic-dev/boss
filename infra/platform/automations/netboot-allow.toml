@@ -1,0 +1,8 @@
+# The packet-backed PXE refresher's reader (0fafa280). The host operation
+# is the reviewed root unit; its system-of-record requests need reads only.
+[[automation]]
+id = "automation:netboot-allow"
+role = "audit-readonly"
+description = 'Reads protected open join-a-node packets and their workflow through infra/forge/netboot.sh. The maintenance wrapper records the run under its own existing identity. This reader writes nothing to the system of record.'
+# Same deploy station as the forge converge that installs this refresher.
+station = "57b72e1f-490e-443a-9a9f-870a9977c9fb"

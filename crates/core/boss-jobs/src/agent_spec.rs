@@ -284,7 +284,8 @@ pub fn resolved_steps(
 
 /// The migrations that insert `agent_rate_card` rows: the seed, then
 /// Opus 5.5 (backlog 6bb85880), then the Codex and Gemini CLIs' models
-/// (backlog 5840c068), then GPT-6 Sol's fallback (backlog 936d1a83).
+/// (backlog 5840c068), then GPT-6 Sol's fallback (backlog 936d1a83),
+/// then GPT-6.2 Sol, agent-codex's model since backlog e80977eb.
 /// Read at compile time so the lint can
 /// name the priced models without a database; the pin tests below hold
 /// them equal to the whole schema directory and to the live table.
@@ -301,6 +302,10 @@ const RATE_CARD_SEED: &[&str] = &[
     ),
     include_str!(
         "../../../../infra/postgres/schema/20261004045200-gpt-6-sol-is-priced-for-native-fallback.sql"
+    ),
+    // agent-codex's model since backlog e80977eb (2026-11-24).
+    include_str!(
+        "../../../../infra/postgres/schema/20261124215610-gpt-6-2-sol-is-priced-at-its-published-rate.sql"
     ),
 ];
 

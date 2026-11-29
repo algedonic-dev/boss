@@ -98,6 +98,19 @@ describe('listActiveRules', () => {
     answer(200, JSON.stringify({ rules: [], handler_emits: {}, system_edges: [] }));
     expect((await listActiveRules()).authoredRegistry).toBeNull();
   });
+
+  test('editor suggestions use registered names, independently of cascade declarations', async () => {
+    answer(
+      200,
+      JSON.stringify({
+        rules: [],
+        handler_names: ['tenant.ready'],
+        handler_emits: { 'tenant.conditional': ['test.done'] },
+        system_edges: [],
+      }),
+    );
+    expect((await listActiveRules()).handlerNames).toEqual(['tenant.ready']);
+  });
 });
 
 /** An event-triggered form, overridable per test. */

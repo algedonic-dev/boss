@@ -24,6 +24,25 @@
 //!      flag the step PUT reads to mark a nomination made by automation.
 //!   2. No source binds the `dispatcher-steps` consumer.
 //!
+//! ONE NOMINATION IS DECIDED, AND IT IS NOT THE MATCHMAKER (design
+//! 3f6b579f slice 5, decided by David 2026-11-25; backlog 3eb9526b). An
+//! ALARM'S item is nominated to the one agent the registry seats at the
+//! station that owns it (`jobs.nominate_station_seat`, rule
+//! `an-alarm-item-is-nominated-to-its-owning-seat`), because a role-only
+//! ready alarm paged nobody: "detection was not the gap; the reader
+//! was". It picks no executor by capability, model or hash, it reads the
+//! seat from the agents registry's `stations`, it nominates nobody when
+//! none or several sit there, and it writes neither name below — so
+//! both rules stand unchanged.
+//!
+//! A SECOND IS DECIDED BY THE SAME DESIGN (slice 2, backlog 95f660c1). A
+//! held or landed CAR'S review is nominated to the first agents-registry
+//! row the review doors admit that did not build it
+//! (`jobs.nominate_car_reviewer`, judged by `boss_jobs::review_nominee`),
+//! because reviews moved only when an order listed cars by hand. It
+//! nominates no other step, never the car's builder, never a step it
+//! nominated once, and writes neither name below.
+//!
 //! tree-wide pin — it scans a tree no changed-file map can attribute
 //! to this crate, so every scoped gate runs it whatever its scope
 //! (`tree_wide_pins` in infra/gate.sh; backlog c87ad472).

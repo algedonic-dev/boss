@@ -74,8 +74,17 @@
 //! `boarding.rs`). An unreadable base, an unreachable cluster, a push the
 //! forge refused — every way the MEANS fail boards the car as gated,
 //! loudly, because the train gate still stands behind it. Only an answer
-//! about the CAR holds it: main moved into its files, a gate slot is busy
-//! this window, or its replay onto main conflicts.
+//! about the CAR holds it: main moved into its files, the gates are held,
+//! or its replay onto main conflicts.
+//!
+//! THE RE-GATE TAKES A PLACE IN THE GATE LINE (backlog 09530543). It was
+//! filed only when a bay stood free for it, behind a claim on the car, so
+//! a line that fills every freed bay starved it: on 2026-11-29 seven
+//! released cars had missed three and four trains each. Replayed, it is
+//! now filed as the durable request `boss gate` files (`queue_gate`), and
+//! one order holds it, a builder's gate and main's full gate
+//! (`gate::reservation::line_order`; 7c2ad89b is the inverse starvation).
+//! The board still waits for none of it.
 
 use super::*;
 
@@ -505,7 +514,10 @@ pub(crate) fn pending(car: &Value, boards: &str) -> Option<RegateStamp> {
 pub(crate) enum InFlight {
     /// The branch was replayed and no gate-run was filed — file it.
     FileGate,
-    /// The gate-run has no verdict yet.
+    /// The gate-run holds its place in the gate line: no bay has launched
+    /// it (backlog 09530543).
+    Queued,
+    /// Launched, and no verdict yet.
     Running,
     /// Green, yet the car still does not vouch for the head: the refresh
     /// never landed.
@@ -514,12 +526,15 @@ pub(crate) enum InFlight {
     Failed(String),
 }
 
-/// PURE: a pending re-gate's standing, from the gate-run's verdict.
-pub(crate) fn in_flight(stamp: &RegateStamp, verdict: Option<&str>) -> InFlight {
+/// PURE: a pending re-gate's standing, from the gate-run's verdict and
+/// whether it still holds its place in the gate line
+/// (`gate_reservation::waiting_for_native`).
+pub(crate) fn in_flight(stamp: &RegateStamp, verdict: Option<&str>, in_line: bool) -> InFlight {
     if stamp.gate_run.is_empty() {
         return InFlight::FileGate;
     }
     match verdict {
+        None if in_line => InFlight::Queued,
         None => InFlight::Running,
         Some("green") => InFlight::GreenNotCopied,
         Some(v) => InFlight::Failed(v.to_string()),
@@ -820,12 +835,17 @@ pub(crate) fn retry_unlaunched_reason(
 // it released is owed one — the dock's old behaviour, for the cars that
 // actually rode the red. The marker is paid the pass a re-gate is FILED
 // (`owed_paid`) or the pass the car is found boardable, so a red costs each
-// car at most one re-gate, never one per landing after it.
+// car at most one re-gate, never one per landing after it — and it is paid
+// off the dock too, when a fresh green is copied onto the car (`boss rerail
+// --finish`, `boss park`, the auto-park refresh): that green is the answer
+// the re-gate was owed (`boss_jobs::car::regate_owed_payment`, backlog 316f50d4),
+// sent to the conditional door expecting the marker it judged (review a1ae0317).
 // ---------------------------------------------------------------------------
 
 /// The car key that says a red train owes this car a re-gate — the only
-/// thing that sends a car through `judge` since 96f02540.
-pub(crate) const REGATE_OWED: &str = "regate_owed";
+/// thing that sends a car through `judge` since 96f02540. Spelled once, in
+/// core, because the regate writer there pays it too (backlog 316f50d4).
+pub(crate) const REGATE_OWED: &str = boss_jobs::car::REGATE_OWED;
 
 /// PURE: does the car carry an owed re-gate?
 pub(crate) fn owes_regate(car: &Value) -> bool {
@@ -888,31 +908,15 @@ pub(crate) fn owed_paid(car: &Value, stamp: &Value) -> Option<Value> {
     (owes_regate(car) && filed).then_some(Value::Null)
 }
 
-/// PURE: what this pass writes to the car's claim on the next free gate
-/// bay (`gate::DOCK_WAITING`, design 42279fb2 D3) — `waiting` is the main
-/// the dock is waiting for a bay to re-gate it on, `None` when it is not
-/// waiting. The claim records only its CHANGES (design 38f3a488 D1): a car
-/// that starts waiting, or whose main moved, gets `{main, since: now}`; a
-/// car already claiming a bay on the same main gets nothing, so a pass
-/// that changes nothing writes nothing — builders read liveness off the
-/// refresh rule's last firing, not off the claim. Not waiting deletes a
-/// claim the car still carries (a merge deletes a `null`), so a re-gate
-/// that has launched is never counted twice. `None` = write nothing.
-pub(crate) fn waiting_write(
-    car: &Value,
-    waiting: Option<&str>,
-    now: DateTime<Utc>,
-) -> Option<Value> {
-    match waiting {
-        Some(main) => match crate::gate::dock_claim(car) {
-            Some((held, _)) if held == main => None,
-            _ => Some(crate::gate::dock_waiting_stamp(main, now)),
-        },
-        None => car
-            .pointer(&format!("/metadata/{}", crate::gate::DOCK_WAITING))
-            .filter(|v| !v.is_null())
-            .map(|_| Value::Null),
-    }
+/// PURE: the write that takes a claim on a free gate bay
+/// (`gate::DOCK_WAITING`) off a car that still carries one — a `null`, which
+/// a merge deletes; `None` when there is none. Nothing writes a claim since
+/// the re-gate took a place in the gate line (backlog 09530543), so this is
+/// the residue of a conductor older than that.
+pub(crate) fn claim_withdrawn(car: &Value) -> Option<Value> {
+    car.pointer(&format!("/metadata/{}", crate::gate::DOCK_WAITING))
+        .filter(|v| !v.is_null())
+        .map(|_| Value::Null)
 }
 
 /// When the dock launched the re-gate a car's stamp records — the `at`
@@ -1007,8 +1011,9 @@ fn sample(touched: &[String], count: usize) -> String {
 pub(crate) fn launched_reason(stamp: &RegateStamp) -> String {
     format!(
         "re-gating on current main before it boards — gated on {}, and main {} has since changed \
-         {} path(s) beside this car's: {}. Replayed to {}; gate-run {} carries its park intent, \
-         and its green refreshes this car in place (backlog 969a1092)",
+         {} path(s) beside this car's: {}. Replayed to {}; gate-run {} has its place in the gate \
+         line and carries its park intent, and its green refreshes this car in place (backlogs \
+         969a1092, 09530543)",
         short(&stamp.base),
         short(&stamp.main),
         stamp.touched_count,
@@ -1018,10 +1023,11 @@ pub(crate) fn launched_reason(stamp: &RegateStamp) -> String {
     )
 }
 
-/// The skip reason while a gate slot is not free this window.
+/// The skip reason while the dock files no re-gate for a car: the gates
+/// are held, or this walk has filed its share.
 pub(crate) fn busy_reason(why: &str, reading: &BaseReading, touched: &[String]) -> String {
     format!(
-        "waiting for a gate slot to re-gate on current main ({why}) — main {} has changed {} \
+        "waiting to re-gate on current main ({why}) — main {} has changed {} \
          path(s) beside this car's since its gated base {}: {}",
         short(&reading.main),
         touched.len(),
@@ -1068,6 +1074,15 @@ pub(crate) fn unstarted_reason(stamp: &RegateStamp, why: &str) -> String {
 pub(crate) fn in_flight_reason(car_id: &str, stamp: &RegateStamp, standing: &InFlight) -> String {
     match standing {
         InFlight::FileGate => unfiled_reason(stamp, "not filed yet"),
+        // No position here: the gate-run carries it (`yard::QUEUE_PLACE`),
+        // and a hold's reason is written whenever it changes (df93994b).
+        InFlight::Queued => format!(
+            "waiting its turn in the gate line to re-gate on current main as gate-run {}, which \
+             says its place (replayed to {} on main {}) — boards once its green refreshes this car",
+            short(&stamp.gate_run),
+            short(&stamp.head),
+            short(&stamp.main),
+        ),
         InFlight::Running => format!(
             "re-gating on current main as gate-run {} (replayed to {} on main {}) — boards once \
              its green refreshes this car",
@@ -1881,80 +1896,21 @@ pub(crate) fn delta_marks(
 mod tests {
     use super::*;
 
-    /// D3 of design 42279fb2: the dock's claim on the next free bay is
-    /// written when it starts waiting for one and removed the pass it
-    /// stops, so a launched re-gate is never counted twice (once running,
-    /// once waiting). A car that never waited is never written.
+    /// Nothing claims a bay for the dock since the re-gate took a place in
+    /// the gate line (backlog 09530543); a claim an older conductor wrote,
+    /// in either shape, is taken off, and a car without one is not written.
     #[test]
-    fn the_dock_claims_a_bay_only_while_it_waits_for_one() {
-        let now = DateTime::parse_from_rfc3339("2026-09-25T22:30:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let bare = json!({"id": "car-g", "metadata": {"branch": "feat/g"}});
-        assert_eq!(
-            waiting_write(&bare, Some("77bf499e"), now),
-            Some(crate::gate::dock_waiting_stamp("77bf499e", now)),
-            "starts waiting: the claim is written, naming the main it waits on"
-        );
-        assert_eq!(
-            waiting_write(&bare, None, now),
-            None,
-            "a car that is not waiting and carries no claim writes nothing"
-        );
-        let claimed = json!({"id": "car-g", "metadata": {
-            "branch": "feat/g",
-            crate::gate::DOCK_WAITING: crate::gate::dock_waiting_stamp("77bf499e", now),
-        }});
-        assert_eq!(
-            waiting_write(&claimed, None, now),
-            Some(Value::Null),
-            "no longer waiting: the claim is deleted (null deletes on a merge)"
-        );
-        let cleared = json!({"id": "car-g", "metadata": {
-            "branch": "feat/g",
-            crate::gate::DOCK_WAITING: null,
-        }});
-        assert_eq!(waiting_write(&cleared, None, now), None);
-    }
-
-    /// Design 38f3a488 D1 (backlog b15b0f4e): the claim records its own
-    /// CHANGES, not the dock's liveness. It used to be re-stamped with
-    /// `at = now` on every two-minute pass, so the unchanged-hold guard
-    /// could never match and each waiting car cost a full job PUT and an
-    /// audit event per pass — 7 cars x 30 passes = 210 events an hour on
-    /// the evening of 2026-09-25, each saying only "still waiting".
-    /// Liveness is read off the refresh rule's last firing instead.
-    #[test]
-    fn a_car_still_waiting_on_the_same_main_writes_nothing() {
-        let began = DateTime::parse_from_rfc3339("2026-09-25T21:20:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let now = DateTime::parse_from_rfc3339("2026-09-25T22:30:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let waiting = json!({"id": "car-g", "metadata": {
-            "branch": "feat/g",
-            crate::gate::DOCK_WAITING: crate::gate::dock_waiting_stamp("77bf499e", began),
-        }});
-        assert_eq!(
-            waiting_write(&waiting, Some("77bf499e"), now),
-            None,
-            "same main, still waiting: no write, and `since` keeps its instant"
-        );
-        assert_eq!(
-            waiting_write(&waiting, Some("24ea4303"), now),
-            Some(crate::gate::dock_waiting_stamp("24ea4303", now)),
-            "main moved: a new claim, waiting since now, on the new main"
-        );
-        // The old heartbeat shape is no claim to a builder, so a car that
-        // still carries one is rewritten once into the claim that counts.
-        let heartbeat = json!({"id": "car-g", "metadata": {
-            crate::gate::DOCK_WAITING: {"main": "77bf499e", "at": "2026-09-25T22:28:00Z"},
-        }});
-        assert_eq!(
-            waiting_write(&heartbeat, Some("77bf499e"), now),
-            Some(crate::gate::dock_waiting_stamp("77bf499e", now)),
-        );
+    fn a_claim_from_before_the_line_is_taken_off_the_car() {
+        for claim in [
+            json!({"main": "77bf499e", "since": "2026-11-29T01:00:17Z"}),
+            json!({"main": "77bf499e", "at": "2026-09-25T22:28:00Z"}),
+        ] {
+            let car = json!({"metadata": {crate::gate::DOCK_WAITING: claim}});
+            assert_eq!(claim_withdrawn(&car), Some(Value::Null));
+        }
+        assert_eq!(claim_withdrawn(&json!({"metadata": {}})), None);
+        let cleared = json!({"metadata": {crate::gate::DOCK_WAITING: null}});
+        assert_eq!(claim_withdrawn(&cleared), None);
     }
 
     fn paths(list: &[&str]) -> Vec<String> {
@@ -2692,19 +2648,30 @@ mod tests {
             head: "h".into(),
             ..RegateStamp::for_main("m", &[])
         };
-        assert_eq!(in_flight(&unfiled, None), InFlight::FileGate);
+        assert_eq!(in_flight(&unfiled, None, false), InFlight::FileGate);
         let filed = RegateStamp {
             gate_run: "run-1".into(),
             ..unfiled
         };
-        assert_eq!(in_flight(&filed, None), InFlight::Running);
-        assert_eq!(in_flight(&filed, Some("green")), InFlight::GreenNotCopied);
+        assert_eq!(in_flight(&filed, None, true), InFlight::Queued);
+        assert_eq!(in_flight(&filed, None, false), InFlight::Running);
+        let queued = in_flight_reason("car-1234567", &filed, &InFlight::Queued);
+        assert!(
+            queued.contains("gate line") && queued.contains("run-1"),
+            "{queued}"
+        );
+        for in_line in [true, false] {
+            assert_eq!(
+                in_flight(&filed, Some("green"), in_line),
+                InFlight::GreenNotCopied
+            );
+        }
         assert_eq!(
-            in_flight(&filed, Some("failed")),
+            in_flight(&filed, Some("failed"), false),
             InFlight::Failed("failed".into())
         );
         assert_eq!(
-            in_flight(&filed, Some("lost")),
+            in_flight(&filed, Some("lost"), true),
             InFlight::Failed("lost".into())
         );
     }

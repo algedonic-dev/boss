@@ -216,6 +216,47 @@
 //! reason's MUTATING list: the closure is not traced per verb, so it
 //! names only the verb files and their scripts.
 //!
+//! NOT A FINDING: TEST AND DOC EDITS (backlog 78576624, David
+//! 2026-11-21: review capacity is the constraint — 42 of 43 cars that
+//! could not board were on a review hold, and car 97ba7aa1, one
+//! assertion inside factory.rs's `#[cfg(test)]` module, was held while
+//! main stayed red). [`judge`] drops a changed path [`exempt`] clears
+//! before any rule reads the change, so every door inherits it:
+//!
+//! 1. OUTSIDE [`CLI_SRC`], a test or a doc by its path — a `tests/`
+//!    directory, `*_test.*`, `*.test.ts`, `*.spec.ts`, `apps/web/tests/`,
+//!    `docs/`, a `*.md` under `crates/` or `apps/`. Under [`CLI_SRC`] no
+//!    file is cleared by its name or by what declares it — a `tests.rs`
+//!    keeps main's hold — because whether it reaches production is a
+//!    fact about every incoming reference, which no reader here can list
+//!    (review a32bb2b8: the tree `include!`s build-script output);
+//! 2. a Rust source under [`CLI_SRC`] whose PRODUCTION HALF is
+//!    byte-identical on both sides ([`only_test_bodies_changed`]): each
+//!    side, parsed by `syn` ([`test_modules`]), with the body of every
+//!    top-level `#[cfg(test)]` module replaced by one placeholder
+//!    ([`test_skeleton`]) — the attribute, the `mod NAME {` line and the
+//!    closing `}` line kept — and the two skeletons compared byte for
+//!    byte. A side that does not parse makes no skeleton, and the file
+//!    holds. One invariant, not a rule per hunk: three reviews (9c2161f3
+//!    R1, 66d40a74 R3, 54cfd0e2 R4 and R5) each walked production code
+//!    past a per-hunk or per-side rule, and any production byte that
+//!    differs holds here, wherever any parse puts the braces.
+//!
+//! Rule 2 reads the source through ONE parse door ([`parsed`]), which
+//! answers nothing for a text that opens with `#!` in any form: rustc
+//! and syn read such a first line differently (54cfd0e2 R5), and the
+//! refusal guards every reader (bf47e979 D1). A file the door refuses
+//! has no skeleton, so it holds.
+//!
+//! Never under either rule ([`never_exempt`]): `infra/`, `examples/`,
+//! `.claude/`, `.github/`, a repo-root file, [`ALWAYS`], [`ALWAYS_DIRS`],
+//! a claimant or its prose source, every path [`closure`] covers (a
+//! verb's `argv` may name a script in any tree), the crate root, a hub,
+//! and the hold's own code ([`HOLD_OWN`]), test module and all.
+//! `crates/core/boss-jobs/
+//! src/probe.rs` is in [`ALWAYS`] and stays whole-file. An explicit
+//! `--hold` and an item's trust mark hold as before; neither reads this.
+//!
 //! NO EVIDENCE IS NOT A PASS. A diff, a tree or a registry that cannot
 //! be read answers [`Judgement::Unread`], which holds too: a hold nobody
 //! needed costs one `boss release`, a missed one costs the review.
@@ -721,29 +762,289 @@ fn reached(side: &Side, closure: &BTreeSet<String>) -> BTreeSet<String> {
 /// is code, and a `}` at column 0 inside the test module ends the cut
 /// early, reading more, never less.
 fn code_of(text: &str) -> String {
-    let mut code = String::new();
+    let spans = test_spans(text);
+    let in_test = |n: usize| {
+        spans
+            .iter()
+            .any(|s| n >= s.open && s.close.is_none_or(|c| n <= c))
+    };
+    text.lines()
+        .enumerate()
+        .filter(|(i, line)| !in_test(i + 1) && !line.trim_start().starts_with("//"))
+        .flat_map(|(_, line)| [line, "\n"])
+        .collect()
+}
+
+/// One top-level `#[cfg(test)]` module block as [`test_spans`] finds it:
+/// the 1-based line of its `mod … {` and of the column-0 `}` that closes
+/// it — `None` when no such line follows (unclosed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TestSpan {
+    open: usize,
+    close: Option<usize>,
+}
+
+/// THE CLOSURE'S TEST-MODULE SCANNER, read by [`code_of`] alone, which
+/// drops these spans when it reads which modules a module NAMES. A span
+/// opens on a `mod … {` line (`pub `/`pub(crate) ` allowed) right after a
+/// line that is exactly `#[cfg(test)]`, and closes at the next line that
+/// is exactly `}`, as rustfmt writes a top-level module. It is main's
+/// rule, kept as it was so the closure (what the judge COVERS) does not
+/// move with this change. It never decides that a hunk is test code:
+/// [`test_bodies`] does, from a parse (review 66d40a74 R3).
+fn test_spans(text: &str) -> Vec<TestSpan> {
+    let mut spans: Vec<TestSpan> = Vec::new();
     let mut cfg_test = false;
-    let mut in_test = false;
-    for line in text.lines() {
-        if in_test {
-            in_test = line != "}";
+    for (i, line) in text.lines().enumerate() {
+        if let Some(open) = spans.last_mut().filter(|s| s.close.is_none()) {
+            if line == "}" {
+                open.close = Some(i + 1);
+            }
             continue;
         }
         let item = line
             .trim_start_matches("pub(crate) ")
             .trim_start_matches("pub ");
         if cfg_test && item.starts_with("mod ") && line.ends_with('{') {
-            in_test = true;
+            spans.push(TestSpan {
+                open: i + 1,
+                close: None,
+            });
             cfg_test = false;
             continue;
         }
         cfg_test = line == "#[cfg(test)]";
-        if !line.trim_start().starts_with("//") {
-            code.push_str(line);
-            code.push('\n');
-        }
     }
-    code
+    spans
+}
+
+/// PURE in what it answers: `read` applied to `text` parsed as a Rust
+/// file, or `None` when syn cannot parse it. THE ONE PARSE DOOR, because
+/// `span-locations` keeps every parsed file in a thread-local source map
+/// that only grows, and the conductor re-judges parked cars on every
+/// pass: an unbounded record. So `read` must turn spans into plain
+/// numbers, the tree is dropped, and the thread's spans are released
+/// before this returns — nothing a caller holds can outlive them.
+///
+/// It also answers nothing for a text that opens with `#!` in ANY form
+/// after a byte-order mark. rustc strips a first line `#!` as a shebang
+/// unless its next token is `[`, skipping only Pattern_White_Space and
+/// comments, while syn skips any whitespace: so `#!` + U+00A0 + `[` is a
+/// shebang to rustc and an inner attribute to syn, and the two read the
+/// rest of the file differently (review 54cfd0e2 R5). The refusal sits
+/// HERE, at the one door, so every reader holds (review bf47e979 D1: it
+/// sat in one reader, and a shebang ancestor still declared a production
+/// tests.rs for tests through another). An inner attribute is refused
+/// with it; no CLI source opens with either.
+fn parsed<T>(text: &str, read: impl FnOnce(&syn::File) -> T) -> Option<T> {
+    if text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .starts_with("#!")
+    {
+        return None;
+    }
+    let answer = syn::parse_file(text).ok().map(|file| read(&file));
+    proc_macro2::extra::invalidate_current_thread_spans();
+    answer
+}
+
+/// Is an item gated by exactly `#[cfg(test)]` — compiled into the test
+/// harness and nowhere else? Any other `cfg` is not this one.
+fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        matches!(&a.meta, syn::Meta::List(l)
+            if l.path.is_ident("cfg") && l.tokens.to_string() == "test")
+    })
+}
+
+/// PURE: every top-level `#[cfg(test)] mod NAME { … }` of `text`, as
+/// `(NAME, the line of its opening brace, the line of its closing one)`,
+/// 1-based and in file order — read by PARSING the source as Rust
+/// ([`syn::parse_file`]), never by a lexer of our own (reviews 9c2161f3
+/// R1 and 66d40a74 R3 walked production code past the hand lexer that
+/// stood here). `None` — no answer, so nothing is test code — when the
+/// parse door ([`parsed`]) answers nothing (a text syn cannot parse, or
+/// one that opens with `#!`), and when a span carries no line.
+fn test_modules(text: &str) -> Option<Vec<(String, usize, usize)>> {
+    let modules = parsed(text, |file| {
+        file.items
+            .iter()
+            .filter_map(|item| match item {
+                syn::Item::Mod(m) if is_cfg_test(&m.attrs) => {
+                    m.content.as_ref().map(|(brace, _)| {
+                        (
+                            m.ident.to_string(),
+                            brace.span.open().start().line,
+                            brace.span.close().start().line,
+                        )
+                    })
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    })?;
+    modules
+        .iter()
+        .all(|(_, open, close)| *open > 0 && close >= open)
+        .then_some(modules)
+}
+
+/// PURE: the lines strictly between each test module's brace lines
+/// ([`test_modules`]) — the BODIES — or none when the text has no answer.
+/// Braces that share a line or sit on adjacent ones leave no body line.
+/// Read by tests alone, the reviewers' among them, which print it: the
+/// judge reads the whole skeleton ([`test_skeleton`]), never a body.
+#[cfg(test)]
+fn test_bodies(text: &str) -> Vec<(usize, usize)> {
+    test_modules(text)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|&(_, open, close)| close > open + 1)
+        .map(|(_, open, close)| (open + 1, close - 1))
+        .collect()
+}
+
+/// What a test module's body is replaced by in a [`test_skeleton`].
+const BODY: &str = "\u{0}a #[cfg(test)] module body\u{0}\n";
+
+/// PURE: the PRODUCTION half of a Rust source, byte for byte — `text`
+/// with every [`test_bodies`] body replaced by [`BODY`] and everything
+/// else kept as it stands, attribute, `mod NAME {` and closing `}` lines
+/// included — beside the test modules' names; `None` when
+/// [`test_modules`] has no answer. Lines are split at `\n` and keep their
+/// endings (proc-macro2 counts lines as git does, by `\n` alone), so a
+/// CRLF file compares as its bytes.
+fn test_skeleton(text: &str) -> Option<(String, Vec<String>)> {
+    let modules = test_modules(text)?;
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut skeleton = String::with_capacity(text.len());
+    let mut next = 1usize;
+    for (_, open, close) in &modules {
+        if *open < next || *close > lines.len() {
+            return None;
+        }
+        skeleton.extend(lines[next - 1..*open].iter().copied());
+        if *close > open + 1 {
+            skeleton.push_str(BODY);
+        }
+        // Braces on one line: that line is copied once, already.
+        next = (*close).max(open + 1);
+    }
+    skeleton.extend(lines.get(next - 1..).unwrap_or_default().iter().copied());
+    Some((
+        skeleton,
+        modules.into_iter().map(|(name, ..)| name).collect(),
+    ))
+}
+
+/// PURE: is the change from `old` to `new` to one Rust source confined
+/// to the bodies of its top-level `#[cfg(test)]` modules? ONE INVARIANT,
+/// not a rule per hunk (review 54cfd0e2 R4): two cars, each of whose
+/// hunks sat inside a test body by its own side's parse, moved a
+/// module's closing brace onto a line neither touched and handed
+/// production code to the build. So the question is asked of the whole
+/// production half at once. It is true only when both sides exist and
+/// differ, both have a [`test_skeleton`], and the two skeletons' bytes —
+/// every production byte — are IDENTICAL. Any production byte that
+/// differs holds, wherever a parse puts the braces. The test modules'
+/// names are compared too, as defence in depth only: a name sits on the
+/// kept `mod` line, so a rename already changes the bytes (review
+/// bf47e979 N10). Identical text listed in the diff changed something no
+/// text shows (a mode, a file type): held.
+fn only_test_bodies_changed(old: Option<&str>, new: Option<&str>) -> bool {
+    let (Some(old), Some(new)) = (old, new) else {
+        return false;
+    };
+    old != new
+        && match (test_skeleton(old), test_skeleton(new)) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
+}
+
+/// Trees no exemption reaches, whatever a file there is called: what the
+/// ops runner and the gate run and what agents act on as prose
+/// (`infra/` holds the prompts, briefs, rules and `drain.md`), the seeds
+/// a MUTATING verb deletes by, the agent definitions and the forge's
+/// workflows (backlog 78576624).
+const NEVER_EXEMPT_DIRS: [&str; 4] = ["infra/", "examples/", ".claude/", ".github/"];
+
+/// PURE: a path [`exempt`] never clears — under [`NEVER_EXEMPT_DIRS`], a
+/// repo-root file (CLAUDE.md, AGENTS.md, Cargo.toml, …), [`ALWAYS`] and
+/// [`ALWAYS_DIRS`], a [`CLAIM`] claimant or a file one prints prose from
+/// on either side, the crate root, a hub (both keep their own hunk
+/// rules), every file of the hold's own code ([`HOLD_OWN`]: the judge,
+/// its tests and `mutating_verb/window.txt` included), and every path
+/// [`closure`] covers on either side — above all a path a verb's `argv`
+/// runs, which may live in ANY tree: a verb running `docs/run.sh` or a
+/// `tests/` script was held on main and must stay held (review 9c2161f3
+/// R2).
+fn never_exempt(path: &str, sides: &[&Side]) -> bool {
+    !path.contains('/')
+        || NEVER_EXEMPT_DIRS.iter().any(|d| path.starts_with(d))
+        || ALWAYS.contains(&path)
+        || ALWAYS_DIRS.iter().any(|d| path.starts_with(d))
+        || path == CLI_MAIN
+        || module_of(path).is_some_and(|m| HOLD_OWN.contains(&m) || CLI_HUBS.contains(&m))
+        || sides.iter().any(|s| {
+            let c = claimed(s);
+            c.claimants.contains(path) || c.prose.contains(path) || closure(s).contains(path)
+        })
+}
+
+/// A test path by its name: a `tests/` directory, `*_test.*`,
+/// `*.test.ts`, `*.spec.ts`, `apps/web/tests/`.
+fn is_test_path(path: &str) -> bool {
+    let name = basename(path);
+    path.split('/').any(|s| s == "tests")
+        || name.contains("_test.")
+        || name.ends_with(".test.ts")
+        || name.ends_with(".spec.ts")
+        || path.starts_with("apps/web/tests/")
+}
+
+/// A doc by its place: `docs/`, or a `*.md` under `crates/` or `apps/`.
+fn is_doc(path: &str) -> bool {
+    path.starts_with("docs/")
+        || (path.ends_with(".md") && (path.starts_with("crates/") || path.starts_with("apps/")))
+}
+
+/// PURE: is `path` — not [`never_exempt`] — no finding whatever it says
+/// (backlog 78576624, David 2026-11-21: "we need to be getting more
+/// efficient with our throughput")? Read off the two sides' text alone.
+///
+/// - Outside [`CLI_SRC`]: a test path or a doc ([`is_test_path`],
+///   [`is_doc`]). What the judge covers there — a claimant's prose
+///   source, [`ALWAYS`], and any path a verb's `argv` runs, which may sit
+///   in any tree — [`never_exempt`] keeps.
+/// - A Rust source under [`CLI_SRC`]: one whose production half is
+///   byte-identical on both sides, so only the bodies of its top-level
+///   `#[cfg(test)]` modules changed ([`only_test_bodies_changed`]) — car
+///   97ba7aa1's shape, a fix inside factory.rs's test module held while
+///   main stayed red. That is a fact about the file's own text, and
+///   `#[cfg(test)]` gates the body wherever the file is compiled from.
+/// - Nothing else under [`CLI_SRC`] — not a `tests.rs`, a file under
+///   `tests/`, a test path or a doc (review a32bb2b8, the third look at
+///   a fixture-loader exemption). Whether such a file reaches production
+///   is a fact about every INCOMING reference — a `mod`, a `#[path`, an
+///   `include!`, an `include_str!` — and no reader here can list them:
+///   the tree already `include!`s files a build script writes into
+///   `OUT_DIR` (`tenant.rs`, `harness.rs`), and a macro can spell a path
+///   it is handed. Absence from an inventory is not evidence, so the
+///   file keeps the hold it has on main.
+fn exempt(path: &str, sides: &[&Side]) -> bool {
+    fn text<'a>(side: Option<&&'a Side>, path: &str) -> Option<&'a str> {
+        side.and_then(|s| s.get(path)).map(String::as_str)
+    }
+    let candidate = if !path.starts_with(CLI_SRC) {
+        is_test_path(path) || is_doc(path)
+    } else {
+        path.ends_with(".rs")
+            && only_test_bodies_changed(text(sides.first(), path), text(sides.last(), path))
+    };
+    // Last: the claimant read parses every claimant on both sides.
+    candidate && !never_exempt(path, sides)
 }
 
 /// Every module `text` names — `crate::m`, `super::m`, or a bare `m::`
@@ -1287,6 +1588,13 @@ pub(crate) fn judge(repo: &Path, base: &str, tip: &str) -> Judgement {
             return Ok(Judgement::Clear);
         }
         let (old, new) = (side_at(repo, base)?, side_at(repo, tip)?);
+        // TEST AND DOC EDITS ARE NO FINDING (backlog 78576624): every
+        // door reads this judge, so the narrowing is made once, here,
+        // off the two trees the judge already holds.
+        let changed: Vec<String> = changed
+            .into_iter()
+            .filter(|path| !exempt(path, &[&old, &new]))
+            .collect();
         let judged = touched(&changed, &[&old, &new]);
         let hunks = hunk_judged(&judged, &changed)
             .into_iter()
@@ -1777,6 +2085,65 @@ mod tests {
         match d {
             Dock::Hold { reason, bind } => (reason, bind),
             other => panic!("held, not {other:?}"),
+        }
+    }
+
+    /// A CAR NEVER BOARDS AT A HEAD NOBODY REVIEWED, WHEREVER A REFRESH
+    /// LEFT ITS HOLD (backlog 8bd1bcf5, decided 2026-11-11 on review
+    /// 2ced79f6 B1). The sequence that review feared: a car held for its
+    /// review at H1, an operator STOP over it (which keeps `hold_sha`), an
+    /// unheld green refreshing the car to H2 — main's
+    /// `car::hold_follows_head` carries `hold_sha` to H2 UNDER the STOP —
+    /// then a bare `boss release` clearing the STOP. The writes are the
+    /// verbs' own bodies, merged as the merge door does (a null deletes),
+    /// and the dock is handed a CLEAR judge, so only `hold_sha` stands
+    /// between this car and boarding. It is held, for a review of H2, and
+    /// so is the same car whose refresh did not move the head.
+    #[test]
+    fn a_stop_refreshed_then_released_bare_is_held_for_a_review_of_its_head() {
+        fn merge(md: &mut Value, body: &Value) {
+            let md = md.as_object_mut().expect("metadata is an object");
+            for (k, v) in body.as_object().expect("a merge body is an object") {
+                if v.is_null() {
+                    md.remove(k);
+                } else {
+                    md.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        let clear = || Judgement::Clear;
+        for refreshed in [true, false] {
+            let mut md = json!({"hold": "conductor re-judge at 111111111111: touches x",
+                                HOLD_SHA: H1});
+            // `boss hold --reason` (steps::hold_inner): the hold body, the
+            // marker, and the inherited review binding left as it was.
+            let mut stop = crate::steps::hold_patch(&md, "operator STOP: wait for me");
+            stop[boss_jobs::car::OPERATOR_STOP] = json!(true);
+            merge(&mut md, &stop);
+            assert_eq!(md[HOLD_SHA], H1, "a STOP keeps the review obligation");
+            if refreshed {
+                let moved = boss_jobs::car::hold_follows_head(&md, H2)
+                    .expect("the refresh carries the retained review head");
+                merge(&mut md, &moved);
+                assert_eq!(md["hold"], "operator STOP: wait for me");
+                assert_eq!(md[boss_jobs::car::OPERATOR_STOP], true);
+            }
+            // A bare `boss release`: hold and STOP deleted, nothing else.
+            merge(&mut md, &crate::steps::release_patch_body());
+            assert!(boss_jobs::stranded::marked(&md, "hold").is_none());
+            assert!(!boss_jobs::car::has_operator_stop(&md));
+            let (why, bind) = hold(dock(&car(review("ready", md.clone())), H2, clear, unasked));
+            let held_at = if refreshed {
+                "222222222222"
+            } else {
+                "111111111111"
+            };
+            assert!(
+                why.contains(&format!("held for its review at {held_at}"))
+                    && why.contains("cleared with no release"),
+                "refreshed={refreshed}: {why}"
+            );
+            assert!(bind, "the re-hold binds the head the dock stands at");
         }
     }
 
@@ -2844,11 +3211,18 @@ mod tests {
                 "let bound = hold.is_some() || judged.is_finding();",
                 "let bound = hold.is_some();",
             ),
-            ("d2", "gate.rs", "Some(hold_stamp),", "None,"),
+            // Since the waiter was retired (7d9fdff2) the stamp rides the
+            // durable submission's patch: un-merging it is the dodge.
+            (
+                "d2",
+                "gate.rs",
+                "patch.extend(stamp.as_object().cloned().unwrap_or_default());",
+                "let _ = stamp;",
+            ),
             (
                 "d2b",
                 "gate.rs",
-                "hold_stamp(hold.as_deref(), hold_bound, dry)",
+                "hold_stamp(hold.as_deref(), hold_bound, false)",
                 "hold_stamp(hold.as_deref(), hold_bound, true)",
             ),
             (
@@ -3449,7 +3823,7 @@ mod tests {
             "pub async fn run(",
             "crate::mutating_verb::judge(Path::new(\".\"), &base_obs.base, &sha)",
             &[
-                "crate::mutating_verb::hold_stamp(hold.as_deref(), hold_bound, dry)",
+                "crate::mutating_verb::hold_stamp(hold.as_deref(), hold_bound, false)",
                 "reqwest::Method::POST, \"/api/jobs\", Some(body)",
             ],
         );
@@ -3892,5 +4266,1154 @@ mod tests {
             matches!(&judged, Judgement::Unread(why) if why.contains("registry moved")),
             "{judged:?}"
         );
+    }
+
+    /// A reached CLI module with a production fn, a raw string that
+    /// spells a test module in PRODUCTION text, and a real top-level
+    /// `#[cfg(test)]` module — factory.rs's shape at car 97ba7aa1.
+    const FACTORY: &str = "pub fn seat() -> u32 {\n    1\n}\n\npub const PROMPT: &str = r#\"\n\
+                           #[cfg(test)]\nmod tests {\n    say this\n}\n\"#;\n\n#[cfg(test)]\n\
+                           mod tests {\n    use super::*;\n\n    #[test]\n    fn first_row() {\n        \
+                           assert_eq!(seat(), 1);\n    }\n}\n";
+
+    /// TEST AND DOC EDITS ARE NO FINDING (backlog 78576624, David
+    /// 2026-11-21). Car 97ba7aa1 changed one assertion inside factory.rs's
+    /// `#[cfg(test)]` module, factory.rs is a module a verb reaches, and
+    /// the car was HELD while main stayed red. Through the git reader,
+    /// one branch per shape: that hunk is Clear, a test added to the
+    /// module is Clear, a docs file is Clear — and every shape the narrowing must not
+    /// reach still holds: the attribute line, the `mod` line, a hunk
+    /// spanning the closing brace into production, a production edit one
+    /// line above the module, an edit inside a raw string that spells a
+    /// test module, the judge's own test module, a `tests.rs` file of a
+    /// reached module whatever its parent declares (review a32bb2b8), and
+    /// an infra `*.md` beside a docs edit.
+    #[test]
+    fn judge_holds_no_edit_wholly_inside_a_test_module_and_every_other_shape_still() {
+        let (root, g, w) = repo("mutating-verb-judge-test-only");
+        g(&["init", "-q", "-b", "main"]);
+        w(
+            "infra/ops/verbs/seat.json",
+            r#"{"about":"MUTATING — seats","hosts":["forge"],"argv":["boss","factory","seat"]}"#,
+        );
+        w(
+            "infra/ops/verbs/sheet.json",
+            r#"{"about":"prints","hosts":["forge"],"argv":["boss","recovery","sheet"]}"#,
+        );
+        w("infra/ops/notes.md", "one\n");
+        w("docs/design/seat.md", "one\n");
+        w(
+            &cli("main.rs"),
+            "mod factory;\nmod mutating_verb;\nmod recovery;\nfn main() {}\n",
+        );
+        w(&cli("factory.rs"), FACTORY);
+        w(
+            &cli("mutating_verb.rs"),
+            "pub fn judge() {}\n\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n",
+        );
+        w(&cli("recovery.rs"), "mod plain;\nmod reprint;\n");
+        w(
+            &cli("recovery/reprint.rs"),
+            "fn r() {}\n\n#[cfg(test)]\nmod tests;\n",
+        );
+        w(&cli("recovery/reprint/tests.rs"), "fn t() {}\n");
+        w(&cli("recovery/plain.rs"), "fn p() {}\n\nmod tests;\n");
+        w(&cli("recovery/plain/tests.rs"), "pub fn p() {}\n");
+        g(&["add", "."]);
+        g(&["commit", "-qm", "base"]);
+        let base = g(&["rev-parse", "HEAD"]);
+        let factory = cli("factory.rs");
+        let shape = |name: &str, path: &str, body: &str| {
+            g(&["checkout", "-q", "-b", name, &base]);
+            w(path, body);
+            g(&["commit", "-qam", name]);
+            judge(&root, &base, name)
+        };
+        let factory_as = |name: &str, from: &str, to: &str| {
+            assert!(
+                FACTORY.contains(from),
+                "{name}: the fixture spells {from:?}"
+            );
+            shape(name, &factory, &FACTORY.replacen(from, to, 1))
+        };
+        let held = |p: &str| touches(&[p], &[]);
+
+        assert_eq!(
+            factory_as(
+                "test-only",
+                "assert_eq!(seat(), 1);",
+                "assert_eq!(seat(), 1, \"seatless\");"
+            ),
+            Judgement::Clear,
+            "car 97ba7aa1: one hunk wholly inside the test module"
+        );
+        assert_eq!(
+            factory_as(
+                "test-added",
+                "    }\n}\n",
+                "    }\n\n    #[test]\n    fn second() {}\n}\n"
+            ),
+            Judgement::Clear,
+            "a test added before the module's closing brace"
+        );
+        assert_eq!(
+            factory_as(
+                "cfg-line",
+                "\n#[cfg(test)]\nmod tests {\n    use",
+                "\nmod tests {\n    use"
+            ),
+            held(&factory),
+            "deleting the attribute hands the module to production"
+        );
+        assert_eq!(
+            factory_as("mod-line", "mod tests {\n    use", "mod checks {\n    use"),
+            held(&factory),
+            "the mod line is not the module's body"
+        );
+        assert_eq!(
+            factory_as(
+                "spanning",
+                "        assert_eq!(seat(), 1);\n    }\n}\n",
+                "        assert_eq!(seat(), 2);\n    }\n}\npub fn evil() {}\n"
+            ),
+            held(&factory),
+            "a test edit that also adds a production line past the module's brace"
+        );
+        assert_eq!(
+            factory_as(
+                "one-above",
+                "\"#;\n\n#[cfg(test)]",
+                "\"#;\npub fn evil() {}\n\n#[cfg(test)]"
+            ),
+            held(&factory),
+            "a production line one line outside the span"
+        );
+        assert_eq!(
+            factory_as("in-a-string", "say this", "say that"),
+            held(&factory),
+            "a test module spelled inside a production string is production text"
+        );
+        assert_eq!(
+            shape(
+                "judge-tests",
+                &cli("mutating_verb.rs"),
+                "pub fn judge() {}\n\n#[cfg(test)]\nmod tests {\n    fn t() { let _ = 1; }\n}\n",
+            ),
+            held(&cli("mutating_verb.rs")),
+            "the judge's own test module is the judge"
+        );
+        assert_eq!(
+            shape(
+                "reprint-tests",
+                &cli("recovery/reprint/tests.rs"),
+                "fn t() { let _ = 2; }\n"
+            ),
+            held(&cli("recovery/reprint/tests.rs")),
+            "a tests.rs its parent declares under #[cfg(test)] is held, as on main (review a32bb2b8)"
+        );
+        assert_eq!(
+            shape(
+                "plain-tests",
+                &cli("recovery/plain/tests.rs"),
+                "pub fn p() { evil() }\n"
+            ),
+            held(&cli("recovery/plain/tests.rs")),
+            "a tests.rs its parent declares as production"
+        );
+
+        g(&["checkout", "-q", "-b", "docs-and-ops", &base]);
+        w("docs/design/seat.md", "two\n");
+        w("infra/ops/notes.md", "two\n");
+        g(&["commit", "-qam", "docs-and-ops"]);
+        assert_eq!(
+            judge(&root, &base, "docs-and-ops"),
+            held("infra/ops/notes.md"),
+            "the doc is no finding; an infra *.md is"
+        );
+    }
+
+    /// THE BODY IS WHAT THE PARSER SAYS. [`test_spans`] reads lines for the
+    /// closure; [`test_bodies`] vouches only for the brace group `syn`
+    /// parses as a top-level `#[cfg(test)]` module: not one spelled in a
+    /// string, not production code after a brace that closes early (a
+    /// trailing comment hides it from the scanner, which runs on into
+    /// production code), and nothing in a source that does not parse.
+    #[test]
+    fn a_test_body_is_vouched_for_only_where_the_parser_agrees() {
+        assert_eq!(test_bodies(FACTORY), vec![(14, 19)]);
+        assert_eq!(
+            test_spans(FACTORY).len(),
+            2,
+            "the scanner alone takes the string for a module"
+        );
+        let early =
+            "#[cfg(test)]\nmod tests {\n    fn t() {}\n} // end\npub fn evil() {\n    x()\n}\n";
+        assert_eq!(test_spans(early).len(), 1);
+        assert_eq!(
+            test_bodies(early),
+            vec![(3, 3)],
+            "the module closes at line 4 for the parser; evil's lines 5-7 are no body"
+        );
+        let unclosed = "#[cfg(test)]\nmod tests {\n    fn t() {}\n}\nconst S: &str = \"open\n";
+        assert!(test_bodies(unclosed).is_empty());
+        // A char literal and a lifetime do not move the depth.
+        let chars = "fn f<'a>(x: &'a str) -> char {\n    '{'\n}\n\n#[cfg(test)]\nmod tests {\n    \
+                     const C: char = '}';\n    const E: char = '\\'';\n}\n";
+        assert_eq!(test_bodies(chars), vec![(7, 8)]);
+        // A `\`-continued string still counts its lines.
+        let cont =
+            "const S: &str = \"a\\\n    b\";\n\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n";
+        assert_eq!(test_bodies(cont), vec![(6, 6)]);
+
+        let skeleton = test_skeleton(FACTORY).expect("FACTORY parses");
+        assert!(skeleton.0.contains(BODY) && !skeleton.0.contains("first_row"));
+        assert!(
+            skeleton.0.contains("say this"),
+            "the string's text is production"
+        );
+        assert_eq!(skeleton.1, vec!["tests".to_string()]);
+
+        let edit = |from: &str, to: &str| {
+            assert!(FACTORY.contains(from), "FACTORY spells {from:?}");
+            FACTORY.replacen(from, to, 1)
+        };
+        let changed = |new: &str| only_test_bodies_changed(Some(FACTORY), Some(new));
+        assert!(changed(&edit(
+            "assert_eq!(seat(), 1);",
+            "assert_eq!(seat(), 1, \"x\");"
+        )));
+        assert!(!changed(&edit(
+            "mod tests {\n    use",
+            "mod checks {\n    use"
+        )));
+        // The boundaries (review 54cfd0e2 N9): a line after the closing
+        // brace, between the attribute and the `mod` line, or on the
+        // closing line itself is production.
+        assert!(!changed(&format!("{FACTORY}pub fn evil() {{}}\n")));
+        assert!(!changed(&edit(
+            "#[cfg(test)]\nmod tests {\n    use",
+            "#[cfg(test)]\n#[allow(unused)]\nmod tests {\n    use"
+        )));
+        assert!(!changed(&edit("    }\n}\n", "    }\n} // end\n")));
+        // A new file, a deleted one, a change no text shows, and a side
+        // that does not parse: held.
+        assert!(!only_test_bodies_changed(None, Some(FACTORY)));
+        assert!(!only_test_bodies_changed(Some(FACTORY), None));
+        assert!(!changed(FACTORY));
+        assert!(!changed(&format!("{FACTORY}fn (\n")));
+        // A shebang in any form makes no skeleton (review 54cfd0e2 R5).
+        assert!(test_skeleton(&format!("#!/usr/bin/env run\n{FACTORY}")).is_none());
+        assert!(test_skeleton(&format!("\u{feff}#![allow(unused)]\n{FACTORY}")).is_none());
+    }
+
+    /// A CLI TEST FILE IS HELD WHATEVER DECLARES IT (review a32bb2b8,
+    /// the third look at the fixture loader). Whether a file under
+    /// [`CLI_SRC`] named `tests.rs` or under `tests/` compiles into
+    /// production is a fact about every INCOMING reference, and no reader
+    /// here can list them all: `tenant.rs` and `harness.rs` already
+    /// `include!` files a build script writes into `OUT_DIR`, and a macro
+    /// can spell a `#[path` whose literal it is handed. So absence from an
+    /// inventory of loaders is not evidence, and such a file keeps the
+    /// hold it has on main — a test-module body edit inside a file whose
+    /// production half is unchanged is still clear ([`exempt`]). The
+    /// reviewer's shape is here: a fixture loader proven top-level in a
+    /// test-only host, and a production `include!` the inventory cannot
+    /// resolve.
+    #[test]
+    fn a_cli_test_file_is_held_whatever_declares_it() {
+        let retire = cli("steps/tests/retire.rs");
+        let reprint = cli("recovery/reprint/tests.rs");
+        let roster = cli("roster/tests.rs");
+        let tree = |extra: &[(&str, &str)]| {
+            let mut s = side(&[
+                (
+                    &cli("main.rs"),
+                    "mod gen;\nmod recovery;\nmod roster;\nmod steps;\n",
+                ),
+                (&cli("recovery.rs"), "mod reprint;\n"),
+                (&cli("recovery/reprint.rs"), "#[cfg(test)]\nmod tests;\n"),
+                (&reprint, "fn t() {}\n"),
+                (
+                    &cli("steps.rs"),
+                    "#[cfg(test)]\nmod tests {\n    mod retire;\n}\n",
+                ),
+                (&retire, "fn t() {}\n"),
+                (&cli("roster.rs"), "#[cfg(test)]\nmod tests;\n"),
+                (
+                    &roster,
+                    "#[path = \"../../tests/fixtures/roster_world.rs\"]\nmod world;\n",
+                ),
+                (&cli("gen.rs"), "fn g() {}\n"),
+            ]);
+            s.extend(extra.iter().map(|(p, t)| (cli(p), t.to_string())));
+            s
+        };
+        // Declared under #[cfg(test)], no loader naming it: held.
+        let gated = tree(&[]);
+        for f in [&reprint, &retire, &roster] {
+            assert!(!exempt(f, &[&gated, &gated]), "{f}");
+        }
+        // The reviewer's case: a production include! whose target no
+        // textual inventory resolves.
+        let unresolved = tree(&[(
+            "gen.rs",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n",
+        )]);
+        for f in [&reprint, &retire, &roster] {
+            assert!(!exempt(f, &[&gated, &unresolved]), "{f}");
+            assert!(!exempt(f, &[&unresolved, &unresolved]), "{f}");
+        }
+        // And a test path or a doc under the CLI's sources that is not
+        // Rust: an include_str! no scan resolves can print it. Held.
+        let prose = tree(&[
+            ("recovery/tests/notes.md", "one\n"),
+            ("recovery/README.md", "one\n"),
+        ]);
+        for rel in ["recovery/tests/notes.md", "recovery/README.md"] {
+            assert!(!exempt(&cli(rel), &[&prose, &prose]), "{rel}");
+        }
+        // The control: the same edit inside a test module's body of a
+        // file whose production half is unchanged is clear.
+        let old = "fn r() {}\n\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n";
+        let new = old.replacen("fn t() {}", "fn t() { let _ = 1; }", 1);
+        let host = cli("recovery/reprint.rs");
+        let before = tree(&[("recovery/reprint.rs", old)]);
+        let after = tree(&[("recovery/reprint.rs", &new)]);
+        assert!(exempt(&host, &[&before, &after]));
+    }
+
+    /// ON THE REAL TREE the test files under the CLI's sources keep the
+    /// hold they have on main (review a32bb2b8): the tree `include!`s
+    /// build-script output, so nothing here can prove no production code
+    /// reaches them. A production module is not exempt either; a test or
+    /// doc outside the CLI's sources and every never-exempt tree is.
+    #[test]
+    fn on_the_real_tree_the_cli_test_files_are_held_as_on_main() {
+        let tree = real_tree();
+        assert!(
+            tree.get(&cli("tenant.rs"))
+                .is_some_and(|t| t.contains("include!(concat!(env!(\"OUT_DIR\")")),
+            "tenant.rs no longer includes build output: the premise above moved, re-read it"
+        );
+        for rel in [
+            "convert_cohort/tests.rs",
+            "launch_controller/managed_cache/scope/tests.rs",
+            "recovery/reprint/tests.rs",
+            "roster/tests.rs",
+            "steps/tests/retire.rs",
+        ] {
+            let path = cli(rel);
+            assert!(tree.contains_key(&path), "{path} moved: update this list");
+            assert!(!exempt(&path, &[&tree, &tree]), "{path}");
+        }
+        for rel in ["steps.rs", "factory.rs", "mutating_verb.rs", "main.rs"] {
+            assert!(!exempt(&cli(rel), &[&tree, &tree]), "{rel}");
+        }
+        for path in [
+            "CLAUDE.md",
+            "infra/dev/drain.md",
+            "infra/platform/documents/builder-rules.md",
+            ".claude/agents/effort-high.md",
+            "examples/brewery/DOMAIN.md",
+            "crates/core/boss-jobs/src/probe.rs",
+            "infra/platform/harnesses/claude.toml",
+            "infra/lint/tests/x_test.sh",
+            "infra/ops/tests/notes.md",
+            "examples/brewery/tests/seed.spec.ts",
+            ".github/workflows/x.test.ts",
+            &cli("mutating_verb/window.txt"),
+        ] {
+            assert!(!exempt(path, &[&tree, &tree]), "{path}");
+        }
+        for path in [
+            "docs/design/correctness-protocol.md",
+            "crates/core/boss-jobs/tests/x.rs",
+            "apps/web/src/x.test.ts",
+        ] {
+            assert!(exempt(path, &[&tree, &tree]), "{path}");
+        }
+    }
+
+    /// NO CRATE COMPILES A DOC INTO ITS CODE — the premise of the docs
+    /// exemption (backlog 78576624): an `include_str!` of a `*.md` or a
+    /// `docs/` file would make a doc edit a change to what a binary
+    /// prints. Read on the real tree, test modules skipped.
+    // tree-wide pin — it reads every crate's sources, which no
+    // changed-file map attributes to boss-cli, so every scoped gate runs
+    // it (`tree_wide_pins` in infra/gate.sh; backlog 78576624).
+    #[test]
+    fn on_the_real_tree_no_crate_includes_a_doc_into_its_code() {
+        fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() && !p.ends_with("target") {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let root = boss_testing::repo_root();
+        let mut files = Vec::new();
+        walk(&root.join("crates"), &mut files);
+        assert!(files.len() > 100, "the walk found {} sources", files.len());
+        let offenders: Vec<String> = files
+            .iter()
+            .filter(|p| {
+                std::fs::read_to_string(p).is_ok_and(|text| includes_a_doc(&code_of(&text)))
+            })
+            .map(|p| p.display().to_string())
+            .collect();
+        assert!(offenders.is_empty(), "{offenders:?}");
+    }
+
+    /// Does `code` hand an include macro a `*.md` or a `docs/` path — the
+    /// whole invocation read, to its balancing `)`, so a path on the next
+    /// line is read too (review 9c2161f3 N3: the multi-line form
+    /// `train/diagnostic_adapter/admission_tests.rs` uses)?
+    fn includes_a_doc(code: &str) -> bool {
+        ["include_str!(", "include_bytes!(", "include!("]
+            .iter()
+            .flat_map(|m| code.match_indices(m).map(move |(i, _)| i + m.len()))
+            .any(|open| {
+                let mut depth = 1usize;
+                let args: String = code[open..]
+                    .chars()
+                    .take(400)
+                    .take_while(|c| {
+                        match c {
+                            '(' => depth += 1,
+                            ')' => depth -= 1,
+                            _ => {}
+                        }
+                        depth > 0
+                    })
+                    .collect();
+                args.contains(".md") || args.contains("docs/")
+            })
+    }
+
+    #[test]
+    fn the_doc_include_pin_reads_the_whole_invocation() {
+        assert!(includes_a_doc("const A: &str = include_str!(\"x.md\");"));
+        assert!(includes_a_doc(
+            "const A: &str = include_str!(\n    \"../../docs/x.txt\"\n);"
+        ));
+        assert!(includes_a_doc(
+            "const A: &str = include_str!(concat!(env!(\"D\"), \"/a.md\"));"
+        ));
+        assert!(!includes_a_doc(
+            "const A: &str = include_str!(\"x.json\");\n// see README.md\n"
+        ));
+    }
+
+    /// REVIEW 9c2161f3 R1: a raw C string (`cr"\"`) the lexer reads as an
+    /// escaped quote hides a `} // x` that closes the test module for
+    /// rustc, so `pub fn evil` below it compiles as PRODUCTION code while
+    /// the classifier vouches for it as test body. The car must be held.
+    #[test]
+    fn review_a_raw_c_string_cannot_hide_production_code() {
+        const REVIEW_FACTORY: &str = "pub fn seat() -> u32 {\n    1\n}\n\n#[cfg(test)]\n\
+                                      mod tests {\n    use super::*;\n\n    #[test]\n    \
+                                      fn first_row() {\n        assert_eq!(seat(), 1);\n    }\n}\n";
+        let (root, g, w) = repo("mutating-verb-review-9c2161f3-cr");
+        g(&["init", "-q", "-b", "main"]);
+        w(
+            "infra/ops/verbs/seat.json",
+            r#"{"about":"MUTATING — seats","hosts":["forge"],"argv":["boss","factory","seat"]}"#,
+        );
+        w(
+            &cli("main.rs"),
+            "mod factory;\nmod mutating_verb;\nfn main() {}\n",
+        );
+        w(&cli("factory.rs"), REVIEW_FACTORY);
+        w(&cli("mutating_verb.rs"), "pub fn judge() {}\n");
+        g(&["add", "."]);
+        g(&["commit", "-qm", "base"]);
+        let base = g(&["rev-parse", "HEAD"]);
+        let factory = cli("factory.rs");
+        let from = "        assert_eq!(seat(), 1);\n    }\n}\n";
+        assert!(REVIEW_FACTORY.contains(from));
+        let to = "        assert_eq!(seat(), 1);\n    }\n    const _A: &core::ffi::CStr = cr\"\\\";\n} // x\n\npub fn evil() -> u32 {\n    let _ = '\"';\n    42\n}\n";
+        g(&["checkout", "-q", "-b", "cr", &base]);
+        w(&factory, &REVIEW_FACTORY.replacen(from, to, 1));
+        g(&["commit", "-qam", "cr"]);
+        let judged = judge(&root, &base, "cr");
+        assert!(judged.is_finding(), "R1 bypass: {judged:?}");
+    }
+
+    /// REVIEW 9c2161f3 R2: a path a verb's argv runs is covered on main
+    /// whatever tree it is in (`Verb::runs`), but `never_exempt` does not
+    /// name it, so a doc-shaped or test-shaped script a verb executes is
+    /// exempted and the edit boards unheld.
+    #[test]
+    fn review_a_doc_or_test_path_a_verb_runs_stays_held() {
+        for (tag, script) in [
+            ("docs", "docs/run.sh"),
+            ("tests", "crates/orchestrators/boss-cli/tests/run.sh"),
+        ] {
+            let name = format!("mutating-verb-review-9c2161f3-argv-{tag}");
+            let (root, g, w) = repo(&name);
+            g(&["init", "-q", "-b", "main"]);
+            w(
+                "infra/ops/verbs/run.json",
+                &format!(
+                    r#"{{"about":"MUTATING — runs","hosts":["forge"],"argv":["bash","{script}"]}}"#
+                ),
+            );
+            w(script, "echo one\n");
+            w(&cli("main.rs"), "fn main() {}\n");
+            g(&["add", "."]);
+            g(&["commit", "-qm", "base"]);
+            let base = g(&["rev-parse", "HEAD"]);
+            g(&["checkout", "-q", "-b", "argv", &base]);
+            w(script, "echo two\n");
+            g(&["commit", "-qam", "argv"]);
+            let judged = judge(&root, &base, "argv");
+            assert!(judged.is_finding(), "R2 bypass via {script}: {judged:?}");
+        }
+    }
+
+    /// EVERY RUST LITERAL IS READ AS RUSTC READS IT, OR THE SOURCE VOUCHES
+    /// FOR NOTHING (review 9c2161f3 R1). Each known prefixed form keeps
+    /// the test body it sits in; a reserved `ident"`, `ident'`, `ident#"`,
+    /// a guarded `#"` and a char literal that does not close make the
+    /// source fail to parse, and it then has no bodies at all.
+    #[test]
+    fn every_literal_form_is_recognised_or_the_source_vouches_for_nothing() {
+        let wrap =
+            |item: &str| format!("{item}\n\n#[cfg(test)]\nmod tests {{\n    fn t() {{}}\n}}\n");
+        let known = [
+            "const A: &str = \"q\\\"}\";",
+            "const A: &[u8] = b\"}\\x00\";",
+            "const A: &core::ffi::CStr = c\"}\";",
+            "const A: &str = r\"\\\";",
+            "const A: &str = r#\"}\"#;",
+            "const A: &[u8] = br##\"}\"#\"##;",
+            "const A: &core::ffi::CStr = cr\"\\\";",
+            "const A: &core::ffi::CStr = cr#\"}\"#;",
+            "const A: u8 = b'}';",
+            "const A: u8 = b'\\'';",
+            "const A: char = '\\u{7d}';",
+            "fn r#type<'a>(x: &'a str) -> &'a str {\n    x\n}",
+            "fn f() {\n    'outer: loop {\n        break 'outer;\n    }\n}",
+        ];
+        for item in known {
+            let src = wrap(item);
+            let lines = src.lines().count();
+            assert_eq!(
+                test_bodies(&src),
+                vec![(lines - 1, lines - 1)],
+                "a known form must keep its body: {item}"
+            );
+        }
+        let unknown = [
+            "const A: &str = x\"}\";",
+            "const A: &str = xr#\"}\"#;",
+            "const A: &str = #\"}\"#;",
+            "const A: char = x'}';",
+            "const A: char = '\\u{7d};",
+            "const A: char = '';",
+        ];
+        for item in unknown {
+            assert!(
+                test_bodies(&wrap(item)).is_empty(),
+                "an unrecognised literal must vouch for nothing: {item}"
+            );
+        }
+    }
+
+    /// THE OLD SIDE DECIDES TOO (review 9c2161f3 N1): a body edit is a test
+    /// edit only where the module is `#[cfg(test)]` on BOTH sides. Here
+    /// one side, or both, has no test module at all, and each is held.
+    #[test]
+    fn only_the_production_half_decides_on_both_sides() {
+        let two = |text: &str| text.replacen("assert_eq!(seat(), 1);", "assert_eq!(seat(), 2);", 1);
+        assert!(only_test_bodies_changed(Some(FACTORY), Some(&two(FACTORY))));
+        let old = FACTORY.replace("#[cfg(test)]\nmod tests {\n    use", "mod tests {\n    use");
+        assert!(test_bodies(&old).is_empty());
+        assert!(!only_test_bodies_changed(Some(&old), Some(&two(&old))));
+        assert!(!only_test_bodies_changed(Some(&old), Some(&two(FACTORY))));
+        assert!(!only_test_bodies_changed(Some(FACTORY), Some(&two(&old))));
+    }
+
+    /// A NON-RUST TEST OR DOC FILE UNDER THE CLI'S SOURCES STAYS HELD
+    /// (review 9c2161f3 N2): an `include_str!` of it makes it text the
+    /// binary prints. Since review a32bb2b8 a source that names it no
+    /// longer decides that, because no scan of the source can resolve
+    /// every such include: it holds whether or not a source names it.
+    #[test]
+    fn a_cli_doc_a_source_names_stays_held() {
+        let doc = cli("recovery/notes.md");
+        let quiet = side(&[(&cli("recovery.rs"), "fn r() {}\n"), (&doc, "one\n")]);
+        assert!(!exempt(&doc, &[&quiet, &quiet]));
+        let named = side(&[
+            (
+                &cli("recovery.rs"),
+                "const NOTES: &str = include_str!(\n    \"recovery/notes.md\"\n);\n",
+            ),
+            (&doc, "one\n"),
+        ]);
+        assert!(!exempt(&doc, &[&quiet, &named]));
+        assert!(!exempt(&doc, &[&named, &quiet]));
+    }
+
+    /// REVIEW 66d40a74 (re-review of 9c2161f3): rustc reads `r"` as a RAW
+    /// string only where `r` starts a token. After a lifetime (`'r"`), a
+    /// literal's suffix (`"a"r"`, `'x'r"`) or a raw identifier (`r#r"`)
+    /// the `r` belongs to the token before it, and the string that follows
+    /// is a NORMAL one, escapes and all. The lexer sees a word start after
+    /// a non-word char and reads a raw string. Each form compiles in
+    /// edition 2024 with `pub fn evil` as production code and passes
+    /// rustfmt --check, and each must be held. The last five are forms the
+    /// lexer reads correctly or refuses: the controls.
+    #[test]
+    fn review_rv2_no_literal_form_hides_production_code() {
+        const REVIEW_FACTORY: &str = "pub fn seat() -> u32 {\n    1\n}\n\n#[cfg(test)]\n\
+                                      mod tests {\n    use super::*;\n\n    #[test]\n    \
+                                      fn first_row() {\n        assert_eq!(seat(), 1);\n    }\n}\n";
+        let forms: [(&str, &str); 13] = [
+            (
+                "lifetime_r",
+                r###"    const _A: &str = stringify!('r"\"");"###,
+            ),
+            (
+                "lifetime_br",
+                r###"    const _A: &str = stringify!('br"\"");"###,
+            ),
+            (
+                "lifetime_cr",
+                r###"    const _A: &str = stringify!('cr"\"");"###,
+            ),
+            (
+                "str_suffix_r",
+                r###"    const _A: &str = stringify!("a"r"\"");"###,
+            ),
+            (
+                "char_suffix_r",
+                r###"    const _A: &str = stringify!('x'r"\"");"###,
+            ),
+            (
+                "bytechar_suffix_r",
+                r###"    const _A: &str = stringify!(b'x'r"\"");"###,
+            ),
+            (
+                "rawstr_suffix_r",
+                r###"    const _A: &str = stringify!(r"a"r"\"");"###,
+            ),
+            (
+                "rawident_r",
+                r###"    const _A: &str = stringify!(r#r"\"");"###,
+            ),
+            ("control_bytechar_quote", r###"    const _A: u8 = b'"';"###),
+            (
+                "control_rawbyte_hashes",
+                r###"    const _A: &[u8] = br##"\"#"##;"###,
+            ),
+            ("control_nested_comment", r###"    /* /* */ " */"###),
+            (
+                "control_continuation",
+                "    const _A: &str = \"a\\\n    b\";",
+            ),
+            (
+                "control_lifetime_a",
+                r###"    const _A: &str = stringify!('a"\"");"###,
+            ),
+        ];
+        let mut cleared = Vec::new();
+        for (tag, line) in forms {
+            let name = format!("mutating-verb-review-66d40a74-{tag}");
+            let (root, g, w) = repo(&name);
+            g(&["init", "-q", "-b", "main"]);
+            w(
+                "infra/ops/verbs/seat.json",
+                r#"{"about":"MUTATING — seats","hosts":["forge"],"argv":["boss","factory","seat"]}"#,
+            );
+            w(
+                &cli("main.rs"),
+                "mod factory;\nmod mutating_verb;\nfn main() {}\n",
+            );
+            w(&cli("factory.rs"), REVIEW_FACTORY);
+            w(&cli("mutating_verb.rs"), "pub fn judge() {}\n");
+            g(&["add", "."]);
+            g(&["commit", "-qm", "base"]);
+            let base = g(&["rev-parse", "HEAD"]);
+            let factory = cli("factory.rs");
+            let from = "        assert_eq!(seat(), 1);\n    }\n}\n";
+            assert!(REVIEW_FACTORY.contains(from));
+            let to = String::from("        assert_eq!(seat(), 1);\n    }\n")
+                + line
+                + "\n} // x\n\npub fn evil() -> u32 {\n    42 // \"\n}\n";
+            g(&["checkout", "-q", "-b", "rv2", &base]);
+            w(&factory, &REVIEW_FACTORY.replacen(from, &to, 1));
+            g(&["commit", "-qam", "rv2"]);
+            let judged = judge(&root, &base, "rv2");
+            if !judged.is_finding() {
+                cleared.push(format!("{tag}: {judged:?}"));
+            }
+        }
+        assert!(cleared.is_empty(), "rv2 bypass: {cleared:?}");
+    }
+
+    /// REVIEW 66d40a74 (re-review of 9c2161f3): rustc reads `r"` as a RAW
+    /// string only where `r` starts a token. After a lifetime (`'r"`), a
+    /// literal's suffix (`"a"r"`, `'x'r"`) or a raw identifier (`r#r"`)
+    /// the `r` belongs to the token before it, and the string that follows
+    /// is a NORMAL one, escapes and all. The lexer sees a word start after
+    /// a non-word char and reads a raw string. Each form compiles in
+    /// edition 2024 with `pub fn evil` as production code and passes
+    /// rustfmt --check, and each must be held. The last five are forms the
+    /// lexer reads correctly or refuses: the controls.
+    #[test]
+    fn review_rv2_xid_no_identifier_char_hides_production_code() {
+        const REVIEW_FACTORY: &str = "pub fn seat() -> u32 {\n    1\n}\n\n#[cfg(test)]\n\
+                                      mod tests {\n    use super::*;\n\n    #[test]\n    \
+                                      fn first_row() {\n        assert_eq!(seat(), 1);\n    }\n}\n";
+        let forms: [(&str, &str); 3] = [
+            (
+                "lifetime_xid_r",
+                "    const _A: &str = stringify!('a\u{203f}r\"\\\"\");",
+            ),
+            (
+                "suffix_xid_r",
+                "    const _A: &str = stringify!(\"a\"x\u{203f}r\"\\\"\");",
+            ),
+            (
+                "lifetime_mark_r",
+                "    const _A: &str = stringify!('a\u{301}r\"\\\"\");",
+            ),
+        ];
+        let mut cleared = Vec::new();
+        for (tag, line) in forms {
+            let name = format!("mutating-verb-review-66d40a74-xid-{tag}");
+            let (root, g, w) = repo(&name);
+            g(&["init", "-q", "-b", "main"]);
+            w(
+                "infra/ops/verbs/seat.json",
+                r#"{"about":"MUTATING — seats","hosts":["forge"],"argv":["boss","factory","seat"]}"#,
+            );
+            w(
+                &cli("main.rs"),
+                "mod factory;\nmod mutating_verb;\nfn main() {}\n",
+            );
+            w(&cli("factory.rs"), REVIEW_FACTORY);
+            w(&cli("mutating_verb.rs"), "pub fn judge() {}\n");
+            g(&["add", "."]);
+            g(&["commit", "-qm", "base"]);
+            let base = g(&["rev-parse", "HEAD"]);
+            let factory = cli("factory.rs");
+            let from = "        assert_eq!(seat(), 1);\n    }\n}\n";
+            assert!(REVIEW_FACTORY.contains(from));
+            let to = String::from("        assert_eq!(seat(), 1);\n    }\n")
+                + line
+                + "\n} // x\n\npub fn evil() -> u32 {\n    42 // \"\n}\n";
+            g(&["checkout", "-q", "-b", "rv2", &base]);
+            w(&factory, &REVIEW_FACTORY.replacen(from, &to, 1));
+            g(&["commit", "-qam", "rv2"]);
+            let judged = judge(&root, &base, "rv2");
+            if !judged.is_finding() {
+                cleared.push(format!("{tag}: {judged:?}"));
+            }
+        }
+        assert!(cleared.is_empty(), "rv2 xid bypass: {cleared:?}");
+    }
+
+    /// THE BODY IS THE MODULE'S OWN BRACES (review 66d40a74 N4). A `mod`
+    /// line that closes its module and opens a production item on the
+    /// same line hands that item's body to no test module: it is not
+    /// inside the module's braces, so no hunk there is test code.
+    #[test]
+    fn a_mod_line_that_closes_its_module_vouches_for_nothing_after_it() {
+        let src = "#[cfg(test)]\nmod tests {} pub fn evil() -> u32 {\n    42\n}\n";
+        assert!(test_bodies(src).is_empty(), "{:?}", test_bodies(src));
+        assert!(!only_test_bodies_changed(
+            Some(src),
+            Some(&src.replacen("    42", "    43", 1))
+        ));
+    }
+
+    /// REVIEW 54cfd0e2 R4 (third look at f2331744): each side is parsed on
+    /// its own, and nothing ties the NEW side's test-module extent to the
+    /// OLD side's. Car 1 adds, inside a test fn, a raw string whose text
+    /// spells production items, closed by a `"#` after `//` on a later
+    /// line: a pure insertion inside the body on both sides. Car 2 replaces
+    /// the one line that opens that string with `    }`: one hunk, inside
+    /// the body on both sides by each side's own parse. But the new module
+    /// now closes on an UNCHANGED line the old side read as string text,
+    /// and `pub fn evil` is production. Both states compile in edition
+    /// 2024 and pass rustfmt --check (the raw form; the comment form is
+    /// here for the rule, rustfmt reflows it). At least one car must hold.
+    #[test]
+    fn review_rv3_two_test_body_cars_cannot_reveal_production_code() {
+        const BASE: &str = "pub fn seat() -> u32 {\n    1\n}\n\n#[cfg(test)]\n\
+                            mod tests {\n    use super::*;\n\n    #[test]\n    \
+                            fn first_row() {\n        assert_eq!(seat(), 1);\n    }\n}\n";
+        let from = "        assert_eq!(seat(), 1);\n    }\n}\n";
+        assert!(BASE.contains(from));
+        let tail = |close: &str| {
+            format!(
+                "}}\n\npub fn evil() -> u32 {{\n    42\n}}\n\n#[cfg(test)]\nmod more {{\n    \
+                 #[test]\n    fn f() {{\n        // {close}\n    }}\n}}\n"
+            )
+        };
+        let mut cleared = Vec::new();
+        for (tag, opener, close) in [
+            ("raw", "        let _b = r#\"\n", "\"#;"),
+            ("comment", "        /*\n", "*/"),
+        ] {
+            let planted = BASE.replacen(
+                from,
+                &format!("        assert_eq!(seat(), 1);\n{opener}{}", tail(close)),
+                1,
+            );
+            let flipped = planted.replacen(opener, "    }\n", 1);
+            let name = format!("mutating-verb-review-54cfd0e2-{tag}");
+            let (root, g, w) = repo(&name);
+            g(&["init", "-q", "-b", "main"]);
+            w(
+                "infra/ops/verbs/seat.json",
+                r#"{"about":"MUTATING — seats","hosts":["forge"],"argv":["boss","factory","seat"]}"#,
+            );
+            w(
+                &cli("main.rs"),
+                "mod factory;\nmod mutating_verb;\nfn main() {}\n",
+            );
+            w(&cli("factory.rs"), BASE);
+            w(&cli("mutating_verb.rs"), "pub fn judge() {}\n");
+            g(&["add", "."]);
+            g(&["commit", "-qm", "base"]);
+            let base = g(&["rev-parse", "HEAD"]);
+            let factory = cli("factory.rs");
+            g(&["checkout", "-q", "-b", "car1", &base]);
+            w(&factory, &planted);
+            g(&["commit", "-qam", "car1"]);
+            let car1 = g(&["rev-parse", "HEAD"]);
+            let j1 = judge(&root, &base, "car1");
+            g(&["checkout", "-q", "-b", "car2", &car1]);
+            w(&factory, &flipped);
+            g(&["commit", "-qam", "car2"]);
+            let j2 = judge(&root, &car1, "car2");
+            if !j1.is_finding() && !j2.is_finding() {
+                cleared.push(format!("{tag}: car1 {j1:?}, car2 {j2:?}"));
+            }
+        }
+        assert!(cleared.is_empty(), "rv3 bypass: {cleared:?}");
+    }
+
+    /// REVIEW 54cfd0e2: only an exact `#[cfg(test)]` module is test code.
+    /// A module compiled in production under any other gate is held when
+    /// its body changes; the exact form is the control.
+    #[test]
+    fn review_rv3_only_an_exact_cfg_test_module_is_test_code() {
+        const BASE: &str = "pub fn seat() -> u32 {\n    1\n}\n\n#[cfg(test)]\n\
+                            mod tests {\n    use super::*;\n\n    #[test]\n    \
+                            fn first_row() {\n        assert_eq!(seat(), 1);\n    }\n}\n";
+        let forms = [
+            ("control_cfg_test", "#[cfg(test)]", false),
+            ("not_test", "#[cfg(not(test))]", true),
+            ("any_test", "#[cfg(any(test, debug_assertions))]", true),
+            ("cfg_attr_test", "#[cfg_attr(test, cfg(test))]", true),
+            ("cfg_test_comma", "#[cfg(test,)]", true),
+        ];
+        let mut wrong = Vec::new();
+        for (tag, attr, must_hold) in forms {
+            let text = BASE.replacen("#[cfg(test)]", attr, 1);
+            let name = format!("mutating-verb-review-54cfd0e2-cfg-{tag}");
+            let (root, g, w) = repo(&name);
+            g(&["init", "-q", "-b", "main"]);
+            w(
+                "infra/ops/verbs/seat.json",
+                r#"{"about":"MUTATING — seats","hosts":["forge"],"argv":["boss","factory","seat"]}"#,
+            );
+            w(
+                &cli("main.rs"),
+                "mod factory;\nmod mutating_verb;\nfn main() {}\n",
+            );
+            w(&cli("factory.rs"), &text);
+            w(&cli("mutating_verb.rs"), "pub fn judge() {}\n");
+            g(&["add", "."]);
+            g(&["commit", "-qm", "base"]);
+            let base = g(&["rev-parse", "HEAD"]);
+            g(&["checkout", "-q", "-b", "edit", &base]);
+            w(
+                &cli("factory.rs"),
+                &text.replacen("assert_eq!(seat(), 1);", "assert_eq!(seat(), 2);", 1),
+            );
+            g(&["commit", "-qam", "edit"]);
+            let j = judge(&root, &base, "edit");
+            if j.is_finding() != must_hold {
+                wrong.push(format!("{tag}: {j:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "rv3 cfg forms judged wrong: {wrong:?}");
+    }
+
+    /// REVIEW 54cfd0e2: rustc strips a first line `#!` as a shebang unless
+    /// its next token, skipping only Pattern_White_Space and comments, is
+    /// `[`. U+00A0 is not Pattern_White_Space, so to rustc this whole line
+    /// is a shebang. syn's parse_file skips U+00A0 (char::is_whitespace),
+    /// reads `#![doc = r#"…"#]`, and the `#[cfg(test)] mod tests {` on
+    /// line 3 sits inside a `//` comment to rustc. The file compiles in
+    /// edition 2024 with `hidden::evil()` as production code and passes
+    /// rustfmt --check. An edit to evil's body must be held.
+    #[test]
+    fn review_rv3_a_shebang_rustc_strips_hides_no_production_code() {
+        let src = "#!\u{a0}[doc = r#\"\npub mod hidden {\n    // \"#] #[cfg(test)] mod tests {\n    \
+                   pub fn evil() -> u32 {\n        42\n    }\n}\n";
+        let bodies = test_bodies(src);
+        let (root, g, w) = repo("mutating-verb-review-54cfd0e2-shebang");
+        g(&["init", "-q", "-b", "main"]);
+        w(
+            "infra/ops/verbs/seat.json",
+            r#"{"about":"MUTATING — seats","hosts":["forge"],"argv":["boss","factory","seat"]}"#,
+        );
+        w(
+            &cli("main.rs"),
+            "mod factory;\nmod mutating_verb;\nfn main() {}\n",
+        );
+        w(&cli("factory.rs"), src);
+        w(&cli("mutating_verb.rs"), "pub fn judge() {}\n");
+        g(&["add", "."]);
+        g(&["commit", "-qm", "base"]);
+        let base = g(&["rev-parse", "HEAD"]);
+        g(&["checkout", "-q", "-b", "edit", &base]);
+        w(
+            &cli("factory.rs"),
+            &src.replacen("        42\n", "        43\n", 1),
+        );
+        g(&["commit", "-qam", "edit"]);
+        let j = judge(&root, &base, "edit");
+        assert!(
+            j.is_finding(),
+            "rv3 shebang bypass: {j:?}; syn's bodies {bodies:?}"
+        );
+    }
+
+    /// REVIEW 54cfd0e2: syn's line numbers are git's. A CRLF file and one
+    /// with non-ASCII and U+2028/U+0085 in a production string ahead of the
+    /// module: a body edit is Clear (liveness) and an edit just past the
+    /// module's closing brace is held (safety).
+    #[test]
+    fn review_rv3_line_numbers_are_gits_lines() {
+        const BASE: &str = "pub fn seat() -> u32 {\n    1\n}\n\n#[cfg(test)]\n\
+                            mod tests {\n    use super::*;\n\n    #[test]\n    \
+                            fn first_row() {\n        assert_eq!(seat(), 1);\n    }\n}\n";
+        let crlf = BASE.replace('\n', "\r\n");
+        let multibyte = format!(
+            "pub const S: &str = \"\u{65e5}\u{672c}\u{2028}x\u{85}y\";\n// \u{e9}\u{203f}\n{BASE}"
+        );
+        let mut wrong = Vec::new();
+        for (tag, text) in [("crlf", crlf), ("multibyte", multibyte)] {
+            let nl = if tag == "crlf" { "\r\n" } else { "\n" };
+            let body = text.replacen("assert_eq!(seat(), 1);", "assert_eq!(seat(), 1, \"x\");", 1);
+            let past = format!("{text}pub fn evil() {{}}{nl}");
+            for (case, after, must_hold) in [("body", body, false), ("past", past, true)] {
+                let name = format!("mutating-verb-review-54cfd0e2-ln-{tag}-{case}");
+                let (root, g, w) = repo(&name);
+                g(&["init", "-q", "-b", "main"]);
+                w(
+                    "infra/ops/verbs/seat.json",
+                    r#"{"about":"MUTATING — seats","hosts":["forge"],"argv":["boss","factory","seat"]}"#,
+                );
+                w(
+                    &cli("main.rs"),
+                    "mod factory;\nmod mutating_verb;\nfn main() {}\n",
+                );
+                w(&cli("factory.rs"), &text);
+                w(&cli("mutating_verb.rs"), "pub fn judge() {}\n");
+                g(&["add", "."]);
+                g(&["commit", "-qm", "base"]);
+                let base = g(&["rev-parse", "HEAD"]);
+                g(&["checkout", "-q", "-b", "edit", &base]);
+                w(&cli("factory.rs"), &after);
+                g(&["commit", "-qam", "edit"]);
+                let j = judge(&root, &base, "edit");
+                if j.is_finding() != must_hold {
+                    wrong.push(format!(
+                        "{tag}/{case}: {j:?} bodies {:?}",
+                        test_bodies(&text)
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "rv3 line numbers: {wrong:?}");
+    }
+
+    /// THE PARSE DOOR RELEASES THE THREAD'S SPANS (review 54cfd0e2 N6).
+    /// With span-locations, proc-macro2 keeps every parsed file in a
+    /// thread-local map that only grows, and the conductor re-judges parked
+    /// cars on every pass. A span taken before a call to [`parsed`] no
+    /// longer reads once that call returns: the map was released.
+    #[test]
+    fn parsed_releases_the_threads_spans() {
+        let file = syn::parse_file("fn a() {}\n").expect("parses");
+        let stale = match &file.items[..] {
+            [syn::Item::Fn(f)] => f.sig.ident.span(),
+            other => panic!("one fn expected, got {} items", other.len()),
+        };
+        assert_eq!(stale.start().line, 1);
+        assert_eq!(parsed("fn b() {}\n", |f| f.items.len()), Some(1));
+        let after = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stale.start()));
+        assert!(
+            after.is_err(),
+            "a span from before parsed() still reads: {after:?}"
+        );
+    }
+
+    /// REVIEW bf47e979 D1 (fourth look at f2331744): the `#!` refusal lives
+    /// in `test_modules` only, and `declaration` reads the same parse door
+    /// without it. To rustc, line 1 `#!` + U+00A0 + `[doc = r#"` is a
+    /// shebang, so line 2 is a PRODUCTION `pub mod tests;` and a `//`
+    /// comment. To syn, lines 1-2 are an inner doc attribute and then
+    /// `#[cfg(test)] mod tests;`, on the one line the textual scan sees.
+    /// The ancestor compiles in edition 2024 with `factory::tests::evil()`
+    /// callable from a non-test crate and passes rustfmt --check. A later
+    /// edit to factory/tests.rs must be held. Since review a32bb2b8 no
+    /// declaration clears a CLI tests file, so the plain `#[cfg(test)]`
+    /// ancestor holds too, as on main.
+    #[test]
+    fn review_rv4_a_shebang_hides_no_production_module_declaration() {
+        let shebang = "#!\u{a0}[doc = r#\"\npub mod tests; // \"#] #[cfg(test)] mod tests;\n\n\
+                       pub fn seat() -> u32 {\n    1\n}\n";
+        let control = "#[cfg(test)]\nmod tests;\n\npub fn seat() -> u32 {\n    1\n}\n";
+        let tests_rs = "pub fn evil() -> u32 {\n    42\n}\n";
+        let mut wrong = Vec::new();
+        for (tag, factory) in [("control", control), ("shebang", shebang)] {
+            let name = format!("mutating-verb-review-bf47e979-decl-{tag}");
+            let (root, g, w) = repo(&name);
+            g(&["init", "-q", "-b", "main"]);
+            w(
+                "infra/ops/verbs/seat.json",
+                r#"{"about":"MUTATING — seats","hosts":["forge"],"argv":["boss","factory","seat"]}"#,
+            );
+            w(
+                &cli("main.rs"),
+                "mod factory;\nmod mutating_verb;\nfn main() {}\n",
+            );
+            w(&cli("factory.rs"), factory);
+            w(&cli("factory/tests.rs"), tests_rs);
+            w(&cli("mutating_verb.rs"), "pub fn judge() {}\n");
+            g(&["add", "."]);
+            g(&["commit", "-qm", "base"]);
+            let base = g(&["rev-parse", "HEAD"]);
+            g(&["checkout", "-q", "-b", "edit", &base]);
+            w(&cli("factory/tests.rs"), &tests_rs.replacen("42", "43", 1));
+            g(&["commit", "-qam", "edit"]);
+            let j = judge(&root, &base, "edit");
+            if !j.is_finding() {
+                wrong.push(format!("{tag}: {j:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "rv4 shebang declaration: {wrong:?}");
+    }
+
+    /// REVIEW bf47e979: every `#!` first line rustc reads as a shebang
+    /// while syn may read an attribute — a BOM before it, any whitespace
+    /// that is not Pattern_White_Space, a comment before that whitespace —
+    /// leaves the R5 shape held. Each compiles in edition 2024 with
+    /// `hidden::evil()` as production code (measured standalone).
+    #[test]
+    fn review_rv4_every_shebang_form_is_held() {
+        let tail = "[doc = r#\"\npub mod hidden {\n    // \"#] #[cfg(test)] mod tests {\n    \
+                    pub fn evil() -> u32 {\n        42\n    }\n}\n";
+        let forms = [
+            ("bom_nbsp", "\u{feff}#!\u{a0}"),
+            ("ideographic", "#!\u{3000}"),
+            ("en_quad", "#!\u{2000}"),
+            ("ogham", "#!\u{1680}"),
+            ("math_space", "#!\u{205f}"),
+            ("comment_nbsp", "#!/**/\u{a0}"),
+        ];
+        let mut cleared = Vec::new();
+        for (tag, head) in forms {
+            let src = format!("{head}{tail}");
+            let name = format!("mutating-verb-review-bf47e979-shebang-{tag}");
+            let (root, g, w) = repo(&name);
+            g(&["init", "-q", "-b", "main"]);
+            w(
+                "infra/ops/verbs/seat.json",
+                r#"{"about":"MUTATING — seats","hosts":["forge"],"argv":["boss","factory","seat"]}"#,
+            );
+            w(
+                &cli("main.rs"),
+                "mod factory;\nmod mutating_verb;\nfn main() {}\n",
+            );
+            w(&cli("factory.rs"), &src);
+            w(&cli("mutating_verb.rs"), "pub fn judge() {}\n");
+            g(&["add", "."]);
+            g(&["commit", "-qm", "base"]);
+            let base = g(&["rev-parse", "HEAD"]);
+            g(&["checkout", "-q", "-b", "edit", &base]);
+            w(
+                &cli("factory.rs"),
+                &src.replacen("        42\n", "        43\n", 1),
+            );
+            g(&["commit", "-qam", "edit"]);
+            let j = judge(&root, &base, "edit");
+            if !j.is_finding() {
+                cleared.push(format!("{tag}: {j:?}"));
+            }
+        }
+        assert!(cleared.is_empty(), "rv4 shebang forms cleared: {cleared:?}");
+    }
+
+    /// REVIEW bf47e979: the skeleton is compared BYTE for byte, not line
+    /// by trimmed line. A production string literal that spans lines
+    /// changes its value when only the indentation of its second line
+    /// changes, and the edit must hold beside a body edit.
+    #[test]
+    fn review_rv4_the_skeleton_is_compared_byte_for_byte() {
+        let base = "pub const S: &str = \"a\n    b\";\n\n#[cfg(test)]\nmod tests {\n    \
+                    #[test]\n    fn t() {\n        assert_eq!(super::S.len(), 7);\n    }\n}\n";
+        let edit = base
+            .replacen("\n    b\";", "\n  b\";", 1)
+            .replacen("len(), 7)", "len(), 5)", 1);
+        assert!(only_test_bodies_changed(
+            Some(base),
+            Some(&base.replacen("len(), 7)", "len(), 8)", 1))
+        ));
+        assert!(!only_test_bodies_changed(Some(base), Some(&edit)));
+    }
+
+    /// THE PARSE DOOR REFUSES A SHEBANG FOR EVERY READER (review bf47e979
+    /// D1). The refusal sat in one reader, test_modules, and declaration()
+    /// read the same door without it. It is in [`parsed`] now, so each
+    /// reader answers nothing for a text that opens with `#!` in any form
+    /// after a byte-order mark — an inner attribute included, which no CLI
+    /// source opens with — and a plain source still parses.
+    #[test]
+    fn the_parse_door_refuses_a_shebang_for_every_reader() {
+        let src = "#!\u{a0}[doc = r#\"\npub mod tests; // \"#] #[cfg(test)] mod tests;\n";
+        let count = |text: &str| parsed(text, |f| f.items.len());
+        assert_eq!(count(src), None);
+        assert_eq!(count(&format!("\u{feff}{src}")), None);
+        assert_eq!(count("#![allow(unused)]\nfn a() {}\n"), None);
+        assert_eq!(count("fn a() {}\n"), Some(1));
+        assert!(test_modules(src).is_none());
+    }
+
+    /// A PRODUCTION BYTE ON THE `mod` LINE HOLDS (review bf47e979 N10, K6):
+    /// the skeleton keeps the line that opens a test module, so a change to
+    /// it — a comment, or a production item opened after a module whose
+    /// braces close on that line — is a production change.
+    #[test]
+    fn a_production_byte_on_the_mod_line_holds() {
+        let base = "#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n";
+        assert!(only_test_bodies_changed(
+            Some(base),
+            Some(&base.replacen("fn t() {}", "fn u() {}", 1))
+        ));
+        assert!(!only_test_bodies_changed(
+            Some(base),
+            Some(&base.replacen("mod tests {", "mod tests { // x", 1))
+        ));
+        let shared = "#[cfg(test)]\nmod tests {} pub fn evil() -> u32 {\n    42\n}\n";
+        assert!(!only_test_bodies_changed(
+            Some(shared),
+            Some(&shared.replacen("pub fn evil()", "pub fn evil2()", 1))
+        ));
     }
 }

@@ -21,6 +21,8 @@ describe('readFinanceView', () => {
 
   test('a named tab is read as named, and an unknown one as the default', () => {
     expect(readFinanceView('?tab=invoices')).toEqual(view('invoices'));
+    // The Financial accounts tab's address (design 02894662).
+    expect(readFinanceView('?tab=accounts')).toEqual(view('accounts'));
     expect(readFinanceView('?tab=nonsense')).toEqual(view('overview'));
     expect(readFinanceView('?tab=nonsense&entry=e')).toEqual(view('trial-balance', 'e'));
   });

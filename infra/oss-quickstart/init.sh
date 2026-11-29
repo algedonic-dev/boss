@@ -137,9 +137,12 @@ if ! boss-platform-workflow-seed \
     {
         echo
         echo "!! PLATFORM BUNDLE SEED FAILED — bundle-supplied Workflow kinds"
-        echo "   are missing or stale in this deployment. The seed's own error"
-        echo "   is printed above. Services still start; tenant prepare will"
-        echo "   name the first missing kind it hits."
+        echo "   are missing or stale in this deployment. If the seed's last lines"
+        echo "   above begin 'platform seed: N bundle(s) NOT SEEDED', every"
+        echo "   bundle they do not name was seeded (backlog 07ed1269); ANY OTHER"
+        echo "   error refused the whole run before anything was written, so on a"
+        echo "   first start every bundle is missing. Services still start; tenant"
+        echo "   prepare will name the first missing kind it hits."
         echo
     } >&2
 fi

@@ -26,7 +26,7 @@ def registry_url(url, scheme, repositories):
         raise ValueError('registry transport URL is outside the named image authorities and /v2/ paths')
     if parsed.query:
         query=parse_qs(parsed.query,keep_blank_values=True,strict_parsing=True)
-        scopes={'repository:'+repository.split('/',1)[1].rsplit(':',1)[0]+':pull'
+        scopes={'repository:'+repository.split('/',1)[1].split('@',1)[0].rsplit(':',1)[0]+':pull'
                 for repository in repositories if repository.split('/',1)[0]==parsed.netloc}
         if (parsed.path!='/v2/token' or set(query)!= {'service','scope'}
                 or len(query['service'])!=1 or len(query['scope'])!=1
@@ -44,7 +44,7 @@ def source_inputs(source):
         raise ValueError('published harness/version contract differs')
     text = regular(source/'infra/gate-runner/gate-runner.yaml').decode()
     images = re.findall(r'(?m)^([ \t]*)- name: gate\n\1  image: ([^\s]+)[ \t]*$', text)
-    if len(images) != 1 or not re.fullmatch(r'[a-zA-Z0-9.-]+(?::[0-9]+)?/[a-zA-Z0-9._/-]+:[a-zA-Z0-9._-]+', images[0][1]):
+    if len(images) != 1 or not re.fullmatch(r'[a-zA-Z0-9.-]+(?::[0-9]+)?/[a-zA-Z0-9._/-]+(?::[a-zA-Z0-9._-]+|@sha256:[0-9a-f]{64})', images[0][1]):
         raise ValueError('no unique named gate toolchain image')
     return version, images[0][1]
 

@@ -894,6 +894,26 @@ fn talos_get_reads_a_fixed_resource_of_a_registry_node() {
     );
 }
 
+/// THE SYSTEM DISK IS A FACT THE API STATES (design ae40927c, backlog
+/// 25d682bd). w-1 carries two 1 TB NVMe disks of exactly one size, so the
+/// disk an install or upgrade acts on was inferable only from EPHEMERAL's
+/// parentLocation in `volumestatus`. Talos states it as its own resource,
+/// `systemdisk`, which names a disk id and a device path and no secret, so
+/// it is read through the same door, never through machineconfig.
+#[test]
+fn talos_get_reads_the_system_disk_an_upgrade_acts_on() {
+    let e = Estate::new("talos-get-systemdisk");
+    let o = e.run(TALOS_GET, &["w-1", "systemdisk"], &[]);
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+    assert!(
+        e.called("-n 10.20.0.14 get systemdisk -o yaml"),
+        "{:?}",
+        e.calls()
+    );
+    assert!(out.contains("type: systemdisk"), "{out}");
+}
+
 #[test]
 fn talos_get_refuses_a_resource_outside_its_list_and_a_node_outside_the_cluster() {
     let e = Estate::new("talos-get-refusals");
@@ -1123,7 +1143,7 @@ fn the_verb_files_bound_what_a_packet_can_ask() {
     assert!(!t["about"].as_str().unwrap_or_default().contains("MUTATING"));
     assert_eq!(
         t["params"][1]["one_of"],
-        json!(["machinestatus", "disks", "volumestatus"]),
+        json!(["machinestatus", "disks", "volumestatus", "systemdisk"]),
         "a fixed list: never machineconfig, whose bytes carry the cluster's keys"
     );
 }

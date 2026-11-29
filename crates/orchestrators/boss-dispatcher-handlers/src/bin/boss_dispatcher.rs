@@ -56,7 +56,12 @@ use boss_dispatcher_handlers::handlers::{
     jobs_end_unlaunched_car::JobsEndUnlaunchedCar,
     jobs_factory_idle_watch::JobsFactoryIdleWatch,
     jobs_flight_overdue::JobsFlightOverdue,
+    jobs_held_review_age_watch::JobsHeldReviewAgeWatch,
     jobs_idle_actor_watch::JobsIdleActorWatch,
+    jobs_nominate_car_reviewer::JobsNominateCarReviewer,
+    jobs_nominate_station_seat::JobsNominateStationSeat,
+    jobs_nominate_untriaged_batch::JobsNominateUntriagedBatch,
+    jobs_offer_ready_batch::JobsOfferReadyBatch,
     jobs_receipt_overdue::JobsReceiptOverdue,
     jobs_reclaim_abandoned_step::JobsReclaimAbandonedStep,
     jobs_reconcile_readiness::JobsReconcileReadiness,
@@ -68,6 +73,7 @@ use boss_dispatcher_handlers::handlers::{
     jobs_run_car_probes::JobsRunCarProbes,
     jobs_silent_session_watch::JobsSilentSessionWatch,
     jobs_subjob_resolve::JobsSubjobResolve,
+    jobs_supersede_by_next::JobsSupersedeByNext,
     jobs_supersede_stale_unsigned::JobsSupersedeStaleUnsigned,
     jobs_sweep_resource_leases::JobsSweepResourceLeases,
     jobs_unheld_review_watch::JobsUnheldReviewWatch,
@@ -97,10 +103,12 @@ use boss_dispatcher_handlers::handlers::{
     products_consume::ProductsConsume,
     products_consume_from_invoice::ProductsConsumeFromInvoice,
     products_produce::ProductsProduce,
+    retro_cancel_absent::RetroCancelAbsent,
     retro_open::RetroOpen,
     rule_drift_alarm,
     sensor_poll::{CredentialValues, SensorPoll, SensorSource},
     shipping_create::ShippingCreate,
+    stripe_balance::StripeBalance,
     stripe_charges::StripeCharges,
     stripe_payouts::StripePayouts,
     sweep_empty_decisions::MaintenanceSweepInspect,
@@ -341,7 +349,7 @@ async fn main() -> Result<()> {
     // cadence-silence sweep derives half its roster from the rules the
     // dispatcher is ENFORCING (their schedules and dedup guards), and
     // `Registry::from_raw` compiles the `when` source away.
-    match wait_for_rules(
+    let (registry, enforced_rules) = match wait_for_rules(
         &pool,
         std::time::Duration::from_secs(2),
         std::time::Duration::from_secs(60),
@@ -356,6 +364,17 @@ async fn main() -> Result<()> {
                 rule_count = registry.rules().len(),
                 "rules registry loaded from dispatcher_rules"
             );
+            (Some(registry), enforced_rules)
+        }
+        Err(e) => {
+            warn!(error = %e, "failed to load dispatcher_rules registry; runner not started");
+            (None, Vec::new())
+        }
+    };
+    // Authoring can check a corrective version even if the active rules
+    // did not load. The runners still require a loaded rule registry.
+    let handler_names = {
+        let handlers = {
             let mut handlers = HandlerRegistry::new();
             // WHO THE PLATFORM'S PACKETS ARE FILED TO (backlog 3c23662d):
             // the platform owner, read from the people registry through
@@ -406,6 +425,12 @@ async fn main() -> Result<()> {
                 enforced_rules,
                 platform_owner.clone(),
             ));
+            handlers.register(
+                boss_dispatcher_handlers::handlers::board_lock_alarm::BoardLockAlarm::new(
+                    cfg.jobs_api_url.clone(),
+                    platform_owner.clone(),
+                ),
+            );
             handlers.register(JobsAutoPark::new(
                 cfg.jobs_api_url.clone(),
                 platform_owner.clone(),
@@ -427,6 +452,7 @@ async fn main() -> Result<()> {
                 cfg.jobs_api_url.clone(),
                 platform_owner.clone(),
             ));
+            handlers.register(RetroCancelAbsent::new(cfg.jobs_api_url.clone()));
             // D7 delegate-subjob write-back: on a child Job's
             // close, resolve the parent delegate-subjob step.
             handlers.register(JobsSubjobResolve::new(cfg.jobs_api_url.clone()));
@@ -489,6 +515,16 @@ async fn main() -> Result<()> {
                 cfg.jobs_api_url.clone(),
                 platform_owner.clone(),
             ));
+            // The build node's capacity alarm (backlog 2b7c78f8): every
+            // closed check-pod-scheduling request raises or clears
+            // `capacity:<node>` and `unknown:<node>`, ordered by the
+            // requests' own SoR admission stamps.
+            handlers.register(
+                boss_dispatcher_handlers::handlers::scheduling_alarm::SchedulingAlarm::new(
+                    cfg.jobs_api_url.clone(),
+                    platform_owner.clone(),
+                ),
+            );
             // The coverage backstop (design 1c4e42e1, backlog 47aed706):
             // hourly, read the policy service's coverage and file one
             // alarm per control no real person holds — the routes no
@@ -623,6 +659,11 @@ async fn main() -> Result<()> {
                 cfg.messages_api_url.clone(),
                 platform_owner.clone(),
             ));
+            // The pre-board held-review queue also ages after a claim.
+            handlers.register(JobsHeldReviewAgeWatch::new(
+                cfg.jobs_api_url.clone(),
+                platform_owner.clone(),
+            ));
             // The WHOLE factory stopped (5627a4e1): no car gate for the
             // bound while declared ready work waits files one alarm per
             // idle episode and sends the platform owner a direct inbox
@@ -639,6 +680,10 @@ async fn main() -> Result<()> {
             // 44caee88: d91c2b7b sat seven days frozen on d88cf723).
             // Which kind, steps and reading ride the rule row.
             handlers.register(JobsSupersedeStaleUnsigned::new(cfg.jobs_api_url.clone()));
+            // An open packet of a recurring kind is superseded once a
+            // newer one stands on its Subject (design 47c74967 Q4,
+            // backlog 21679131). Which kind rides the rule row.
+            handlers.register(JobsSupersedeByNext::new(cfg.jobs_api_url.clone()));
             handlers.register(JobsReceiptOverdue::new(
                 cfg.jobs_api_url.clone(),
                 platform_owner.clone(),
@@ -676,15 +721,36 @@ async fn main() -> Result<()> {
             // admissible reviewer to pull. The kind, the profile and the
             // bound ride the rule row.
             handlers.register(JobsReturnStrandedReview::new(cfg.jobs_api_url.clone()));
+            // The alarm's reader (3eb9526b, design 3f6b579f slice 5): an
+            // alarm item's ready triage step is nominated to the one
+            // agent the registry seats at the station that owns it. The
+            // station and the alarm lanes ride the rule row.
+            handlers.register(JobsNominateStationSeat::new(cfg.jobs_api_url.clone()));
+            // A held or landed car's reviewer (95f660c1, design 3f6b579f
+            // slice 2): a ready review is nominated to the first row the
+            // review doors admit that did not build the car, judged by
+            // `boss_jobs::review_nominee`; a car no row may review files
+            // one telemetry alarm naming its builders and requirement.
+            handlers.register(JobsNominateCarReviewer::new(
+                cfg.jobs_api_url.clone(),
+                platform_owner.clone(),
+            ));
+            // The backlog's triage reader on a clock (69461314, design
+            // 3f6b579f slice 7): the oldest untriaged items topped up to
+            // a batch on the same seat. Station, batch and the stop ride
+            // the rule row.
+            handlers.register(JobsNominateUntriagedBatch::new(cfg.jobs_api_url.clone()));
+            // Ready folds offered as one batch (84d94505, design
+            // 47c74967 D1): up to ten design folds to the seat that
+            // holds the folding station's work. Kind, step, station and
+            // thresholds ride the rule row.
+            handlers.register(JobsOfferReadyBatch::new(cfg.jobs_api_url.clone()));
             // The urgent-item watch (9788e22d): an urgent item's build
             // claimed with no open run and no car in flight past a bound
             // is released the same way, and an urgent item open for days
             // with landed cars or many runs asks once for a finish line.
             // Which priorities and every bound ride the rule row.
-            handlers.register(JobsUrgentItemWatch::new(
-                cfg.jobs_api_url.clone(),
-                platform_owner.clone(),
-            ));
+            handlers.register(JobsUrgentItemWatch::new(cfg.jobs_api_url.clone()));
             // The ACTOR half beside it (861360bc): an agent holding a
             // READY urgent nomination with no run open and none moved
             // inside the bound files one alarm naming the actor, the
@@ -981,6 +1047,14 @@ async fn main() -> Result<()> {
                     "stripe-payouts".to_string(),
                     Arc::new(StripePayouts::new(cfg.stripe_api_base.clone())),
                 );
+                // The first gauge (design 02894662, backlog e955e8e9):
+                // the account's balance, read with the same key and
+                // opened as nothing — the Finance station's Financial
+                // accounts tab is a projection of its newest reading.
+                sources.insert(
+                    "stripe-balance".to_string(),
+                    Arc::new(StripeBalance::new(cfg.stripe_api_base.clone())),
+                );
                 handlers.register(SensorPoll::new(
                     cfg.jobs_api_url.clone(),
                     sources,
@@ -1112,6 +1186,10 @@ async fn main() -> Result<()> {
             // 0b2bac00: 83 of David's 90 direct notices pointed at
             // completed steps).
             handlers.register(MessagesExpireNotices::new(cfg.messages_api_url.clone()));
+            handlers
+        };
+        let handler_names = handlers.names().into_iter().map(str::to_owned).collect();
+        if let Some(registry) = registry {
             let helpers = Arc::new(InventoryHelpers::new(
                 cfg.inventory_api_url.clone(),
                 cfg.jobs_api_url.clone(),
@@ -1304,10 +1382,8 @@ async fn main() -> Result<()> {
                 }
             });
         }
-        Err(e) => {
-            warn!(error = %e, "failed to load dispatcher_rules registry; runner not started");
-        }
-    }
+        Some(Arc::new(handler_names))
+    };
 
     // The authored registry directory travels into the read surface so
     // `GET /api/dispatcher/rules` can answer WHY each enforced rule
@@ -1346,6 +1422,7 @@ async fn main() -> Result<()> {
         // What the handlers registered above emit — declared beside their
         // code, not in core (backlog ec40e269).
         cascade: Arc::new(boss_dispatcher_handlers::cascade::cascade()),
+        handler_names,
         // `GET /api/dispatcher/schedule` (design ea906603): its scope
         // gate, the clock and calendars the schedule runner fires by,
         // and the firing record's one reader.

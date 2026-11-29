@@ -30,6 +30,10 @@
 #
 # ONLY `withdrawn`. `lost` and the gate-run's own `refused` still keep
 # the silence clock's ending; each is its own question.
+#
+# THE GATE-RUN IS NAMED AS ONE (backlog 65d7de09, v2): `evidence_id = id`
+# writes it as `gate_run.id`, not `gate_run.car`, exactly as the red
+# rule does.
 [[rule]]
 name = "agent-run-is-refused-on-gate-withdrawn"
 why = """
@@ -42,9 +46,9 @@ b747a2b2): a withdrawn gate landed nothing on its run, which waited on a
 verdict that could never come until the four-hour silence clock wrote
 `died`, refusing its re-gate and holding its item's build meanwhile.
 """
-version = 1
+version = 2
 on_event = "jobs.job.closed"
 when = "kind = \"gate-run\" AND outcome = \"withdrawn\""
 [[rule.do]]
 handler = "jobs.complete_linked_step"
-args = { link = "\"agent_run\"", steps = "\"building,verdict\"", evidence_key = "\"gate_run\"", done_metadata = '"{\"result\": \"refused\", \"category\": \"gate-withdrawn\"}"', metadata_envelope = '"gate_submission"', metadata_pointer = '"/source"', metadata_version = '"1"', metadata_equal = '"branch,sha,agent_run,worktree"' }
+args = { link = "\"agent_run\"", steps = "\"building,verdict\"", evidence_key = "\"gate_run\"", evidence_id = "\"id\"", done_metadata = '"{\"result\": \"refused\", \"category\": \"gate-withdrawn\"}"', metadata_envelope = '"gate_submission"', metadata_pointer = '"/source"', metadata_version = '"1"', metadata_equal = '"branch,sha,agent_run,worktree"' }

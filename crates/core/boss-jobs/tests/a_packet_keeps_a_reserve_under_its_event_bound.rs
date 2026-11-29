@@ -15,15 +15,15 @@
 //!
 //!   1. At half the bound a write lands and says so — the response
 //!      carries the `boss-size-warning` header naming the event's size,
-//!      the bound, the budget and the repair door.
+//!      the bound, the budget and the reviewed recovery dependency.
 //!   2. At three quarters, a write that GROWS the packet is refused 413,
-//!      naming the size, the budget, the bound and the repair door, and
+//!      naming the size, the budget, the bound and the recovery dependency, and
 //!      nothing is written.
 //!   3. A write that holds or shrinks the packet, and a close, is never
 //!      refused by the budget — so the 25% reserve (245,760 bytes, far
 //!      more than any close adds) guarantees closure by construction.
 //!   4. Over the bound itself no write carrying the row can be staged;
-//!      that refusal is a 413 naming the repair door, not a 500 — and a
+//!      that refusal is a 413 naming the recovery dependency, and a
 //!      merge that would cross the bound in one write is refused the
 //!      same way, naming the packet and its size.
 //!   5. Except the close (backlog b96df4f8): a packet already over the
@@ -58,7 +58,7 @@ const BOUND: usize = 983_040;
 const BUDGET: usize = 737_280;
 /// The size the refused note on 6cd6c935 encoded to (2026-10-15).
 const SPECIMEN: usize = 983_662;
-const DOOR: &str = "boss job externalise";
+const RECOVERY: &str = "reviewed migration tracked in backlog 4f8783fb";
 const WARNING: &str = "boss-size-warning";
 
 /// One piece of work that is a declared terminal, so completing it
@@ -307,14 +307,20 @@ async fn packet_at(app: &axum::Router, fraction: f64) -> String {
     .await
 }
 
-fn names_size_budget_bound_and_door(body: &str, id: &str) {
+fn names_size_budget_bound_and_recovery(body: &str, id: &str) {
+    let bound = BOUND.to_string();
+    let budget = BUDGET.to_string();
     for needle in [
-        BOUND.to_string(),
-        BUDGET.to_string(),
-        format!("{DOOR} {id}"),
+        bound.as_str(),
+        budget.as_str(),
+        id,
+        "Nothing was written",
+        "Existing packet data was retained",
+        RECOVERY,
     ] {
-        assert!(body.contains(&needle), "the refusal names {needle}: {body}");
+        assert!(body.contains(needle), "the refusal names {needle}: {body}");
     }
+    assert!(!body.contains("boss job externalise"), "{body}");
 }
 
 async fn note(app: &axum::Router, id: &str, key: &str, value: Value) -> Answer {
@@ -340,7 +346,7 @@ async fn complete_the_terminal(app: &axum::Router, id: &str) -> Answer {
 }
 
 #[tokio::test]
-async fn the_native_specimen_is_refused_413_naming_its_size_budget_bound_and_door() {
+async fn the_native_specimen_is_refused_413_naming_its_size_budget_bound_and_recovery() {
     let (app, jobs) = app();
     let annotation = ("reliability_note", "short evidence note, 2026-10-15");
     let id = packet_whose_note_encodes_to(&app, &jobs, SPECIMEN, &annotation).await;
@@ -353,7 +359,7 @@ async fn the_native_specimen_is_refused_413_naming_its_size_budget_bound_and_doo
         "a note that would stage a {SPECIMEN}-byte event is refused 413: {}",
         answer.body
     );
-    names_size_budget_bound_and_door(&answer.body, &id);
+    names_size_budget_bound_and_recovery(&answer.body, &id);
     let named: Vec<usize> = answer
         .body
         .split(|c: char| !c.is_ascii_digit())
@@ -391,7 +397,7 @@ async fn a_write_that_grows_a_packet_past_its_budget_is_refused_and_writes_nothi
         "a growing write at 76% of the bound is refused: {}",
         answer.body
     );
-    names_size_budget_bound_and_door(&answer.body, &id);
+    names_size_budget_bound_and_recovery(&answer.body, &id);
     let job = get_job(&app, &id).await;
     assert!(
         job["metadata"].get("late_note").is_none(),
@@ -474,7 +480,12 @@ async fn a_write_past_half_the_bound_lands_carrying_a_size_warning() {
     );
     assert_eq!(warning["bound"], BOUND, "{warning}");
     assert_eq!(warning["budget"], BUDGET, "{warning}");
-    assert_eq!(warning["door"], format!("{DOOR} {id}"), "{warning}");
+    let recovery = warning["door"]
+        .as_str()
+        .expect("the warning keeps its string field");
+    assert!(recovery.contains(&id), "{warning}");
+    assert!(recovery.contains(RECOVERY), "{warning}");
+    assert!(!recovery.contains("boss job externalise"), "{warning}");
 }
 
 #[tokio::test]
@@ -514,7 +525,7 @@ async fn a_put_that_grows_a_packet_past_its_budget_is_refused() {
         "a growing whole-row write at 76% is refused: {}",
         answer.body
     );
-    names_size_budget_bound_and_door(&answer.body, &id);
+    names_size_budget_bound_and_recovery(&answer.body, &id);
     let job = get_job(&app, &id).await;
     assert!(
         job["metadata"].get("late_note").is_none(),
@@ -561,7 +572,7 @@ async fn a_step_merge_that_grows_its_step_past_the_budget_is_refused() {
         "a step write that grows its event past the budget is refused: {}",
         second.body
     );
-    names_size_budget_bound_and_door(&second.body, &id);
+    names_size_budget_bound_and_recovery(&second.body, &id);
 }
 
 /// 044b189b's shape: a packet whose last write staged within a few bytes
@@ -707,7 +718,7 @@ async fn a_mailbox_packet_stops_at_its_budget_and_still_closes_on_its_whole_row(
         "{}",
         answer.body
     );
-    names_size_budget_bound_and_door(&answer.body, &id);
+    names_size_budget_bound_and_recovery(&answer.body, &id);
     let job = get_job(&app, &id).await;
     assert!(
         job["metadata"].get(format!("message_{i:03}")).is_none(),

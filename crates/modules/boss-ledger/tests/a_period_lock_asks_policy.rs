@@ -29,7 +29,70 @@ use boss_policy_client::{Action, FakePolicyClient, PolicyClient, Resource, Scope
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+#[allow(dead_code)]
+#[path = "support/reopening.rs"]
+mod reopening;
+
 const PERIOD: &str = "00000000-0000-0000-0000-000000000000";
+
+#[tokio::test]
+async fn reopening_without_a_reviewed_request_is_refused_before_storage() {
+    let app = surface(Arc::new(boss_policy_client::PermissivePolicyClient));
+    let (status, body) = post(app, &unlock(), Some(signed("emp-books", "platform-admin"))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("approval"), "{body}");
+}
+
+#[tokio::test]
+async fn a_reviewed_month_reopens_through_the_authorized_http_door() {
+    let db = boss_testing::TestDb::new().await;
+    let id = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO gl_periods (id, kind, starts_on, ends_on, status) VALUES ($1, 'month', '2090-03-01', '2090-03-31', 'open')")
+        .bind(id).execute(&db.pool).await.unwrap();
+    let stamp = boss_core::publisher::EventStamp::new(
+        "ledger",
+        boss_core::actor::ActorId::Automation("test".into()),
+    );
+    boss_ledger::periods::lock_period(&db.pool, id, "emp-founder", &stamp, "test")
+        .await
+        .unwrap();
+    let periods = boss_ledger::periods::list_periods(&db.pool).await.unwrap();
+    let (request, step) = reopening::decision(&periods[0]);
+    // The production router shape: both ports wired, as boss-ledger-api
+    // wires them (review f56f4f9e B1). The accounts reader is empty; this
+    // test is about the reopening door riding beside it.
+    let app = boss_ledger::http::router_with(
+        LedgerApiState {
+            pool: db.pool.clone(),
+            publisher: None,
+            clock: Arc::new(boss_clock_client::WallClockClient),
+            policy: Arc::new(boss_policy_client::PermissivePolicyClient),
+        },
+        Arc::new(boss_ledger::financial_accounts::InMemoryFinancialAccounts::default()),
+        Arc::new(reopening::Memory(step)),
+    );
+    // The browser's wire-shape fixture is also sent through the real
+    // API. Renaming a Rust field without its browser peer cannot pass.
+    let mut wire: Value =
+        serde_json::from_str(include_str!("fixtures/reopening-request.json")).unwrap();
+    wire["approval_job"] = json!(request.approval_job);
+    wire["approval_step"] = json!(request.approval_step);
+    wire["reason"] = json!(request.reason);
+    wire["locked_at"] = json!(request.locked_at);
+    wire["locked_checksum"] = json!(request.locked_checksum);
+    let (status, body) = post_body(
+        app,
+        &format!("/api/ledger/periods/{id}/unlock"),
+        Some(signed("emp-books", "controller")),
+        wire,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        boss_ledger::periods::list_periods(&db.pool).await.unwrap()[0].status,
+        "open"
+    );
+}
 
 fn surface(policy: Arc<dyn PolicyClient>) -> axum::Router {
     // Never connected: a refusal answers before a handler touches it,
@@ -217,7 +280,15 @@ async fn the_shipped_defaults_admit_platform_admin_and_not_the_auditor() {
             Some(signed("emp-david", "platform-admin")),
         )
         .await;
-        assert_passed_the_gate(status, &body, &format!("platform-admin on {path}"));
+        if path == unlock() {
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "approval still required: {body}"
+            );
+        } else {
+            assert_passed_the_gate(status, &body, &format!("platform-admin on {path}"));
+        }
         let (status, body) = post(
             app.clone(),
             &path,
@@ -231,7 +302,7 @@ async fn the_shipped_defaults_admit_platform_admin_and_not_the_auditor() {
 /// The admitted path end to end: a caller granted both actions locks
 /// the period and reopens it, and the row says so each time.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_granted_caller_closes_and_reopens_a_period() {
+async fn a_granted_caller_cannot_reopen_without_a_reviewed_request() {
     let db = boss_testing::TestDb::new().await;
     let policy = FakePolicyClient::builder()
         .allow("controller", Action::Read, Resource::ledger(), Scope::All)
@@ -298,6 +369,6 @@ async fn a_granted_caller_closes_and_reopens_a_period() {
     );
 
     let (status, body) = post(app, &format!("/api/ledger/periods/{id}/unlock"), who()).await;
-    assert_eq!(status, StatusCode::OK, "unlock: {body}");
-    assert_eq!(status_of().await.0, "open");
+    assert_eq!(status, StatusCode::BAD_REQUEST, "unlock: {body}");
+    assert_eq!(status_of().await.0, "locked");
 }

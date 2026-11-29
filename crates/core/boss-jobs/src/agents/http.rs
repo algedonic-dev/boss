@@ -31,6 +31,13 @@
 //! that way — so this door writes `stations` alone, compared against
 //! the seats the caller read (`seat` below says how).
 //!
+//! AND ONE PER-ROW WRITE ON THE AUTOMATION HALF: `POST
+//! /api/automations/{id}/tier` (backlog fdc9901d, design 308ccde1) is
+//! the one audited door for a held automation row's read tier. It
+//! revokes on the door alone, and records only on the platform owner's
+//! passkey approval, judged from the record and spent once (`tier`
+//! below says how).
+//!
 //! A declared `role` is a Class code under `(employee, role)` and a
 //! declared `department` a row of the departments registry — the same
 //! rows `boss-people` checks an employee's against — and this door
@@ -93,6 +100,10 @@ use crate::pools::PoolRegistry;
 use crate::stations::StationRegistry;
 use crate::trust::{can_read, is_trusted};
 
+use super::automations::{
+    AUTOMATION_TIER_RECORDED, AUTOMATION_TIER_REVOKED, RecordedTier, TierRecord, TierRevoke,
+    is_automation_id,
+};
 use super::port::{AgentsError, AgentsRegistry};
 use super::types::{AgentInput, SeatOutcome, validate_agent, validate_seats};
 
@@ -302,7 +313,389 @@ pub fn router(state: AgentsApiState) -> Router {
         .route("/api/agents/automations", get(list_automations))
         .route("/api/agents/batch", post(publish))
         .route("/api/agents/{id}/stations", put(seat))
+        .route("/api/automations/{id}/tier", post(tier))
         .with_state(shared)
+}
+
+/// The longest `why` the tier door records, in bytes. The fact carries
+/// it whole, so it is bounded before the write rather than after.
+pub const MAX_TIER_WHY_BYTES: usize = 4096;
+
+/// The tier door's body, judged by [`tier_request`]: the tier asked for
+/// (`None` is a revoke), the reason, which the fact carries, and for a
+/// record the approval packet the owner's passkey signed (design
+/// 308ccde1 Q1).
+#[derive(Debug, PartialEq, Eq)]
+struct TierRequest {
+    tier: Option<RecordedTier>,
+    why: String,
+    approval: Option<uuid::Uuid>,
+}
+
+/// A JSON object's members in the order sent, a repeated key kept as
+/// sent. `serde_json::Value`'s map keeps ONE copy of a repeated key, so a
+/// door reading it cannot tell `{"tier": "auditor", "tier": null}` from a
+/// plain revoke (review 61b64b9e on car 17b4cb17); reading the members
+/// as a list lets [`tier_request`] refuse the repetition instead.
+struct Members(Vec<(String, serde_json::Value)>);
+
+impl<'de> serde::Deserialize<'de> for Members {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = Members;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Members, A::Error> {
+                let mut members = Vec::new();
+                while let Some(member) = map.next_entry::<String, serde_json::Value>()? {
+                    members.push(member);
+                }
+                Ok(Members(members))
+            }
+        }
+        d.deserialize_map(Visit)
+    }
+}
+
+/// Read `{"tier": "auditor"|null, "why": "<text>", "approval": "<uuid>"}`
+/// and nothing else; `approval` rides only with a record.
+/// Parsed by hand rather than by serde so that a missing `tier` is
+/// refused instead of read as `null` — an absent field must never mean
+/// "revoke" — and so each refusal names what it refused. A member sent
+/// twice is refused while parsing, in whichever order its copies come:
+/// a body that names both a record and a revoke is not a revoke.
+fn tier_request(body: &[u8]) -> Result<TierRequest, String> {
+    const SHAPE: &str =
+        r#"{"tier": "auditor" | null, "why": "<why>", "approval": "<packet uuid, a record only>"}"#;
+    let Members(members) = serde_json::from_slice(body).map_err(|e| match e.classify() {
+        serde_json::error::Category::Data => {
+            format!("the tier door's body is not a JSON object; send {SHAPE}")
+        }
+        _ => format!("the tier door's body is not JSON ({e}); send {SHAPE}"),
+    })?;
+    let mut seen = std::collections::HashSet::new();
+    if let Some((repeated, _)) = members.iter().find(|(k, _)| !seen.insert(k.as_str())) {
+        return Err(format!(
+            "`{repeated}` appears more than once, and a body giving one member two values is \
+             ambiguous; send each member once, {SHAPE}. Nothing was written"
+        ));
+    }
+    if let Some((other, _)) = members
+        .iter()
+        .find(|(k, _)| !matches!(k.as_str(), "tier" | "why" | "approval"))
+    {
+        return Err(format!(
+            "the tier door writes access_tier and nothing else, so `{other}` is refused; send \
+             {SHAPE}. Nothing was written"
+        ));
+    }
+    let member = |name: &str| members.iter().find(|(k, _)| k == name).map(|(_, v)| v);
+    let tier = match member("tier") {
+        None => {
+            return Err(format!(
+                "`tier` is required — \"auditor\" to record, null to revoke; send {SHAPE}. \
+                 Nothing was written"
+            ));
+        }
+        Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(word)) => Some(RecordedTier::parse(word).ok_or_else(|| {
+            format!(
+                "`tier` {word:?} is not a tier an automation row may record (auditor, or null to \
+                 revoke). Nothing was written"
+            )
+        })?),
+        Some(other) => {
+            return Err(format!(
+                "`tier` is {other}, not \"auditor\" or null. Nothing was written"
+            ));
+        }
+    };
+    let why = match member("why") {
+        Some(serde_json::Value::String(why)) if !why.trim().is_empty() => why.trim().to_string(),
+        _ => {
+            return Err(format!(
+                "`why` is required, as non-empty text: the fact records why the tier changed; \
+                 send {SHAPE}. Nothing was written"
+            ));
+        }
+    };
+    if why.len() > MAX_TIER_WHY_BYTES {
+        return Err(format!(
+            "`why` is {} bytes, over the {MAX_TIER_WHY_BYTES} the fact carries. Nothing was \
+             written",
+            why.len()
+        ));
+    }
+    let approval = match member("approval") {
+        None => None,
+        Some(serde_json::Value::String(s)) => Some(uuid::Uuid::parse_str(s).map_err(|_| {
+            format!("`approval` {s:?} is not a packet id; send the full uuid of the record-an-automation-tier packet. Nothing was written")
+        })?),
+        Some(other) => {
+            return Err(format!(
+                "`approval` is {other}, not a packet id. Nothing was written"
+            ));
+        }
+    };
+    if tier.is_none() && approval.is_some() {
+        return Err(
+            "an `approval` rides only with a record: a revoke runs on this door alone, so a body naming both is refused. Nothing was written".to_string(),
+        );
+    }
+    Ok(TierRequest {
+        tier,
+        why,
+        approval,
+    })
+}
+
+/// `POST /api/automations/{id}/tier` — the one audited door that changes
+/// a HELD automation row's read tier (backlog fdc9901d, design 308ccde1,
+/// David 2026-11-14). Until it, the platform seed's insert-if-absent was
+/// the column's only writer, so qualifying or unqualifying a held row
+/// such as the movement observer's was hand SQL that stated no event.
+///
+/// REVOKE (`{"tier": null}`) narrows, which never widens exposure, so it
+/// runs on this door alone (Q1): operator tier (`is_trusted`, the
+/// registry's write posture), an exact `automation:<slug>` id the
+/// registry holds, a row that records a tier, and a `why`. It writes
+/// `access_tier` and nothing else, conditional on the tier read under the
+/// row lock, in one transaction with its `automation.tier.revoked` fact
+/// ([`AgentsRegistry::revoke_automation_tier`]), then reads the row back
+/// through the registry's listing and answers it. A reader resolved
+/// earlier stops on its next `recorded_reader_again`; no cache is added.
+///
+/// RECORD (`{"tier": "auditor", "approval": "<uuid>"}`) grants read
+/// authority, so it is a passkey act (Q1): approved on the website with
+/// the platform owner's passkey over a plan naming the row and its old
+/// and new tier. The approval is a `record-an-automation-tier` packet,
+/// named by the request and judged from the RECORD in the write's own
+/// transaction ([`super::tier_approval::judge`], approvers
+/// [`crate::publish_passkey::approvers`]), then spent there, so it
+/// records one tier once ([`AgentsRegistry::record_automation_tier`]).
+/// A record naming no approval is refused before the registry is read.
+/// The caller is the operator tier like a revoke's; the authority is
+/// the passkey on the packet, never the caller.
+///
+/// Every refusal comes before any write: 403 below the operator tier,
+/// for a record naming no approval, or naming one that is not the
+/// owner's passkey over this plan or was already spent; 422 for another
+/// field, a repeated member (in either order, so a record cannot ride
+/// inside a revoke), an approval beside a revoke, a missing or unnamed
+/// tier, a missing or oversized why, or an id that is not an exact
+/// automation row's; 404 for an id the registry does not hold; 409 for a
+/// revoke of a row that records no tier, or a record on a row that
+/// already records one (a no-op either way).
+async fn tier(
+    State(state): State<Arc<AgentsApiState>>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !is_trusted(&user) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let request = match tier_request(&body) {
+        Ok(r) => r,
+        Err(why) => return (StatusCode::UNPROCESSABLE_ENTITY, why).into_response(),
+    };
+    if let (Some(tier), None) = (request.tier, request.approval) {
+        return (
+            StatusCode::FORBIDDEN,
+            format!(
+                "recording access_tier {} on {id} grants read authority, so it is a passkey act \
+                 (design 308ccde1 Q1): it is approved on the website with the platform owner's \
+                 passkey on a {} packet whose plan names the row and its old and new tier, and \
+                 the request names that packet as `approval`. This one names none, so nothing \
+                 was written and no {AUTOMATION_TIER_RECORDED} fact was stated. A revoke \
+                 (`{{\"tier\": null}}`) runs on this door alone",
+                tier.as_str(),
+                super::tier_approval::TIER_APPROVAL_KIND
+            ),
+        )
+            .into_response();
+    }
+    if !is_automation_id(&id) {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "{id} is not an exact automation:<slug> id; a tier is an automation row's own, \
+                 never a family member's, an agent's or a person's. Nothing was written"
+            ),
+        )
+            .into_response();
+    }
+    let actor = user
+        .ambient_actor()
+        .unwrap_or_else(|| boss_core::actor::ActorId::Automation("platform".into()));
+    let stamp = boss_core::publisher::EventStamp::new("jobs", actor);
+    if let (Some(new), Some(approval)) = (request.tier, request.approval) {
+        return record(&state, &id, new, approval, &request.why, &stamp).await;
+    }
+    let old = match state
+        .registry
+        .revoke_automation_tier(&id, &request.why, &stamp)
+        .await
+    {
+        Ok(TierRevoke::Revoked { old, .. }) => old,
+        Ok(TierRevoke::NotHeld) => {
+            return (
+                StatusCode::NOT_FOUND,
+                format!("the automation registry holds no row {id}; nothing was written"),
+            )
+                .into_response();
+        }
+        Ok(TierRevoke::NoTier) => {
+            return (
+                StatusCode::CONFLICT,
+                format!(
+                    "{id} records no access tier, so there is nothing to revoke; nothing was \
+                     written and no fact was stated"
+                ),
+            )
+                .into_response();
+        }
+        Err(e) => return err_response(e),
+    };
+    // Read the row back through the reader every resolver uses, not the
+    // write's own answer: what the registry SERVES is the claim. The
+    // revoke has committed by now, so a failed read says what landed.
+    let landed = format!(
+        "the revoke of {id}'s access_tier {} committed with its {AUTOMATION_TIER_REVOKED} fact",
+        old.as_str()
+    );
+    match state.registry.list_automations().await {
+        Ok(rows) => match rows.into_iter().find(|r| r.id == id) {
+            Some(row) if row.access_tier.is_none() => Json(serde_json::json!({
+                "id": id,
+                "old": old.as_str(),
+                "new": serde_json::Value::Null,
+                "why": request.why,
+                "row": row,
+            }))
+            .into_response(),
+            Some(row) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!(
+                    "{landed}, but the registry reads it back at {:?}",
+                    row.access_tier
+                ),
+            )
+                .into_response(),
+            None => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("{landed}, but the registry no longer lists the row"),
+            )
+                .into_response(),
+        },
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("{landed}, but reading the row back failed: {e}"),
+        )
+            .into_response(),
+    }
+}
+
+/// The tier door's RECORD (design 308ccde1 Q1, backlog fdc9901d): the
+/// registry judges `approval` and spends it in the write's own
+/// transaction, and this answers what it did — then reads the row back
+/// through the listing every resolver uses, as the revoke does.
+async fn record(
+    state: &AgentsApiState,
+    id: &str,
+    new: RecordedTier,
+    approval: uuid::Uuid,
+    why: &str,
+    stamp: &boss_core::publisher::EventStamp,
+) -> Response {
+    let refused = |status: StatusCode, msg: String| (status, msg).into_response();
+    let approvers = crate::publish_passkey::approvers();
+    let approved_by = match state
+        .registry
+        .record_automation_tier(id, new, approval, &approvers, why, stamp)
+        .await
+    {
+        Ok(TierRecord::Recorded { approved_by, .. }) => approved_by,
+        Ok(TierRecord::NotHeld) => {
+            return refused(
+                StatusCode::NOT_FOUND,
+                format!("the automation registry holds no row {id}; nothing was written"),
+            );
+        }
+        Ok(TierRecord::AlreadyRecorded(old)) => {
+            return refused(
+                StatusCode::CONFLICT,
+                format!(
+                    "{id} already records access tier {}, so there is nothing to record; nothing \
+                     was written and no fact was stated",
+                    old.as_str()
+                ),
+            );
+        }
+        Ok(TierRecord::NotApproved(why)) => {
+            return refused(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "approval {approval} is not the platform owner's passkey approval of \
+                     recording {} on {id}: {why}. Recording grants read authority, so it is a \
+                     passkey act (design 308ccde1 Q1); nothing was written and no \
+                     {AUTOMATION_TIER_RECORDED} fact was stated",
+                    new.as_str()
+                ),
+            );
+        }
+        Ok(TierRecord::Spent { on }) => {
+            return refused(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "approval {approval} was already spent recording a tier on {on}, and an \
+                     approval records one tier once (design 308ccde1 Q1): a passkey act needs \
+                     a new approval. Nothing was written and no {AUTOMATION_TIER_RECORDED} fact \
+                     was stated"
+                ),
+            );
+        }
+        Err(e) => return err_response(e),
+    };
+    let landed = format!(
+        "the record of {id}'s access_tier {} on approval {approval} committed with its \
+         {AUTOMATION_TIER_RECORDED} fact",
+        new.as_str()
+    );
+    match state.registry.list_automations().await {
+        Ok(rows) => match rows.into_iter().find(|r| r.id == id) {
+            Some(row) if row.access_tier == Some(new) => Json(serde_json::json!({
+                "id": id,
+                "old": serde_json::Value::Null,
+                "new": new.as_str(),
+                "why": why,
+                "approval": approval.to_string(),
+                "approved_by": approved_by,
+                "row": row,
+            }))
+            .into_response(),
+            Some(row) => refused(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!(
+                    "{landed}, but the registry reads it back at {:?}",
+                    row.access_tier
+                ),
+            ),
+            None => refused(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("{landed}, but the registry no longer lists the row"),
+            ),
+        },
+        Err(e) => refused(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("{landed}, but reading the row back failed: {e}"),
+        ),
+    }
 }
 
 /// The seat door's body: the seats the caller READ, and the seats it
@@ -1734,5 +2127,290 @@ mod tests {
         let (_, roster) = send(app(&registry), "GET", "/api/agents", None, probe_reader()).await;
         let roster: Value = serde_json::from_str(&roster).unwrap();
         assert_eq!(roster["total"], 0, "{roster}");
+    }
+
+    /// The movement observer at the auditor tier, and a row that records
+    /// none, landed through the seed's own insert — the one writer of a
+    /// tier before this door (backlog fdc9901d).
+    async fn tiered(registry: &Arc<InMemoryAgents>) -> Vec<crate::agents::AutomationActor> {
+        use crate::agents::automations::{AutomationActor, RecordedTier};
+        let observer = AutomationActor {
+            id: "automation:movement-observer".into(),
+            role: "audit-readonly".into(),
+            description: "the movement observer".into(),
+            signs_for: None,
+            access_tier: Some(RecordedTier::Auditor),
+            station: None,
+        };
+        let untiered = AutomationActor {
+            id: "automation:gate-runner".into(),
+            access_tier: None,
+            ..observer.clone()
+        };
+        let stamp = boss_core::publisher::EventStamp::new(
+            "jobs",
+            boss_core::actor::ActorId::Automation("platform-workflow-seed".into()),
+        );
+        registry
+            .declare_automations(&[observer.clone(), untiered.clone()], &stamp)
+            .await
+            .unwrap();
+        vec![untiered, observer]
+    }
+
+    fn owner() -> Option<String> {
+        Some(header("emp-david", "platform-admin", AccessTier::Operator))
+    }
+
+    fn tier_facts(registry: &InMemoryAgents) -> Vec<boss_core::event::Event> {
+        registry
+            .recorded_events()
+            .into_iter()
+            .filter(|e| e.kind.starts_with("automation.tier."))
+            .collect()
+    }
+
+    /// REVOKE runs on the door alone (design 308ccde1 Q1: it narrows,
+    /// which never widens exposure). It writes `access_tier` and nothing
+    /// else on the one row, records one `automation.tier.revoked` fact
+    /// naming the id, the old and new value, the actor and the why, and
+    /// answers the row as the registry reads it back. A second revoke is
+    /// a no-op and is refused, recording nothing.
+    #[tokio::test]
+    async fn a_revoke_writes_the_one_column_records_one_fact_and_reads_the_row_back() {
+        let registry = Arc::new(InMemoryAgents::new());
+        let rows = tiered(&registry).await;
+        let path = "/api/automations/automation:movement-observer/tier";
+        let revoke = json!({"tier": null, "why": "the observer is not qualified yet"});
+
+        let (status, body) =
+            send(app(&registry), "POST", path, Some(revoke.clone()), owner()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["id"], "automation:movement-observer", "{v}");
+        assert_eq!(v["old"], "auditor", "{v}");
+        assert!(v["new"].is_null(), "{v}");
+        let mut want = serde_json::to_value(&rows[1]).unwrap();
+        want.as_object_mut().unwrap().remove("access_tier");
+        assert_eq!(
+            v["row"], want,
+            "the row read back, tier gone, nothing else moved"
+        );
+
+        let held = registry.list_automations().await.unwrap();
+        assert_eq!(held[0], rows[0], "the other row is untouched");
+        assert_eq!(held[1].access_tier, None);
+        assert_eq!(
+            crate::agents::automations::AutomationActor {
+                access_tier: rows[1].access_tier,
+                ..held[1].clone()
+            },
+            rows[1],
+            "only access_tier moved"
+        );
+
+        let facts = tier_facts(&registry);
+        assert_eq!(facts.len(), 1, "{facts:?}");
+        assert_eq!(facts[0].kind, "automation.tier.revoked");
+        let p = &facts[0].payload;
+        assert_eq!(p["id"], "automation:movement-observer", "{p}");
+        assert_eq!(p["old"], "auditor", "{p}");
+        assert!(p["new"].is_null(), "{p}");
+        assert_eq!(p["actor"], "emp-david", "{p}");
+        assert_eq!(p["why"], "the observer is not qualified yet", "{p}");
+
+        // A reader resolved before the revoke stops on its next ask.
+        let prior = boss_policy_client::User {
+            id: "automation:movement-observer".into(),
+            role: "audit-readonly".into(),
+            access_tier: AccessTier::Auditor,
+            territory_account_ids: Vec::new(),
+            direct_report_ids: Vec::new(),
+            department: None,
+        };
+        let why = crate::agents::automations::reresolve_recorded_reader(registry.as_ref(), &prior)
+            .await
+            .unwrap_err();
+        assert!(why.contains("records no access tier"), "{why}");
+
+        let (status, body) = send(app(&registry), "POST", path, Some(revoke), owner()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "a no-op is refused: {body}");
+        assert!(body.contains("records no access tier"), "{body}");
+        assert_eq!(
+            tier_facts(&registry).len(),
+            1,
+            "a refused no-op records nothing"
+        );
+    }
+
+    /// RECORD grants read authority, so it is a passkey act (design
+    /// 308ccde1 Q1): approved on the website with the owner's passkey
+    /// over a plan naming the row and the old and new tier. A record that
+    /// names no approval writes NOTHING for any caller — the owner at the
+    /// operator tier included — and says so, before the registry is read;
+    /// the approved record is the Pg test's
+    /// (an_automation_tier_is_revoked_through_one_audited_door_pg.rs).
+    #[tokio::test]
+    async fn a_record_naming_no_approval_is_refused_and_writes_nothing() {
+        let registry = Arc::new(InMemoryAgents::new());
+        let rows = tiered(&registry).await;
+        for (id, caller) in [
+            ("automation:gate-runner", owner()),
+            ("automation:gate-runner", seed()),
+            ("automation:movement-observer", owner()),
+            ("automation:nobody", owner()),
+        ] {
+            let (status, body) = send(
+                app(&registry),
+                "POST",
+                &format!("/api/automations/{id}/tier"),
+                Some(json!({"tier": "auditor", "why": "qualify it"})),
+                caller,
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{id}: {body}");
+            assert!(
+                body.contains("passkey") && body.contains("nothing was written"),
+                "{id}: {body}"
+            );
+        }
+        assert_eq!(registry.list_automations().await.unwrap(), rows);
+        assert!(tier_facts(&registry).is_empty());
+    }
+
+    /// Every other shape refuses BEFORE it writes: a caller below the
+    /// operator tier or with no identity, another field, a missing tier
+    /// or why, a value `RecordedTier` cannot name, a family member or
+    /// non-automation id, and an id the registry does not hold.
+    #[tokio::test]
+    async fn the_tier_door_refuses_every_other_shape_before_it_writes() {
+        let registry = Arc::new(InMemoryAgents::new());
+        let rows = tiered(&registry).await;
+        let path = "/api/automations/automation:movement-observer/tier";
+        let revoke = || Some(json!({"tier": null, "why": "narrow it"}));
+
+        for caller in [probe_reader(), None] {
+            let (status, body) = send(app(&registry), "POST", path, revoke(), caller).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        }
+        for bad in [
+            json!({"tier": null, "why": "narrow it", "role": "platform-admin"}),
+            json!({"tier": null, "why": "narrow it", "station": "build"}),
+            json!({"why": "narrow it"}),
+            json!({"tier": null}),
+            json!({"tier": null, "why": "   "}),
+            json!({"tier": null, "why": 7}),
+            json!({"tier": "operator", "why": "widen it"}),
+            json!({"tier": "Auditor", "why": "spelling"}),
+            json!({"tier": "", "why": "empty"}),
+            json!({"tier": 1, "why": "number"}),
+            json!({"tier": null, "why": "x".repeat(4097)}),
+            json!(["tier"]),
+            // An approval rides only with a record, and is a packet id.
+            json!({"tier": null, "why": "narrow it", "approval": uuid::Uuid::nil().to_string()}),
+            json!({"tier": "auditor", "why": "qualify it", "approval": "not-a-uuid"}),
+            json!({"tier": "auditor", "why": "qualify it", "approval": 7}),
+        ] {
+            let (status, body) =
+                send(app(&registry), "POST", path, Some(bad.clone()), owner()).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {body}");
+        }
+        for id in ["agent-claude", "automation:rule:x", "emp-david"] {
+            let (status, body) = send(
+                app(&registry),
+                "POST",
+                &format!("/api/automations/{id}/tier"),
+                revoke(),
+                owner(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{id}: {body}");
+        }
+        let (status, body) = send(
+            app(&registry),
+            "POST",
+            "/api/automations/automation:nobody/tier",
+            revoke(),
+            owner(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains("automation:nobody"), "{body}");
+
+        assert_eq!(registry.list_automations().await.unwrap(), rows);
+        assert!(tier_facts(&registry).is_empty());
+    }
+
+    /// POST raw bytes to the tier door: `json!` builds a map, so it
+    /// cannot carry the repeated member a hand-built body can.
+    async fn post_raw(
+        registry: &Arc<InMemoryAgents>,
+        path: &str,
+        body: &str,
+    ) -> (StatusCode, String) {
+        let req = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .header("x-boss-user", owner().expect("the owner header"))
+            .body(Body::from(body.to_string()))
+            .expect("request builds");
+        let resp = app(registry)
+            .oneshot(req)
+            .await
+            .expect("the router answers");
+        let status = resp.status();
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("body collects")
+            .to_bytes();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// A body naming `tier` or `why` twice is ambiguous: a map keeps one
+    /// copy, so `{"tier": "auditor", "tier": null}` read as a REVOKE
+    /// although it also names the passkey-gated record (review
+    /// 61b64b9e on car 17b4cb17). Both orderings, an escaped spelling of
+    /// the same key and a repeated `why` are refused at parse time,
+    /// before the registry is read: 422, no row moved, no fact stated.
+    #[tokio::test]
+    async fn a_repeated_tier_or_why_member_is_refused_in_either_order_before_any_write() {
+        let registry = Arc::new(InMemoryAgents::new());
+        let rows = tiered(&registry).await;
+        let path = "/api/automations/automation:movement-observer/tier";
+        for body in [
+            r#"{"tier": "auditor", "tier": null, "why": "ambiguous"}"#,
+            r#"{"tier": null, "tier": "auditor", "why": "ambiguous"}"#,
+            r#"{"tier": null, "tier": null, "why": "the same twice"}"#,
+            // `tier` is `tier` once decoded: the repetition is judged
+            // on the key as JSON means it, not as the bytes spell it.
+            r#"{"tier": "auditor", "tier": null, "why": "escaped key"}"#,
+            r#"{"tier": null, "why": "first", "why": "second"}"#,
+            r#"{"why": "first", "tier": null, "why": "second"}"#,
+        ] {
+            let (status, answer) = post_raw(&registry, path, body).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {answer}");
+            assert!(
+                answer.contains("more than once") && answer.contains("Nothing was written"),
+                "{body}: {answer}"
+            );
+            assert_eq!(
+                registry.list_automations().await.unwrap(),
+                rows,
+                "{body}: no row moved"
+            );
+            assert!(tier_facts(&registry).is_empty(), "{body}: no fact stated");
+        }
+        // Control: the same door, one member each, still revokes.
+        let (status, answer) = post_raw(
+            &registry,
+            path,
+            r#"{"tier": null, "why": "one member each"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(tier_facts(&registry).len(), 1);
     }
 }

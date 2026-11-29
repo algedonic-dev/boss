@@ -39,10 +39,9 @@
 //! relapses. A redelivered firing names the episode it named the first
 //! time, so the append is idempotent (correctness protocol, property 4).
 //!
-//! WHAT IS STRICTER STAYS STRICTER. Four handlers dedup over EVERY
+//! WHAT IS STRICTER STAYS STRICTER. Three handlers dedup over EVERY
 //! status, one alarm per subject ever (`jobs.agent_step_overdue`,
-//! `jobs.flight_overdue`, `jobs.urgent_item_watch`,
-//! `jobs.receipt_overdue`); three file per request, a subject that
+//! `jobs.flight_overdue`, `jobs.receipt_overdue`); three file per request, a subject that
 //! fails once (`ops.judge` twice, `jobs.complete_linked_step`). Those
 //! never reach a second filing for an open subject, and are named with
 //! their reason in [`STRICTER`], which the crate pin below reads.
@@ -84,7 +83,7 @@ pub const OWN_KEYS: [&str; 4] = [OCCURRENCES, LAST_SEEN, LAST_EPISODE, OCCURRENC
 /// subject, by source file, with the reason — read by the crate pin
 /// `every_alarm_filer_raises_through_the_one_helper`, so a new filer
 /// either raises through [`raise`] or says here why it need not.
-pub const STRICTER: [(&str, &str); 6] = [
+pub const STRICTER: [(&str, &str); 5] = [
     (
         "jobs_agent_step_overdue.rs",
         "one alarm per late step EVER: its dedup read takes every status",
@@ -92,10 +91,6 @@ pub const STRICTER: [(&str, &str); 6] = [
     (
         "jobs_flight_overdue.rs",
         "one alarm per flight and case EVER: its dedup read takes every status",
-    ),
-    (
-        "jobs_urgent_item_watch.rs",
-        "one RESCOPE per item EVER: its dedup read takes every status",
     ),
     (
         "jobs_receipt_overdue.rs",

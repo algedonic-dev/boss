@@ -1,0 +1,6 @@
+# ddf0773e: 57 unregistered report facts; preserves operator_baseline.rs.
+[[automation]]
+id = "automation:operator-baseline"
+role = "platform-admin"
+description = "The platform operator baseline declaring the founding operator through the people API, at its existing caller role."
+station = "57b72e1f-490e-443a-9a9f-870a9977c9fb"

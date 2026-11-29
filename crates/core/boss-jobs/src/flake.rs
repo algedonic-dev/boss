@@ -117,7 +117,7 @@ pub fn failing_checks(receipt: &Value) -> Option<Vec<String>> {
 
 /// The `record-verdict` step of a gate-run in its JSON job shape, found
 /// by slug and, for a row an older path recorded, by title.
-fn verdict_step(gate_run: &Value) -> Option<&Value> {
+pub(crate) fn verdict_step(gate_run: &Value) -> Option<&Value> {
     let steps = gate_run.get("steps")?.as_array()?;
     steps
         .iter()
@@ -138,13 +138,17 @@ pub fn verdict(gate_run: &Value) -> Option<&str> {
         .filter(|v| !v.is_empty())
 }
 
+/// The literal receipt on a gate-run's verdict step.
+pub(crate) fn raw_receipt(gate_run: &Value) -> Option<&str> {
+    verdict_step(gate_run)?
+        .pointer("/metadata/receipt")?
+        .as_str()
+}
+
 /// The receipt on a gate-run's verdict step, parsed — `None` when there
 /// is none or it is not JSON (a runner that died leaves prose there).
 pub fn receipt(gate_run: &Value) -> Option<Value> {
-    let raw = verdict_step(gate_run)?
-        .pointer("/metadata/receipt")?
-        .as_str()?;
-    serde_json::from_str(raw).ok()
+    serde_json::from_str(raw_receipt(gate_run)?).ok()
 }
 
 fn md_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {

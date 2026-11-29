@@ -43,6 +43,11 @@ pub struct PortSpec {
     pub scratch: Option<u16>,
 }
 
+/// Gateway's additional verification listener within the pod. Keep it
+/// outside the service roster: it has no binary, launcher entry, or
+/// machine-door exposure (design 556ed190).
+pub const GATEWAY_VERIFIER_PORT: u16 = 4444;
+
 /// Paired services — both a prod and a scratch instance.
 pub const PAIRED: &[PortSpec] = &[
     PortSpec {
@@ -327,6 +332,7 @@ mod tests {
     fn ports_are_unique_across_prod_and_scratch() {
         let mut seen: std::collections::HashMap<u16, &'static str> =
             std::collections::HashMap::new();
+        seen.insert(GATEWAY_VERIFIER_PORT, "gateway loopback verifier");
         for s in all() {
             if let Some(prev) = seen.insert(s.prod, s.name) {
                 panic!(

@@ -1144,11 +1144,14 @@ spec:
           securityContext:
             allowPrivilegeEscalation: false
             capabilities: {drop: ["ALL"]}
-          # DISK: it writes nothing but its log — the script's scratch is
-          # the two mounts it cleans. Its writable layer read 32Ki-18.4MiB
+          # DISK: besides logs and mounted scratch, the inventory creates
+          # a bounded SQLite index in TMPDIR. Normal exit removes it;
+          # abrupt termination may leave it in the writable layer.
+          # Before that index, its writable layer read 32Ki-18.4MiB
           # across seven eviction messages, and the kubelet's default
           # rotation keeps up to five 10Mi files of a container's log,
-          # which count against it too, so 64Mi covers both.
+          # which count against it too. The existing 64Mi request is not
+          # a measured bound including the index; no storage grant changes here.
           # MEMORY (backlog 6279669c, 89f94c28): 256Mi was OOMKilled once on
           # 2026-11-06 and four times on the next pod by 2026-11-07T04:04Z.
           # The kill rings (/work/telemetry/dev-memory/kills) read anon up

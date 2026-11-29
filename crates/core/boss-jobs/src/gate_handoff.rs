@@ -61,6 +61,16 @@ pub const HANDED: &str = "handed";
 /// gate's verdict completes it (`infra/platform/workflows/agent-run.toml`).
 pub const VERDICT_SLUG: &str = "verdict";
 
+/// The key, inside a run's `gate_run` evidence on `building` or
+/// [`VERDICT_SLUG`], that names the gate-run packet. Written by `boss
+/// gate`'s hand-off and by the three rules a gate's close fires (their
+/// `evidence_id` arg, pinned to this by their handler's tests), and read
+/// by `boss dispatch --report`'s half-landing repair. It was `car` until
+/// backlog 65d7de09 (2026-11-25): since a run's car is filed at build, a
+/// run has a real car, and `gate_run.car` named a gate-run as one.
+/// Records written before then keep `car`; none is rewritten.
+pub const EVIDENCE_ID: &str = "id";
+
 /// The key on a RESTARTED run recording how long its station took to set
 /// up again ([`setup_record`]); written by `boss dispatch --started`.
 pub const SETUP_KEY: &str = "station_setup";

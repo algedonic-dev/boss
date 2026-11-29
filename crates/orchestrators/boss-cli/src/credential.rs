@@ -411,6 +411,7 @@ mod tests {
             rotation_policy: "on-demand".into(),
             rotated_at,
             notes: String::new(),
+            retired_at: None,
         }
     }
 

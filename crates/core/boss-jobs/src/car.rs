@@ -175,6 +175,18 @@ fn summary_title(summary: &str) -> String {
     t.chars().take(120).collect()
 }
 
+/// The dock can show the re-gate's recorded scope while the packet
+/// and its completed steps preserve the opening account.
+pub(crate) fn regate_title(metadata: &Value) -> Option<String> {
+    let summary = metadata.get("regate_summary")?.as_str()?;
+    if summary.trim().is_empty() {
+        return None;
+    }
+    let receipt = parse_receipt(metadata.get("regate_receipt")?)?;
+    (receipt.get("verdict").and_then(Value::as_str) == Some("green"))
+        .then(|| summary_title(summary))
+}
+
 /// The step titles a parked car fills, in the order the workflow runs
 /// them. `ship-a-change` names them in its registry row, so a rename
 /// there is a rename here — a caller refuses rather than guesses when a
@@ -246,6 +258,14 @@ pub fn step_fields(
 /// cancelled train can release the car by clearing the stamp).
 pub const REVIEW: &str = "Open for review";
 
+/// The conductor owns the unheld pre-boarding step. The robot's
+/// adversarial review is selected here only while a hold stands.
+pub fn is_unheld_preboarding_review(kind: &str, slug: Option<&str>, metadata: &Value) -> bool {
+    kind == crate::regions::CAR_KIND
+        && slug == Some(REVIEW_SLUG)
+        && crate::stranded::marked(metadata, "hold").is_none()
+}
+
 /// The review a car no rule held owes AFTER it lands (backlog bd331d38,
 /// option A): ship-a-change's `landed-review` step, its title, and the
 /// station of the same name that counts every open car whose step is
@@ -284,6 +304,16 @@ pub const HOLD_UNBOUND: &str = "hold_unbound";
 /// record of who reserved what.
 pub const RELEASER: &str = "releaser";
 
+/// An explicit operator STOP, independent of its reason or review binding.
+/// Only an explicit authorized release clears it. Any present shape is a
+/// brake; the supported writer records `true` and the merge door deletes null.
+pub const OPERATOR_STOP: &str = "operator_stop";
+
+/// Recognize the brake independently of its prose; an unread shape is not release permission.
+pub fn has_operator_stop(review_md: &Value) -> bool {
+    review_md.get(OPERATOR_STOP).is_some()
+}
+
 /// The review-step key the release rule records why it LEFT a held car
 /// under: `{review, outcome, why, by, at}`, the release door's refusal
 /// as the door said it (backlog 0cfc57e6). A rule that declines and says
@@ -295,6 +325,30 @@ pub const AUTO_RELEASE: &str = "auto_release";
 /// verdict, by, at, main_sha}` (design 7cedfa29 D3), written by `boss
 /// release --review`.
 pub const RELEASE: &str = "release";
+
+/// The source of the head against which a CHANGES repair is judged.
+/// An operator's observational head and a previous gate receipt cannot
+/// substitute for a review binding (8bd1bcf5, review ef68a7b7).
+#[derive(Debug, PartialEq, Eq)]
+pub enum RepairHead<'a> {
+    Held(&'a str),
+    NeedsForge,
+}
+
+pub fn repair_head(car: &Value) -> RepairHead<'_> {
+    crate::car_release::hold_sha(car).map_or(RepairHead::NeedsForge, RepairHead::Held)
+}
+
+/// A release frees the review only while no hold stands. Keep this
+/// predicate shared between station routing and repair admission; even
+/// an empty release object is a release record, as the dock reads it.
+pub fn released_review(car: &Value) -> Option<&Value> {
+    let metadata = crate::car_release::review_step(car)?.get("metadata")?;
+    if crate::stranded::marked(metadata, "hold").is_some() {
+        return None;
+    }
+    metadata.get(RELEASE).filter(|release| release.is_object())
+}
 
 /// The merge-door body that puts a hold NOT bound to a head on a car's
 /// review step, whose metadata is `review_md` as it stands: an
@@ -323,6 +377,8 @@ pub const RELEASE: &str = "release";
 /// re-holds such a car for its review. Deleting it costs the dock
 /// nothing: it reads a `release` before it reads `hold_sha`, and no
 /// writer removes a `release`.
+/// The operator CLI adds [`OPERATOR_STOP`] separately: retaining a review
+/// obligation never lets an automatic review release lift the operator's brake.
 pub fn hold_body(review_md: &Value, reason: &str) -> Value {
     let mut body = json!({ "hold": reason.trim() });
     let lifted = review_md.get(RELEASE).is_some_and(Value::is_object)
@@ -355,8 +411,9 @@ pub fn hold_body(review_md: &Value, reason: &str) -> Value {
 /// (`review_hold_write` in boss-cli, afc5147c), but it judges only cars
 /// that are not held, so it never saw this one.
 ///
-/// ONE DECIDER, BOTH DOORS: they ask this, so the two refreshes cannot
-/// disagree about it. Only the head is written. The hold's reason stands,
+/// ONE DECIDER, EVERY DOOR: each refresh is handed this answer with its
+/// receipt ([`regate`]; `boss park` since backlog 34d62912), so no two
+/// can disagree about it. Only the head is written. The hold's reason stands,
 /// because the car still waits for its review, and rewriting the reason
 /// would put back a hold lifted between the reader's read and this write.
 /// A hold bound to no head (a hand hold, a red-train hold, an unread
@@ -373,9 +430,44 @@ pub fn hold_follows_head(review_md: &Value, head: &str) -> Option<Value> {
     (!head.is_empty() && held_at != head).then(|| json!({ HOLD_SHA: head }))
 }
 
+/// The review-step write that carries a car's live review hold to a new
+/// head: the step, the merge-door body, and what it was judged on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CarriedHold {
+    pub step_id: String,
+    /// The head alone ([`hold_follows_head`]).
+    pub body: Value,
+    /// The hold and head it was decided on ([`hold_as_judged`]): the
+    /// write lands only while the step still reads so.
+    pub judged: serde_json::Map<String, Value>,
+}
+
+/// PURE: [`hold_follows_head`] asked of the car: the write that carries
+/// its live review hold to `head`, or `None` when there is none to carry.
+/// An open review only, pending or ready: a finished step takes no write,
+/// and a car past review has boarded.
+pub fn carried_hold(car: &Value, head: &str) -> Option<CarriedHold> {
+    let review = find_step(car, REVIEW_SLUG, REVIEW).filter(|s| {
+        !matches!(
+            s.get("status").and_then(Value::as_str),
+            Some("completed" | "skipped")
+        )
+    })?;
+    let step_id = review
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    let review_md = review.get("metadata")?;
+    Some(CarriedHold {
+        step_id: step_id.to_string(),
+        body: hold_follows_head(review_md, head)?,
+        judged: hold_as_judged(review_md),
+    })
+}
+
 /// PURE: what a write [`hold_follows_head`] decided was judged on — the
 /// review step's `hold` and [`HOLD_SHA`], raw, as `review_md` read them
-/// (`null` = absent). Both refresh doors send it as the merge door's
+/// (`null` = absent). Every refresh door sends it as the merge door's
 /// precondition ([`crate::step_metadata_write::EXPECT_HEADER`], backlog
 /// cd1f68c6), so the head moves only while the step still carries the
 /// hold that was read. Each door wrote `{hold_sha: head}` many calls
@@ -444,17 +536,23 @@ pub fn judged_red_hold_train(hold: &str) -> Option<&str> {
 /// - the hold is bound to no head ([`HOLD_SHA`]): a head-bound hold is a
 ///   review's, and only a review lifts it;
 /// - the release is reserved for no one ([`RELEASER`]): a reserved car
-///   waits for that person, whatever its hold says.
+///   waits for that person, whatever its hold says;
+/// - no operator STOP stands ([`has_operator_stop`], backlog 8bd1bcf5,
+///   decided 2026-11-11 on review 2ced79f6 B1): a STOP is lifted only by
+///   an explicit `boss release`, and a STOP re-placed with the red hold's
+///   own text would otherwise read as the strike's hold. This write sets
+///   `hold` alone, so lifting it would leave the marker beside no hold —
+///   a brake no reader of `hold` sees, and the car boards.
 ///
-/// A hand hold, a review hold, another train's red, or a strike still
-/// standing keeps its hold. Only `hold` is written; the caller records
-/// what it lifted beside it, as a bare release does.
+/// A hand hold, a review hold, an operator STOP, another train's red, or
+/// a strike still standing keeps its hold. Only `hold` is written; the
+/// caller records what it lifted beside it, as a bare release does.
 pub fn hold_lifted_by_strike_release(
     review_md: &Value,
     cleared_trains: &[String],
     remaining_strikes: i64,
 ) -> Option<Value> {
-    if remaining_strikes > 0 || review_md.get(RELEASER).is_some() {
+    if remaining_strikes > 0 || review_md.get(RELEASER).is_some() || has_operator_stop(review_md) {
         return None;
     }
     let head_bound = review_md
@@ -1411,13 +1509,13 @@ pub fn run_car_for<'a>(
         },
         (None, Some(b)) => {
             let owner = md(b, "agent_run");
-            let same_change = item.is_some() && md(b, "backlog_item") == item;
+            let same_change = item.is_some() && build_packet(b) == item;
             match owner {
                 Some(owner) if Some(owner) != run && !same_change => Err(format!(
                     "{branch}'s building car {} was admitted by run {owner} for {} — another \
                      run of another change; this one ({}) does not move it",
                     id(b),
-                    md(b, "backlog_item").unwrap_or("no item"),
+                    build_packet(b).unwrap_or("no originating packet"),
                     run.unwrap_or("no run")
                 )),
                 _ => Ok(RunCar::Branch(b)),
@@ -2430,6 +2528,20 @@ pub fn wait_event(md: &Value) -> Option<WaitEvent> {
 /// holding action, the collapse is the destination).
 pub const BACKLOG_ITEM: &str = "backlog_item";
 
+/// Explicit early-build scope and answer, with its originating packet.
+/// This is routing provenance, never an edge the arrival rule closes.
+pub const BUILD_INTENT: &str = "build_intent";
+
+/// The packet a build belongs to, including a prerequisite or an
+/// explicitly item-less delivery dispatched from it (d083394b).
+pub fn build_packet(car: &Value) -> Option<&str> {
+    car.pointer("/metadata/backlog_item")
+        .or_else(|| car.pointer("/metadata/partial_item"))
+        .or_else(|| car.pointer("/metadata/build_intent/packet"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+}
+
 /// THE ITEM A CAR NAMES WITHOUT AUTHORISING ITS CLOSE.
 ///
 /// `backlog_item` is a declared one-to-one job edge, and the arrival
@@ -2439,8 +2551,8 @@ pub const BACKLOG_ITEM: &str = "backlog_item";
 /// not use it: on 2026-09-10 item cf0f5e2d was three pieces and held
 /// car f73828a9 was piece (1) only, with piece (3) waiting on an
 /// operator's explicit yes; linking it would have closed an item with
-/// work outstanding. This key records the same provenance under a name
-/// NO rule reads, which is what makes it inert at arrival.
+/// work outstanding. Repair readers retain this provenance, while the
+/// arrival completion rule ignores it and leaves the item open.
 pub const PARTIAL_ITEM: &str = "partial_item";
 
 /// EVERY OTHER ITEM A CAR ANSWERS, AND AUTHORISES THE CLOSE OF.
@@ -2453,6 +2565,15 @@ pub const PARTIAL_ITEM: &str = "partial_item";
 /// fix rode on cars filed under three other items) and cab50f4c (car
 /// c842f18b named only 3ec04168). Backlog a994f533.
 pub const ALSO_ANSWERS: &str = "also_answers";
+
+/// THE MOST ITEMS ONE CAR CARRIES: its own item plus every id in
+/// [`ALSO_ANSWERS`] (backlog c6e4d75e, David 2026-11-26: "a bundle
+/// carries at most a declared number of items (start 6)"). A bundle is
+/// gated once and reviewed once, so every item past what one review can
+/// judge member by member is a member nobody judged. Declared once here
+/// so the gate that refuses a bigger bundle and any later reader of a
+/// car's members hold one number (CLAUDE.md §9a).
+pub const BUNDLE_MAX_ITEMS: usize = 6;
 /// Why this car names no item at all — the answer a deliberately
 /// item-less car gives (`--park-no-item`). Item-less cars legitimately
 /// exist (a fix asked for in conversation, a defect found while
@@ -2482,7 +2603,8 @@ pub const NO_ITEM_REASON: &str = "no_item_reason";
 /// Two READERS, one judgement: `boss train board` filters its candidates
 /// on it, and the dock region (`regions::dock_edges`) counts the cars it
 /// holds — both through [`boards_after_outcome`] below, which names which
-/// of four situations holds (backlog 4142d821). The key lives here
+/// situation holds (backlog 4142d821) and boards only on a landed
+/// predecessor (backlog c303aa90). The key lives here
 /// because the writers (`boss gate --park-after`, the auto-park handler)
 /// and those readers must not keep two spellings of one fact (CLAUDE.md
 /// §9a).
@@ -2790,9 +2912,19 @@ pub fn open_car_for<'a>(cars: &'a [Value], branch: &str) -> Option<&'a Value> {
 /// writes (`car_unland::UNLANDED_MARKER`). Read as landed, its
 /// successor's re-gate would be skipped as landed content, and the work
 /// could never ride again.
+///
+/// Nor is a car whose code a LATER car removed (backlog 0029b5a6, review
+/// of car aac39bf2, B3): it keeps `merged` and carries the `superseded`
+/// marker `boss car unland --removed-by` writes. Main no longer carries
+/// its content, so the yard must not count it as an arrival, dispatch
+/// must not refuse its item as "already on main", and the owed-proof
+/// door must not run a proof of removed code — every reader of this one
+/// predicate takes that answer.
 pub fn is_landed(car: &Value) -> bool {
     let md = car.get("metadata");
-    if is_marked(car, crate::car_unland::UNLANDED_MARKER) {
+    if is_marked(car, crate::car_unland::UNLANDED_MARKER)
+        || is_marked(car, crate::car_supersede::SUPERSEDED_MARKER)
+    {
         return false;
     }
     let closed_merged = car.get("status").and_then(Value::as_str) == Some("closed")
@@ -2830,7 +2962,7 @@ pub fn landed_car_for<'a>(cars: &'a [Value], branch: &str) -> Option<&'a Value> 
 
 /// The job-metadata key of a car's count of consecutive CONFLICT
 /// refusals — assembly's, written beside `skip_reason` (backlog
-/// 94896e74), ended by boarding and by a re-park ([`regate_patch`]).
+/// 94896e74), ended by boarding and by a re-park (`regate_patch`).
 /// Spelled once here (design b35456ac) because four readers and
 /// writers held it as a literal, and a dispatcher rule now reads it
 /// too: `rerail-a-car-left-behind-on-a-conflict` files the repair at
@@ -2839,13 +2971,26 @@ pub const SKIPS: &str = "skips";
 
 /// The job-metadata key of a car's count of consecutive departures the
 /// dock's conductor held it through (backlog 2fccbfd6). The conductor
-/// counts it; a re-park — this module's [`regate_patch`] — ends it.
+/// counts it; a re-park — this module's `regate_patch` — ends it.
 pub const LEFT_BEHIND_TRAINS: &str = "left_behind_trains";
 
 /// Beside it: the alarm filed for the current streak, so the streak files
 /// no twin. It ends WITH the streak — every write that ends the count
 /// nulls this too, or the next streak could never alarm.
 pub const LEFT_BEHIND_ALARM: &str = "left_behind_alarm";
+
+/// The job-metadata key a red train's cancel writes on each car it
+/// releases whose files meet the failure: the dock owes that car one
+/// re-gate on current main (backlog 96f02540). Spelled here, in core,
+/// because two crates write it — the conductor stamps and pays it
+/// (`boss-cli`'s `dock_regate::REGATE_OWED` reads this constant), and
+/// [`regate_owed_payment`] pays it too when a fresh green is copied on.
+pub const REGATE_OWED: &str = "regate_owed";
+
+/// Beside it: the marker a fresh green paid, kept whole (backlog
+/// 316f50d4). A paid marker is deleted — the dock asks only a car that
+/// still carries one — so its record rides here rather than vanishing.
+pub const REGATE_OWED_PAID: &str = "regate_owed_paid";
 
 /// The metadata patch that supersedes a parked car's gate receipt.
 ///
@@ -2858,7 +3003,14 @@ pub const LEFT_BEHIND_ALARM: &str = "left_behind_alarm";
 /// goes with the stale receipt, and `skips`, the count it headed, with
 /// it. One builder for `boss park`, the
 /// auto-park handler and `boss rerail`, so the write cannot drift.
-pub fn regate_patch(receipt: &Receipt, note: &str, delivery_channel: Option<&str>) -> Value {
+///
+/// It does NOT pay a re-gate a red train owed the car: that payment is
+/// judged on the marker the writer read, so it rides its own guarded
+/// write ([`regate_owed_payment`], review a1ae0317 of car a1a65381).
+///
+/// PRIVATE: a door outside this module writes a re-gate only through
+/// [`regate`], which hands it the review hold the car's new head owes.
+fn regate_patch(receipt: &Receipt, note: &str, delivery_channel: Option<&str>) -> Value {
     let mut patch = json!({
         "regate_receipt": receipt.raw,
         "skip_reason": Value::Null,
@@ -2886,6 +3038,161 @@ pub fn regate_patch(receipt: &Receipt, note: &str, delivery_channel: Option<&str
         patch["delivery_channel"] = json!(dc);
     }
     patch
+}
+
+/// Everything a door that REPLACES a parked car's green owes the record:
+/// the job patch (`regate_patch`) and, when the car stands held for a
+/// review of some other head, the write that carries that hold to the
+/// head this green vouches for ([`carried_hold`]).
+#[must_use = "a refresh that drops its hold leaves the car held at a head nobody can review"]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Regate {
+    /// The job-metadata patch: the receipt verbatim, the skip cleared.
+    pub patch: Value,
+    /// The judged review-step write, sent BEFORE [`Regate::patch`]: the
+    /// receipt is what moves the head the car boards at, so a hold that
+    /// moved under the write stops the refresh with nothing written. A
+    /// door that writes a hold of its own on the same step (a gate's
+    /// `--hold`, the ops-verb judge's) sends that one instead.
+    pub hold: Option<CarriedHold>,
+}
+
+/// The ONE builder of a re-gate, for every door that refreshes a parked
+/// car with a fresh green: `boss park`, the auto-park handler and `boss
+/// rerail --finish`.
+///
+/// WHY THE HOLD RIDES HERE (backlog 34d62912). The three doors shared the
+/// receipt write and wired its guards one by one, so a door could miss
+/// one, and `boss park` did: it wrote the receipt and left `hold_sha` at
+/// the old head, where `boss dispatch` read a standing CHANGES verdict
+/// and admitted a repair on a car that owed a review (backlog 31376c5f).
+/// With the patch private, no door can build a car's new green without
+/// being handed the hold that goes with it.
+pub fn regate(
+    car: &Value,
+    receipt: &Receipt,
+    note: &str,
+    delivery_channel: Option<&str>,
+) -> Regate {
+    Regate {
+        patch: regate_patch(receipt, note, delivery_channel),
+        hold: carried_hold(car, &receipt.head),
+    }
+}
+
+/// PURE: the write that pays the re-gate a red train owed `car` with the
+/// green this re-gate copies on (backlog 316f50d4) — [`REGATE_OWED`]
+/// present-and-null, which the metadata door deletes, and the marker kept
+/// whole under [`REGATE_OWED_PAID`] beside the head whose green paid it.
+/// `None` when the car owes nothing or this green does not pay it.
+///
+/// A CONDITIONAL COMMAND, EXPECTING THE MARKER IT JUDGED (review a1ae0317
+/// of car a1a65381, P2). The decision reads `car` as its writer read it,
+/// and every writer sends it several calls later. Sent as a plain merge,
+/// a newer red train's marker stamped in that window was deleted by a
+/// payment judged on the older one, the older one was recorded as paid,
+/// and the dock — which asks only an owed car — lost the re-gate the
+/// newer red owed. So the payment and its record ride ONE write to the
+/// jobs API's conditional door (`POST /api/jobs/{id}/metadata/conditional`,
+/// design 2bd4a54e), which lands it only while [`REGATE_OWED`] is still,
+/// exactly, the marker judged here, and otherwise writes nothing (409).
+/// That door is judged under the row lock, so no re-read narrows a window
+/// it closes. `idempotency_key` is the caller's: a fresh one per payment,
+/// because the door replays a key's original receipt.
+///
+/// WHY A FRESH GREEN PAYS IT. What the dock owes such a car is one gate
+/// of it on current main (`dock_regate`'s bisect); a green taken after
+/// the red is that gate, taken by its builder instead. Left in place, the
+/// marker sent car bb81467a back through the dock's judgement after
+/// `boss rerail --finish` had copied gate 45102ba7's green onto it, so the
+/// next landing into its files would have spent a bay re-gating a green
+/// car (2026-10-17, while gates waited 66 minutes median for a bay).
+///
+/// AND WHY THE SAME GREEN DOES NOT. `--finish` and `boss park` copy the
+/// newest green for the head, which after a red with no new gate is the
+/// green the car boarded the red on. That green never judged what the red
+/// failed, so a receipt equal to the one the car already vouches with
+/// ([`select_receipt`]) pays nothing, nor does one that does not parse.
+///
+/// AND WHY A DIFFERENT GREEN IS NOT ENOUGH EITHER (review c5d0ee82 P2).
+/// A second green for the same head, from another host, launched before
+/// the red and never copied, differs from the car's and is the newest
+/// green for its head — so inequality paid the marker with a gate that
+/// never judged what the red failed. The green has to be DATED after the
+/// red: its own `timeline` (the runner's `date -u` at each phase,
+/// [`gate_ran_at`]) must start strictly after the marker's `at`. Either
+/// date missing or unreadable pays nothing — the dock still owes the
+/// re-gate, which is what it did before this helper existed.
+pub fn regate_owed_payment(
+    car: &Value,
+    receipt: &Receipt,
+    idempotency_key: uuid::Uuid,
+) -> Option<crate::conditional_metadata::Command> {
+    let owed = car
+        .pointer(&format!("/metadata/{REGATE_OWED}"))
+        .filter(|v| v.is_object())?;
+    let fresh = parse_receipt(&json!(receipt.raw));
+    if fresh.is_none() || fresh == select_receipt(car) {
+        return None;
+    }
+    let red = owed.get("at").and_then(Value::as_str).and_then(rfc3339)?;
+    let (ran_at, ran) = fresh.as_ref().and_then(gate_ran_at)?;
+    if ran <= red {
+        return None;
+    }
+    let patch = json!({
+        REGATE_OWED: Value::Null,
+        REGATE_OWED_PAID: {
+            "owed": owed,
+            "head": receipt.head,
+            "gate_ran_at": ran_at,
+            "why": "backlog 316f50d4: a green at this head whose gate ran after the red train \
+                    was copied onto the car — the re-gate the red train owed it is answered",
+        },
+    });
+    Some(crate::conditional_metadata::Command {
+        contract_version: 1,
+        idempotency_key,
+        expected: [(
+            REGATE_OWED.to_string(),
+            crate::conditional_metadata::Expected {
+                present: true,
+                value: owed.clone(),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        patch: patch.as_object().cloned().unwrap_or_default(),
+        immutable_keys: Vec::new(),
+        guarded_keys: Vec::new(),
+    })
+}
+
+/// The jobs API path [`regate_owed_payment`]'s command is POSTed to.
+pub fn regate_owed_payment_path(car_id: &str) -> String {
+    format!("/api/jobs/{car_id}/metadata/conditional")
+}
+
+fn rfc3339(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|t| t.with_timezone(&chrono::Utc))
+}
+
+/// PURE: when the gate a receipt reports STARTED, read off the receipt
+/// itself — the earliest phase mark of its `timeline` — as the string the
+/// runner wrote and its instant. `None` for a receipt that carries no
+/// readable mark. The receipt, not the gate-run packet: a packet is
+/// reused by a relaunch at the same branch and sha, so its dates can
+/// belong to a different run than the verdict (`park::launched_at`).
+fn gate_ran_at(receipt: &Value) -> Option<(String, chrono::DateTime<chrono::Utc>)> {
+    receipt
+        .pointer("/timeline/phases")?
+        .as_array()?
+        .iter()
+        .filter_map(|p| p.get("at").and_then(Value::as_str))
+        .filter_map(|s| rfc3339(s).map(|t| (s.to_string(), t)))
+        .min_by_key(|(_, t)| *t)
 }
 
 /// The prose a re-gate carries onto a parked car, beside the receipt it
@@ -3104,9 +3411,23 @@ fn park_triage_evidence(car_id: &str, branch: &str) -> String {
 //   abandoned        — a human must break the edge; it will never clear
 //   no such Job      — a human must fix the reference
 //
-// AND IT MUST NEVER FREEZE A LANDING: an edge that cannot be READ boards the
-// car and says why (`BoardUnjudged`). The edge exists to stop a known
-// collision, not to become a new way for the pipeline to stop.
+//   could not be read — held; no action needed, the next pass asks again
+//
+// AND IT MUST NEVER FREEZE A LANDING — which is a property of the
+// SIGNATURE, not of the verdict (backlog c303aa90, design 87c7a624 D1).
+// Until 2026-11 an edge that could not be READ boarded its car "anyway",
+// on the fear that holding on a read failure would stop every train. It
+// cannot: every outcome here is per car, the conductor leaves only that
+// car behind and boards the rest, and the judgement stays infallible, so
+// no `?` can refuse the window. What boarding anyway DID do was make a
+// declared prerequisite hold only while the system of record answered —
+// recovery scheduling (170440d8) had to follow bounded-journal car
+// 9199a030, and the edge alone could not have kept it off a train in an
+// outage. No evidence is not a pass: an unread predecessor holds its car
+// with its own kind (`EDGE_HOLD_UNREAD`) and the read's full cause, and a
+// blip costs that one car one board tick. `boards_after` means LANDED ON
+// MAIN (`is_landed`) and nothing else; a change that needs its
+// predecessor converged or reviewed first keeps a car `hold` (D4).
 // ---------------------------------------------------------------------------
 
 /// The structured marker a boarding-edge hold leaves on its `left_behind`
@@ -3117,6 +3438,11 @@ pub const EDGE_HOLD: &str = "edge_hold";
 pub const EDGE_HOLD_WAITING: &str = "waiting";
 /// The edge can never be satisfied as declared — a person must act.
 pub const EDGE_HOLD_NEEDS_HUMAN: &str = "needs_human";
+/// The predecessor could not be read — unknown, so held: not waiting
+/// (nothing says it is in flight) and not a person's (the next pass asks
+/// again). Its own kind so every reader counts it on a line of its own
+/// (backlog c303aa90, design 87c7a624 D1-D2).
+pub const EDGE_HOLD_UNREAD: &str = "unread";
 
 /// How a hold names a predecessor outside the reader's policy scope
 /// ([`Predecessor::Unscoped`]) — the whole of what it says about it.
@@ -3140,7 +3466,9 @@ pub enum Predecessor {
     Unscoped(Value),
     /// The jobs API answered that there is no such Job.
     Absent,
-    /// The read itself failed — a blip, an outage, a malformed body.
+    /// The read itself failed — a blip, an outage, a malformed body. NOT
+    /// a stored id that is not a job id: that is [`Predecessor::Absent`],
+    /// because retrying never clears it (design 87c7a624 D3).
     Unreadable(String),
 }
 
@@ -3150,7 +3478,7 @@ pub struct EdgeHold {
     /// The reason, journal and Job chip alike — ONE string, as every
     /// other skip reason is.
     pub reason: String,
-    /// `EDGE_HOLD_WAITING` or `EDGE_HOLD_NEEDS_HUMAN`.
+    /// `EDGE_HOLD_WAITING`, `EDGE_HOLD_NEEDS_HUMAN` or `EDGE_HOLD_UNREAD`.
     pub kind: &'static str,
     /// The predecessor as a reader names it — its branch and id8 where
     /// the packet came back, the id8 alone where it did not. Structured
@@ -3161,12 +3489,10 @@ pub struct EdgeHold {
 /// What boarding should do about a car's declared edge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EdgeOutcome {
-    /// Board it: the edge is satisfied, or there is none.
+    /// Board it: the predecessor has landed on main, or there is no edge.
     Board,
-    /// Board it, and SAY why the edge could not be judged. Fail-open by
-    /// design — see the section comment.
-    BoardUnjudged(String),
-    /// Leave it behind, with the reason named on it.
+    /// Leave it behind, with the reason named on it — every evidence
+    /// class but landed, an unreadable predecessor included.
     Hold(EdgeHold),
 }
 
@@ -3247,23 +3573,29 @@ fn spent_as(pred: &Value) -> String {
 
 /// PURE: what boarding does about one car's declared edge.
 ///
-/// The four situations, and the exact words each gets. They are written
-/// to be told apart at a glance by an operator scanning the journal:
-/// "STILL IN FLIGHT" carries "no action needed", and both unsatisfiable
-/// cases carry "a human must". That distinction is the feature — not the
+/// The situations, and the exact words each gets. They are written to be
+/// told apart at a glance by an operator scanning the journal: "STILL IN
+/// FLIGHT" and "could not be read" carry "no action needed", and both
+/// unsatisfiable cases carry "a human must". Only LANDED boards: in
+/// flight, abandoned, absent, out of scope and unread each hold, with
+/// the kind they name (design 87c7a624 D4). That distinction is the feature — not the
 /// hold (David on d3320278: "the refusal's wording matters as much as its
 /// existence").
 pub fn boards_after_outcome(declared: &str, pred: &Predecessor) -> EdgeOutcome {
     match pred {
-        // FAIL-OPEN, LOUDLY. A car that would have boarded yesterday must
-        // not be held because the system of record blipped while the
-        // conductor asked about its edge.
-        Predecessor::Unreadable(cause) => EdgeOutcome::BoardUnjudged(format!(
-            "boards after car {}, and that packet could not be read ({cause}) — boarding \
-             anyway: an unreadable edge is not evidence of a collision, and holding the \
-             dock on a read failure would stop every train",
-            id8(declared)
-        )),
+        // FAIL-CLOSED, PER CAR (design 87c7a624 D1, D5): the journal line
+        // it used to board on, word for word but for the verdict, with
+        // the read's full cause — a verdict must name what failed.
+        Predecessor::Unreadable(cause) => EdgeOutcome::Hold(EdgeHold {
+            reason: format!(
+                "boards after car {}, and that packet could not be read ({cause}) — held: an \
+                 unread edge is not evidence of a landing; no action needed, the next pass \
+                 asks again",
+                id8(declared)
+            ),
+            kind: EDGE_HOLD_UNREAD,
+            behind: predecessor_name(declared, None),
+        }),
         Predecessor::Absent => EdgeOutcome::Hold(EdgeHold {
             reason: format!(
                 "boards after car {}, which DOES NOT EXIST — a human must fix \
@@ -3317,6 +3649,23 @@ pub fn boards_after_outcome(declared: &str, pred: &Predecessor) -> EdgeOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repair_head_uses_only_a_review_binding_and_release_requires_no_hold() {
+        let mut car = json!({"steps": [{"spec_slug": REVIEW_SLUG, "metadata": {
+            "hold": "operator STOP", "hold_placed_at_head": "observation",
+            "release": {}
+        }}], "metadata": {"gate_receipt": {"head": "previous gate"}}});
+        assert_eq!(repair_head(&car), RepairHead::NeedsForge);
+        assert!(released_review(&car).is_none());
+        car["steps"][0]["metadata"][HOLD_SHA] = json!("bound review");
+        assert_eq!(repair_head(&car), RepairHead::Held("bound review"));
+        car["steps"][0]["metadata"]["hold"] = Value::Null;
+        assert!(released_review(&car).is_some());
+        car["steps"][0]["metadata"][RELEASE] = Value::Null;
+        assert!(released_review(&car).is_none());
+        assert_eq!(repair_head(&car), RepairHead::Held("bound review"));
+    }
 
     #[test]
     fn wait_observation_keeps_error_and_legacy_records_unread() {
@@ -3471,6 +3820,62 @@ mod tests {
         }
     }
 
+    /// The one re-gate builder hands its door the review hold the car's
+    /// new head owes, judged on the step it read, and none for a hold
+    /// that is not a review's, a finished review or a step with no id
+    /// (backlog 34d62912).
+    #[test]
+    fn a_regate_hands_its_door_the_review_hold_the_new_head_owes() {
+        let (h1, h2) = ("1".repeat(40), "2".repeat(40));
+        let green = Receipt {
+            raw: json!({ "verdict": "green", "head": h2 }).to_string(),
+            head: h2.clone(),
+            mode: "full".into(),
+        };
+        let car = |status: &str, md: Value| {
+            json!({ "id": "c", "steps": [{ "id": "s-review", "spec_slug": REVIEW_SLUG,
+                    "title": REVIEW, "status": status, "metadata": md }] })
+        };
+        let held = json!({ "hold": "waits for a review", HOLD_SHA: h1 });
+        for open in ["pending", "ready", "active"] {
+            let asked = regate(&car(open, held.clone()), &green, "why", Some("config"));
+            assert_eq!(asked.patch, regate_patch(&green, "why", Some("config")));
+            assert_eq!(
+                asked.hold,
+                Some(CarriedHold {
+                    step_id: "s-review".into(),
+                    body: json!({ HOLD_SHA: h2 }),
+                    judged: hold_as_judged(&held),
+                }),
+                "{open}"
+            );
+        }
+        for done in ["completed", "skipped"] {
+            assert_eq!(
+                regate(&car(done, held.clone()), &green, "why", None).hold,
+                None
+            );
+        }
+        for unbound in [
+            json!({ "hold": "David reads this one first", OPERATOR_STOP: true }),
+            json!({ "hold": judged_red_hold_head("34ee0219") }),
+            json!({ "hold": "the diff could not be read" }),
+            json!({ "hold": "waits for a review", HOLD_SHA: h2 }),
+            json!({ HOLD_SHA: h1 }),
+            json!({}),
+        ] {
+            assert_eq!(
+                regate(&car("ready", unbound.clone()), &green, "why", None).hold,
+                None,
+                "{unbound}"
+            );
+        }
+        let mut anonymous = car("ready", held);
+        anonymous["steps"][0]["id"] = json!("");
+        assert_eq!(regate(&anonymous, &green, "why", None).hold, None);
+        assert_eq!(regate(&json!({}), &green, "why", None).hold, None);
+    }
+
     /// The judgement a carried hold rests on is the raw hold and head as
     /// read, nothing else, and it reads back true on the row it came from
     /// (backlog cd1f68c6).
@@ -3545,6 +3950,22 @@ mod tests {
                 hold_lifted_by_strike_release(&kept, &cleared, 0),
                 None,
                 "{kept}"
+            );
+        }
+        // KEPT: an operator STOP, whatever text its `hold` carries (backlog
+        // 8bd1bcf5, decided 2026-11-11 on review 2ced79f6 B1). A STOP placed
+        // over a judged-red hold with that same text (`boss hold` re-placing
+        // it) would otherwise read as the strike's own hold, and the lift
+        // writes `hold` alone — leaving `operator_stop` beside no hold, a
+        // brake no reader of `hold` sees, so the car boards. Any shape of
+        // the marker is the brake, as `has_operator_stop` reads it.
+        for marker in [json!(true), json!(false), json!("emp-david")] {
+            let mut stopped = md.clone();
+            stopped[OPERATOR_STOP] = marker.clone();
+            assert_eq!(
+                hold_lifted_by_strike_release(&stopped, &cleared, 0),
+                None,
+                "a strike release never lifts an operator STOP ({marker})"
             );
         }
         // The recognizer reads only the head's own shape.
@@ -4099,6 +4520,199 @@ mod regate_tests {
             "no delivery_channel key when the diff could not be classified"
         );
     }
+
+    /// The marker a red train's cancel left on a car it released, as
+    /// the conductor writes it (`dock_regate::owed_stamp`).
+    fn owed() -> Value {
+        json!({"train": "1042cc8a", "failing": ["crates/x/src/y.rs"], "met": [],
+               "at": "2026-10-17T23:00:00+00:00", "why": "backlog 96f02540"})
+    }
+
+    /// An owed car still vouching with the green it boarded the red on.
+    fn owed_car(receipt: &str) -> Value {
+        json!({
+            "id": "bb81467a",
+            "metadata": { "branch": "fix/x", REGATE_OWED: owed() },
+            "steps": [{"spec_slug": "gate", "metadata": {"receipt": receipt}}],
+        })
+    }
+
+    const OLD_GREEN: &str = r#"{"verdict": "green", "head": "845c5896aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "mode": "full", "fails": []}"#;
+
+    /// The payment `receipt` makes on `car`, its patch as a value — or
+    /// `None`, nothing paid.
+    fn pay(car: &Value, receipt: &Receipt) -> Option<Value> {
+        regate_owed_payment(car, receipt, uuid::Uuid::from_u128(1)).map(|c| Value::Object(c.patch))
+    }
+
+    /// THE PAYMENT EXPECTS THE MARKER IT JUDGED (review a1ae0317 of car
+    /// a1a65381, P2). It is a conditional command whose one expectation
+    /// is `regate_owed`, present and exactly the marker read, so the
+    /// jobs API lands it only on that marker: a newer red's marker
+    /// stamped after the read is not deleted by a payment of the older
+    /// one. The receipt refresh pays nothing, so no plain merge can.
+    #[test]
+    fn the_payment_is_conditional_on_the_marker_it_judged() {
+        let car = owed_car(OLD_GREEN);
+        let key = uuid::Uuid::from_u128(7);
+        let cmd = regate_owed_payment(&car, &fresh(), key).expect("a green after the red pays");
+        assert_eq!(cmd.validate(), Ok(()), "the door accepts its shape");
+        assert_eq!(cmd.idempotency_key, key);
+        assert_eq!(cmd.expected.len(), 1, "{:?}", cmd.expected);
+        assert_eq!(
+            cmd.expected.get(REGATE_OWED),
+            Some(&crate::conditional_metadata::Expected {
+                present: true,
+                value: owed(),
+            })
+        );
+        // The payment and its provenance ride the same conditional write.
+        assert!(cmd.patch.contains_key(REGATE_OWED_PAID), "{:?}", cmd.patch);
+        // And the door is told so: a car whose marker is not the one
+        // judged does not match, and the one judged does.
+        let job = |md: Value| boss_core::job::Job {
+            metadata: md,
+            status: boss_core::job::JobStatus::Open,
+            ..boss_core::job::Job::new(
+                "ship-a-change",
+                boss_core::job::Subject::new("custom", "fix/x"),
+                "car",
+                "emp-x",
+                boss_core::job::Priority::Standard,
+                chrono::NaiveDate::from_ymd_opt(2026, 10, 17).unwrap(),
+            )
+        };
+        assert!(cmd.matches(&job(car["metadata"].clone())));
+        let mut newer = car["metadata"].clone();
+        newer[REGATE_OWED]["train"] = json!("new-red");
+        newer[REGATE_OWED]["at"] = json!("2026-10-17T23:45:00Z");
+        assert!(!cmd.matches(&job(newer)), "a newer marker is not paid");
+        assert!(
+            !cmd.matches(&job(json!({"branch": "fix/x"}))),
+            "nor an absent one"
+        );
+        let p = regate_patch(&fresh(), "why", None);
+        assert!(p.get(REGATE_OWED).is_none(), "{p}");
+        assert!(p.get(REGATE_OWED_PAID).is_none(), "{p}");
+    }
+
+    /// A FRESH GREEN PAYS THE RE-GATE A RED TRAIN OWED (backlog
+    /// 316f50d4). Observed 2026-10-17 on car bb81467a: `boss rerail
+    /// --finish` copied gate 45102ba7's green onto it and cleared the
+    /// skip, and `regate_owed` still named red train 1042cc8a — so the
+    /// dock, which asks only an owed car, would have re-gated an
+    /// already-green car on the next landing into its files. The green
+    /// is the answer the re-gate was owed; the marker goes with the
+    /// stale receipt, and its record stays on the car beside it.
+    #[test]
+    fn a_fresh_green_pays_the_regate_a_red_train_owed_and_keeps_its_record() {
+        let car = owed_car(OLD_GREEN);
+        let fresh = fresh();
+        let p = pay(&car, &fresh).expect("paid");
+        assert!(
+            p.get(REGATE_OWED).is_some_and(Value::is_null),
+            "present-and-null, which the metadata door deletes: {p}"
+        );
+        assert_eq!(
+            p[REGATE_OWED_PAID]["owed"],
+            owed(),
+            "the marker, whole: {p}"
+        );
+        assert_eq!(
+            p[REGATE_OWED_PAID]["head"],
+            json!(fresh.head),
+            "the head whose green paid it: {p}"
+        );
+        // The same, when the green it carries rode the job rather than
+        // the gate step (an earlier re-gate's `regate_receipt`).
+        let mut regated = owed_car(GREEN);
+        regated["metadata"]["regate_receipt"] = json!(OLD_GREEN);
+        let p = pay(&regated, &fresh).expect("paid");
+        assert!(p.get(REGATE_OWED).is_some_and(Value::is_null), "{p}");
+    }
+
+    /// THE SAME GREEN AGAIN PAYS NOTHING. `--finish` and `boss park`
+    /// take the newest green for the head (`park::receipt_for`), which
+    /// after a red with no new gate is the very green the car boarded
+    /// the red on. That green never judged the tree the red failed, so
+    /// the marker stays and the dock still owes its re-gate.
+    #[test]
+    fn copying_the_green_the_car_already_vouches_with_pays_nothing() {
+        // Dated after the red, so only the sameness refuses it.
+        let fresh = fresh();
+        for car in [owed_car(&fresh.raw), {
+            let mut c = owed_car(OLD_GREEN);
+            c["metadata"]["regate_receipt"] = json!(fresh.raw);
+            c
+        }] {
+            assert_eq!(pay(&car, &fresh), None, "{car}");
+        }
+    }
+
+    /// A green for `head` whose gate ran (its own `timeline`, the
+    /// runner's `date -u` at each phase) from `at`, on `host`.
+    fn green_ran(head: &str, host: &str, at: &str) -> Receipt {
+        let raw = json!({"verdict": "green", "head": head, "mode": "auto", "fails": [],
+                         "host": host, "timeline": {"phases": [{"at": at, "phase": "prepare"}]}})
+        .to_string();
+        Receipt {
+            raw,
+            head: head.to_string(),
+            mode: "auto".to_string(),
+        }
+    }
+
+    /// A green for [`receipt`]'s head whose gate ran half an hour after
+    /// [`owed`]'s red.
+    fn fresh() -> Receipt {
+        green_ran(&receipt().head, "gate-a", "2026-10-17T23:30:00.000Z")
+    }
+
+    /// A DIFFERENT RECEIPT IS NOT EVIDENCE OF A GATE AFTER THE RED
+    /// (review c5d0ee82 P2). The car carries green A; a second green B
+    /// for the same head, from another host, was never copied; BOTH ran
+    /// before the red train that stamped `regate_owed`. `--finish` picks
+    /// the newest green for the head (`park::receipt_for`) — B — and B
+    /// differs from A, so the first cut paid the marker with a gate that
+    /// never judged what the red failed. Only a gate the receipt itself
+    /// dates AFTER the marker pays it; a receipt that carries no date
+    /// pays nothing, because no evidence is not a pass.
+    #[test]
+    fn an_uncopied_green_from_before_the_red_does_not_pay_the_owed_regate() {
+        const HEAD: &str = "845c5896aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let a = green_ran(HEAD, "gate-a", "2026-10-17T21:00:00.000Z");
+        let b = green_ran(HEAD, "gate-b", "2026-10-17T22:00:00.000Z");
+        let undated = Receipt {
+            raw: GREEN.to_string(),
+            ..receipt()
+        };
+        let car = owed_car(&a.raw);
+        for paying in [&b, &undated] {
+            assert_eq!(pay(&car, paying), None, "the marker stays: {}", paying.raw);
+        }
+        // The same head gated again AFTER the red does pay it, and the
+        // record names when that gate ran beside the red it answered.
+        let after = green_ran(HEAD, "gate-c", "2026-10-17T23:30:00.000Z");
+        let p = pay(&car, &after).expect("paid");
+        assert!(p.get(REGATE_OWED).is_some_and(Value::is_null), "{p}");
+        assert_eq!(
+            p[REGATE_OWED_PAID]["gate_ran_at"], "2026-10-17T23:30:00.000Z",
+            "{p}"
+        );
+    }
+
+    /// A car no red train owes gets no marker write at all: nothing to
+    /// pay, and nothing to record.
+    #[test]
+    fn a_car_owed_nothing_writes_no_marker() {
+        for car in [
+            json!({}),
+            json!({"metadata": {REGATE_OWED: null}}),
+            json!({"metadata": {"branch": "fix/x"}}),
+        ] {
+            assert_eq!(pay(&car, &fresh()), None, "{car}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4181,6 +4795,30 @@ mod landed_tests {
             .unwrap()
             .remove("outcome");
         assert!(!is_landed(&unlanded));
+    }
+
+    /// CODE A LATER CAR REMOVED IS NOT A LANDING (backlog 0029b5a6,
+    /// review B3). A superseded car keeps `merged: "true"`; read as
+    /// landed it was counted an arrival in the yard, refused its item's
+    /// dispatch as "already on main" and answered as its branch's landed
+    /// car. Closed or still open with the marker, it is neither.
+    #[test]
+    fn a_car_whose_code_a_later_car_removed_is_not_a_landing() {
+        let mut superseded = landed();
+        superseded["metadata"]["outcome"] = json!("superseded");
+        superseded["metadata"]["merged"] = json!("true");
+        superseded["metadata"]["superseded"] = json!("true");
+        assert!(!is_landed(&superseded));
+        assert!(landed_car_for(&[superseded.clone()], BRANCH).is_none());
+        superseded["status"] = json!("open");
+        superseded["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("outcome");
+        assert!(!is_landed(&superseded));
+        // CONTROL: the same car without the marker is the landing.
+        superseded["metadata"]["superseded"] = json!(false);
+        assert!(is_landed(&superseded));
     }
 
     #[test]
@@ -5098,6 +5736,42 @@ mod building_tests {
             assert_eq!(merge.body, json!({"receipt": "r"}));
             assert_eq!((merge.expect, put.expect), (expect.clone(), expect));
         }
+    }
+
+    #[test]
+    fn build_packet_retains_whole_partial_and_dispatched_itemless_origins() {
+        let packet = "88147400-0000-4000-8000-000000000001";
+        for metadata in [
+            json!({"backlog_item":packet}),
+            json!({"partial_item":packet}),
+            json!({"no_item_reason":"Standalone","build_intent":{"packet":packet}}),
+        ] {
+            assert_eq!(build_packet(&json!({"metadata":metadata})), Some(packet));
+        }
+        for metadata in [json!({}), json!({"no_item_reason":"Standalone"})] {
+            assert_eq!(
+                build_packet(&json!({"metadata":metadata})),
+                None,
+                "a free-standing reason invents no originating packet"
+            );
+        }
+    }
+
+    #[test]
+    fn a_build_packet_refusal_names_the_partial_origin_it_judged() {
+        let packet = "88147400-0000-4000-8000-000000000001";
+        let mut car = building("partial-car", BRANCH, BRANCH);
+        car["metadata"]["agent_run"] = json!("original-run");
+        car["metadata"]["partial_item"] = json!(packet);
+        let error = run_car_for(
+            &[car],
+            Some("different-run"),
+            Some("different-packet"),
+            BRANCH,
+        )
+        .unwrap_err();
+        assert!(error.contains(packet), "{error}");
+        assert!(error.contains("original-run"), "{error}");
     }
 
     /// R1 (Codex review of car 0d04ee3e): a run's car is found by the
@@ -6040,7 +6714,7 @@ mod waits_on_tests {
 }
 
 // ---------------------------------------------------------------------------
-// The declared ordering edge — the four refusals, and the fail-open.
+// The declared ordering edge — the refusals, an unread predecessor's among them.
 // ---------------------------------------------------------------------------
 
 /// WHAT AN OPERATOR DEPENDS ON HERE IS THE WORDING, so the wording is
@@ -6060,8 +6734,8 @@ mod waits_on_tests {
 #[cfg(test)]
 mod boards_after_tests {
     use super::{
-        EDGE_HOLD_NEEDS_HUMAN, EDGE_HOLD_WAITING, EdgeOutcome, Predecessor, UNSCOPED_PREDECESSOR,
-        boards_after_of, boards_after_outcome, declared_predecessor,
+        EDGE_HOLD_NEEDS_HUMAN, EDGE_HOLD_UNREAD, EDGE_HOLD_WAITING, EdgeOutcome, Predecessor,
+        UNSCOPED_PREDECESSOR, boards_after_of, boards_after_outcome, declared_predecessor,
     };
     use serde_json::{Value, json};
 
@@ -6288,16 +6962,13 @@ mod boards_after_tests {
             &Predecessor::Found(pred("closed", json!({"outcome": "abandoned"}), json!([]))),
         );
         let absent = hold_reason(PRED, &Predecessor::Absent);
-        let unjudged = match boards_after_outcome(PRED, &Predecessor::Unreadable("boom".into())) {
-            EdgeOutcome::BoardUnjudged(note) => note,
-            other => panic!("an unreadable edge must still board: {other:?}"),
-        };
+        let unread = hold_reason(PRED, &Predecessor::Unreadable("boom".into()));
         let landed = boards_after_outcome(
             PRED,
             &Predecessor::Found(pred("closed", json!({"outcome": "merged"}), json!([]))),
         );
 
-        let all = [&in_flight, &abandoned, &absent, &unjudged];
+        let all = [&in_flight, &abandoned, &absent, &unread];
         for (i, a) in all.iter().enumerate() {
             for b in all.iter().skip(i + 1) {
                 assert_ne!(a, b, "two situations read identically");
@@ -6308,28 +6979,46 @@ mod boards_after_tests {
         assert!(!in_flight.contains("human") && in_flight.contains("no action needed"));
         assert!(abandoned.contains("a human must") && !abandoned.contains("no action needed"));
         assert!(absent.contains("a human must") && !absent.contains("no action needed"));
-        assert!(unjudged.contains("boarding anyway"));
+        assert!(unread.contains("could not be read") && !unread.contains("human"));
     }
 
-    /// THE HAZARD THIS CAR WAS WARNED ABOUT. A read failure must not
-    /// hold the dock: the conductor boards the car it cannot judge and
-    /// says why, loudly. Refusing everything it could not evaluate would
-    /// freeze every landing, and the gate does not run the conductor.
+    /// NO EVIDENCE IS NOT A PASS (backlog c303aa90, design 87c7a624 D1).
+    /// A predecessor that cannot be read HOLDS the car, of its own kind —
+    /// not waiting (nothing says the predecessor is in flight) and not
+    /// needs-a-human (the next pass asks again by itself). Until this car
+    /// it boarded "anyway", so a declared prerequisite held only while
+    /// the system of record answered. The hold is per car: the conductor
+    /// leaves THIS car behind and boards every other (the conductor's
+    /// two-car test), which is why holding on UNKNOWN stops no train.
     #[test]
-    fn an_unreadable_edge_boards_the_car_and_says_why() {
-        let note = match boards_after_outcome(
+    fn an_unreadable_edge_holds_the_car_and_names_the_cause() {
+        let held = match boards_after_outcome(
             PRED,
             &Predecessor::Unreadable("HTTP 503 Service Unavailable".into()),
         ) {
-            EdgeOutcome::BoardUnjudged(n) => n,
-            other => panic!("fail-open is the whole point: {other:?}"),
+            EdgeOutcome::Hold(h) => h,
+            other => panic!("an edge nobody could read must not board its car: {other:?}"),
         };
-        assert!(note.contains("HTTP 503"), "carry the cause: {note}");
-        assert!(note.contains("boarding anyway"), "{note}");
-        assert!(
-            note.contains("would stop every train"),
-            "say why fail-open is the right choice here: {note}"
+        assert_eq!(
+            held.kind, EDGE_HOLD_UNREAD,
+            "its own kind, never waiting: {held:?}"
         );
+        assert_eq!(
+            EDGE_HOLD_UNREAD, "unread",
+            "the kind the left-behind entry carries"
+        );
+        assert_eq!(held.behind, "car bbbbbbbb", "named as a reader names it");
+        let r = &held.reason;
+        assert!(
+            r.contains("HTTP 503 Service Unavailable"),
+            "the full cause rides the reason (D5): {r}"
+        );
+        assert!(r.contains("could not be read") && r.contains("held"), "{r}");
+        assert!(
+            r.contains("no action needed") && r.contains("next pass"),
+            "say that it clears itself, and when it is asked again: {r}"
+        );
+        assert!(!r.contains("boarding anyway"), "{r}");
     }
 
     /// THE REGRESSION THAT MATTERS MOST: every car in flight today has

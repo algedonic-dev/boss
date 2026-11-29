@@ -35,6 +35,10 @@
 # completes whichever is open: `building` on a run admitted before that
 # version, `verdict` on one handed to its gate. Never both — a run's
 # `verdict` opens only once `building` is done.
+#
+# THE GATE-RUN IS NAMED AS ONE (backlog 65d7de09, v3): `evidence_id = id`
+# writes it as `gate_run.id`, not `gate_run.car`, exactly as the green
+# rule does.
 [[rule]]
 name = "agent-run-is-refused-on-gate-red"
 why = """
@@ -45,9 +49,9 @@ protocols, so no single Workflow definition can declare it. Measured
 landed nothing on its run, so the run's robots:<model> claim held its
 slot until the lease expired, refusing dispatches in the meantime.
 """
-version = 2
+version = 3
 on_event = "jobs.job.closed"
 when = "kind = \"gate-run\" AND outcome = \"failed\""
 [[rule.do]]
 handler = "jobs.complete_linked_step"
-args = { link = "\"agent_run\"", steps = "\"building,verdict\"", evidence_key = "\"gate_run\"", done_metadata = '"{\"result\": \"refused\"}"', metadata_envelope = '"gate_submission"', metadata_pointer = '"/source"', metadata_version = '"1"', metadata_equal = '"branch,sha,agent_run,worktree"' }
+args = { link = "\"agent_run\"", steps = "\"building,verdict\"", evidence_key = "\"gate_run\"", evidence_id = "\"id\"", done_metadata = '"{\"result\": \"refused\"}"', metadata_envelope = '"gate_submission"', metadata_pointer = '"/source"', metadata_version = '"1"', metadata_equal = '"branch,sha,agent_run,worktree"' }

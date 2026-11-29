@@ -157,6 +157,18 @@ pub const DOCK_EDGE_NEVER_CLEARS: Band = band(
     "an ordering edge that can never be satisfied",
     0,
 );
+/// An edge whose predecessor could not be read: the conductor holds the
+/// car on it (backlog c303aa90, design 87c7a624 D2). Unknown is refused
+/// like a failure, as [`UNREAD`] is, so no hold: the region keeps no
+/// memory between reads, and a read failure that waited out a window
+/// would draw an outage as a quiet dock for that window.
+pub const DOCK_EDGE_UNREAD: Band = band(
+    "dock-edge-unread",
+    "dock",
+    Troubled,
+    "an ordering edge whose predecessor could not be read",
+    0,
+);
 
 // --- every capacity region (design e765b3fc §4a, car F1) ---------------
 
@@ -605,6 +617,7 @@ pub const BANDS: &[Band] = &[
     RESOURCE_NO_PROGRESS,
     DOCK_CANNOT_BOARD,
     DOCK_EDGE_NEVER_CLEARS,
+    DOCK_EDGE_UNREAD,
     GATES_LINE_LONG,
     GATES_CORPSE,
     GATES_RUN_LONG,

@@ -29,6 +29,7 @@ fn card() -> Vec<RateCardRow> {
             blended_input_share_ppm: None,
             cache_read_usd_micros_per_mtok: None,
             cache_write_usd_micros_per_mtok: None,
+            cache_write_one_hour: None,
         },
         RateCardRow {
             model: "haiku-4-5".into(),
@@ -38,12 +39,84 @@ fn card() -> Vec<RateCardRow> {
             blended_input_share_ppm: None,
             cache_read_usd_micros_per_mtok: None,
             cache_write_usd_micros_per_mtok: None,
+            cache_write_one_hour: None,
         },
     ]
 }
 
 fn at(s: &str) -> DateTime<Utc> {
     s.parse().expect("fixture timestamp parses")
+}
+
+#[tokio::test]
+async fn lifetime_report_requires_an_applicable_rate_and_conserves_writes() {
+    let mut rates = card();
+    rates[0].cache_read_usd_micros_per_mtok = Some(500_000);
+    rates[0].cache_write_usd_micros_per_mtok = Some(6_250_000);
+    let log = InMemoryAgentRuns::new(rates);
+    let actor = ActorId::agent("claude", "opus-5");
+    let mut run = with_tokens(
+        "feat/lifetime",
+        TokenUsage::Metered {
+            input: 40,
+            cache_write: 30_000,
+            cache_read: 1_470_000,
+            output: 9_000,
+        },
+        0,
+        1,
+    );
+    run.model = Some("opus-5".into());
+
+    run.detail = serde_json::json!({"cache_write_lifetimes": {
+        "five_minute_tokens": 20_000, "one_hour_tokens": 10_001,
+    }});
+    assert!(log.record_run(&run, &actor).await.is_err());
+    assert!(log.recorded_events().await.is_empty());
+
+    run.detail["cache_write_lifetimes"]["one_hour_tokens"] = 10_000.into();
+    let recorded = log.record_run(&run, &actor).await.unwrap();
+    assert_eq!(recorded.run.usd_micros, None);
+    let event = log.recorded_events().await.pop().unwrap();
+    assert_eq!(event.payload["detail"], recorded.run.run.detail);
+    assert_explicit_null!(event.payload, "usd_micros");
+
+    run.run_id = "lifetimes-unknown".into();
+    run.detail["cache_write_lifetimes"] = serde_json::Value::Null;
+    assert_eq!(
+        log.record_run(&run, &actor).await.unwrap().run.usd_micros,
+        None
+    );
+
+    run.run_id = "lifetimes-only-five-minute".into();
+    run.detail["cache_write_lifetimes"] = serde_json::json!({
+        "five_minute_tokens": 30_000, "one_hour_tokens": 0,
+    });
+    assert_eq!(
+        log.record_run(&run, &actor).await.unwrap().run.usd_micros,
+        Some(1_147_700)
+    );
+
+    run.run_id = "lifetimes-would-overflow".into();
+    run.detail["cache_write_lifetimes"] = serde_json::json!({
+        "five_minute_tokens": u64::MAX, "one_hour_tokens": 30_001,
+    });
+    assert!(log.record_run(&run, &actor).await.is_err());
+
+    run.run_id = "lifetimes-unrepresentable-price".into();
+    run.tokens = TokenUsage::Metered {
+        input: 0,
+        cache_write: 0,
+        cache_read: 0,
+        output: i64::MAX as u64 / 2,
+    };
+    run.detail["cache_write_lifetimes"] = serde_json::json!({
+        "five_minute_tokens": 0, "one_hour_tokens": 0,
+    });
+    assert_eq!(
+        log.record_run(&run, &actor).await.unwrap().run.usd_micros,
+        None
+    );
 }
 
 /// A run from a reporter that HAS the split, 9:1 input:output. No
@@ -861,6 +934,7 @@ async fn a_total_only_run_on_a_model_that_declares_a_blend_is_priced_and_says_so
         blended_input_share_ppm: Some(875_000),
         cache_read_usd_micros_per_mtok: None,
         cache_write_usd_micros_per_mtok: None,
+        cache_write_one_hour: None,
     }]);
 
     let mut run = measured_total_only(

@@ -163,6 +163,9 @@ TREE=$(git -C "$WORK/src" rev-parse 'HEAD^{tree}') || fail "cannot read the tree
 mkdir "$WORK/tree"
 git -C "$WORK/src" archive "$MAIN" | tar -x -C "$WORK/tree" \
     || fail "cannot unpack $TENANT_REPO@$MAIN"
+# The publish stamp uses the same commit as the archive and the approval
+# bytes. The archived directory has no Git metadata (design 77e36e73).
+SOURCE_ARGS=(--tenant-sha "$MAIN")
 
 # --- the check, and the publish's own dry-run ----------------------------
 # ONLY A CLI's STDOUT IS PLAN BYTES. Its stderr is the tracing log, and
@@ -184,7 +187,7 @@ case "$check_rc" in
        fail "boss tenant check exited $check_rc without a verdict — the tree was NOT checked" ;;
 esac
 dry_rc=0
-dry=$(cd "$WORK/tree" && "$CLI" tenant publish . --door "$DOOR" --dry-run "${TAKE_ARGS[@]}" 2> "$WORK/dry.err") || dry_rc=$?
+dry=$(cd "$WORK/tree" && "$CLI" tenant publish . --door "$DOOR" --dry-run "${TAKE_ARGS[@]}" "${SOURCE_ARGS[@]}" 2> "$WORK/dry.err") || dry_rc=$?
 if [ "$dry_rc" -ne 0 ]; then
     printf '%s\n' "$dry" >&2; cat "$WORK/dry.err" >&2
     refuse "boss tenant publish --dry-run refused (exit $dry_rc) — the take or the tree is not one the publish would carry"
@@ -289,7 +292,7 @@ render() {
     compare "$WORK/live"
     echo
     echo "== the write this plan authorises =="
-    echo "boss tenant publish . --door $DOOR${TAKE_ARGS[*]:+ ${TAKE_ARGS[*]}}   (from $TENANT_REPO@$MAIN, signed as the seed identity)"
+    echo "boss tenant publish . --door $DOOR${TAKE_ARGS[*]:+ ${TAKE_ARGS[*]}} ${SOURCE_ARGS[*]}   (from $TENANT_REPO@$MAIN, signed as the seed identity)"
 }
 
 render > "$WORK/plan" || exit $?
@@ -307,7 +310,7 @@ if [ "$PLAN" -eq 1 ]; then cat "$WORK/plan"; echo "plan-sha256: $HASH" >&2; exit
 }
 echo "$ME: plan $HASH still holds — publishing $TENANT_REPO@$MAIN into $INSTANCE (take $TAKE)"
 pub_rc=0
-pub=$(cd "$WORK/tree" && "$CLI" tenant publish . --door "$DOOR" "${TAKE_ARGS[@]}" 2>&1) || pub_rc=$?
+pub=$(cd "$WORK/tree" && "$CLI" tenant publish . --door "$DOOR" "${TAKE_ARGS[@]}" "${SOURCE_ARGS[@]}" 2>&1) || pub_rc=$?
 printf '%s\n' "$pub"
 [ "$pub_rc" -eq 0 ] \
     || fail "boss tenant publish exited $pub_rc — doors before the failing one may have written (above); read the instance again with plan-a-tenant-publish before anything else"

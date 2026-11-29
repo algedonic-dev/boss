@@ -115,7 +115,8 @@ async fn list_requisitions(
 /// department's, `team` and `self` the ones the caller or a report of
 /// theirs is hiring for. The request is judged before the transaction
 /// opens, and an existing row of the same id is judged again as stored,
-/// inside it.
+/// inside it. A first create must agree with the hiring manager's
+/// department as recorded in the employee row.
 async fn create_requisition(
     State(state): State<RequisitionsState>,
     CurrentUser(user): CurrentUser,
@@ -169,7 +170,36 @@ async fn create_requisition(
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
     let recorded = match stored {
-        None => req,
+        None => {
+            // A department change must wait until the requisition and
+            // its outbox event commit. FOR KEY SHARE would still allow
+            // an update to the employee's non-key department column.
+            let manager_department = match sqlx::query_scalar::<_, Option<String>>(
+                "SELECT department FROM employees WHERE id = $1 FOR SHARE",
+            )
+            .bind(&req.hiring_manager_id)
+            .fetch_optional(&mut *tx)
+            .await
+            {
+                Ok(department) => department.flatten(),
+                Err(error) => {
+                    tracing::error!(%error, "requisition manager department read failed");
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            };
+            if !manager_department.as_deref().is_some_and(|department| {
+                !department.trim().is_empty() && department == req.department
+            }) {
+                // The Create grant does not grant a roster read. A
+                // mismatch must disclose neither existence nor department.
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "department must match the recorded hiring manager department",
+                )
+                    .into_response();
+            }
+            req
+        }
         Some(stored) => {
             if !crate::grants::covers(
                 &scope,

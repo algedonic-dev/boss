@@ -23,7 +23,7 @@ test.describe('the recorded live tenant manifest', () => {
     });
     await installSmokeMocks(page);
     await installTenantManifest(page, MODULES_LIVE, { inline: true });
-    await mountPage(page, '/');
+    await mountPage(page, '/me');
     // documentTitleFor: the tab carries the tenant's own name.
     await expect(page).toHaveTitle(NAME);
   });

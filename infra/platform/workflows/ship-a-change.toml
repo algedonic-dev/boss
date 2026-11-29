@@ -364,6 +364,8 @@ Check that every registry row the diff touched (a workflow, station or pool file
 
 FOUR READS A GREEN DOES NOT MAKE, each paid for by a review on 2026-11-16; `findings` says what each found. (1) A MUTATING VERB: walk every exit after its first write, including an error, a signal and kill -9, and say what state each leaves and which door restores it (reviews cf45a112, 1c413d8d). (2) A WRITE ONTO A PACKET: is it bounded under the packet event budget (boss_jobs::packet_budget::BUDGET), and does a refused write still let the step complete (review 75bb4029)? (3) PROSE FOR THE PUBLIC: check every present-tense sentence against the code at the head (reviews 04f504da, 75ea1f87 and 21da8abe each found one false). (4) A TEST STUB of an external tool answers as the tool does for every flag the code passes (curl's -w status, -o, -D, its exit codes), or it turns a correct change red (gate 539ccf80, fixed 091c902c). The held review's fifth read, a conflict with the cars still on the dock, is not this one's: a landed car is main now, and each open car's own gate merges it.
 
+Before recording the verdict, compare the car's `proof_probe` with the claim it proves, from the gate-run's `park_verified` or the car's `proof_probe_verified`. If the claim describes production behavior and the probe reads only the source tree, use `boss-api GET` to measure the claim. Put one line in `findings`: `MEASURED: <the read, the result, when>` or `NOT OBSERVED: <why it could not be read>`. Treat the tree-only probe as a finding only when the measurement contradicts the claim (reviewer rules, rule 9, backlog 490acf06).
+
 Record the verdict here: `boss step complete <car> --step landed-review --field verdict=clean|findings --field reviewed=<the sha you read> --field-file findings=<file>`. `findings` says what you read and why nothing is wrong, or each finding with its file, line, the input that fails and what a reader sees. A finding is NOT a revert and does not reopen the car: file each as its own backlog item and name the items in `findings`, so the defect count stays honest (scope's own rule). The car closes `merged` when this step and its proof are both done.""" }
 [[workflow.step.fields]]
 name = "verdict"
@@ -552,3 +554,51 @@ metadata_defaults = { outcome_kind = "completed", qualification_contract = "atte
 name = "attended_qualification"
 field_type = "object"
 required = true
+
+# SUPERSEDED (backlog 0029b5a6, class A, 2026-11-21). A car that LANDED
+# and whose code a LATER landed car REMOVED from main. Sixteen cars stood
+# at `proven` for ever, each probe answering exit 1 "<file> is not on
+# main": train #1638 (car e454e4f4, retire the transit map) and train
+# #1681 (car dc7a2a00, retire the membership replay) deleted their code
+# after they landed. `merged` needs a proof no probe can give again;
+# `disproved` says the claim was MEASURED FALSE, when it held until a
+# deliberate removal; `unlanded` says main lost the merge and a successor
+# rides again, when main carries the merge and nothing rides; `abandoned`
+# and `landed-twin` say it did not land, or landed elsewhere.
+#
+# `boss car unland <car> --merge-ref <sha> --removed-by <car|sha>` is the
+# one writer. It reads, itself, that main CARRIES the merge, that the
+# removal is on main and descends from it, and that it DELETED (a move is
+# not a deletion) more of the car's own paths than still stand — a path
+# main lacks that this removal did not delete, a tie, or a car whose code
+# mostly stands is refused, and its probe is re-recorded instead — and
+# records the merge, the removing commit and the reading in the three
+# REQUIRED fields before the marker readies this step. `completed`: the
+# delivery completed, and an aborted terminal completes from any open
+# state, which would let this one skip its own gate. Appended, as
+# `attended-qualified` is, so an open older car converts without
+# rewriting its completed steps. The item edge is not followed — the
+# arrival rule fires on `merged` only.
+[[workflow.step]]
+title = "superseded"
+kind = "outcome"
+ready_when = "steps.review.done AND job.metadata.merged = \"true\" AND job.metadata.superseded = \"true\""
+title_template = "Superseded — it landed, and a later car removed its code from main"
+terminal = { outcome = "superseded" }
+metadata_defaults = { outcome_kind = "completed" }
+[[workflow.step.fields]]
+name = "merge_ref"
+field_type = "string"
+required = true
+[[workflow.step.fields]]
+name = "removed_by"
+field_type = "string"
+required = true
+[[workflow.step.fields]]
+name = "evidence"
+field_type = "string"
+required = true
+[[workflow.step.fields]]
+name = "completed_at"
+field_type = "date-time"
+required = false

@@ -275,8 +275,10 @@ The repo facts below are reconciled with main as of 2026-11-06; see
 
 1. **The stations registry gains the tree (T2).** Each
    `infra/platform/stations/*.toml` row gets a stable `id`, a `parent`, a
-   `mode`, a `capacity`, `machines` and an `allocation`. The address is
-   derived from the parent chain and never stored. The 12 existing rows
+   `mode`, a `capacity` and an `allocation`. The address is derived from
+   the parent chain and never stored. (The rows carried `machines` too,
+   until item 4 made it a copy; it was deleted on 2026-11-08, backlog
+   096a4354.) The 12 existing rows
    get parents: `loading-dock` goes under engineering as the dock,
    `gates` under engineering, `repair` under operations,
    `design-review`, `design-decided`, `landed-review`,
@@ -298,8 +300,9 @@ The repo facts below are reconciled with main as of 2026-11-06; see
    the cutover stamp.
 4. **Automations get a host station** (`station = <its station id>`).
    The automation row is the machine, and the field says where it is
-   provisioned. The dispatcher becomes three rows of one binary, each in
-   a different station.
+   provisioned, so a station's machines are the automation rows that name
+   it, read from them and stored on no station row. The dispatcher becomes
+   three rows of one binary, each in a different station.
 5. **`REGIONS` and `transit.ts STATIONS` retire (T7)** once the yard
    reads `GET /api/stations?under=…` AND the new floor shows jobs moving
    between stations. The four view-regions become filters on the claims

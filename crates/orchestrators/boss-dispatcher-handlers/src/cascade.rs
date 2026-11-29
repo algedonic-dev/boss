@@ -123,6 +123,15 @@ pub fn handler_emits() -> BTreeMap<&'static str, Vec<&'static str>> {
         // the packet it creates, the same as jobs.spawn. The dedup
         // reads are GETs and a skip is a no-op.
         ("retro.open", vec!["jobs.job.created"]),
+        (
+            "retro.cancel_absent",
+            vec![
+                "jobs.job.updated",
+                "jobs.step.updated",
+                "jobs.step.completed",
+                "jobs.job.closed",
+            ],
+        ),
         // Files one ops-request per probed car aboard an arrived
         // train (28ac45ab); the probe itself runs on the forge and
         // writes back through the jobs API as its own actor, so the
@@ -173,9 +182,12 @@ pub fn handler_emits() -> BTreeMap<&'static str, Vec<&'static str>> {
                 "jobs.step.completed",
             ],
         ),
-        // Clears waiting_on via PUT /api/jobs — the update emits
-        // jobs.job.updated (and wakes metadata-gated steps in the
-        // same write, aa9980c8).
+        // Clears waiting_on through the job's conditional door — on a
+        // close, or on the completion of the step a block named
+        // (e6416efa), only on the block as listed (review 9a79128e); the
+        // write emits jobs.job.updated (and wakes metadata-gated steps
+        // in the same write, aa9980c8). Its receipt marker,
+        // jobs.metadata.conditionally_merged, triggers no rule.
         ("jobs.clear_waiting", vec!["jobs.job.updated"]),
         (
             "maintenance.sweep.inspect",
@@ -341,6 +353,21 @@ pub fn handler_emits() -> BTreeMap<&'static str, Vec<&'static str>> {
         // a direct message (35dabc3d), a sink. It writes nothing else,
         // so it cannot move what it watches.
         ("jobs.unheld_review_watch", vec!["jobs.job.created"]),
+        // The factory-level pre-board queue age watch files one telemetry
+        // item for the seated coordinator (`jobs.job.created`), appends a
+        // newer oldest car to it or holds it RECOVERED on a clear reading
+        // (`jobs.job.updated`), and withdraws it at its triage once the
+        // hold's window passes quiet (`jobs.step.completed`; backlog
+        // bffa790a). Every write is to its OWN alarm; it leaves all car
+        // steps alone, so it cannot move what it watches.
+        (
+            "jobs.held_review_age_watch",
+            vec![
+                "jobs.job.created",
+                "jobs.job.updated",
+                "jobs.step.completed",
+            ],
+        ),
         // The factory-idle watch (5627a4e1): a fifteen-minute clock rule
         // that files (`jobs.job.created`) one alarm per idle episode and
         // sends the platform owner a direct message, a sink. It writes
@@ -355,6 +382,11 @@ pub fn handler_emits() -> BTreeMap<&'static str, Vec<&'static str>> {
             "jobs.supersede_stale_unsigned",
             vec!["jobs.job.created", "jobs.job.updated"],
         ),
+        // The next-of-its-kind supersession (design 47c74967 Q4): a daily
+        // clock rule whose only write merges the two supersession keys
+        // onto the older packet (`jobs.job.updated`); the row's own
+        // `superseded` terminal closes it.
+        ("jobs.supersede_by_next", vec!["jobs.job.updated"]),
         // The stale-flight watch (design c4c2a607, 73c31776): an hourly
         // clock rule that files (`jobs.job.created`) one backlog-item
         // alarm per flight past its observe period or decided and not
@@ -394,6 +426,45 @@ pub fn handler_emits() -> BTreeMap<&'static str, Vec<&'static str>> {
         // rule; the step is then taken by a claim, an actor's act, so the
         // loop ends at the board.
         ("jobs.reoffer_waiting", vec!["jobs.step.updated"]),
+        // An alarm's item nominated to the seat at its owning station
+        // (backlog 3eb9526b): the `nomination_requested` record merged
+        // onto the step, then an assignee-only PUT — both step updates —
+        // and the assignee change is the `step.assigned.<kind>` marker
+        // the notifier turns into the seat's message. The rules on that
+        // marker notify (a sink) or release a refused hold
+        // (`jobs.step.updated` only); none readies a task step, so the
+        // nomination cannot re-enter the `step.ready.task` it fires on.
+        (
+            "jobs.nominate_station_seat",
+            vec!["jobs.step.updated", "step.assigned.*"],
+        ),
+        // A held or landed car's reviewer nominated by rule (95f660c1):
+        // the same conditional nomination write (`jobs.step.updated`,
+        // `step.assigned.*`), or one telemetry alarm per car no row may
+        // review (`jobs.job.created`). Its hold twin listens on
+        // `jobs.step.updated` of a held `review`, and the write it makes
+        // names an assignee, which the handler reads off the payload and
+        // leaves without a read; a step it nominated once is never
+        // nominated by it again, so the stranded-review return ends the
+        // loop at the station.
+        (
+            "jobs.nominate_car_reviewer",
+            vec!["jobs.step.updated", "step.assigned.*", "jobs.job.created"],
+        ),
+        // The oldest untriaged backlog nominated to the same seat on a
+        // clock (backlog 69461314): the same conditional door, so the
+        // same two marks. It fires on a schedule, never on an event, so
+        // no marker it emits can re-enter it.
+        (
+            "jobs.nominate_untriaged_batch",
+            vec!["jobs.step.updated", "step.assigned.*"],
+        ),
+        // Ready folds offered as one batch (84d94505): the same door on
+        // a schedule, so the same two marks.
+        (
+            "jobs.offer_ready_batch",
+            vec!["jobs.step.updated", "step.assigned.*"],
+        ),
         // The same release for a hold the step's pinned executor
         // declaration refuses (231cb747): the merge, then the status, so
         // `jobs.step.updated` only. It listens on `step.assigned.*`, and
@@ -415,12 +486,12 @@ pub fn handler_emits() -> BTreeMap<&'static str, Vec<&'static str>> {
         // The urgent-item watch (9788e22d): the same release for an
         // urgent item's build claimed with no open run and no car in
         // flight (`jobs.step.updated`, the merge then the status), and
-        // one rescope alarm per long item (`jobs.job.created`). It never
-        // completes the item or the alarm; nothing listens on a step
-        // update, and the alarm waits for a person.
+        // an outstanding rescope request on the long item itself
+        // (`jobs.job.updated`, design 47c74967 D2). The conditional
+        // receipt marker triggers no rule.
         (
             "jobs.urgent_item_watch",
-            vec!["jobs.step.updated", "jobs.job.created"],
+            vec!["jobs.step.updated", "jobs.job.updated"],
         ),
         // The idle-actor watch (861360bc): one alarm per agent holding
         // a ready urgent nomination with no run open or moved inside
@@ -530,6 +601,14 @@ pub fn handler_emits() -> BTreeMap<&'static str, Vec<&'static str>> {
         // cadences it watches look busier.
         (
             "cadence.silence.sweep",
+            vec![
+                "jobs.job.created",
+                "jobs.job.updated",
+                "jobs.step.completed",
+            ],
+        ),
+        (
+            "cadence.board_lock_alarm",
             vec![
                 "jobs.job.created",
                 "jobs.job.updated",
@@ -646,6 +725,21 @@ pub fn handler_emits() -> BTreeMap<&'static str, Vec<&'static str>> {
         // an ops-request, so it cannot make the queue it watches move.
         (
             "ops.queue.alarm",
+            vec![
+                "jobs.job.created",
+                "jobs.job.updated",
+                "jobs.step.completed",
+            ],
+        ),
+        // The build node's capacity alarm (2b7c78f8): a closed
+        // check-pod-scheduling request files (`jobs.job.created`) or
+        // appends to (`jobs.job.updated`) its `capacity:` / `unknown:`
+        // alarm, withdraws one at its waiting step (`jobs.step.completed`,
+        // which may close the backlog-item), and notes the request
+        // (`jobs.job.updated`). A closed backlog-item is not an
+        // ops-request of its verb, so the close it causes judges nothing.
+        (
+            "ops.scheduling.alarm",
             vec![
                 "jobs.job.created",
                 "jobs.job.updated",

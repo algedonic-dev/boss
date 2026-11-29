@@ -88,6 +88,8 @@
 #   action        `archive` — needs reader `plain-path` and a completion
 #   archive_budget_mb  logical bytes one pass may archive in the family;
 #                 required with an action, refused without one
+#   inventory_join  an inventory-only controller reader; these rows require
+#                 unmeasured readers and refuse completion/action/budget/store
 version = 2
 
 # The coordinator's and builders' working files. The one reader
@@ -146,3 +148,31 @@ unit_depth = 2
 settle_hours = 24
 reader = "unmeasured"
 reader_evidence = "Claude Code session resume and the run-transcript meter read these files; neither reader has been measured against an archived form"
+
+# 1dd336c9: controller originals are evidence, not disposable worker scratch.
+# The historical 2026-11-23 census measured about26GiB here. That is not a
+# current size or release decision. Ownership must join private native records
+# and the exact registered run; a filename or closed parent proves neither.
+[[family]]
+name = "controller-receipts"
+root = "home/.config/boss/workers"
+owner = "platform-admin"
+unit_depth = 0
+settle_hours = 24
+reader = "unmeasured"
+reader_evidence = "Controller receipt, poll, authority and idempotency readers require originals at literal paths; archive/restore acceptance remains unpaid"
+inventory_join = "controller-receipts"
+
+# Existing one-off observation archives belong to219d3a2b, with its fixed
+# cutoff. More observations aging into that window authorize no further pass.
+# This disjoint root accounts opaque retained bytes: it never decodes, restores,
+# releases or interprets an archive as permission to release other originals.
+[[family]]
+name = "controller-receipt-archives"
+root = "home/.config/boss/workers-archive"
+owner = "platform-admin"
+unit_depth = 0
+settle_hours = 24
+reader = "unmeasured"
+reader_evidence = "Existing one-off archives are retained opaque evidence; native reader/restoration and retention remain separately held"
+inventory_join = "opaque-receipt-archives"

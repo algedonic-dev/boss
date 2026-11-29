@@ -1,0 +1,36 @@
+# Judge every closed check-pod-scheduling request: raise or clear the
+# node's capacity alarm, and a separate alarm when the observation could
+# not be made (backlog 2b7c78f8, part 4). The decisions, the SoR clock
+# window and the ordering fence are in the handler's module docs,
+# crates/orchestrators/boss-dispatcher-handlers/src/handlers/scheduling_alarm.rs.
+#
+# WHY NOT ops.judge IN WATCH MODE, as the daily checks use. A watch files
+# one alarm per failed REQUEST (`for_request`), which is right for a
+# daily read and wrong for a fifteen-minute one: a refusal lasting an
+# hour would be four urgent items. And a watch has no clear: its alarm
+# stays open after the node drains. This handler raises one item per
+# node through `alarm_item::raise` and withdraws it on the next complete
+# observation with nothing waiting.
+#
+# clock_skew_seconds: how far the forge's sample clock may stand outside
+# the request's SoR window (admission to report) before the reading is
+# refused as `unknown` at stage `sor-clock`. Sixty seconds is generous
+# for an NTP-disciplined host and far below the ten-minute bound.
+[[rule]]
+name = "a-capacity-refusal-on-the-build-node-is-alarmed"
+why = """
+A THRESHOLD and a CROSS-PROTOCOL READER: the condition is a LEVEL — a
+builder or gate pod unschedulable for CPU or memory past its bound, read
+by an ops-request — and the effect is a backlog-item alarm, a different
+protocol that the ops-request row cannot name; `jobs.job.closed` carries
+neither the exit nor the output. Asked for on backlog 2b7c78f8 (part 4),
+whose reader (car 75dc7942) does not file, clear or route anything by
+design. Redelivery-safe: the request carries `scheduling_judged` once
+read, and an open alarm for the same node takes the reading.
+"""
+version = 1
+on_event = "jobs.job.closed"
+when = 'kind = "ops-request" AND (outcome = "answered" OR outcome = "failed" OR outcome = "indeterminate" OR outcome = "refused")'
+[[rule.do]]
+handler = "ops.scheduling.alarm"
+args = { clock_skew_seconds = "60" }

@@ -92,27 +92,38 @@ struct Verdict {
 }
 
 /// Engineering's share of host:w-1 as Algedonic's tree holds it: 28 of
-/// the box, 12 reserved by its gates, so 16 float for the runs of the
-/// protocol it owns (agent-run's `metadata.owner`) — the vCPU half of a
-/// run's bill (backlog 5608c1a2), which the hand-off frees with the slot.
+/// the box, 12 reserved by its gates and none of the root's rest borrowed,
+/// so 16 float for the runs standing at its build station — the vCPU half
+/// of a run's bill (backlogs 5608c1a2, 30c1efe8), which the hand-off frees
+/// with the slot.
 fn engineering_on_w1() -> Vec<boss_jobs::stations::StationSpec> {
     const ROOT: &str = "00b04483-90c6-46b9-b911-8e19d2a0b410";
     const ENGINEERING: &str = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5";
-    let row = |name: &str, id: &str, parent: Option<&str>, allocation: Value| {
+    let limited = |name: &str, id: &str, parent: Option<&str>, allocation: Value, limit: Value| {
         serde_json::from_value(json!({"name": name, "version": 1, "status": "active",
             "title": name, "kind": "group",
             "predicate": {"tags_any": [format!("station:{name}")]}, "id": id,
             "parent": parent, "mode": "standing", "allocation": allocation,
-            "created_at": "2026-11-08T00:00:00Z"}))
+            "borrow_limit": limit, "created_at": "2026-11-08T00:00:00Z"}))
         .unwrap()
+    };
+    let row = |name: &str, id: &str, parent: Option<&str>, allocation: Value| {
+        limited(name, id, parent, allocation, json!({}))
     };
     vec![
         row("algedonic", ROOT, None, json!({})),
-        row(
+        limited(
             "engineering",
             ENGINEERING,
             Some(ROOT),
             json!({"host:w-1": "28"}),
+            json!({"host:w-1": "0"}),
+        ),
+        row(
+            "build",
+            "0409a62b-1022-4b1a-8507-a1522171d71b",
+            Some(ENGINEERING),
+            json!({}),
         ),
         row(
             "gates",
@@ -174,8 +185,24 @@ async fn serve(
     let bus = boss_testing::RecordingEventBus::new();
     let bus_dyn: Arc<dyn boss_core::port::EventBus> = bus.clone();
     let publisher = boss_core::publisher::DomainPublisher::new(bus_dyn, "jobs");
+    // The claim door resolves a billed claim's station from the registry
+    // (review 87c07f9c B1), so it holds the same tree the adapter judges
+    // on: a registry with none, or no registry, would leave the two
+    // disagreeing about where the run's claim stands.
+    let stations = boss_jobs::InMemoryStations::new();
+    for row in engineering_on_w1() {
+        boss_jobs::stations::StationRegistry::publish_declared(
+            &stations,
+            row,
+            stamp.actor(),
+            stamp.timestamp,
+        )
+        .await
+        .unwrap();
+    }
     let state = boss_jobs::http::JobsApiState {
         kind_registry: Some(kinds as Arc<dyn WorkflowRegistry>),
+        stations: Some(Arc::new(stations)),
         ..boss_jobs::http::JobsApiState::minimal(
             jobs.clone(),
             bus,

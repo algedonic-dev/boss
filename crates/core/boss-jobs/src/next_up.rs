@@ -668,6 +668,7 @@ mod tests {
             rotation_policy: policy.into(),
             rotated_at: None,
             notes: String::new(),
+            retired_at: None,
         }
     }
 

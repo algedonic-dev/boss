@@ -45,7 +45,7 @@
 //! `readyz_answers_anyone_and_names_no_rule` holds it to numbers, so a
 //! name added to it later fails a test instead of reaching a stranger.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -87,6 +87,9 @@ pub struct HttpState {
     /// served verbatim as `handler_emits` + `system_edges`. Core spells
     /// no handler of its own (backlog ec40e269; see [`cascade`]).
     pub cascade: Arc<cascade::Cascade>,
+    /// Names from the same handler registry the rule runners use. `None`
+    /// means the assembler did not supply a runtime inventory.
+    pub handler_names: Option<Arc<BTreeSet<String>>>,
     /// Who may read the schedule and the rules: a caller whose scope
     /// reads every packet (backlog e5f7b51e's rule, narrowed to a full
     /// scope by d0058c92; see the module doc). And who may
@@ -277,7 +280,7 @@ async fn rules(
         Json(serde_json::json!({
             "error": error,
             "rules": [], "authored_registry": null,
-            "handler_emits": {}, "system_edges": [],
+            "handler_emits": {}, "handler_names": null, "system_edges": [],
         }))
     };
     if let Err(refused) =
@@ -304,6 +307,10 @@ async fn rules(
     );
     out.insert("authored_registry".into(), authored_registry);
     insert_cascade(&mut out, &state.cascade);
+    out.insert(
+        "handler_names".into(),
+        serde_json::json!(state.handler_names.as_deref()),
+    );
     Json(serde_json::Value::Object(out))
 }
 
@@ -733,6 +740,16 @@ async fn create_rule_draft(
     ) {
         return refusal.into_response();
     }
+    let Some(names) = state.handler_names.as_deref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "dispatcher handler registry unavailable",
+        )
+            .into_response();
+    };
+    if let Err(error) = authoring::validate_handler_names(&rule, names) {
+        return authoring_err(AuthoringError::Invalid(error.to_string()));
+    }
     match authoring::create_draft(&state.pool, &rule, source.as_deref(), &author).await {
         Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
         Err(e) => authoring_err(e),
@@ -740,13 +757,29 @@ async fn create_rule_draft(
 }
 
 /// `POST /api/dispatcher/rules/_validate` — dry-run a draft without
-/// persisting. Returns `{ ok, error }` so the authoring UI can surface
-/// topic/predicate/arg parse errors live, before publish.
-async fn validate_rule(Json(raw): Json<RawRule>) -> Json<serde_json::Value> {
-    match authoring::validate(&raw) {
-        Ok(()) => Json(serde_json::json!({ "ok": true, "error": null })),
-        Err(e) => Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+/// persisting. The syntax check is available to existing callers. Only
+/// callers allowed to read the rule inventory get a handler-name judgment.
+async fn validate_rule(
+    State(state): State<HttpState>,
+    CurrentUser(user): CurrentUser,
+    Json(raw): Json<RawRule>,
+) -> Json<serde_json::Value> {
+    let mut handler_names_checked = false;
+    let mut result = authoring::validate(&raw);
+    if result.is_ok()
+        && let Some(names) = state.handler_names.as_deref()
+        && reads_every_packet(state.policy.as_ref(), &user, "the rule registry")
+            .await
+            .is_ok()
+    {
+        handler_names_checked = true;
+        result = authoring::validate_handler_names(&raw, names);
     }
+    Json(serde_json::json!({
+        "ok": result.is_ok(),
+        "error": result.err().map(|error| error.to_string()),
+        "handler_names_checked": handler_names_checked,
+    }))
 }
 
 /// The rule reads' gate, as a refusal: 403 with the reason it was
@@ -809,7 +842,14 @@ async fn publish_rule(
         Ok(publisher) => publisher,
         Err(refusal) => return refusal,
     };
-    match authoring::publish_from_http(&state.pool, &name, &publisher).await {
+    let Some(names) = state.handler_names.as_deref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "dispatcher handler registry unavailable",
+        )
+            .into_response();
+    };
+    match authoring::publish_from_http(&state.pool, &name, &publisher, names).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => authoring_err(e),
     }

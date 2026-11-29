@@ -153,6 +153,7 @@ fn app(pool: sqlx::PgPool) -> axum::Router {
         pool,
         authored_rules_dir: None,
         cascade: Arc::new(Cascade::default()),
+        handler_names: Some(Arc::new(["jobs.spawn".into()].into())),
         policy,
         clock: Arc::new(boss_clock_client::FixedClockClient::new(
             boss_clock_client::ClockNow {
@@ -372,7 +373,8 @@ impl boss_jobs::department::rules::DispatcherRules for RacingRules {
         if slot.is_none() {
             let pool = self.pool.clone();
             let add = tokio::spawn(async move {
-                authoring::publish_from_http(&pool, "parent-files-guarded", "emp-test")
+                let names = ["jobs.spawn".into()].into();
+                authoring::publish_from_http(&pool, "parent-files-guarded", "emp-test", &names)
                     .await
                     .map(|_| ())
                     .map_err(|e| e.to_string())
@@ -540,7 +542,8 @@ async fn both_publish_roads_judge_inside_the_passkey_edges_fence() {
             Box::pin(async move {
                 let spawned = pool.clone();
                 let handle = tokio::spawn(async move {
-                    authoring::publish_from_http(&spawned, &rule, "emp-test")
+                    let names = ["jobs.spawn".into()].into();
+                    authoring::publish_from_http(&spawned, &rule, "emp-test", &names)
                         .await
                         .map(|_| ())
                         .map_err(|e| e.to_string())

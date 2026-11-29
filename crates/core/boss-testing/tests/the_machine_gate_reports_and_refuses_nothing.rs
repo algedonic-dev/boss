@@ -374,15 +374,23 @@ fn each_enforce_words_way_back_is_written_beside_its_key() {
 /// of `keys` (from [`mode_keys`]: `mode`, `policy-check`) a value the gate's
 /// own parser reads as `enforce` — in any shape a manifest can spell it
 /// (review ef2da426 F3): YAML block or flow, JSON, any case, any quotes,
-/// or a block scalar (`mode: |`) whose next non-blank line holds the
-/// word. The value goes through `Mode::parse`, the one parse every mode
-/// word takes, so this can never be narrower than what a mounted file
-/// would enforce.
+/// a trailing `# comment` outside quotes, a block scalar (`mode: |`)
+/// whose next non-blank line holds the word, or an empty value whose
+/// next non-blank line does (review d117f5e5 R1, backlog ffd4454a). The
+/// value goes through `Mode::parse`, the one parse every mode word takes.
+///
+/// This is NOT a YAML parser, and it used to claim it could never be
+/// narrower than what a mounted file would enforce — while missing three
+/// shapes kubectl reads as `enforce`. What it reads is the rows of
+/// `the_enforce_matcher_reads_every_shape_the_parser_would`, no more. It
+/// does not read a tag (`!!str enforce`), an anchor or alias, a flow
+/// mapping spread over several lines, or a plain scalar folded across
+/// lines; a manifest spelling the word that way passes this pin.
 fn sets_enforce(lines: &[&str], keys: &[&str]) -> Option<String> {
     use boss_core::machine_gate::Mode;
     let norm = |l: &str| l.to_ascii_lowercase().replace(['"', '\''], "");
     for (i, raw) in lines.iter().enumerate() {
-        let line = norm(raw);
+        let line = norm(uncomment(raw));
         let found = keys
             .iter()
             .copied()
@@ -398,10 +406,21 @@ fn sets_enforce(lines: &[&str], keys: &[&str]) -> Option<String> {
             };
             let end = rest.find([',', '}']).unwrap_or(rest.len());
             let mut value = rest[..end].trim().to_string();
-            if value.starts_with('|') || value.starts_with('>') {
+            // A block scalar's body is content, `#` and all; an empty
+            // plain value continues on the next line, as YAML itself
+            // reads it, and that line can carry a comment of its own.
+            // Empty means nothing after the colon at all: `mode: ""` is an
+            // empty string, not a value on the next line.
+            let block = value.starts_with('|') || value.starts_with('>');
+            let continues = value.is_empty() && uncomment(raw).trim_end().ends_with(':');
+            if block || continues {
                 value = lines[i + 1..]
                     .iter()
-                    .map(|l| norm(l).trim().to_string())
+                    .map(|l| {
+                        norm(if block { l } else { uncomment(l) })
+                            .trim()
+                            .to_string()
+                    })
                     .find(|l| !l.is_empty())
                     .unwrap_or_default();
             }
@@ -411,6 +430,39 @@ fn sets_enforce(lines: &[&str], keys: &[&str]) -> Option<String> {
         }
     }
     None
+}
+
+/// `line` up to its YAML comment: a `#` outside quotes that starts the
+/// line or follows whitespace. A quoted `#`, or one glued to a word
+/// (`enforce#x`), is part of the value, as YAML reads it. A quote opens
+/// only where a value starts, and only if the line closes it: the
+/// apostrophe of an unquoted `it's` opened one until backlog 954b9a08,
+/// and a comment after it then hid the line's `mode: enforce # x`.
+fn uncomment(line: &str) -> &str {
+    let mut quote = None;
+    let mut value_starts = true;
+    let mut chars = line.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let next = chars.peek().map(|(_, n)| *n);
+        match (quote, c) {
+            (Some('"'), '\\') => drop(chars.next()),
+            (Some('\''), '\'') if next == Some('\'') => drop(chars.next()),
+            (Some(q), c) if q == c => quote = None,
+            (Some(_), _) => {}
+            (None, '#') if at == 0 || line[..at].ends_with(char::is_whitespace) => {
+                return &line[..at];
+            }
+            (None, '\'' | '"') if value_starts && line[at + 1..].contains(c) => {
+                quote = Some(c);
+                value_starts = false;
+            }
+            (None, ':' | ',' | '{' | '[') => value_starts = true,
+            (None, '-') if value_starts => {}
+            (None, c) if c.is_whitespace() => {}
+            (None, _) => value_starts = false,
+        }
+    }
+    line
 }
 
 #[test]
@@ -428,6 +480,27 @@ fn the_enforce_matcher_reads_every_shape_the_parser_would() {
         vec!["  policy-check: \"Enforce\""],
         vec!["data: {mode: report, policy-check: enforce}"],
         vec!["  policy-check: |", "    enforce"],
+        // The three shapes review d117f5e5 R1 found kubectl reads as
+        // `enforce` and this matcher did not (backlog ffd4454a): a
+        // trailing comment, a quoted value with one, and a plain value
+        // on the line after its key.
+        vec!["  mode: enforce # x"],
+        vec!["  mode: \"enforce\" # x"],
+        vec!["  mode:", "", "    enforce"],
+        vec!["  policy-check: 'Enforce'  # row D"],
+        vec!["  policy-check:", "    enforce # row D"],
+        // An apostrophe inside an unquoted word opens no quote, one or
+        // two of them, and neither does one the line never closes
+        // (backlog 954b9a08).
+        vec!["  note: it's, mode: enforce # x"],
+        vec!["  note: it's, mode: enforce # it's x"],
+        vec!["  note: 'tis on, mode: enforce # x"],
+        vec!["  note: it's, mode: # x", "    enforce"],
+        // And a quote where a value starts still holds its own `#`, with
+        // the escapes each style has.
+        vec!["  {a: 'it''s # x', mode: enforce}"],
+        vec![r#"  {"a": "\" # x", "mode": "enforce"}"#],
+        vec!["  - 'a # b', mode: enforce"],
     ] {
         assert!(sets_enforce(&shape, &mode_keys()).is_some(), "{shape:?}");
     }
@@ -440,6 +513,16 @@ fn the_enforce_matcher_reads_every_shape_the_parser_would() {
         vec!["  mode: |", "    report"],
         vec!["  policy-check: report"],
         vec!["  x-policy-check: enforce"],
+        // A `#` is a comment only outside quotes and after a space: a
+        // quoted `#`, or one glued to the word, is part of the value.
+        vec!["  mode: report # enforce"],
+        vec!["  mode: \"enforce # x\""],
+        vec!["  mode: enforce#x"],
+        vec!["  note: it's # mode: enforce"],
+        vec!["  note: it's, mode: report # it's enforce"],
+        vec!["  mode:", "    report # not enforce"],
+        vec!["  mode:", "  other: enforce"],
+        vec!["  mode: \"\"", "    enforce"],
     ] {
         assert!(sets_enforce(&shape, &mode_keys()).is_none(), "{shape:?}");
     }

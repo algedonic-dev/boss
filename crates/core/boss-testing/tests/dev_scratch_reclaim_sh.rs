@@ -443,18 +443,41 @@ fn stub_curl(root: &Path) -> PathBuf {
             // top-level key, as `metadata ? $n` does (backlog 7c9715b6);
             // STUB_SUBMITTED_RC fails that read alone, saying on stderr
             // what curl -fsS says of an error that answered.
-            "    *kind=gate-run*metadata=* | *kind=gate-run*metadata_has=* | *kind=ship-a-change*metadata=* | */api/jobs/run*)\n",
+            // The agent-run a worktree lock names is read by the id the
+            // lock wrote, its 8-hex short id or the whole uuid (backlog
+            // dd89f9b1); `missing: [id]` answers it the way the API
+            // answers an id it does not hold, 404 under -f. `kinds: {id:
+            // kind}` makes it another kind of packet, and the tree the
+            // run's own record names rides its steps as the run writes
+            // it: `trees: {id: path}` as `building`'s
+            // `worker_session.local_root` (`boss dispatch --started
+            // --local-root`), `gate_trees: {id: path}` as `verdict`'s
+            // `gate_run.worktree` (the gate's stamp).
+            // `omit_run_status` names a run returned without a status.
+            // `car_page_shape` can return an incomplete car list envelope.
+            "    *kind=gate-run*metadata=* | *kind=gate-run*metadata_has=* | *kind=ship-a-change*metadata=* | */api/jobs/run* \\\n",
+            "    | */api/jobs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] \\\n",
+            "    | */api/jobs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-*)\n",
             "        if [ -n \"${STUB_RECORD_RC:-}\" ]; then exit \"$STUB_RECORD_RC\"; fi\n",
             "        rec=$(cat \"${STUB_RECORD:-/dev/null}\" 2>/dev/null); [ -n \"$rec\" ] || rec='{}'\n",
             "        case \"$url\" in\n",
-            "            */api/jobs/run*)\n",
+            "            */api/jobs/run* | */api/jobs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] \\\n",
+            "            | */api/jobs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-*)\n",
             "                id=${url##*/api/jobs/}\n",
-            "                jq -c --arg id \"$id\" '(.runs[$id] // \"open\") as $s\n",
-            "                    | {id: $id, kind: \"agent-run\", status: $s,\n",
+            "                if jq -e --arg id \"$id\" '(.missing // []) | index($id)' <<<\"$rec\" >/dev/null 2>&1; then\n",
+            "                    echo 'curl: (22) The requested URL returned error: 404' >&2; exit 22; fi\n",
+            "                jq -c --arg id \"$id\" '. as $rec | (.runs[$id] // \"open\") as $s\n",
+            "                    | {id: $id, kind: (.kinds[$id] // \"agent-run\"), status: $s,\n",
             // `closed_at` from the record's own `closed_at: {id: time}`
             // map, null when absent (backlog 3a84cbf5).
-            "                       metadata: {outcome: (if $s == \"closed\" then \"landed\" else null end),\n",
-            "                                  closed_at: (.closed_at[$id] // null)}}' <<<\"$rec\" ;;\n",
+            "                       metadata: {outcome: (.outcomes[$id] // (if $s == \"closed\" then \"landed\" else null end)),\n",
+            "                                  closed_at: (.closed_at[$id] // null)},\n",
+            "                       steps: ([(.trees[$id] // empty\n",
+            "                                 | {spec_slug: \"building\", metadata: {worker_session: {local_root: .}}}),\n",
+            "                                (.gate_trees[$id] // empty\n",
+            "                                 | {spec_slug: \"verdict\", metadata: {gate_run: {worktree: .}}})])}\n",
+            "                    | if ($rec.omit_run_status // [] | index($id)) != null\n",
+            "                      then del(.status) else . end' <<<\"$rec\" ;;\n",
             "            *metadata_has=*)\n",
             "                if [ -n \"${STUB_SUBMITTED_RC:-}\" ]; then\n",
             "                    echo 'curl: (22) The requested URL returned error: 503' >&2; exit \"$STUB_SUBMITTED_RC\"; fi\n",
@@ -474,9 +497,18 @@ fn stub_curl(root: &Path) -> PathBuf {
             "                    echo 'curl: (22) The requested URL returned error: 400' >&2; exit 22; fi\n",
             "                case \"$url\" in *kind=gate-run*) c=gate_runs ;; *) c=cars ;; esac\n",
             "                jq -c --argjson m \"$m\" --arg c \"$c\" '\n",
-            "                    [(.[$c] // [])[] | select(contains($m))]\n",
+            "                    .car_page_shape as $shape\n",
+            "                    | [(.[$c] // [])[] | select(contains($m))]\n",
             "                    | {total: length, data: [.[] | {id: (.id // \"packet\"), status: (.status // \"open\"),\n",
-            "                                                    metadata: del(.id, .status)}]}' <<<\"$rec\" ;;\n",
+            "                                                    metadata: del(.id, .status)}]}\n",
+            "                    | if $c == \"cars\" and $shape == \"short\" then .total += 1\n",
+            "                      elif $c == \"cars\" and $shape == \"no-data\" then del(.data)\n",
+            "                      elif $c == \"cars\" and $shape == \"no-total\" then del(.total)\n",
+            "                      elif $c == \"cars\" and $shape == \"string-total\" then .total = \"2\"\n",
+            "                      elif $c == \"cars\" and $shape == \"null-total\" then .total = null\n",
+            "                      elif $c == \"cars\" and $shape == \"negative-total\" then .total = -1\n",
+            "                      elif $c == \"cars\" and $shape == \"fractional-total\" then .total = 0.5\n",
+            "                      else . end' <<<\"$rec\" ;;\n",
             "        esac\n",
             "        exit 0 ;;\n",
             "    *kind=gate-run*)\n",
@@ -5170,6 +5202,53 @@ fn under_the_work_floor() -> String {
     (work_floor() - 1).to_string()
 }
 
+#[test]
+fn incomplete_landing_record_shapes_keep_unpushed_worktrees() {
+    for shape in [
+        "short",
+        "no-data",
+        "no-status",
+        "string-total",
+        "no-total",
+        "null-total",
+        "negative-total",
+        "fractional-total",
+    ] {
+        let root = boss_testing::scratch_dir("boss-dsr-incomplete");
+        let _guard = Scratch(root.clone());
+        let yard = Yard::new(&root);
+        let tree = yard.worktree("agent-incomplete", Some("worktree-agent-incomplete"), 2);
+        let mut record = serde_json::json!({
+            "gate_runs": [
+                {"worktree": path_str(&tree), "branch": "fix/incomplete", "agent_run": "run0shape"}
+            ],
+            "runs": {"run0shape": "closed"}
+        });
+        let expected_source = if shape == "no-status" {
+            record["omit_run_status"] = serde_json::json!(["run0shape"]);
+            "the read of agent-run run0shape"
+        } else {
+            record["car_page_shape"] = serde_json::json!(shape);
+            "the car read for branch worktree-agent-incomplete"
+        };
+        write_record(&root, record);
+
+        let out = run(&root, &[("STUB_DF_WORK_GB", &under_the_work_floor())]);
+        let text = say(&out);
+        assert!(
+            tree.exists(),
+            "{shape}: an unread record keeps the tree\n{text}"
+        );
+        let put = run_step_put(&root, &text);
+        assert!(
+            put.contains(expected_source)
+                && put.contains("answered a shape this pass cannot read")
+                && put.contains("\"worktrees_kept_unpushed_sor_unread\":\"1\""),
+            "{shape}: the packet records which read kept the tree\n{put}\n{text}"
+        );
+    }
+}
+
 /// A tree past WORKTREE_MAX_AGE_H with nothing on record: the pass takes
 /// it without asking anyone, so every test here files its packet and the
 /// counts can be read off the run step.
@@ -5365,8 +5444,11 @@ fn a_worktree_whose_run_finished_or_whose_car_merged_on_record_is_landed() {
         let _guard = Scratch(root.clone());
         let yard = Yard::new(&root);
         let run_done = yard.worktree("agent-run-done", Some("worktree-agent-run-done"), 2);
+        let run_head = git(&run_done, 2, &["rev-parse", "HEAD"]);
+        assert!(!yard.on_origin_main(&run_head));
         let car_merged = yard.worktree("agent-car-merged", Some("fix/car-merged"), 2);
         let via_gate = yard.worktree("agent-via-gate", Some("worktree-agent-via-gate"), 2);
+        let oversized = yard.worktree("agent-oversized", Some("fix/oversized"), 2);
         let fresh = yard.worktree("agent-fresh", Some("fix/fresh"), 0);
         write_record(
             &root,
@@ -5374,13 +5456,15 @@ fn a_worktree_whose_run_finished_or_whose_car_merged_on_record_is_landed() {
                 "gate_runs": [
                     {"worktree": path_str(&run_done), "branch": "fix/run-done", "agent_run": "run0done"},
                     {"worktree": path_str(&via_gate), "branch": "fix/via-gate", "agent_run": "run0via1"},
+                    {"worktree": path_str(&oversized), "branch": "fix/big-reason", "agent_run": "run0big"},
                 ],
                 "cars": [
                     {"id": "c0merged", "branch": "fix/car-merged", "merged": "true"},
                     {"id": "c0viagat", "branch": "fix/via-gate", "status": "closed", "outcome": "merged"},
                     {"id": "c0fresh0", "branch": "fix/fresh", "merged": "true"},
                 ],
-                "runs": {"run0done": "closed", "run0via1": "open"},
+                "runs": {"run0done": "closed", "run0via1": "open", "run0big": "closed"},
+                "outcomes": {"run0done": "died", "run0big": "x".repeat(8193)},
             }),
         );
 
@@ -5401,6 +5485,19 @@ fn a_worktree_whose_run_finished_or_whose_car_merged_on_record_is_landed() {
                 !run_done.exists(),
                 "its run finished: landed on record, removed after the live window\n{text}"
             );
+            assert_eq!(
+                git(
+                    &yard.repo,
+                    0,
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        "refs/heads/worktree-agent-run-done"
+                    ]
+                ),
+                run_head,
+                "the unpushed commit remains on the local branch after reclaim"
+            );
             assert!(
                 !car_merged.exists(),
                 "its branch's car merged: landed on record\n{text}"
@@ -5419,12 +5516,22 @@ fn a_worktree_whose_run_finished_or_whose_car_merged_on_record_is_landed() {
             );
             let put = run_step_put(&root, &text);
             assert!(
-                put.contains("\"worktrees_removed_by_record\":\"3\""),
+                put.contains("\"worktrees_removed_by_record\":\"4\""),
                 "the packet counts the trees only the record could call landed\n{put}\n{text}"
             );
+            assert!(
+                put.contains("\"worktrees_removed_by_record_names\":\"")
+                    && put.contains("worktree-agent-run-done (agent-run run0done, which gated from this worktree, is finished (died))")
+                    && put.contains("fix/car-merged (car c0merged for branch fix/car-merged is merged)")
+                    && put.contains("worktree-agent-via-gate (car c0viagat for branch fix/via-gate is merged)")
+                    && !put.contains("fix/oversized")
+                    && put.contains("\"worktrees_removed_by_record_names_omitted\":\"1\""),
+                "the packet names the retained branches and reasons within its budget\n{put}\n{text}"
+            );
+            assert!(!oversized.exists(), "bounds affect the report only\n{text}");
         } else {
             assert!(
-                run_done.exists() && car_merged.exists() && via_gate.exists(),
+                run_done.exists() && car_merged.exists() && via_gate.exists() && oversized.exists(),
                 "above the floor a tree landed on record keeps the 3h grace\n{text}"
             );
             assert!(
@@ -5656,6 +5763,280 @@ fn a_record_that_cannot_be_read_releases_no_harness_lock() {
         put.contains("\"worktrees_released_locks\":\"0\"")
             && put.contains("\"worktrees_kept_locked\":\"1\""),
         "the lock itself is what keeps it, not the unpushed branch\n{put}\n{text}"
+    );
+}
+
+/// A LOCK THAT NAMES ITS RUN (backlog dd89f9b1; class 2 of c31c502d).
+/// Builders lock their trees with a lock of their own — `agent-run
+/// 73865e88`, `agent-run-b749b770`, `agent-run <uuid>` — and the pass
+/// kept every such lock as a human's, forever: measured 2026-11-25 on
+/// the pod, 85 trees under /work/wt held 12.25 GiB behind locks that
+/// were neither the harness's shape nor git's ownerless sentence, while
+/// /work stood at 12.5 GB free against its 18 GB floor and the pass
+/// reported `removed 0`.
+///
+/// The first cut released a lock when every 8-hex word in its text read
+/// as a closed packet, and review 9a19e3b5 refused it: a person's lock
+/// can CITE a closed packet while asking that the checkout be kept, and
+/// a packet's status says nothing about who owns the lock. So a lock is
+/// RELEASED — judged like no lock, every guard after it still running —
+/// only in the one explicit ownership form, the WHOLE reason being
+/// `agent-run <id>` (a space or a hyphen; the short id or the uuid),
+/// and only when the record of that id says it owned THIS tree: it is
+/// an agent-run, its own `building` names the path as its
+/// `worker_session.local_root` or its gate's `gate_run.worktree`, it is
+/// closed a grace ago, and git has been quiet in the tree the 48h
+/// unpushed window. Every refusal is here — the negative controls the
+/// review asked for first: a person's sentence citing a closed run that
+/// even owned the tree, the ownership form with an instruction after
+/// it, the old free-form sentences the first cut read; then a run whose
+/// record names another tree, a packet that is not an agent-run, an
+/// open run, a close inside the grace, a run with no close time, an id
+/// the record does not hold (which keeps that tree and darkens nothing
+/// else), git moving inside the 48h, and a lock naming no id at all.
+#[test]
+fn an_agent_run_lock_is_released_only_when_its_runs_record_owns_the_tree() {
+    let root = boss_testing::scratch_dir("boss-dsr-named-lock");
+    let _guard = Scratch(root.clone());
+    let yard = Yard::new(&root);
+    // Unpushed and idle 60h, past the 48h window: unlocked, each would
+    // go. The locks alone decide.
+    let cases = [
+        ("agent-done", "agent-run c105ed01"),
+        ("agent-dirty", "agent-run c105ed02"),
+        ("agent-hyphen", "agent-run-c105ed03"),
+        (
+            "agent-uuid",
+            "agent-run c105ed04-0000-4000-8000-0000000000a4",
+        ),
+        (
+            "agent-cites",
+            "keep this checkout: evidence for agent-run c105ed05, which closed; do not remove",
+        ),
+        (
+            "agent-asks",
+            "agent-run c105ed06 - David: keep until the incident review",
+        ),
+        (
+            "agent-prose",
+            "Registered repair builderc105ed07 car55ec, preserving old75ed and ordinary branch history",
+        ),
+        ("agent-elsewhere", "agent-run c105ed08"),
+        ("agent-car", "agent-run c105ed09"),
+        ("agent-open", "agent-run c105ed0a"),
+        ("agent-recent", "agent-run c105ed0b"),
+        ("agent-noat", "agent-run c105ed0c"),
+        ("agent-missing", "agent-run c105ed0d"),
+        ("agent-human", "operator: bisecting, leave it"),
+    ];
+    let trees: Vec<PathBuf> = cases
+        .iter()
+        .map(|(n, reason)| {
+            let t = yard.worktree(n, Some(&format!("fix/{n}")), 60);
+            harness_lock(&yard, &t, reason);
+            t
+        })
+        .collect();
+    let [
+        done,
+        done_dirty,
+        hyphen,
+        uuid,
+        cites,
+        asks,
+        prose,
+        elsewhere,
+        car,
+        open,
+        recent,
+        no_closed_at,
+        missing,
+        human,
+    ] = std::array::from_fn(|i| trees[i].clone());
+    dirty(&done_dirty, 60);
+    // Its run closed long ago and owned it, but git moved in it 20h ago.
+    let busy = yard.worktree("agent-busy", Some("fix/agent-busy"), 20);
+    harness_lock(&yard, &busy, "agent-run c105ed0e");
+    let long_ago = instant_hours_ago(4);
+    let uuid_id = "c105ed04-0000-4000-8000-0000000000a4";
+    write_record(
+        &root,
+        serde_json::json!({
+            "runs": {
+                "c105ed01": "closed", "c105ed02": "closed", "c105ed03": "closed",
+                uuid_id: "closed", "c105ed05": "closed", "c105ed06": "closed",
+                "c105ed07": "closed", "c105ed08": "closed", "c105ed09": "closed",
+                "c105ed0a": "open", "c105ed0b": "closed", "c105ed0c": "closed",
+                "c105ed0e": "closed",
+            },
+            "closed_at": {
+                "c105ed01": long_ago, "c105ed02": long_ago, "c105ed03": long_ago,
+                uuid_id: long_ago, "c105ed05": long_ago, "c105ed06": long_ago,
+                "c105ed07": long_ago, "c105ed08": long_ago, "c105ed09": long_ago,
+                "c105ed0b": instant_hours_ago(1), "c105ed0e": long_ago,
+            },
+            // Each run's own record names the tree its lock is on — even
+            // for the person's sentences, so only the lock's FORM keeps
+            // them — except c105ed08's, which names another tree.
+            "trees": {
+                "c105ed01": path_str(&done), "c105ed02": path_str(&done_dirty),
+                uuid_id: path_str(&uuid), "c105ed05": path_str(&cites),
+                "c105ed06": path_str(&asks), "c105ed07": path_str(&prose),
+                "c105ed08": path_str(&done), "c105ed09": path_str(&car),
+                "c105ed0a": path_str(&open), "c105ed0b": path_str(&recent),
+                "c105ed0c": path_str(&no_closed_at), "c105ed0e": path_str(&busy),
+            },
+            // The hyphen form's run named its tree only through its gate.
+            "gate_trees": {"c105ed03": path_str(&hyphen)},
+            "kinds": {"c105ed09": "ship-a-change"},
+            "missing": ["c105ed0d"],
+        }),
+    );
+    let proc_root = fake_proc(&root, "pause", &[]);
+
+    let out = run(
+        &root,
+        &[
+            ("PROC_ROOT", proc_root.to_str().expect("utf8")),
+            ("STUB_DF_WORK_GB", &under_the_work_floor()),
+        ],
+    );
+    let text = say(&out);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for (tree, why) in [
+        (
+            &done,
+            "the run its lock names owned this tree and closed past the grace",
+        ),
+        (&hyphen, "the hyphen form, the tree named by the run's gate"),
+        (&uuid, "the whole uuid"),
+    ] {
+        assert!(
+            !tree.exists(),
+            "{} is released and removed: {why}, quiet 48h, clean\n{text}",
+            tree.display()
+        );
+    }
+    for (tree, why) in [
+        (
+            &cites,
+            "a person's sentence citing a closed run, even the one that owned the tree, is theirs",
+        ),
+        (
+            &asks,
+            "the ownership form followed by an instruction is a person's sentence",
+        ),
+        (
+            &prose,
+            "a free-form sentence is not the ownership form, whatever its words read as",
+        ),
+        (
+            &elsewhere,
+            "the run's own record names another tree, so it never owned this one",
+        ),
+        (&car, "the id names a packet that is not an agent-run"),
+        (&open, "the run its lock names is open"),
+        (&recent, "its run closed inside the grace"),
+        (
+            &no_closed_at,
+            "a closed run with no close time cannot say how long ago",
+        ),
+        (
+            &missing,
+            "an id the record does not hold names no owner it can read",
+        ),
+        (&human, "a lock that names no run is somebody's, and kept"),
+        (&busy, "git moved in it inside the 48h window"),
+    ] {
+        assert!(tree.exists(), "{} is kept: {why}\n{text}", tree.display());
+    }
+    assert!(
+        done_dirty.exists() && stdout.contains("agent-dirty (2 dirty"),
+        "a released lock only opens the judgement: a dirty tree is kept and named\n{text}"
+    );
+    let listed = git(&yard.repo, 0, &["worktree", "list", "--porcelain"]);
+    for lock in [
+        "locked agent-run c105ed02",
+        "locked keep this checkout: evidence for agent-run c105ed05, which closed; do not remove",
+        "locked agent-run c105ed06 - David: keep until the incident review",
+    ] {
+        assert!(
+            listed.lines().any(|l| l == lock),
+            "a tree the pass KEEPS keeps its lock, word for word: {lock}\n{listed}\n{text}"
+        );
+    }
+    assert!(
+        stdout.lines().any(|l| l.contains("agent-done:")
+            && l.contains("its lock names agent-run c105ed01")
+            && l.contains("names this worktree")),
+        "the release names the run and the record that made it\n{text}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("could not be read"),
+        "an id the record answers it does not hold darkens nothing else\n{text}"
+    );
+    let put = run_step_put(&root, &text);
+    let names = put
+        .split("\"worktrees_released_lock_names\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or_default();
+    let mut names: Vec<&str> = names.split(", ").collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        ["agent-dirty", "agent-done", "agent-hyphen", "agent-uuid"],
+        "the packet names exactly the locks the record released\n{put}\n{text}"
+    );
+    assert!(
+        put.contains("\"worktrees_released_locks\":\"4\"")
+            && put.contains("\"worktrees_kept_locked\":\"11\"")
+            && put.contains("\"worktrees_sor_unread_reason\":\"\""),
+        "the packet counts the released locks apart from the kept ones\n{put}\n{text}"
+    );
+}
+
+/// The release of an `agent-run <id>` lock FAILS CLOSED like the
+/// harness's: a record that cannot be read releases nothing and says so.
+#[test]
+fn a_record_that_cannot_be_read_releases_no_agent_run_lock() {
+    let root = boss_testing::scratch_dir("boss-dsr-named-lock-dark");
+    let _guard = Scratch(root.clone());
+    let yard = Yard::new(&root);
+    let tree = yard.worktree("agent-done", Some("fix/agent-done"), 60);
+    harness_lock(&yard, &tree, "agent-run c105ed01");
+    let gone = abandoned_tree(&yard);
+    write_record(
+        &root,
+        serde_json::json!({
+            "runs": {"c105ed01": "closed"},
+            "closed_at": {"c105ed01": instant_hours_ago(15)},
+            "trees": {"c105ed01": path_str(&tree)},
+        }),
+    );
+    let proc_root = fake_proc(&root, "pause", &[]);
+    let out = run(
+        &root,
+        &[
+            ("PROC_ROOT", proc_root.to_str().expect("utf8")),
+            ("STUB_RECORD_RC", "7"),
+        ],
+    );
+    let text = say(&out);
+    assert!(tree.exists(), "an unread record releases nothing\n{text}");
+    assert!(
+        !gone.exists(),
+        "and the rest of the pass still runs\n{text}"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("could not be read"),
+        "the dark read is said out loud\n{text}"
+    );
+    let put = run_step_put(&root, &text);
+    assert!(
+        put.contains("\"worktrees_released_locks\":\"0\"")
+            && put.contains("\"worktrees_kept_locked\":\"1\""),
+        "the lock itself is what keeps it\n{put}\n{text}"
     );
 }
 
@@ -6733,26 +7114,42 @@ fn plant_artifacts(root: &Path) -> Vec<(PathBuf, Vec<u8>, std::time::SystemTime)
     let work = root.join("work");
     boss_testing::create_dir(&work.join("wt"));
     boss_testing::create_dir(&work.join("repo"));
-    [
-        "home/.codex/scratch/coordinator-x/run-a/snapshot.json",
-        "agent-codex/session-1234abcd/run-0000aaaa/snapshot.json",
-        "home/.codex/sessions/2026/10/16/rollout.jsonl",
-        "home/.claude/projects/-work-boss/session.jsonl",
-    ]
-    .iter()
-    .map(|rel| {
-        let path = work.join(rel);
-        boss_testing::create_dir(path.parent().expect("a parent"));
-        boss_testing::write_file(&path, &format!("evidence of {rel}\n"));
-        touch_at(&path, 72);
-        let meta = std::fs::metadata(&path).expect("stat");
-        (
-            path.clone(),
-            std::fs::read(&path).expect("read"),
-            meta.modified().expect("mtime"),
+    // The policy is the family roster. A new inventory-only family must
+    // exercise the hourly pass too, rather than leave this fixture's copy
+    // of that roster behind (1dd336c9, gate af11e19b).
+    let policy: toml::Value = toml::from_str(
+        &std::fs::read_to_string(
+            boss_testing::repo_root().join("infra/cluster/artifact-lifecycle.toml"),
         )
-    })
-    .collect()
+        .expect("read the versioned policy"),
+    )
+    .expect("the policy is TOML");
+    policy["family"]
+        .as_array()
+        .expect("policy families")
+        .iter()
+        .map(|family| {
+            let mut rel = PathBuf::from(family["root"].as_str().expect("family root"));
+            if family.get("unit_pattern").is_some() {
+                rel.push("session-1234abcd/run-0000aaaa");
+            } else {
+                for depth in 0..family["unit_depth"].as_integer().expect("unit depth") {
+                    rel.push(format!("unit-{depth}"));
+                }
+            }
+            rel.push("snapshot.json");
+            let path = work.join(&rel);
+            boss_testing::create_dir(path.parent().expect("a parent"));
+            boss_testing::write_file(&path, &format!("evidence of {}\n", rel.display()));
+            touch_at(&path, 72);
+            let meta = std::fs::metadata(&path).expect("stat");
+            (
+                path.clone(),
+                std::fs::read(&path).expect("read"),
+                meta.modified().expect("mtime"),
+            )
+        })
+        .collect()
 }
 
 #[test]

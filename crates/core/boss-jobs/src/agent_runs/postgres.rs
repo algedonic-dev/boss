@@ -19,8 +19,8 @@ use super::port::{
 };
 use super::profile::{RunProfile, WorkProfile};
 use super::types::{
-    ADMISSION_WINDOW, AgentRun, NewAgentRun, RateCardRow, RunFilter, RunOutcome, TokenUsage,
-    measure_load, price_run,
+    ADMISSION_WINDOW, AgentRun, CacheWriteOneHourRate, NewAgentRun, RateCardRow, RunFilter,
+    RunOutcome, TokenUsage, measure_load, price_and_capture,
 };
 
 pub struct PgAgentRuns {
@@ -224,7 +224,8 @@ async fn insert_row(
 /// and a list that lived twice would drift the next time a column is
 /// added (CLAUDE.md §9a — `blended_input_share_ppm` was the next time).
 const CARD_COLUMNS: &str = "model, input_usd_micros_per_mtok, output_usd_micros_per_mtok, note, blended_input_share_ppm, \
-     cache_read_usd_micros_per_mtok, cache_write_usd_micros_per_mtok";
+     cache_read_usd_micros_per_mtok, cache_write_usd_micros_per_mtok, \
+     cache_write_1h_usd_micros_per_mtok, cache_write_1h_rate_source, cache_write_1h_rate_observed_on";
 
 fn card_row(row: &sqlx::postgres::PgRow) -> Result<RateCardRow, AgentRunError> {
     let input: i64 = row.try_get("input_usd_micros_per_mtok").map_err(storage)?;
@@ -243,6 +244,19 @@ fn card_row(row: &sqlx::postgres::PgRow) -> Result<RateCardRow, AgentRunError> {
         .try_get("cache_write_usd_micros_per_mtok")
         .map_err(storage)?;
     let n = |v: i64| u64::try_from(v).unwrap_or(0);
+    let cache_write_one_hour = row
+        .try_get::<Option<i64>, _>("cache_write_1h_usd_micros_per_mtok")
+        .map_err(storage)?
+        .map(|rate| {
+            Ok::<_, AgentRunError>(CacheWriteOneHourRate {
+                usd_micros_per_mtok: n(rate),
+                source: row.try_get("cache_write_1h_rate_source").map_err(storage)?,
+                observed_on: row
+                    .try_get("cache_write_1h_rate_observed_on")
+                    .map_err(storage)?,
+            })
+        })
+        .transpose()?;
     Ok(RateCardRow {
         model: row.try_get("model").map_err(storage)?,
         input_usd_micros_per_mtok: n(input),
@@ -251,6 +265,7 @@ fn card_row(row: &sqlx::postgres::PgRow) -> Result<RateCardRow, AgentRunError> {
         blended_input_share_ppm: share.map(n),
         cache_read_usd_micros_per_mtok: cache_read.map(n),
         cache_write_usd_micros_per_mtok: cache_write.map(n),
+        cache_write_one_hour,
     })
 }
 
@@ -295,14 +310,15 @@ impl AgentRunLog for PgAgentRuns {
         };
         // Resolved ONCE, and the run is recorded with it set: the row,
         // the event and the price all read the same word.
-        let run = &NewAgentRun {
+        let mut run = NewAgentRun {
             model: Some(resolve_model(
                 run,
                 agent.as_ref().map(|a| a.default_model.as_str()),
             )?),
             ..run.clone()
         };
-        let priced = price_run(&card, run);
+        let priced = price_and_capture(&card, &mut run);
+        let run = &run;
 
         // Judge the run against its actor's budget and RECORD the
         // judgement (backlog e6b2066f): an over-cap run is a row whose

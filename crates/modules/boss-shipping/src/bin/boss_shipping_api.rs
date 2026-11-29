@@ -95,12 +95,15 @@ async fn main() -> Result<()> {
         )))
     });
 
-    let state = ShippingApiState {
-        shipping,
-        publisher,
-        classes_client,
-        clock,
-    };
+    // The wrapping every module read that asks uses: on a sim instance
+    // a sim caller is authorized at the boundary; everything else is
+    // judged per role (backlog 85e7f10f).
+    let policy = boss_policy_client::SimBypassPolicyClient::from_env(Arc::new(
+        boss_policy_client::ReqwestPolicyClient::new(
+            "shipping",
+            std::env::var("BOSS_POLICY_URL").unwrap_or_else(|_| boss_ports::url("policy")),
+        ),
+    ));
     let roles = Arc::new(boss_policy_client::role_reader::SnapshotRoleReader::new(
         boss_policy_client::role_service::SNAPSHOT_MAX_AGE,
         Arc::new(boss_policy_client::role_reader::MonotonicRoleSnapshotClock),
@@ -114,14 +117,20 @@ async fn main() -> Result<()> {
     let wiring = boss_policy_client::role_service::assemble(
         "shipping",
         "/api/shipping/actor-role-reports",
-        Arc::new(boss_policy_client::ReqwestPolicyClient::new(
-            "shipping",
-            std::env::var("BOSS_POLICY_URL").unwrap_or_else(|_| boss_ports::url("policy")),
-        )),
+        policy,
         roles.clone(),
         mode.clone(),
         boss_events::role_tally::durable("shipping", mode.clone(), Some(&pool)),
     );
+    let state = ShippingApiState {
+        shipping,
+        publisher,
+        classes_client,
+        clock,
+        // Every data read asks it (backlog cda177ef): until 2026-11-29
+        // the reads took no caller, so a Basic guest read every shipment.
+        policy: wiring.policy,
+    };
     let app = shipping_http_router(router(state), wiring.inventory);
     // Sim-origin middleware: extract x-sim-origin header and set the
     // per-request task-local so the publisher inherits the sim
@@ -188,12 +197,18 @@ mod role_inventory_tests {
                     Resource::policy_rule(),
                     Scope::All,
                 )
+                .allow(
+                    "shipment-reader",
+                    Action::Read,
+                    Resource::shipment(),
+                    Scope::All,
+                )
                 .build(),
         );
         let wiring = boss_policy_client::role_service::assemble(
             "shipping",
             "/api/shipping/actor-role-reports",
-            policy,
+            policy.clone(),
             roles,
             Arc::new(boss_policy_client::role_reporting::ReportMode::Report),
             tally.clone(),
@@ -204,6 +219,7 @@ mod role_inventory_tests {
                 publisher: None,
                 classes_client: None,
                 clock: Arc::new(boss_clock_client::WallClockClient),
+                policy,
             }),
             wiring.inventory,
         );
@@ -225,11 +241,27 @@ mod role_inventory_tests {
         )
         .unwrap();
         assert_eq!(health["status"], "ok");
+        // The domain read is mounted and asks policy (cda177ef): no
+        // identity is refused, a grant of read on shipment is answered.
+        let unasked = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/shipping/shipments")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unasked.status(), StatusCode::FORBIDDEN);
+        let mut reader = User::service("reader");
+        reader.role = "shipment-reader".into();
         let items = app
             .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/shipping/shipments")
+                    .header("x-boss-user", serde_json::to_string(&reader).unwrap())
                     .body(Body::empty())
                     .unwrap(),
             )

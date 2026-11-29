@@ -30,11 +30,16 @@ struct StubAssetsClient;
 impl AssetsClient for StubAssetsClient {
     async fn open_ticket_count_for_account(
         &self,
+        _caller: &boss_policy_client::User,
         _account_id: &str,
     ) -> Result<u64, AssetsClientError> {
         Ok(0)
     }
-    async fn active_asset_count_for_sku(&self, _sku: &str) -> Result<u64, AssetsClientError> {
+    async fn active_asset_count_for_sku(
+        &self,
+        _caller: &boss_policy_client::User,
+        _sku: &str,
+    ) -> Result<u64, AssetsClientError> {
         Ok(0)
     }
 }

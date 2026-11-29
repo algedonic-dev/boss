@@ -558,6 +558,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "boss-core",
+ "boss-policy-client",
  "reqwest 0.12.28",
  "serde_json",
  "tokio",
@@ -787,6 +788,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "percent-encoding",
+ "proc-macro2",
  "regex",
  "reqwest 0.12.28",
  "rsa",
@@ -795,6 +797,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "sqlx",
+ "syn 2.0.118",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -924,6 +927,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "boss-ports",
  "boss-testing",
  "chrono",
  "hex",
@@ -1230,6 +1234,7 @@ dependencies = [
  "boss-nats",
  "boss-policy-client",
  "boss-ports",
+ "boss-subject-kinds",
  "boss-subject-kinds-client",
  "boss-testing",
  "chrono",
@@ -1279,6 +1284,7 @@ dependencies = [
  "futures",
  "hex",
  "http-body-util",
+ "reqwest 0.12.28",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -1673,9 +1679,11 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "boss-core",
+ "boss-policy-client",
  "chrono",
  "reqwest 0.12.28",
  "serde",
+ "serde_json",
  "tokio",
 ]
 
@@ -1782,6 +1790,8 @@ dependencies = [
  "tokio",
  "toml 1.1.2+spec-1.1.0",
  "tower",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
  "yaml_serde",
 ]

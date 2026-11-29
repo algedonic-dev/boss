@@ -12,6 +12,21 @@ import subprocess
 import json
 
 
+def tool_on_path(name):
+    """Where this host keeps `name`, off the PATH it was run with.
+
+    The gate's image, the dev worker and the GitHub mirror install bun and
+    rustc in different places; a literal of the image's paths failed every
+    publish on the mirror (backlog 7003580b). A missing tool raises, naming
+    it and where it was looked for: the control that needs it then fails,
+    never skips.
+    """
+    found = shutil.which(name)
+    if found is None:
+        raise FileNotFoundError(name + " is not on PATH (" + os.environ.get("PATH", "") + ")")
+    return os.path.abspath(found)
+
+
 def write_bun_lifecycle_fixture(work):
     """A zero-dependency, offline hook using only caller-generated fake paths.
 

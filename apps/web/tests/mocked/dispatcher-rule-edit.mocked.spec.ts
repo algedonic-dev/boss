@@ -103,6 +103,7 @@ const RULES_PAYLOAD = {
     { name: TENANT_RULE, on_event: 'jobs.job.closed', when: 'kind = "converge"', do: [{ handler: 'jobs.complete-step', args: {} }], version: 1, status: 'active', why: null, authored: false, source: 'tenant:algedonic' },
   ],
   handler_emits: { 'jobs.auto-park': ['jobs.car.filed'], 'cadence.silence-sweep': [], 'jobs.complete-step': ['jobs.step.completed'] },
+  handler_names: ['cadence.silence-sweep', 'jobs.complete-step', 'tenant.registered'],
   system_edges: [],
   authored_registry: { dir: '/opt/boss/infra/dispatcher/rules', rules: 2, error: null },
 };
@@ -205,9 +206,12 @@ async function idle(page: Page): Promise<void> {
 
 test.describe('/engineering/registry/rules/:ruleName — Validate', () => {
   test('ok paints Valid, and the body is the spec with no source', async ({ page }) => {
-    const h = await install(page, { rule: TENANT_RULE, versions: [TENANT_V1], validate: { status: 200, body: { ok: true, error: null } } });
+    const h = await install(page, { rule: TENANT_RULE, versions: [TENANT_V1], validate: { status: 200, body: { ok: true, error: null, handler_names_checked: true } } });
     await open(page, TENANT_RULE);
 
+    await expect(page.getByLabel('Handler')).toHaveAttribute('list', 'rule-handlers');
+    await expect(page.locator('#rule-handlers option[value="tenant.registered"]')).toHaveCount(1);
+    await expect(page.locator('#rule-handlers option[value="jobs.auto-park"]')).toHaveCount(0);
     await button(page, 'Validate').click();
     await expect(page.getByText('✓ Valid')).toHaveCount(1);
     await idle(page);
@@ -218,6 +222,15 @@ test.describe('/engineering/registry/rules/:ruleName — Validate', () => {
         body: { name: TENANT_RULE, on_event: 'jobs.job.closed', when: 'kind = "converge"', do: [{ handler: 'jobs.complete-step', args: {} }] },
       },
     ]);
+  });
+
+  test('a syntax-only verdict does not mark the handlers valid', async ({ page }) => {
+    await install(page, { rule: EVENT_RULE, versions: [EVENT_V1, EVENT_V2], validate: { status: 200, body: { ok: true, error: null, handler_names_checked: false } } });
+    await open(page, EVENT_RULE);
+
+    await button(page, 'Validate').click();
+    await expect(page.getByText('Syntax valid. Handler names were not checked.')).toHaveCount(1);
+    await expect(page.getByText('✓ Valid')).toHaveCount(0);
   });
 
   test('a parse error paints the parser’s words', async ({ page }) => {
@@ -282,7 +295,7 @@ test.describe('/engineering/registry/rules/:ruleName — Save draft', () => {
       versions: [SCHEDULE_V1],
       after: [SCHEDULE_V1, draft],
       draft: { status: 201, body: draft },
-      validate: { status: 200, body: { ok: true, error: null } },
+      validate: { status: 200, body: { ok: true, error: null, handler_names_checked: true } },
     });
     await open(page, SCHEDULE_RULE);
 
@@ -341,7 +354,7 @@ test.describe('/engineering/registry/rules/:ruleName — Save draft', () => {
     const h = await install(page, {
       rule: EVENT_RULE,
       versions: [EVENT_V1, delayed],
-      validate: { status: 200, body: { ok: true, error: null } },
+      validate: { status: 200, body: { ok: true, error: null, handler_names_checked: true } },
       draft: { status: 201, body: { ...delayed, version: 3, status: 'draft', delay: null } },
     });
     await open(page, EVENT_RULE);

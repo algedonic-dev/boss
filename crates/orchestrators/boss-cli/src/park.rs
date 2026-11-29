@@ -26,10 +26,9 @@
 //! THE REFUSAL IS THE FEATURE. "No receipt, no ride" stops being a
 //! discipline someone remembers and becomes something the verb enforces.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use boss_jobs::car::{
-    Receipt, building_car_for, car_body, finish_writes, parked_car_for, regate_patch,
-    triage_on_park,
+    Receipt, building_car_for, car_body, finish_writes, parked_car_for, triage_on_park,
 };
 // `json!` is no longer needed out here: the step bodies a park writes are
 // built by `car::finish_writes` in core. The test module still builds
@@ -364,76 +363,189 @@ pub(crate) fn resolve_job_id(candidates: &[Value], given: &str) -> Result<String
 /// dispatcher's auto-park handler so the two park paths cannot disagree,
 /// and idempotent — an item a person already routed is left alone.
 ///
-/// NOTHING HERE FAILS THE PARK. The car is filed by the time this runs;
-/// a write that cannot land costs a printed line saying what to do by
-/// hand, which is also the warning the builder wanted at park time.
+/// The car is already filed. A refusal leaves it filed and records
+/// where routing stopped on that car, through a single metadata merge.
 pub(crate) async fn route_linked_item(
-    http: &crate::machine_http::MachineClient,
+    wire: &crate::steps::Wire,
     item_id: &str,
     car_id: &str,
     branch: &str,
-    // The verb saying it, so the line reads as the verb the operator
-    // actually ran. `boss car open` routes the item too — the item's
-    // `build` step opens when the build STARTS, not when it succeeds —
-    // and shares this write rather than copying it (CLAUDE.md §9a).
     verb: &str,
+    now: chrono::DateTime<chrono::Utc>,
 ) {
-    let item = match crate::sor_client::api(
-        http,
+    route_linked_item_with_warning(wire, item_id, car_id, branch, verb, now, |line| {
+        eprintln!("{line}");
+    })
+    .await;
+}
+
+async fn route_linked_item_with_warning(
+    wire: &crate::steps::Wire,
+    item_id: &str,
+    car_id: &str,
+    branch: &str,
+    verb: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    mut warn: impl FnMut(String),
+) {
+    let (phase, failure) = match try_route_linked_item(wire, item_id, car_id, branch).await {
+        Ok(Some(item)) => {
+            println!("{}", routed_line(verb, &item));
+            return;
+        }
+        Ok(None) => return,
+        Err(failure) => failure,
+    };
+    warn(format!(
+        "boss {verb}: car {car_id} is filed; linked item {item_id} was not confirmed routed \
+         to build ({phase}): {}",
+        failure.reason
+    ));
+    // This is a historical failure witness. Successful refreshes merge
+    // their own keys and leave it intact. The reply body may describe a
+    // packet with a different audience, so it never rides the car.
+    let receipt = serde_json::json!({
+        "manual_linked_item_routing_refusal": {
+            "item": uuid::Uuid::parse_str(item_id).ok(),
+            "at": now,
+            "verb": verb,
+            "phase": phase,
+            "refusal": failure.refusal,
+            "triage_merge_acknowledged": phase == "complete-triage",
+        }
+    });
+    if let Err(error) = wire.patch_job_metadata(car_id, receipt).await {
+        warn(format!(
+            "boss {verb}: could not confirm recording the linked-item routing refusal on \
+             car {car_id}; the car remains filed: {error}"
+        ));
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "category", rename_all = "kebab-case")]
+enum LinkRoutingRefusal {
+    InvalidLink,
+    RequestFailed,
+    InvalidResponse,
+    HttpRefusal {
+        status: u16,
+    },
+    #[serde(rename = "step_changed")]
+    StepChanged {
+        status: u16,
+    },
+}
+
+// The request diagnostic stays with the operator. Only the refusal category
+// and available status are serialized onto the car.
+struct LinkRoutingFailure {
+    refusal: LinkRoutingRefusal,
+    reason: anyhow::Error,
+}
+
+async fn link_route_answer(
+    wire: &crate::steps::Wire,
+    method: reqwest::Method,
+    path: &str,
+    payload: Option<Value>,
+) -> Result<Option<Value>, LinkRoutingFailure> {
+    let (status, body) = wire
+        .call_answering(method.clone(), path, payload)
+        .await
+        .map_err(|reason| LinkRoutingFailure {
+            refusal: LinkRoutingRefusal::RequestFailed,
+            reason,
+        })?;
+    if !status.is_success() {
+        let status_code = status.as_u16();
+        let refusal = if status == reqwest::StatusCode::CONFLICT
+            && serde_json::from_slice::<Value>(&body)
+                .is_ok_and(|body| boss_jobs::step_metadata_write::is_step_race(&body))
+        {
+            LinkRoutingRefusal::StepChanged {
+                status: status_code,
+            }
+        } else {
+            LinkRoutingRefusal::HttpRefusal {
+                status: status_code,
+            }
+        };
+        return Err(LinkRoutingFailure {
+            refusal,
+            reason: crate::sor_client::http_refusal("jobs api", &method, path, status, &body),
+        });
+    }
+    let body = std::str::from_utf8(&body).map_err(|error| LinkRoutingFailure {
+        refusal: LinkRoutingRefusal::InvalidResponse,
+        reason: anyhow::anyhow!("{method} {path} returned an unreadable response: {error}"),
+    })?;
+    crate::sor_client::success_answer("jobs api", &method, path, status, body).map_err(|reason| {
+        LinkRoutingFailure {
+            refusal: LinkRoutingRefusal::InvalidResponse,
+            reason,
+        }
+    })
+}
+
+async fn try_route_linked_item(
+    wire: &crate::steps::Wire,
+    item_id: &str,
+    car_id: &str,
+    branch: &str,
+) -> Result<Option<Value>, (&'static str, LinkRoutingFailure)> {
+    let item_id = uuid::Uuid::parse_str(item_id)
+        .map_err(|reason| {
+            (
+                "validate-link",
+                LinkRoutingFailure {
+                    refusal: LinkRoutingRefusal::InvalidLink,
+                    reason: reason.into(),
+                },
+            )
+        })?
+        .to_string();
+    let item = link_route_answer(
+        wire,
         reqwest::Method::GET,
         &format!("/api/jobs/{item_id}"),
         None,
     )
     .await
-    {
-        Ok(Some(item)) => item,
-        Ok(None) => return,
-        Err(e) => {
-            // No packet in hand yet, so no kind to name it by.
-            let id8 = &item_id[..8.min(item_id.len())];
-            println!(
-                "boss {verb}: could not read packet {id8} to route it ({e}) — \
-                 the car is filed; triage the packet to `build` by hand or its build step \
-                 never opens"
-            );
-            return;
-        }
-    };
+    .map_err(|err| ("read-item", err))?
+    .filter(|item| item.get("id").and_then(Value::as_str) == Some(item_id.as_str()))
+    .ok_or_else(|| {
+        (
+            "read-item",
+            LinkRoutingFailure {
+                refusal: LinkRoutingRefusal::InvalidResponse,
+                reason: anyhow::anyhow!("the Jobs response did not identify the linked item"),
+            },
+        )
+    })?;
     let Some(write) = triage_on_park(&item, car_id, branch) else {
-        return;
+        return Ok(None);
     };
-    // The route through the step merge door, THEN a status-only PUT — a
-    // PUT carrying metadata replaces the step's stored keys wholesale, so
-    // the old read-then-PUT dropped anything written between the two
-    // (backlog e39a9d2a). Merge first: the step's required-at-done fields
-    // are validated on the flip.
-    let routed = match crate::sor_client::api(
-        http,
+    // Required-at-done fields must land before the status-only completion.
+    let merge_path = write.merge_path(&item_id);
+    let status_path = write.status_path(&item_id);
+    link_route_answer(
+        wire,
         reqwest::Method::PATCH,
-        &write.merge_path(item_id),
-        Some(write.metadata.clone()),
+        &merge_path,
+        Some(write.metadata),
     )
     .await
-    {
-        Ok(_) => {
-            crate::sor_client::api(
-                http,
-                reqwest::Method::PUT,
-                &write.status_path(item_id),
-                Some(write.status_body),
-            )
-            .await
-        }
-        Err(e) => Err(e),
-    };
-    match routed {
-        Ok(_) => println!("{}", routed_line(verb, &item)),
-        Err(e) => println!(
-            "boss {verb}: could not route {} to `build` ({e}) — \
-             the car is filed; triage it by hand or its build step never opens",
-            packet_name(&item)
-        ),
-    }
+    .map_err(|err| ("merge-triage", err))?;
+    link_route_answer(
+        wire,
+        reqwest::Method::PUT,
+        &status_path,
+        Some(write.status_body),
+    )
+    .await
+    .map_err(|err| ("complete-triage", err))?;
+    Ok(Some(item))
 }
 
 /// How a park NAMES the packet its car links: the kind READ OFF THE
@@ -479,6 +591,102 @@ pub(crate) fn proof_for_park(
         Some(why) => bail!("boss park: {branch}: {why}"),
         None => Ok(proof),
     }
+}
+
+/// What a refresh whose hold moved left behind.
+const UNREFRESHED: &str = "the receipt was not refreshed. Nothing was written";
+
+/// What finishing a car opened at build start left behind.
+const UNFINISHED: &str = "its gate step was not finished. Only the proof the green stated, when \
+                          it stated one, was written";
+
+/// Carry `car_id`'s review hold to `head`, only while the review step
+/// still reads as it was judged (`boss_jobs::car::CarriedHold`). A step
+/// that moved is refused, naming what this park `left`.
+async fn carry_review_hold(
+    door: &dyn crate::car_retire::Door,
+    car_id: &str,
+    hold: boss_jobs::car::CarriedHold,
+    head: &str,
+    left: &str,
+) -> Result<()> {
+    let id8 = &car_id[..8.min(car_id.len())];
+    let head12 = &head[..12.min(head.len())];
+    let landed = crate::car_retire::patch_step_metadata_expecting(
+        door,
+        car_id,
+        &hold.step_id,
+        hold.body,
+        &hold.judged,
+    )
+    .await
+    .context("carrying the car's review hold to the green's head before its receipt")?;
+    if landed == crate::car_retire::Judged::Moved {
+        bail!(
+            "boss park: REFUSED — car {id8}'s review step changed after this park read it: its \
+             hold or hold_sha is no longer the one judged, so the hold was not carried to \
+             {head12} and {left}. Run `boss park` again to judge the hold it carries now \
+             (backlog 34d62912)."
+        );
+    }
+    println!(
+        "boss park: HELD — car {id8}'s review hold stands, now at {head12}: a review of that head \
+         releases it (`boss review`, then `boss release --review`)"
+    );
+    Ok(())
+}
+
+/// Refresh the parked `car` in place with the fresh green `receipt`: the
+/// re-gate (`boss_jobs::car::regate`, the one builder shared with the
+/// auto-park handler and `boss rerail --finish`) plus `extra`, the park's
+/// own stamps. Through a [`crate::car_retire::Door`], so a test drives it
+/// against the real router.
+///
+/// A REFRESH CARRIES THE CAR'S REVIEW HOLD TO THE HEAD IT REFRESHED
+/// (backlog 34d62912). This verb wrote the receipt alone, so `hold_sha`
+/// stayed at the head the old review read, and `boss dispatch` found that
+/// review's CHANGES standing there and admitted a repair on a car whose
+/// repair was in and owed a review. The hold's head lands first and only
+/// on the hold it was judged on: a step that moved since refuses it and
+/// nothing is written. A hold bound to no head, a person's, a red
+/// train's or an unread diff's, is not a review's and is never written.
+pub(crate) async fn refresh_in_place(
+    door: &dyn crate::car_retire::Door,
+    car: &Value,
+    receipt: &Receipt,
+    note: &str,
+    delivery_channel: Option<&str>,
+    extra: serde_json::Map<String, Value>,
+) -> Result<()> {
+    let id = car.get("id").and_then(Value::as_str).unwrap_or_default();
+    let id8 = &id[..8.min(id.len())];
+    let head12 = &receipt.head[..12.min(receipt.head.len())];
+    let boss_jobs::car::Regate { mut patch, hold } =
+        boss_jobs::car::regate(car, receipt, note, delivery_channel);
+    let carried = hold.is_some();
+    if let Some(hold) = hold {
+        carry_review_hold(door, id, hold, &receipt.head, UNREFRESHED).await?;
+    }
+    if let Some(m) = patch.as_object_mut() {
+        m.extend(extra);
+    }
+    door.send(
+        reqwest::Method::PATCH,
+        &format!("/api/jobs/{id}/metadata"),
+        Some(patch),
+    )
+    .await
+    .with_context(|| {
+        if carried {
+            format!(
+                "refreshing car {id8}'s receipt; its review hold was already carried to {head12} \
+                 and stands — run `boss park` again to refresh the receipt"
+            )
+        } else {
+            format!("refreshing car {id8}'s receipt")
+        }
+    })?;
+    Ok(())
 }
 
 /// File a car for `branch` and fill it up to `review`.
@@ -576,6 +784,10 @@ pub(crate) async fn run(
             Some(full)
         }
     };
+    let route_wire = backlog_item
+        .as_ref()
+        .map(|_| crate::steps::Wire::live())
+        .transpose()?;
 
     // A RE-GATE REFRESHES THE PARKED CAR; IT DOES NOT FILE A TWIN.
     // Measured 2026-09-05 (backlog d052afad): the dock held 10 cars for
@@ -624,6 +836,17 @@ pub(crate) async fn run(
                 "boss park: DRY would refresh the receipt on parked car {id8} \
                  (regate_receipt), not file a second"
             );
+            // And the review hold the refresh would carry first.
+            if let Some(hold) = boss_jobs::car::carried_hold(car, &receipt.head) {
+                println!(
+                    "boss park: DRY would carry car {id8}'s review hold to {}: PATCH \
+                     /api/jobs/{id}/steps/{}/metadata {}, only while it reads {}",
+                    &receipt.head[..12.min(receipt.head.len())],
+                    hold.step_id,
+                    hold.body,
+                    Value::Object(hold.judged)
+                );
+            }
             return Ok(());
         }
         let note = format!(
@@ -637,34 +860,43 @@ pub(crate) async fn run(
         // The re-gate's prose rides the job too (c30e6276): the steps
         // that hold the first park's words are frozen, and the car's
         // account of itself is what the operator reads.
-        let mut patch = regate_patch(&receipt, &note, dc.as_deref());
-        if let Some(m) = patch.as_object_mut() {
-            m.extend(boss_jobs::car::regate_prose(
-                summary, excludes, test, verified,
-            ));
-            // The tiers the re-gated diff touches (ba429e7f), re-read
-            // beside the channel for the same reason the channel is.
-            m.extend(crate::channels::tier_stamps_for(branch));
-            // The proof the green stated replaces the car's, as the
-            // auto-park refresh does; a bare green writes none.
-            m.extend(proof.clone());
-        }
-        crate::sor_client::api(
-            &http,
-            reqwest::Method::PATCH,
-            &format!("/api/jobs/{id}/metadata"),
-            Some(patch),
+        let mut extra = boss_jobs::car::regate_prose(summary, excludes, test, verified);
+        // The tiers the re-gated diff touches (ba429e7f), re-read
+        // beside the channel for the same reason the channel is.
+        extra.extend(crate::channels::tier_stamps_for(branch));
+        // The proof the green stated replaces the car's, as the
+        // auto-park refresh does; a bare green writes none.
+        extra.extend(proof.clone());
+        refresh_in_place(
+            &crate::car_retire::Http(&http),
+            car,
+            &receipt,
+            &note,
+            dc.as_deref(),
+            extra,
         )
         .await?;
         println!(
             "boss park: car {id8} was already parked for {branch} — receipt refreshed \
              (regate_receipt), no second car"
         );
+        // The re-gate a red train owed the car, paid by this green or not
+        // (backlog 316f50d4): decided on the car as read above, sent after
+        // the receipt it answers, and landing only while the car still
+        // carries the marker judged (review a1ae0317).
+        let payment = boss_jobs::car::regate_owed_payment(car, &receipt, uuid::Uuid::new_v4());
+        match crate::rerail::pay_owed_regate(&crate::car_retire::Http(&http), car, payment.as_ref())
+            .await
+        {
+            Some(Ok(note)) => println!("boss park: {note}"),
+            Some(Err(note)) => eprintln!("boss park: {note}"),
+            None => {}
+        }
         // A re-gate restates the route too: the item may still be
         // un-triaged from the first park, and a second pass over one
         // already routed writes nothing.
-        if let Some(item) = backlog_item.as_deref() {
-            route_linked_item(&http, item, &id, branch, "park").await;
+        if let (Some(item), Some(wire)) = (backlog_item.as_deref(), &route_wire) {
+            route_linked_item(wire, item, &id, branch, "park", now).await;
         }
         return Ok(());
     }
@@ -755,6 +987,19 @@ pub(crate) async fn run(
     .await?
     .ok_or_else(|| anyhow::anyhow!("could not read back car {car}"))?;
 
+    // A review held before its gate finished follows this green too, as
+    // the auto-park adopt and `boss rerail --finish` carry it (34d62912).
+    if let Some(hold) = boss_jobs::car::carried_hold(&job, &receipt.head) {
+        carry_review_hold(
+            &crate::car_retire::Http(&http),
+            &car,
+            hold,
+            &receipt.head,
+            UNFINISHED,
+        )
+        .await?;
+    }
+
     // The writes are decided in core, shared with the auto-park handler,
     // and SKIP whatever the open already completed — the step API refuses
     // a metadata write to a completed step, so re-sending `scope` would
@@ -792,8 +1037,8 @@ pub(crate) async fn run(
 
     // THE CAR IS THE ITEM'S BUILD — say so on the item, last, so a
     // failure here costs the routing and not the car.
-    if let Some(item) = backlog_item.as_deref() {
-        route_linked_item(&http, item, &car, branch, "park").await;
+    if let (Some(item), Some(wire)) = (backlog_item.as_deref(), &route_wire) {
+        route_linked_item(wire, item, &car, branch, "park", now).await;
     }
 
     Ok(())
@@ -803,6 +1048,346 @@ pub(crate) async fn run(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    const ROUTE_ITEM: &str = "a8941aac-2c7d-4223-b352-a3b41aa7756e";
+    const ROUTE_CAR: &str = "eb34c0bd-0757-4210-ad08-ad0518ad6147";
+    const TRIAGE_STEP: &str = "96086528-44e1-4dfc-90c0-fe58b8575c35";
+
+    fn route_item(disposition: Value) -> String {
+        json!({
+            "id": ROUTE_ITEM,
+            "kind": "backlog-item",
+            "status": "open",
+            "steps": [{"spec_slug":"triage","id":TRIAGE_STEP,"status":"ready","metadata":disposition}],
+        })
+        .to_string()
+    }
+
+    // -- a refresh carries the review hold it found (34d62912) ----------
+    //
+    // Against the REAL jobs router over an in-memory store (the fixture
+    // `boss rerail --finish` is tested on), so the merge door itself
+    // judges the write. The car is read by the query `all_open_cars`
+    // sends, the row a live park decides on.
+
+    const PARKED_BRANCH: &str = "feat/binding-plate-claims-lamps-car5";
+    const REFRESHED_TO: &str = crate::rerail::tests::REFRESHED_TO;
+
+    /// A car held by `review_md`, refreshed by a park onto the green at
+    /// [`REFRESHED_TO`] with `race` landing on its review step after the
+    /// park's read. The answer, and the car after.
+    async fn refreshed(review_md: Value, race: Option<Value>) -> (Result<()>, Value) {
+        use crate::car_retire::Door;
+        let (base, car_id, step_id) = crate::rerail::tests::served_held_car(review_md).await;
+        let wire = crate::rerail::tests::signed_wire(base);
+        let cars = crate::train::rows(
+            wire.send(
+                reqwest::Method::GET,
+                "/api/jobs?kind=ship-a-change&status=open&full=true&limit=500&offset=0",
+                None,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let car = parked_car_for(&cars, PARKED_BRANCH).expect("the car is at the dock");
+        if let Some(race) = race {
+            wire.send(
+                reqwest::Method::PATCH,
+                &format!("/api/jobs/{car_id}/steps/{step_id}/metadata"),
+                Some(race),
+            )
+            .await
+            .unwrap();
+        }
+        let receipt = Receipt {
+            raw: json!({"verdict": "green", "head": REFRESHED_TO, "mode": "full", "fails": []})
+                .to_string(),
+            head: REFRESHED_TO.into(),
+            mode: "full".into(),
+        };
+        let extra = boss_jobs::car::regate_prose("now does x", "", "", "");
+        let answer = refresh_in_place(&wire, car, &receipt, "re-gated", None, extra).await;
+        let after = crate::car_retire::read_via(&wire, &car_id).await.unwrap();
+        (answer, after)
+    }
+
+    fn review_md(car: &Value) -> Value {
+        boss_jobs::car_release::review_step(car)
+            .and_then(|s| s.get("metadata"))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The defect: the receipt moved to the green's head and the hold
+    /// stayed at the head the old review read.
+    #[tokio::test]
+    async fn a_park_refresh_carries_the_review_hold_to_the_green_head() {
+        let held = crate::rerail::tests::held_review_md();
+        let (answer, car) = refreshed(held.clone(), None).await;
+        answer.expect("the refresh lands");
+        let mut expected = held;
+        expected[boss_jobs::car::HOLD_SHA] = json!(REFRESHED_TO);
+        assert_eq!(review_md(&car), expected, "the head alone moved");
+        assert!(
+            car["metadata"]["regate_receipt"]
+                .to_string()
+                .contains(REFRESHED_TO)
+        );
+        assert_eq!(car["metadata"]["regate_summary"], "now does x");
+    }
+
+    /// And `boss dispatch` then reads a car that owes a REVIEW, where the
+    /// unmoved hold read as a repair still owed (backlog 31376c5f). The
+    /// control is the same car and review before the refresh.
+    #[tokio::test]
+    async fn a_park_refresh_of_a_held_car_owes_a_review_and_not_a_repair() {
+        let held_at = crate::rerail::tests::HELD_AT;
+        const REVIEWER: &str = "8c30cbc7-0000-4000-8000-000000000000";
+        let mut held = crate::rerail::tests::held_review_md();
+        held.as_object_mut()
+            .unwrap()
+            .remove(boss_jobs::car::RELEASE);
+        held["agent_run"] = json!(REVIEWER);
+        let (answer, after) = refreshed(held.clone(), None).await;
+        answer.expect("the refresh lands");
+        let review = json!({
+            "id": REVIEWER, "kind": "agent-run",
+            "metadata": {
+                "packet": after["id"], "step": boss_jobs::car::REVIEW_SLUG,
+                "review": crate::review_verdict::review_record(
+                    &after, held_at, "changes", "B1: wrong", "t"),
+            },
+        });
+        let mut before = after.clone();
+        for step in before["steps"].as_array_mut().unwrap() {
+            step["metadata"] = held.clone();
+        }
+        // Asked at the head the hold names, the reading both dispatch
+        // doors give a held car (`dispatch::review_head`).
+        let owed = |car: &Value| {
+            let held_at = boss_jobs::car_release::hold_sha(car).expect("a review hold");
+            crate::dispatch::repair_owed_at_head(car, &review, held_at)
+        };
+        let repair = owed(&before).expect("the control: at the reviewed head a repair is owed");
+        assert_eq!(repair.head, held_at);
+        let why = owed(&after).expect_err("a review is owed");
+        let offer = format!(
+            "boss dispatch {} --step review",
+            after["id"].as_str().unwrap()
+        );
+        assert_eq!(why.lines().last().map(str::trim), Some(offer.as_str()));
+    }
+
+    /// A HOLD THAT IS NOT A REVIEW'S IS NOT TOUCHED: a person's, a red
+    /// train's and an unread diff's name no head, and a park refresh
+    /// leaves every key of each where it was. A STOP placed over a review
+    /// hold keeps its reason, its marker and its releaser; only the head
+    /// of the review under it moves (8bd1bcf5), as at the other doors.
+    #[tokio::test]
+    async fn a_park_refresh_leaves_a_persons_a_red_trains_and_an_unread_diffs_hold_alone() {
+        use boss_jobs::car::{HOLD_SHA, OPERATOR_STOP, RELEASER, judged_red_hold_head};
+        let unread =
+            crate::mutating_verb::Judgement::Unread("the car's head could not be read".into())
+                .hold_reason()
+                .expect("an unread diff holds");
+        for hold in [
+            json!({ "hold": "David reads this one first" }),
+            json!({ "hold": "operator STOP", OPERATOR_STOP: true, RELEASER: "emp-david" }),
+            json!({ "hold": judged_red_hold_head("34ee0219") }),
+            json!({ "hold": unread }),
+            json!({ "hold": "blank head", HOLD_SHA: "  " }),
+        ] {
+            let (answer, car) = refreshed(hold.clone(), None).await;
+            answer.expect("the refresh lands");
+            assert_eq!(review_md(&car), hold, "unchanged by the refresh");
+            assert!(car["metadata"].get("regate_receipt").is_some(), "{hold}");
+        }
+        let mut stopped = json!({ "hold": "operator STOP", OPERATOR_STOP: true,
+                                  RELEASER: "emp-david",
+                                  HOLD_SHA: crate::rerail::tests::HELD_AT });
+        let (answer, car) = refreshed(stopped.clone(), None).await;
+        answer.expect("the refresh lands");
+        stopped[HOLD_SHA] = json!(REFRESHED_TO);
+        assert_eq!(review_md(&car), stopped);
+    }
+
+    /// The race: the hold this park read was released or replaced before
+    /// it wrote. It refuses in words and writes nothing, so no `hold_sha`
+    /// is left beside no hold and no person's hold is bound to a head a
+    /// reviewer could release.
+    #[tokio::test]
+    async fn a_park_refresh_does_not_rebind_a_hold_that_moved_after_its_read() {
+        use boss_jobs::car::{HOLD_SHA, OPERATOR_STOP, RELEASE};
+        let held_at = crate::rerail::tests::HELD_AT;
+        for race in [
+            json!({ "hold": null, RELEASE: { "sha": held_at, "review": "7cb2438c" } }),
+            json!({ "hold": "David reads this one first", OPERATOR_STOP: true }),
+            json!({ "hold": boss_jobs::car::judged_red_hold_head("34ee0219"), HOLD_SHA: null }),
+        ] {
+            let mut expected = crate::rerail::tests::held_review_md();
+            let md = expected.as_object_mut().unwrap();
+            md.extend(race.as_object().unwrap().clone());
+            md.retain(|_, v| !v.is_null());
+            let (answer, car) =
+                refreshed(crate::rerail::tests::held_review_md(), Some(race.clone())).await;
+            let said = format!("{:#}", answer.expect_err("the hold moved since the read"));
+            assert!(
+                said.contains("changed") && said.contains("Nothing was written"),
+                "{said}"
+            );
+            assert_eq!(review_md(&car), expected, "{race}");
+            assert!(car["metadata"].get("regate_receipt").is_none(), "{car}");
+        }
+    }
+
+    async fn route_requests(answers: Vec<(&str, String)>) -> (Vec<String>, Vec<String>) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let answers: Vec<_> = answers
+            .into_iter()
+            .map(|(status, body)| (status.to_owned(), body))
+            .collect();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for (status, body) in answers {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                requests.push(crate::sor_client::stub::read_request(&mut socket).await);
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+            requests
+        });
+        let caller = crate::identity::resolve_from(Some("agent-test".into()), None);
+        let wire = crate::steps::Wire::at(base, caller).unwrap();
+        let at = "2026-11-26T19:00:00Z".parse().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut warnings = Vec::new();
+            route_linked_item_with_warning(
+                &wire,
+                ROUTE_ITEM,
+                ROUTE_CAR,
+                "fix/example",
+                "park",
+                at,
+                |line| warnings.push(line),
+            )
+            .await;
+            (server.await.unwrap(), warnings)
+        })
+        .await
+        .expect("routing should make exactly the scripted requests")
+    }
+
+    #[tokio::test]
+    async fn manual_route_records_a_refused_completion_without_copying_its_body() {
+        let (requests, warnings) = route_requests(vec![
+            ("200 OK", route_item(json!({}))),
+            ("204 No Content", String::new()),
+            (
+                "409 Conflict",
+                json!({"code":"step_changed","detail":"Linked item note"}).to_string(),
+            ),
+            ("204 No Content", String::new()),
+        ])
+        .await;
+        assert!(requests[0].starts_with(&format!("GET /api/jobs/{ROUTE_ITEM} ")));
+        assert!(requests[1].starts_with(&format!(
+            "PATCH /api/jobs/{ROUTE_ITEM}/steps/{TRIAGE_STEP}/metadata "
+        )));
+        assert!(
+            requests[2].starts_with(&format!("PUT /api/jobs/{ROUTE_ITEM}/steps/{TRIAGE_STEP} "))
+        );
+        assert_eq!(request_body(&requests[2]), json!({"status":"completed"}));
+        assert!(requests[3].starts_with(&format!("PATCH /api/jobs/{ROUTE_CAR}/metadata ")));
+        assert_eq!(
+            request_body(&requests[3]),
+            json!({
+                "manual_linked_item_routing_refusal": {
+                    "item": ROUTE_ITEM, "verb": "park", "at": "2026-11-26T19:00:00Z",
+                    "phase": "complete-triage", "refusal": {"category": "step_changed", "status": 409},
+                    "triage_merge_acknowledged": true,
+                }
+            })
+        );
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("Linked item note"), "{warnings:?}");
+    }
+
+    #[tokio::test]
+    async fn manual_route_stops_at_a_refused_merge_even_if_recording_also_fails() {
+        let (requests, warnings) = route_requests(vec![
+            ("200 OK", route_item(json!({}))),
+            (
+                "422 Unprocessable Content",
+                json!({"error":"invalid disposition"}).to_string(),
+            ),
+            (
+                "422 Unprocessable Content",
+                json!({"error":"invalid witness"}).to_string(),
+            ),
+        ])
+        .await;
+        let body = request_body(&requests[2]);
+        assert!(requests[2].starts_with(&format!("PATCH /api/jobs/{ROUTE_CAR}/metadata ")));
+        assert_eq!(
+            body["manual_linked_item_routing_refusal"]["phase"],
+            "merge-triage"
+        );
+        assert_eq!(
+            body["manual_linked_item_routing_refusal"]["triage_merge_acknowledged"],
+            false
+        );
+        assert_eq!(
+            body["manual_linked_item_routing_refusal"]["refusal"],
+            json!({"category":"http-refusal","status":422})
+        );
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("invalid disposition"), "{warnings:?}");
+        assert!(warnings[1].contains("invalid witness"), "{warnings:?}");
+    }
+
+    #[tokio::test]
+    async fn an_unread_linked_item_leaves_only_a_read_phase_witness() {
+        let (requests, warnings) = route_requests(vec![
+            ("200 OK", "not a Jobs packet".into()),
+            ("204 No Content", String::new()),
+        ])
+        .await;
+        assert!(requests[1].starts_with(&format!("PATCH /api/jobs/{ROUTE_CAR}/metadata ")));
+        let body = request_body(&requests[1]);
+        let receipt = &body["manual_linked_item_routing_refusal"];
+        assert_eq!(receipt["phase"], "read-item");
+        assert_eq!(receipt["triage_merge_acknowledged"], false);
+        assert_eq!(receipt["refusal"], json!({"category":"invalid-response"}));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("the Jobs response did not identify the linked item"));
+    }
+
+    #[tokio::test]
+    async fn successful_and_already_routed_items_leave_the_historical_receipt_alone() {
+        let (requests, warnings) = route_requests(vec![
+            ("200 OK", route_item(json!({}))),
+            ("204 No Content", String::new()),
+            ("204 No Content", String::new()),
+        ])
+        .await;
+        assert!(requests[2].starts_with("PUT "));
+        assert!(warnings.is_empty());
+        let (requests, warnings) =
+            route_requests(vec![("200 OK", route_item(json!({"disposition":"build"})))]).await;
+        assert!(requests[0].starts_with("GET "));
+        assert!(warnings.is_empty());
+    }
+
+    fn request_body(request: &str) -> Value {
+        serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
 
     fn packet(branch: &str, verdict: Option<&str>, receipt: Option<&str>) -> Value {
         let mut step = json!({"title": "Record the receipt", "metadata": {}});

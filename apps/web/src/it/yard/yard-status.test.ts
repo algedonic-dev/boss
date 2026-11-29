@@ -11,6 +11,8 @@ import {
   conductorReading,
   elapsedText,
   gateSlots,
+  heldCarOwed,
+  heldCarOwedSummary,
   journeyText,
   lastVerbReading,
   parseYardStatus,
@@ -175,6 +177,30 @@ describe('parseYardStatus', () => {
       },
     ]);
     expect(parseYardStatus({}).held_cars).toEqual([]);
+  });
+
+  test('the held lane names and counts the work owed at each CHANGES head', () => {
+    const refusal = 'The reviewer returned changes';
+    const { held_cars: held } = parseYardStatus({
+      held_cars: [
+        { id: 'moved', owed: 're-review', release: { head_matches: false, refusal } },
+        { id: 'same', owed: 'repair', release: { head_matches: true, refusal } },
+        { id: 'same-2', owed: 'repair', release: { head_matches: true, refusal } },
+        { id: 'legacy', release: { head_matches: false, refusal } },
+        { id: 'unknown', owed: 'first-review' },
+      ],
+    });
+
+    expect(held.map(row => row.owed)).toEqual([
+      're-review', 'repair', 'repair', undefined, undefined,
+    ]);
+    expect(held.map(heldCarOwed)).toEqual([
+      'awaiting re-review', 'awaiting repair', 'awaiting repair', null, null,
+    ]);
+    expect(heldCarOwedSummary(held)).toBe('1 awaiting re-review, 2 awaiting repair');
+    expect(heldCarOwedSummary(held.slice(3))).toBe('');
+    expect(held[0]?.release?.refusal).toBe(refusal);
+    expect(releasableHeld(held)).toEqual([]);
   });
 
   // WHAT A HELD CAR'S RELEASE RESTS ON (backlog ed8e5c85). The server

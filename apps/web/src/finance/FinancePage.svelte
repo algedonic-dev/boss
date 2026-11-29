@@ -1,7 +1,8 @@
 <script lang="ts">
   // Finance dashboard — port of apps/web/src/finance/FinancePage.tsx.
   //
-  // Eight tabs: Overview (AR/AP aging + margins), Invoices (filterable
+  // Nine tabs: Financial accounts (the live Stripe balance, design
+  // 02894662), Overview (AR/AP aging + margins), Invoices (filterable
   // list), PO Approvals (draft POs), and the five ledger-derived
   // financial statements. New Invoice / New JE actions render only when
   // the session is off the read-only floor AND policy allows each one
@@ -20,6 +21,7 @@
   import OverviewTab from './OverviewTab.svelte';
   import InvoicesTab from './InvoicesTab.svelte';
   import ApprovalsTab from './ApprovalsTab.svelte';
+  import AccountsTab from './AccountsTab.svelte';
   import MonthlyClosePackageButton from './MonthlyClosePackageButton.svelte';
   import type { Invoice } from './types';
   import {
@@ -198,7 +200,9 @@
   </nav>
 
   <div class="tab-panel">
-    {#if shown === 'overview'}
+    {#if shown === 'accounts'}
+      <AccountsTab />
+    {:else if shown === 'overview'}
       <OverviewTab
         {summary}
         {summaryRead}

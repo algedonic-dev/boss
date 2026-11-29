@@ -27,8 +27,9 @@
 #     is published below what it holds here.
 #   - NOT YET its share of host:w-1. A builder's vCPU is placed today in
 #     the FLOATING share of agent-run's owner, engineering: its 28 less
-#     what the stations standing in it reserve (flow_resources.rs
-#     `floating_shares`, read at the claim door since backlog 5608c1a2).
+#     what the stations standing in it reserve (backlog 5608c1a2; since
+#     30c1efe8 the claim door's line rule, which borrows it from
+#     engineering for a claim standing here, flow_resources.rs `room`).
 #     The dev pod's 16 is exactly that float, so reserving it here would
 #     leave engineering floating 0 and refuse every builder's claim —
 #     a_run_floats_in_its_owners_share_of_the_build_node (tests/

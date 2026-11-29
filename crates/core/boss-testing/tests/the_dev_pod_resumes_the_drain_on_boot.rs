@@ -597,10 +597,10 @@ fn the_drain_keeps_its_state_on_packets_not_in_memory() {
         memory.join("\n")
     );
     for needle in [
-        "kind=work-session",
+        "boss job file --kind work-session",
         "`handoff`",
-        "PATCH /api/jobs/",
-        "/metadata",
+        "boss handoff --file",
+        "`previous_session`",
     ] {
         assert!(
             p.contains(needle),
@@ -610,6 +610,10 @@ fn the_drain_keeps_its_state_on_packets_not_in_memory() {
     assert!(
         !p.contains("handoff_<YYYYMMDD>_<HHMM>Z"),
         "drain.md still writes a new handoff key every wake; the session keeps ONE `handoff`, replaced"
+    );
+    assert!(
+        !p.contains("boss-api PATCH /api/jobs/<your session>/metadata"),
+        "boss handoff owns the handoff write"
     );
 }
 
@@ -639,12 +643,19 @@ fn the_drain_reads_handoffs_by_key_and_writes_one_order() {
         !p.contains("opened before 2026-"),
         "drain.md keys its fallback on a session's opening date; key it on which keys are present and newer"
     );
-    for needle in ["newest `handoff_*`", "absent or older"] {
+    for needle in [
+        "Read the HANDOFF section of `boss orient`",
+        "#one-coordinator",
+    ] {
         assert!(
             p.contains(needle),
-            "drain.md no longer names `{needle}`: the fallback to the per-wake keys a session still holds"
+            "drain.md no longer names `{needle}`: use the supported handoff and coordinator rules"
         );
     }
+    assert!(
+        !p.contains("kind=work-session&limit=10"),
+        "HANDOFF owns the predecessor lookup"
+    );
     for needle in [
         "ONE `order` key",
         "`{by, at, text}`",

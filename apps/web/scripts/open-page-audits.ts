@@ -75,7 +75,7 @@ export type ExistingAudit = Readonly<{
 
 /// The departments whose first protocols are landing first, in the
 /// decided order. Everything else follows in catalog order, then
-/// Home, then IT.
+/// Home, then the pages IT built.
 export const FIRST_DEPARTMENTS: ReadonlyArray<string> = [
   'support',
   'sales',
@@ -89,6 +89,16 @@ export const FIRST_DEPARTMENTS: ReadonlyArray<string> = [
 /// — and the packet's `department` must be a Class code the readiness
 /// read answers for. IT builds and owns them.
 export const HOME_DEPARTMENT = 'it';
+
+/// The owners that are tier-1 stations with no department row yet:
+/// Engineering and Operations took IT's pages when IT retired as a
+/// department (backlog 92bfcb04, car 3 of design df0ecd8b), and neither
+/// is a Class code the readiness read answers for, so their pages are
+/// audited under `it`, the department that still builds them, and march
+/// last, where IT's own did. Held to the catalog's owners by
+/// nav-catalog.test.ts; car 2 of design df0ecd8b (aaf4ca88), which gives
+/// the stations their department rows, retires it.
+export const STATION_OWNERS: ReadonlySet<string> = new Set(['engineering', 'operations']);
 
 type CatalogEntry = Readonly<{ label: string; path: string; owner?: string }>;
 type Catalog = Readonly<Record<string, CatalogEntry>>;
@@ -133,15 +143,17 @@ export function catalogRoutes(catalog: Catalog): ReadonlyArray<PlannedAudit> {
 
 function departmentFor(owner: string | undefined): string {
   if (owner === undefined || owner === 'home' || owner === 'simulator') return HOME_DEPARTMENT;
+  if (STATION_OWNERS.has(owner)) return HOME_DEPARTMENT;
   return owner;
 }
 
 /// The rank a route sorts by: its place in FIRST_DEPARTMENTS, else
 /// after them (other departments keep catalog order), Home after those,
-/// IT last. `owner` is what the catalog said; `department` is what the
-/// packet carries — Home's `it` must not sort with IT's own.
+/// the pages IT built last — owned by Engineering and Operations since
+/// backlog 92bfcb04. `owner` is what the catalog said; `department` is
+/// what the packet carries — Home's `it` must not sort with IT's own.
 function rank(audit: PlannedAudit, owner: string | undefined): number {
-  if (owner === 'it') return FIRST_DEPARTMENTS.length + 2;
+  if (owner !== undefined && STATION_OWNERS.has(owner)) return FIRST_DEPARTMENTS.length + 2;
   if (audit.department === HOME_DEPARTMENT) return FIRST_DEPARTMENTS.length + 1;
   const i = FIRST_DEPARTMENTS.indexOf(audit.department);
   return i === -1 ? FIRST_DEPARTMENTS.length : i;

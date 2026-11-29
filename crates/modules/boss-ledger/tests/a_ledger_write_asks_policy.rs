@@ -107,15 +107,21 @@ fn registry_doors() -> Vec<(Method, &'static str, Resource)> {
 /// or removed is a change to this car's sweep that someone must read.
 const WRITE_ROUTES: usize = 29;
 
-/// The router's body, from `pub fn router(` to its closing brace.
+/// The router's body, from `pub fn router_with(` to its closing brace —
+/// the one function that holds every route since it took both ports,
+/// the Financial accounts reader (design 02894662) and the reopening
+/// approvals reader (backlog e536e91a); `pub fn router` only calls it.
+/// Reading the wrapper instead found 0 routes against 29 once (gate
+/// c510aaf2), which [`the_sweep_reads_every_write_door_off_the_router`]
+/// would now refuse by count.
 fn router_fn() -> &'static str {
     let start = ROUTER_SOURCE
-        .find("pub fn router(")
-        .expect("http.rs defines pub fn router");
+        .find("pub fn router_with(")
+        .expect("http.rs defines pub fn router_with");
     let body = &ROUTER_SOURCE[start..];
     let end = body
         .find("\n}\n")
-        .expect("pub fn router has a closing brace");
+        .expect("pub fn router_with has a closing brace");
     &body[..end]
 }
 
@@ -234,7 +240,7 @@ fn the_sweep_reads_every_write_door_off_the_router() {
     for other_way in [".merge(", ".nest(", "_service(", "::on(", ".on("] {
         assert!(
             !router.contains(other_way),
-            "pub fn router adds a route with `{other_way}`, which write_routes cannot read"
+            "pub fn router_with adds a route with `{other_way}`, which write_routes cannot read"
         );
     }
     let routes = write_routes();

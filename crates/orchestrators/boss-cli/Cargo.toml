@@ -50,6 +50,14 @@ boss-dispatcher = { path = "../../core/boss-dispatcher" }
 # ec40e269).
 boss-dispatcher-handlers = { path = "../boss-dispatcher-handlers" }
 toml = { workspace = true }
+# The review-hold judge finds a `#[cfg(test)]` module's body by parsing
+# the source as Rust, never with a hand lexer: two reviews of one car
+# (9c2161f3, 66d40a74; backlog 78576624) walked production code past a
+# hand lexer on literal forms rustc reads otherwise. `full` parses whole
+# files; `span-locations` is what makes a span answer with its line.
+# Both versions are the ones boss-testing already locks.
+syn = { version = "2", features = ["full", "parsing"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
 boss-clock-client = { path = "../../core/boss-clock-client" }
 boss-ledger = { path = "../../modules/boss-ledger", features = ["postgres"] }
 sqlx = { version = "0.8", default-features = false, features = ["macros", "runtime-tokio", "postgres", "json", "chrono"] }

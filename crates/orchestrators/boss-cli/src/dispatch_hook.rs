@@ -53,6 +53,16 @@
 //!   [`crate::dispatch::SESSION_DEFINITIONS_ENV`]; no snapshot means
 //!   nothing is known, and an unknown is never a refusal.
 //!
+//! - the dispatch refuses AFTER it has claimed the step (design
+//!   11b9d856, backlog 63639424) → a DENY, and only once it is written
+//!   is the run ended `refused` and the step released, the way a printed
+//!   dispatch's refusal does at once. The hook exits 0 whatever this
+//!   verb answers, so before this the agent ran without its run section
+//!   on a step claimed for a run left at `briefed`. A refusal before any
+//!   claim still lets the call go ahead unrecorded. A create that answers
+//!   success with no run id is denied too, and keeps its claim, since a
+//!   run may stand that nothing can name (review 6cc2ab86).
+//!
 //! For a run it dispatched or linked, the door is also the run's
 //! LAUNCHER, so it writes the model the Agent call hands the harness as
 //! the run's first `launch.model` record before the agent exists — the
@@ -354,6 +364,119 @@ pub(crate) fn contradicted(run: &str, why: &crate::dispatch_launch::NotRecorded)
     })
 }
 
+/// The hook's deny for a dispatch refused AFTER its claim (design
+/// 11b9d856, backlog 63639424): the call is stopped, so no agent works
+/// a step the record has claimed for a run it never heard of. Written
+/// BEFORE the end and the release, so it says only what the hook will
+/// TRY, never what read back (review 6cc2ab86 of car 97fac683): either
+/// write can still be refused, and the journal line after it says which
+/// held. With `direct` false nothing follows it (see
+/// [`HOOK_STDOUT_ENV`]), and it says so; nor for a run no id names,
+/// whose claim is kept for reconciliation.
+pub(crate) fn refused_after_claim(refused: &crate::dispatch::HandedRefusal, direct: bool) -> Value {
+    let packet = refused.packet();
+    let cause = refused.cause();
+    let then = if refused.run_unidentified() {
+        "the run's create answered with no id, so a run may stand that this hook cannot name: \
+         no run is ended and the step stays claimed for reconciliation (review 6cc2ab86)"
+            .to_string()
+    } else if direct {
+        let tries = refused.run_id().map_or_else(
+            || "hand the step back, no run having been filed".to_string(),
+            |r| {
+                format!(
+                    "end run {} on `refused` and hand the step back",
+                    &r[..8.min(r.len())]
+                )
+            },
+        );
+        format!(
+            "after this deny the hook tries to {tries}, and its journal line says which of \
+             those read back (design 11b9d856)"
+        )
+    } else {
+        "the step stays claimed, because this hook has not said this deny reaches you \
+         (design 11b9d856, review cbe998fe); release it by hand once no agent works it"
+            .to_string()
+    };
+    json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": format!(
+                "boss dispatch: packet {packet} was claimed for this call, and its dispatch then \
+                 refused: {cause:#}. The agent was not started, so nothing runs without its \
+                 run; {then}. Fix the cause, then dispatch the packet again."
+            ),
+        }
+    })
+}
+
+/// The word `agent-start.sh` sets, `=1`, on the one `boss dispatch
+/// --from-hook` it runs: this verb's stdout IS the hook's own stdout,
+/// the pipe the harness reads, not a `$(…)` the script prints later
+/// (review cbe998fe of car 97fac683). Only then does a flushed deny
+/// stand for one the harness holds before the release that follows it.
+/// Unset — a hook that still captures, a hand-run verb, a published
+/// door that does not hand the name on — the deny is written and
+/// NOTHING is released. Held equal to the script by
+/// `the_hook_declares_its_stdout_the_way_the_verb_reads_it`, and to the
+/// published door's list by door_env.rs's session-data pin.
+pub(crate) const HOOK_STDOUT_ENV: &str = "BOSS_HOOK_ANSWER_IS_HOOK_STDOUT";
+
+/// Deny the call, and only then end and release what the refusal left
+/// (design 11b9d856). The release waits on the deny's DELIVERY, not
+/// only its write: a deny that cannot be written, or one written where
+/// the hook has not said the harness reads it (`direct` false, see
+/// [`HOOK_STDOUT_ENV`]), may leave the Agent call going ahead, so it
+/// releases NOTHING: the run is left to the died and unreported clocks,
+/// and a possibly-live agent never meets a second builder on its step.
+async fn deny_then_release<F, Fut>(
+    api_at: &F,
+    out: &mut (dyn std::io::Write + Send),
+    direct: bool,
+    refused: crate::dispatch::HandedRefusal,
+) -> Result<Outcome>
+where
+    F: Fn(reqwest::Method, String, Option<Value>) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Value>>>,
+{
+    let packet = refused.packet().to_string();
+    let run = refused.run_id().map(str::to_string);
+    let deny = refused_after_claim(&refused, direct);
+    if let Err(e) = answer_on(out, &deny) {
+        return Err(e.context(format!(
+            "{refused:#} — the deny could not be written, so the Agent call may go ahead: \
+             nothing is ended or released, and the run is left to the died and unreported clocks"
+        )));
+    }
+    if !direct {
+        eprintln!(
+            "boss dispatch --from-hook: the Agent call was DENIED, and nothing is ended or \
+             released — {HOOK_STDOUT_ENV} is not 1, so this deny went to a stdout the hook has not \
+             said the harness reads, and its delivery is unknown; the run is left to the died and \
+             unreported clocks — {refused:#}"
+        );
+        return Ok(Outcome::Denied {
+            packet,
+            run,
+            ended: false,
+            released: false,
+        });
+    }
+    // What READ BACK, not what was tried (review 6cc2ab86 of car
+    // 97fac683): the journal line names each failure, and the outcome
+    // must not contradict it.
+    let (said, cleaned) = refused.end_and_release(api_at).await;
+    eprintln!("boss dispatch --from-hook: the Agent call was DENIED — {said:#}");
+    Ok(Outcome::Denied {
+        packet,
+        run,
+        ended: cleaned.ended,
+        released: cleaned.released,
+    })
+}
+
 /// The session's next untracked count, off its current metadata.
 pub(crate) fn next_untracked(session: &Value) -> u64 {
     session
@@ -384,11 +507,36 @@ pub(crate) enum Outcome {
     Contradicted {
         run: String,
     },
+    /// The dispatch refused after its claim: the call was denied, then
+    /// the run (when one was filed) ended and the step released (design
+    /// 11b9d856). `ended` and `released` are what READ BACK (review
+    /// 6cc2ab86): false when a write was refused, when the hook had not
+    /// said its stdout reaches the harness, or when no id named the run
+    /// and the claim was kept — in the last two nothing was tried.
+    Denied {
+        packet: String,
+        run: Option<String>,
+        ended: bool,
+        released: bool,
+    },
     Dispatched(Dispatched),
 }
 
+/// The hook's answer onto `out`, flushed. A write that fails is an
+/// error, never a panic (`print!` panics on a closed stdout, backlog
+/// 7fd39d1b) — and for a deny it is the one fact the release after it
+/// waits on (design 11b9d856).
+fn answer_on(out: &mut (dyn std::io::Write + Send), answer: &Value) -> Result<()> {
+    write!(out, "{answer}")
+        .and_then(|()| out.flush())
+        .context("writing the hook's answer to stdout")
+}
+
 /// The verb against an explicit base — the seam the wire tests go
-/// through. `session` is the work-session packet, when the hook has one.
+/// through. `session` is the work-session packet, when the hook has one;
+/// `out` is where the hook's answer is written (stdout, in [`run`]), and
+/// `direct` whether the hook said that stdout is the harness's own
+/// ([`HOOK_STDOUT_ENV`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn from_hook_at(
     http: &crate::machine_http::MachineClient,
@@ -400,6 +548,8 @@ pub(crate) async fn from_hook_at(
     owner: &str,
     host: &str,
     definitions: Option<&Path>,
+    out: &mut (dyn std::io::Write + Send),
+    direct: bool,
 ) -> Result<Outcome> {
     use reqwest::Method;
     let api_at = |method: Method, path: String, body: Option<Value>| {
@@ -449,9 +599,20 @@ pub(crate) async fn from_hook_at(
             // a prompt printed on a pod that has since rolled and pasted
             // here must say where the agent is starting now, or a live
             // run is ended as dead within one observer pass.
+            // The session goes with its source (review 08686447): a run
+            // the shell filed as `shell` and the hook now relinks
+            // carries the hook's packet, and must say so.
             let mut link = json!({ "host": host });
             if let Some(session) = session {
-                link["session"] = json!(session);
+                crate::dispatch_session::Linked {
+                    session: session.to_string(),
+                    source: crate::dispatch_session::Source::Hook,
+                    // The hook reads a Claude Code payload and observed no
+                    // shell family; the null deletes a stale shell one
+                    // through the merge door (backlog 5c58d393, S2).
+                    namespace: None,
+                }
+                .record(&mut link);
             }
             api_at(
                 Method::PATCH,
@@ -470,7 +631,7 @@ pub(crate) async fn from_hook_at(
             // e6b05dd6).
             let call = input.get("tool_input").cloned().unwrap_or(Value::Null);
             if let Some(deny) = record_the_call(&api_at, &run, &call, actor).await {
-                print!("{deny}");
+                answer_on(out, &deny)?;
                 return Ok(Outcome::Contradicted { run });
             }
             eprintln!("{RUN_LINE_PREFIX}{run}");
@@ -489,14 +650,14 @@ pub(crate) async fn from_hook_at(
                      claimed and no run filed; restart the session",
                     missing.join(", ")
                 );
-                print!("{answer}");
+                answer_on(out, &answer)?;
                 return Ok(Outcome::Refused { missing });
             }
             let prompt = input
                 .pointer("/tool_input/prompt")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let dispatched = dispatch_at(
+            let dispatched = match dispatch_at(
                 http,
                 base,
                 repo,
@@ -510,7 +671,21 @@ pub(crate) async fn from_hook_at(
                 host,
                 BriefSource::Handed { prompt, session },
             )
-            .await?;
+            .await
+            {
+                Ok(dispatched) => dispatched,
+                // Refused AFTER the claim: deny, then end and release
+                // (design 11b9d856). Any other refusal came before the
+                // claim and the call goes ahead unrecorded, as ever — a
+                // hook that blocked on an API outage would make every
+                // session depend on the API.
+                Err(e) => {
+                    return match e.downcast::<crate::dispatch::HandedRefusal>() {
+                        Ok(refused) => deny_then_release(&api_at, out, direct, refused).await,
+                        Err(e) => Err(e),
+                    };
+                }
+            };
             eprintln!("{RUN_LINE_PREFIX}{}", dispatched.run_id);
             let answer = updated_input(
                 input,
@@ -528,12 +703,12 @@ pub(crate) async fn from_hook_at(
             )
             .await
             {
-                print!("{deny}");
+                answer_on(out, &deny)?;
                 return Ok(Outcome::Contradicted {
                     run: dispatched.run_id,
                 });
             }
-            print!("{answer}");
+            answer_on(out, &answer)?;
             Ok(Outcome::Dispatched(dispatched))
         }
     }
@@ -542,7 +717,9 @@ pub(crate) async fn from_hook_at(
 /// `boss dispatch <session|-> --from-hook`: stdin is the hook's
 /// payload. The hook script owns the exit code the operator sees — it
 /// exits 0 whatever this verb answers — so a refusal here is a stderr
-/// line in the journal, never a blocked Agent call.
+/// line in the journal, never a blocked Agent call. The calls this door
+/// stops, it stops with a deny on stdout (a definition never loaded,
+/// a contradicted launch, a refusal after the claim).
 pub async fn run(session: String) -> Result<()> {
     let input: Value = {
         let mut text = String::new();
@@ -576,7 +753,7 @@ pub async fn run(session: String) -> Result<()> {
              nothing claimed and no run filed (backlog c02f30c5)",
             crate::dispatch::SESSION_DEFINITIONS_ENV
         );
-        print!("{deny}");
+        answer_on(&mut std::io::stdout(), &deny)?;
         return Ok(());
     }
     from_hook_at(
@@ -589,6 +766,8 @@ pub async fn run(session: String) -> Result<()> {
         &owner,
         &host,
         definitions.as_deref(),
+        &mut std::io::stdout(),
+        std::env::var(HOOK_STDOUT_ENV).as_deref() == Ok("1"),
     )
     .await?;
     Ok(())
@@ -1031,6 +1210,8 @@ mod wire_tests {
             "emp-david",
             "boss-dev-0",
             definitions,
+            &mut Vec::new(),
+            true,
         )
         .await
         .expect("the door answers")
@@ -1077,6 +1258,11 @@ mod wire_tests {
             .expect("a run was filed");
         assert_eq!(filed["metadata"]["brief"], prompt);
         assert_eq!(filed["metadata"]["session"], SESSION);
+        // The hook handed it, and the run says so (review 08686447).
+        assert_eq!(
+            filed["metadata"][crate::dispatch_session::SESSION_SOURCE_KEY],
+            "hook"
+        );
         assert_eq!(filed["metadata"]["packet"], PACKET);
         assert_eq!(filed["metadata"]["model"], "opus-5[1m]");
         assert!(
@@ -1195,9 +1381,15 @@ mod wire_tests {
         let calls = calls.lock().unwrap().clone();
         assert_eq!(calls[0].0, "PATCH");
         assert_eq!(calls[0].1, format!("/api/jobs/{RUN}/metadata"));
+        // The link names its source too: a run the shell filed and the
+        // hook then linked carries the HOOK's session, so the source
+        // beside it must say hook, not the shell's (review 08686447) —
+        // and the shell's family, which the hook did not observe, is
+        // deleted by the merge door's null (backlog 5c58d393, S2).
         assert_eq!(
             calls[0].2,
-            json!({ "session": SESSION, "host": "boss-dev-0" })
+            json!({ "session": SESSION, "session_source": "hook",
+                    "session_namespace": null, "host": "boss-dev-0" })
         );
         // A run this stub cannot read records no launch, and is still
         // linked: the record is never the call's refusal.
@@ -1373,5 +1565,398 @@ mod wire_tests {
         .await;
         assert_eq!(out, Outcome::Nothing);
         assert!(calls.lock().unwrap().is_empty());
+    }
+
+    /// The hook's stdout, noting how many requests the jobs API had seen
+    /// when the answer's first byte was written — the ORDER design
+    /// 11b9d856 decides: the deny first, then the end and the release.
+    struct Witness {
+        calls: Arc<Mutex<Vec<(String, String, Value)>>>,
+        at: Option<usize>,
+        bytes: Vec<u8>,
+    }
+
+    impl std::io::Write for Witness {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let seen = self.calls.lock().unwrap().len();
+            self.at.get_or_insert(seen);
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A stdout nobody reads any more: every write fails.
+    struct Closed;
+
+    impl std::io::Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    /// The hook against [`crate::dispatch::wire_tests::half_open_stub`],
+    /// which keeps the packet and the run, so what a refusal leaves of
+    /// each can be read back — under a hook that says its stdout is the
+    /// harness's own, as `agent-start.sh` does.
+    async fn hooked(base: &str, out: &mut (dyn std::io::Write + Send)) -> Result<Outcome> {
+        hooked_as(base, out, true).await
+    }
+
+    /// [`hooked`], with the hook's [`HOOK_STDOUT_ENV`] word given or not.
+    async fn hooked_as(
+        base: &str,
+        out: &mut (dyn std::io::Write + Send),
+        direct: bool,
+    ) -> Result<Outcome> {
+        from_hook_at(
+            &crate::sor_client::machine_client().unwrap(),
+            base,
+            &repo(),
+            &call(&format!("You are a builder.\nPacket: {PACKET}\n")),
+            None,
+            "claude@algedonic.dev",
+            "emp-david",
+            "boss-dev-0",
+            None,
+            out,
+            direct,
+        )
+        .await
+    }
+
+    /// The deny the hook wrote, parsed: its reason.
+    fn denied(bytes: &[u8]) -> String {
+        let answer: Value = serde_json::from_slice(bytes).expect("the answer is JSON");
+        let hs = &answer["hookSpecificOutput"];
+        assert_eq!(hs["hookEventName"], "PreToolUse", "{answer}");
+        assert_eq!(hs["permissionDecision"], "deny", "{answer}");
+        hs["permissionDecisionReason"]
+            .as_str()
+            .expect("a reason")
+            .to_string()
+    }
+
+    /// The run-edge write fails, as `crate::dispatch`'s own half-open
+    /// tests make it fail.
+    fn the_edge_write_fails(m: &str, p: &str, b: &Value) -> Option<(&'static str, String)> {
+        (m == "PATCH" && p.ends_with("/steps/s-build/metadata") && b.get("released").is_none())
+            .then(|| ("500 Internal Server Error", "the edge write failed".into()))
+    }
+
+    /// A HOOK-HANDED DISPATCH REFUSED AFTER ITS CLAIM DENIES THE CALL,
+    /// THEN ENDS ITS RUN AND RELEASES THE STEP (design 11b9d856, backlog
+    /// 63639424). The refusal used to propagate with `?`: the hook exits
+    /// 0 whatever the verb answers, so the agent ran without its run
+    /// section on a step claimed for a run left at `briefed`. Now the
+    /// Agent call is denied, naming the refusal and the packet, and only
+    /// AFTER that deny is written are the run ended `refused` and the
+    /// step released — so no live agent holds the step a second builder
+    /// can now be handed.
+    #[tokio::test]
+    async fn a_refusal_after_the_claim_denies_the_call_then_ends_the_run_and_releases_the_step() {
+        use crate::dispatch::wire_tests::{
+            assert_ended, assert_released, half_open_stub, row_with_block,
+        };
+        let (base, log, packet, run) = half_open_stub(row_with_block(), the_edge_write_fails).await;
+        let mut out = Witness {
+            calls: log.calls.clone(),
+            at: None,
+            bytes: Vec::new(),
+        };
+        let outcome = hooked(&base, &mut out).await;
+        assert_eq!(
+            outcome.as_ref().ok(),
+            Some(&Outcome::Denied {
+                packet: PACKET.into(),
+                run: Some(RUN.into()),
+                ended: true,
+                released: true,
+            }),
+            "{outcome:?}"
+        );
+        let why = denied(&out.bytes);
+        assert!(why.contains(&PACKET[..8]), "names the packet: {why}");
+        assert!(
+            why.contains("writing the run edge"),
+            "names the refusal: {why}"
+        );
+        assert_ended(
+            &run.lock().unwrap().clone().unwrap(),
+            "writing the run edge",
+        );
+        assert_released(&packet.lock().unwrap());
+        let at = out.at.expect("the deny was written");
+        let calls = log.calls.lock().unwrap().clone();
+        let cleanup: Vec<usize> = calls
+            .iter()
+            .enumerate()
+            .filter(|(_, (m, p, b))| {
+                let records_the_end = ["released", "ended_at_dispatch"]
+                    .iter()
+                    .any(|k| b.get(*k).is_some());
+                let completes = ["/steps/run-refused", "/steps/s-build"]
+                    .iter()
+                    .any(|s| p.ends_with(s));
+                (m == "PATCH" && records_the_end) || (m == "PUT" && completes)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        assert!(!cleanup.is_empty(), "{calls:?}");
+        assert!(
+            cleanup.iter().all(|i| *i >= at),
+            "the deny ({at}) comes before every end and release ({cleanup:?})"
+        );
+    }
+
+    /// The claimed window BEFORE the run is filed is the same case: the
+    /// claim is the hook's own, so the call is denied and the claim then
+    /// handed back.
+    #[tokio::test]
+    async fn a_refusal_before_its_run_is_filed_denies_the_call_then_releases_the_claim() {
+        use crate::dispatch::wire_tests::{half_open_stub, row_with_block};
+        let (base, _log, packet, run) = half_open_stub(row_with_block(), |m, p, _| {
+            (m == "POST" && p == "/api/jobs")
+                .then(|| ("500 Internal Server Error", "the create failed".into()))
+        })
+        .await;
+        let mut out = Vec::new();
+        let outcome = hooked(&base, &mut out).await;
+        assert_eq!(
+            outcome.as_ref().ok(),
+            Some(&Outcome::Denied {
+                packet: PACKET.into(),
+                run: None,
+                ended: false,
+                released: true,
+            }),
+            "{outcome:?}"
+        );
+        let why = denied(&out);
+        assert!(why.contains(&PACKET[..8]), "{why}");
+        assert!(run.lock().unwrap().is_none(), "no run filed");
+        let step = packet.lock().unwrap()["steps"][1].clone();
+        assert_eq!(step["status"], "ready", "{step:#}");
+        assert!(step["assignee_id"].as_str().is_none(), "{step:#}");
+    }
+
+    /// A DENY THAT CANNOT BE WRITTEN RELEASES NOTHING (design 11b9d856,
+    /// point 4): the Agent call may then be going ahead, so the step is
+    /// left claimed and the run open for the died and unreported clocks,
+    /// and a possibly-live agent never meets a second builder on it.
+    #[tokio::test]
+    async fn a_deny_that_cannot_be_written_releases_nothing() {
+        use crate::dispatch::wire_tests::{half_open_stub, row_with_block};
+        let (base, _log, packet, run) =
+            half_open_stub(row_with_block(), the_edge_write_fails).await;
+        let outcome = hooked(&base, &mut Closed).await;
+        assert!(outcome.is_err(), "{outcome:?}");
+        let run = run.lock().unwrap().clone().unwrap();
+        assert_eq!(run["status"], "open", "not ended: {run:#}");
+        let step = packet.lock().unwrap()["steps"][1].clone();
+        assert_eq!(step["status"], "active", "still claimed: {step:#}");
+        assert!(step["metadata"].get("released").is_none(), "{step:#}");
+    }
+
+    /// No end and no release reached the jobs API.
+    fn no_cleanup_written(calls: &[(String, String, Value)]) -> bool {
+        !calls.iter().any(|(m, p, b)| {
+            (m == "PATCH"
+                && ["released", "ended_at_dispatch"]
+                    .iter()
+                    .any(|k| b.get(*k).is_some()))
+                || (m == "PUT"
+                    && (p.ends_with("/steps/run-refused") || p.ends_with("/steps/s-build")))
+        })
+    }
+
+    /// A CREATE THAT ANSWERS SUCCESS WITHOUT A RUN IT CAN NAME IS STILL A
+    /// REFUSAL AFTER THE CLAIM (review 6cc2ab86 of car 97fac683, finding
+    /// 1). The claimed window closed on the create's success, before its
+    /// body and id were read, so a 204 or a `{}` came back as a plain
+    /// error — and the hook, which denies only a `HandedRefusal`, let the
+    /// Agent call go ahead with no run section on a step still claimed.
+    /// Now the call is denied; and since a run may stand that nobody can
+    /// name, nothing is ended or released — the claim is kept for
+    /// reconciliation, and the deny says so.
+    #[tokio::test]
+    async fn a_create_answered_without_a_run_id_denies_the_call_and_keeps_the_claim() {
+        use crate::dispatch::wire_tests::{Fault, half_open_stub, row_with_block};
+        let faults: [Fault; 2] = [
+            |m, p, _| (m == "POST" && p == "/api/jobs").then(|| ("204 No Content", String::new())),
+            |m, p, _| (m == "POST" && p == "/api/jobs").then(|| ("201 Created", "{}".into())),
+        ];
+        for fault in faults {
+            let (base, log, packet, _run) = half_open_stub(row_with_block(), fault).await;
+            let mut out = Vec::new();
+            let outcome = hooked(&base, &mut out).await;
+            assert_eq!(
+                outcome.as_ref().ok(),
+                Some(&Outcome::Denied {
+                    packet: PACKET.into(),
+                    run: None,
+                    ended: false,
+                    released: false,
+                }),
+                "{outcome:?}"
+            );
+            let why = denied(&out);
+            assert!(why.contains(&PACKET[..8]), "names the packet: {why}");
+            assert!(why.contains("stays claimed"), "says what it kept: {why}");
+            assert!(!why.contains("released"), "promises no release: {why}");
+            let step = packet.lock().unwrap()["steps"][1].clone();
+            assert_eq!(step["status"], "active", "still claimed: {step:#}");
+            assert!(step["metadata"].get("released").is_none(), "{step:#}");
+            assert!(
+                no_cleanup_written(&log.calls.lock().unwrap()),
+                "no end and no release was written"
+            );
+        }
+    }
+
+    /// THE OUTCOME SAYS WHAT THE CLEANUP READ BACK, AND THE DENY PROMISES
+    /// NOTHING IT CANNOT KNOW (review 6cc2ab86 of car 97fac683, finding
+    /// 2). The deny is written BEFORE the end and the release, so it can
+    /// only say what the hook will try; the release write is refused
+    /// after it here, and the outcome used to say `released` all the
+    /// same. The run's end reads back, the step's release does not, and
+    /// the outcome carries exactly that.
+    #[tokio::test]
+    async fn a_release_refused_after_the_deny_is_not_reported_released() {
+        use crate::dispatch::wire_tests::{assert_ended, half_open_stub, row_with_block};
+        let (base, _log, packet, run) = half_open_stub(row_with_block(), |m, p, _| {
+            (m == "PATCH" && p.ends_with("/steps/s-build/metadata"))
+                .then(|| ("500 Internal Server Error", "unavailable".into()))
+        })
+        .await;
+        let mut out = Vec::new();
+        let outcome = hooked(&base, &mut out).await;
+        assert_eq!(
+            outcome.as_ref().ok(),
+            Some(&Outcome::Denied {
+                packet: PACKET.into(),
+                run: Some(RUN.into()),
+                ended: true,
+                released: false,
+            }),
+            "{outcome:?}"
+        );
+        let why = denied(&out);
+        assert!(
+            !why.contains("is released") && !why.contains("is ended"),
+            "the deny precedes the cleanup and asserts none of it: {why}"
+        );
+        assert_ended(
+            &run.lock().unwrap().clone().unwrap(),
+            "writing the run edge",
+        );
+        let step = packet.lock().unwrap()["steps"][1].clone();
+        assert_eq!(step["status"], "active", "not released: {step:#}");
+    }
+
+    /// A DENY WHOSE DELIVERY IS UNKNOWN RELEASES NOTHING (review cbe998fe
+    /// of car 97fac683). A flush proves the bytes left this process, and
+    /// nothing more: a hook that takes this verb's stdout into `$(…)`
+    /// prints it only after the verb has exited, so a release made after
+    /// the flush could land while the harness holds no deny. Unless the
+    /// hook says its stdout is the harness's own ([`HOOK_STDOUT_ENV`]),
+    /// the call is denied, the deny says the step stays claimed, and the
+    /// run and the step are left as the refusal found them.
+    #[tokio::test]
+    async fn a_deny_the_hook_has_not_said_reaches_the_harness_releases_nothing() {
+        use crate::dispatch::wire_tests::{half_open_stub, row_with_block};
+        let (base, log, packet, run) = half_open_stub(row_with_block(), the_edge_write_fails).await;
+        let mut out = Vec::new();
+        let outcome = hooked_as(&base, &mut out, false).await;
+        assert_eq!(
+            outcome.as_ref().ok(),
+            Some(&Outcome::Denied {
+                packet: PACKET.into(),
+                run: Some(RUN.into()),
+                ended: false,
+                released: false,
+            }),
+            "{outcome:?}"
+        );
+        let why = denied(&out);
+        assert!(why.contains("stays claimed"), "says what it left: {why}");
+        assert!(!why.contains("is released"), "promises no release: {why}");
+        let run = run.lock().unwrap().clone().unwrap();
+        assert_eq!(run["status"], "open", "not ended: {run:#}");
+        let step = packet.lock().unwrap()["steps"][1].clone();
+        assert_eq!(step["status"], "active", "still claimed: {step:#}");
+        assert!(step["metadata"].get("released").is_none(), "{step:#}");
+        assert!(
+            !log.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, p, b)| (m == "PATCH"
+                    && ["released", "ended_at_dispatch"]
+                        .iter()
+                        .any(|k| b.get(*k).is_some()))
+                    || (m == "PUT" && p.ends_with("/steps/run-refused"))),
+            "no end and no release was written"
+        );
+    }
+
+    /// The word the verb reads is the word the hook sets, on the one
+    /// `boss dispatch --from-hook` it runs, and the hook no longer takes
+    /// that verb's stdout into `$(…)` — the order the shell pin
+    /// `agent_start_hands_the_verb_its_own_stdout_so_a_deny_lands_before_any_release`
+    /// (boss-testing dev_hooks_sh.rs) measures through the real script.
+    #[test]
+    fn the_hook_declares_its_stdout_the_way_the_verb_reads_it() {
+        let hook = std::fs::read_to_string(repo().join("infra/dev/hooks/agent-start.sh"))
+            .expect("agent-start.sh reads");
+        let runs: Vec<&str> = hook
+            .lines()
+            .filter(|l| {
+                let l = l.trim_start();
+                // A line that RUNS the verb, not the log line naming it.
+                !l.starts_with('#') && !l.starts_with('[') && l.contains("boss dispatch")
+            })
+            .collect();
+        assert_eq!(runs.len(), 1, "one dispatch line: {runs:?}");
+        assert!(
+            runs[0].contains(&format!("{HOOK_STDOUT_ENV}=1 boss dispatch")),
+            "{}",
+            runs[0]
+        );
+        assert!(
+            !runs[0].contains("$("),
+            "stdout is not captured: {}",
+            runs[0]
+        );
+    }
+
+    /// A REFUSAL BEFORE ANY CLAIM DENIES NOTHING (design 11b9d856, point
+    /// 3): the hook stays fail-open, so an unreadable packet — an API
+    /// outage looks the same — never blocks an operator's Agent call.
+    #[tokio::test]
+    async fn a_refusal_before_any_claim_denies_nothing() {
+        use crate::dispatch::wire_tests::{half_open_stub, row_with_block};
+        let (base, log, _packet, _run) = half_open_stub(row_with_block(), |m, p, _| {
+            (m == "GET" && p == format!("/api/jobs/{PACKET}"))
+                .then(|| ("503 Service Unavailable", "unavailable".into()))
+        })
+        .await;
+        let mut out = Vec::new();
+        let outcome = hooked(&base, &mut out).await;
+        assert!(outcome.is_err(), "{outcome:?}");
+        assert!(out.is_empty(), "no deny: {}", String::from_utf8_lossy(&out));
+        assert!(
+            !log.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, p, _)| m == "POST" && p.ends_with("/claim")),
+            "nothing claimed"
+        );
     }
 }

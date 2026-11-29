@@ -62,8 +62,6 @@ mod gcs_readback;
 mod github_act_sh;
 #[path = "../install_cluster_operator_sh.rs"]
 mod install_cluster_operator_sh;
-#[path = "../lighter_ci.rs"]
-mod lighter_ci;
 #[path = "../no_github_path_outside_the_org.rs"]
 mod no_github_path_outside_the_org;
 #[path = "../no_personal_address_in_infra.rs"]

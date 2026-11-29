@@ -65,6 +65,7 @@ fn build_app(pool: PgPool) -> Router {
         publisher: None,
         classes_client: None,
         clock: Arc::new(boss_clock_client::WallClockClient),
+        policy: Arc::new(boss_policy_client::PermissivePolicyClient),
     };
     router(state)
 }

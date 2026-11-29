@@ -109,6 +109,10 @@ use crate::publisher::EventStamp;
 /// The policy tally producer and its health reader derive the same
 /// reasons from the same bounded input; strings are never an excuse list.
 pub const POLICY_TALLY_KEYS: usize = 1024;
+/// How many of the policy tally's keys one source may hold — a
+/// sixteenth, as the machine gate's `MAX_KEYS_PER_SOURCE` is of its own
+/// (backlog 8a2b216a, the shape 93bcf490 closed there).
+pub const POLICY_KEYS_PER_SOURCE: usize = POLICY_TALLY_KEYS / 16;
 
 pub fn policy_tally_reasons(
     mode: Mode,
@@ -127,7 +131,7 @@ pub fn policy_tally_reasons(
         ));
     }
     if overflow != 0 {
-        why.push(format!("overflow {overflow}: checks past the tally's {POLICY_TALLY_KEYS} keys, which name no caller and may include any — a full tally is never clean"));
+        why.push(format!("overflow {overflow}: checks past the tally's bounds ({POLICY_TALLY_KEYS} keys, {POLICY_KEYS_PER_SOURCE} per source), which no row names and may include any — a full tally is never clean"));
     }
     why.extend(evidence.not_clean());
     why

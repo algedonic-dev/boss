@@ -170,6 +170,7 @@ pub fn builder_actor<'a>(car: &'a Value, builder: Option<&'a Value>) -> Option<&
 pub struct BuilderActor {
     actor: Option<String>,
     spellings: Vec<String>,
+    registered_ids: Vec<String>,
 }
 
 impl BuilderActor {
@@ -184,9 +185,13 @@ impl BuilderActor {
                 .is_some_and(|s| s.trim().eq_ignore_ascii_case(actor))
         };
         let mut spellings = vec![actor.to_string()];
+        let mut registered_ids = Vec::new();
         for row in rows {
             let aliases = row["aliases"].as_array().map(Vec::as_slice).unwrap_or(&[]);
             if same(&row["id"]) || aliases.iter().any(same) {
+                if let Some(id) = row["id"].as_str() {
+                    registered_ids.push(id.to_string());
+                }
                 spellings.extend(
                     std::iter::once(&row["id"])
                         .chain(aliases)
@@ -199,6 +204,7 @@ impl BuilderActor {
         Self {
             actor: Some(actor.to_string()),
             spellings,
+            registered_ids,
         }
     }
 
@@ -209,6 +215,17 @@ impl BuilderActor {
         builder_actor(car, None)
             .map(|actor| Self::of(actor, &[]))
             .unwrap_or_default()
+    }
+
+    /// PURE: is `login` this builder, in any spelling the snapshot ties
+    /// to it? The same spellings [`Self::independent`] refuses, asked of
+    /// one login rather than a run: the reviewer nominator
+    /// ([`crate::review_nominee`]) asks it of each registry row, so the
+    /// nominee and the door cannot disagree on who built the car
+    /// (backlog 95f660c1).
+    pub fn ties(&self, login: &str) -> bool {
+        let login = login.trim();
+        !login.is_empty() && self.spellings.iter().any(|s| s.eq_ignore_ascii_case(login))
     }
 
     /// PURE: may `run`'s review count as independent of this builder?
@@ -256,6 +273,65 @@ impl BuilderActor {
             None => Ok(()),
         }
     }
+}
+
+/// Explanatory data only (design d0c1d10f, PARTIAL 6faa8274). Its actor
+/// result comes from the SAME reader and predicate as the review door;
+/// it neither supplies nor replaces a claim, exact-head verdict or native
+/// executor judgement. No packet's arbitrary metadata is copied here.
+/// Values are bounded before a caller prints or retains this view.
+pub fn review_identity_diagnostic(
+    car: &Value,
+    reviewer: Option<&Value>,
+    builder: Result<&BuilderActor, &str>,
+) -> Value {
+    fn text(value: &str) -> Value {
+        if value.is_empty() {
+            Value::Null
+        } else if value.len() > 256 {
+            json!("unavailable: exceeds diagnostic bound")
+        } else {
+            json!(value)
+        }
+    }
+    let mut out = json!({
+        "basis": "recorded identity evidence; explanatory only",
+        "builder_asserted_actor": text(builder_actor(car, None).unwrap_or_default()),
+        "builder_registered_ids": null,
+        "builder_run": text(builder_run(car).unwrap_or_default()),
+        "reviewer_run": reviewer.map(|r| text(str_at(r, "/id"))).unwrap_or(Value::Null),
+        "reviewer_asserted_actor": reviewer.map(|r| text(str_at(r, "/metadata/agent"))).unwrap_or(Value::Null),
+        "reviewer_recorded_filer": reviewer.map(|r| text(str_at(r, &format!("/metadata/{}", crate::opened_by::OPENED_BY_KEY)))).unwrap_or(Value::Null),
+        "authenticated_principal": "unknown",
+        "native_binding": "unavailable: not read by this diagnostic",
+        "complete_review_eligibility": "not judged by this diagnostic",
+        "actor_check": "unknown",
+        "reason": null
+    });
+    match builder {
+        Err(why) => out["reason"] = text(why),
+        Ok(builder) => {
+            out["builder_asserted_actor"] = text(builder.actor.as_deref().unwrap_or_default());
+            out["builder_registered_ids"] = if builder.actor.is_none() {
+                Value::Null
+            } else if builder.registered_ids.len() > 8 {
+                json!("unavailable: exceeds diagnostic bound")
+            } else {
+                Value::Array(builder.registered_ids.iter().map(|id| text(id)).collect())
+            };
+            match reviewer {
+                None => out["actor_check"] = json!("not-judged: no reviewer run supplied"),
+                Some(run) => match builder.independent(run) {
+                    Ok(()) => out["actor_check"] = json!("passes-actor-check-only"),
+                    Err(why) => {
+                        out["actor_check"] = json!("refused");
+                        out["reason"] = text(&why);
+                    }
+                },
+            }
+        }
+    }
+    out
 }
 
 /// The car's builder, read ([`BuilderActor`]): [`builder_actor`] of the
@@ -322,11 +398,28 @@ pub fn review_step(car: &Value) -> Option<&Value> {
     crate::car::find_step(car, crate::car::REVIEW_SLUG, crate::car::REVIEW)
 }
 
+/// The car's open review step when its hold is still marked.
+pub fn held_review(car: &Value) -> Option<&Value> {
+    let step = review_step(car)?;
+    let open = matches!(str_at(step, "/status"), "ready" | "active");
+    let held = crate::stranded::marked(step.get("metadata").unwrap_or(&Value::Null), "hold");
+    (open && held.is_some()).then_some(step)
+}
+
 /// The head a car's review hold was placed at, when the hold recorded one.
 pub fn hold_sha(car: &Value) -> Option<&str> {
     review_step(car)
         .map(|s| str_at(s, &format!("/metadata/{}", crate::car::HOLD_SHA)))
         .filter(|s| !s.is_empty())
+}
+
+/// Compare the recorded heads for a CHANGES verdict. An absent or abbreviated
+/// object ID leaves the repair obligation unjudged.
+pub fn reviewed_head_matches(held: &str, reviewed: &str) -> Option<bool> {
+    let full = |head: &str| {
+        matches!(head.len(), 40 | 64) && head.bytes().all(|byte| byte.is_ascii_hexdigit())
+    };
+    (full(held) && full(reviewed)).then_some(held == reviewed)
 }
 
 /// The run the car's review step was dispatched to. A held car's
@@ -965,6 +1058,17 @@ pub async fn may_release_as(
     car: &Value,
     by: &str,
 ) -> Result<(), String> {
+    let md = review_step(car)
+        .and_then(|s| s.get("metadata"))
+        .unwrap_or(&Value::Null);
+    if crate::car::has_operator_stop(md)
+        && (by.starts_with("automation:") || by.starts_with("rule:"))
+    {
+        return Err(
+            "operator_stop requires an explicit authorized release; automation cannot lift it"
+                .into(),
+        );
+    }
     let Err(why) = may_release_by(car, by) else {
         return Ok(());
     };
@@ -1365,7 +1469,7 @@ pub async fn judge(
         rec["run"] = json!(r);
     }
     rec["agent_shell"] = json!(ask.agent_shell);
-    let patch = json!({ "hold": Value::Null, crate::car::RELEASE: rec.clone() });
+    let patch = json!({ "hold": Value::Null, crate::car::OPERATOR_STOP: Value::Null, crate::car::RELEASE: rec.clone() });
     let expect = Value::Object(release_write_expectation(car));
     Ok(Granted {
         step_id: str_at(step, "/id").to_string(),
@@ -1381,10 +1485,15 @@ pub fn release_write_expectation(car: &Value) -> serde_json::Map<String, Value> 
     let md = review_step(car)
         .and_then(|s| s.get("metadata"))
         .unwrap_or(&Value::Null);
-    ["hold", crate::car::HOLD_SHA, crate::car::RELEASER]
-        .into_iter()
-        .map(|key| (key.to_string(), md.get(key).cloned().unwrap_or(Value::Null)))
-        .collect()
+    [
+        "hold",
+        crate::car::HOLD_SHA,
+        crate::car::RELEASER,
+        crate::car::OPERATOR_STOP,
+    ]
+    .into_iter()
+    .map(|key| (key.to_string(), md.get(key).cloned().unwrap_or(Value::Null)))
+    .collect()
 }
 
 /// PURE: why a request that names no head is refused when the hold
@@ -1846,7 +1955,7 @@ mod tests {
             .expect("the hold as read is granted");
         assert_eq!(
             granted.expect,
-            json!({"hold": "area policy", "hold_sha": H1, crate::car::RELEASER: null}),
+            json!({"hold": "area policy", "hold_sha": H1, crate::car::RELEASER: null, crate::car::OPERATOR_STOP: null}),
             "the write is judged against the hold as read"
         );
         let rewrite = |hold: Value, sha: Value| {
@@ -2534,6 +2643,69 @@ mod tests {
     /// `User::ambient_actor`, the same actor the merge event records).
     const RULE_ACTOR: &str = "automation:rule:release-a-held-car-on-its-reviewer-verdict";
 
+    #[tokio::test]
+    async fn operator_stop_blocks_automation_but_allows_the_reserved_yard_release() {
+        let mut car = held_car();
+        car["steps"][0]["metadata"]["operator_stop"] = json!(true);
+        let run = reviewer(review_at(H1, RELEASE, ""));
+        for actor in [
+            RULE_ACTOR,
+            "rule:release-a-held-car-on-its-reviewer-verdict",
+            "automation:train-conductor",
+        ] {
+            let why = judge(&Advisory, &car, &run, &ask(None), actor, "t")
+                .await
+                .expect_err("STOP needs an explicit release");
+            assert!(why.contains("operator_stop"), "{why}");
+        }
+        car["steps"][0]["metadata"][crate::car::RELEASER] = json!("emp-david");
+        let granted = judge(&Advisory, &car, &run, &ask(None), "emp-david", "t")
+            .await
+            .expect("yard request uses inherited hold_sha");
+        assert_eq!(granted.head, H1);
+        assert_eq!(granted.patch.get("operator_stop"), Some(&Value::Null));
+        assert_eq!(granted.expect.get("operator_stop"), Some(&json!(true)));
+    }
+
+    /// A STOP WHOSE REVIEW HEAD A REFRESH MOVED IS RELEASED ONLY BY A
+    /// REVIEW OF THAT HEAD (backlog 8bd1bcf5, decided 2026-11-11 on review
+    /// 2ced79f6 B1). The refresh doors carry `hold_sha` from H1 to H2 under
+    /// an operator STOP (`car::hold_follows_head`). The rule may not lift
+    /// the STOP at all; a person's head-less release is judged at H2, so
+    /// the RELEASE given to H1 before the repair releases nothing, and a
+    /// RELEASE of H2 does — writing a record the dock boards only at H2.
+    #[tokio::test]
+    async fn a_stop_refreshed_to_a_new_head_is_released_only_by_its_review() {
+        let mut car = held_car();
+        let md = &mut car["steps"][0]["metadata"];
+        md["hold"] = json!("operator STOP");
+        md[crate::car::OPERATOR_STOP] = json!(true);
+        md["hold_sha"] = json!(H2);
+        let before_repair = reviewer(review_at(H1, RELEASE, ""));
+        let why = judge(
+            &Advisory,
+            &car,
+            &before_repair,
+            &ask(None),
+            "emp-david",
+            "t",
+        )
+        .await
+        .expect_err("a review of the old head releases nothing at the new one");
+        assert!(why.contains(&H1[..8]) || why.contains(&H2[..8]), "{why}");
+        let of_repair = reviewer(review_at(H2, RELEASE, ""));
+        let why = judge(&Advisory, &car, &of_repair, &ask(None), RULE_ACTOR, "t")
+            .await
+            .expect_err("the rule never lifts a STOP");
+        assert!(why.contains("operator_stop"), "{why}");
+        let granted = judge(&Advisory, &car, &of_repair, &ask(None), "emp-david", "t")
+            .await
+            .expect("a person releases on the review of the head the car stands at");
+        assert_eq!(granted.head, H2);
+        assert_eq!(granted.record["sha"], H2);
+        assert_eq!(granted.patch.get("operator_stop"), Some(&Value::Null));
+    }
+
     /// A CAR MARKED FOR A PERSON'S OWN RELEASE WAITS FOR A PERSON (design
     /// 393bdef6 Q1, backlog 0cfc57e6). `boss hold --releaser emp-david`
     /// writes `releaser` on the review step; the release rule asks the
@@ -2773,6 +2945,135 @@ mod tests {
             json!({"id": BUILDER_AGENT, "aliases": [BUILDER_LOGIN]}),
             json!({"id": REVIEWER_AGENT, "aliases": ["reviewer@login.example"]}),
         ]
+    }
+
+    #[tokio::test]
+    async fn review_identity_diagnostic_uses_the_actual_actor_reader_and_marks_unknowns() {
+        let car = built_by(BUILDER_LOGIN);
+        let reader = ReleaseActors(Some(registry()));
+        let builder = read_builder_actor(&reader, &car).await.unwrap();
+        for (actor, expected) in [
+            (BUILDER_AGENT, "refused"),
+            (BUILDER_LOGIN, "refused"),
+            (REVIEWER_AGENT, "passes-actor-check-only"),
+        ] {
+            let run = run_as(json!({"agent": actor}));
+            let evidence = review_identity_diagnostic(&car, Some(&run), Ok(&builder));
+            assert_eq!(evidence["actor_check"], expected);
+            assert_eq!(builder.independent(&run).is_ok(), expected != "refused");
+            assert_eq!(evidence["builder_asserted_actor"], BUILDER_LOGIN);
+            assert_eq!(evidence["builder_registered_ids"], json!([BUILDER_AGENT]));
+            assert_eq!(evidence["authenticated_principal"], "unknown");
+            assert_eq!(
+                evidence["native_binding"],
+                "unavailable: not read by this diagnostic"
+            );
+        }
+        let absent = review_identity_diagnostic(&car, None, Ok(&builder));
+        assert_eq!(
+            absent["actor_check"],
+            "not-judged: no reviewer run supplied"
+        );
+        let unknown = review_identity_diagnostic(&car, None, Err("registry unavailable"));
+        assert_eq!(unknown["actor_check"], "unknown");
+        assert_eq!(unknown["builder_registered_ids"], Value::Null);
+        assert_eq!(unknown["reason"], "registry unavailable");
+    }
+
+    #[tokio::test]
+    async fn review_identity_diagnostic_is_bounded_and_never_turns_actor_separation_into_release() {
+        let car = built_by(BUILDER_LOGIN);
+        let mut rows = registry();
+        rows.push(json!({"id":"ambiguous-builder", "aliases":[BUILDER_LOGIN]}));
+        let builder = read_builder_actor(&ReleaseActors(Some(rows)), &car)
+            .await
+            .unwrap();
+        let mut run = run_as(json!({"agent":REVIEWER_AGENT, "credential":"never copy this"}));
+        run["metadata"]["review"] = review_at(H1, RELEASE, "");
+        let evidence = review_identity_diagnostic(&car, Some(&run), Ok(&builder));
+        assert_eq!(
+            evidence["builder_registered_ids"],
+            json!([BUILDER_AGENT, "ambiguous-builder"])
+        );
+        assert_eq!(evidence["actor_check"], "passes-actor-check-only");
+        assert_eq!(
+            evidence["complete_review_eligibility"],
+            "not judged by this diagnostic"
+        );
+        assert!(
+            vouches_inner(&run, &car, H2, &builder)
+                .unwrap_err()
+                .contains("head")
+        );
+        assert!(!evidence.to_string().contains("never copy this"));
+        let long = "x".repeat(100_000);
+        let evidence = review_identity_diagnostic(&car, Some(&run), Err(&long));
+        assert!(evidence.to_string().len() < 4096);
+        assert_eq!(evidence["reason"], "unavailable: exceeds diagnostic bound");
+        let missing = json!({"metadata":{"agent_run":BUILDER}});
+        let error = read_builder_actor(&ReleaseActors(None), &missing)
+            .await
+            .unwrap_err();
+        let evidence = review_identity_diagnostic(&missing, Some(&run), Err(&error.to_string()));
+        assert_eq!(evidence["actor_check"], "unknown");
+    }
+
+    #[tokio::test]
+    async fn review_identity_diagnostic_names_manual_filers() {
+        let car = built_by(BUILDER_LOGIN);
+        let builder = read_builder_actor(&ReleaseActors(Some(registry())), &car)
+            .await
+            .unwrap();
+        for (filer, expected) in [
+            (BUILDER_LOGIN, "refused"),
+            ("reviewer@login.example", "passes-actor-check-only"),
+        ] {
+            let run = run_as(json!({"agent":REVIEWER_AGENT,"opened_by":filer}));
+            let evidence = review_identity_diagnostic(&car, Some(&run), Ok(&builder));
+            assert_eq!(evidence["actor_check"], expected);
+            assert_eq!(builder.independent(&run).is_ok(), expected != "refused");
+            assert_eq!(evidence["reviewer_recorded_filer"], filer);
+        }
+    }
+
+    #[tokio::test]
+    async fn review_identity_diagnostic_marks_an_unread_registry_unavailable() {
+        let manual_car = json!({"kind":"ship-a-change", "metadata":{}});
+        let builder = read_builder_actor(&ReleaseActors(None), &manual_car)
+            .await
+            .unwrap();
+        let evidence = review_identity_diagnostic(&manual_car, None, Ok(&builder));
+        assert_eq!(evidence["builder_registered_ids"], Value::Null);
+        let car = built_by(BUILDER_LOGIN);
+        let builder = read_builder_actor(&ReleaseActors(Some(vec![])), &car)
+            .await
+            .unwrap();
+        let evidence = review_identity_diagnostic(&car, None, Ok(&builder));
+        assert_eq!(evidence["builder_registered_ids"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn review_identity_diagnostic_does_not_claim_an_unread_registry_snapshot() {
+        let manual_car = json!({"kind":"ship-a-change", "metadata":{}});
+        let builder = read_builder_actor(&ReleaseActors(None), &manual_car)
+            .await
+            .unwrap();
+        let evidence = review_identity_diagnostic(&manual_car, None, Ok(&builder));
+        assert!(
+            !evidence["basis"]
+                .as_str()
+                .unwrap()
+                .contains("one registry snapshot")
+        );
+        let car = built_by(BUILDER_LOGIN);
+        let unavailable =
+            review_identity_diagnostic(&car, None, Err("read stopped before registry"));
+        assert!(
+            !unavailable["basis"]
+                .as_str()
+                .unwrap()
+                .contains("one registry snapshot")
+        );
     }
 
     fn built_by(by: &str) -> Value {

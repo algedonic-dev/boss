@@ -4,7 +4,7 @@
 // David routed a drive purchase to design review because /engineering/design
 // was the one surface that showed him what was waiting on him; it sat
 // there two days looking handled. The design chose the per-actor queue
-// that already exists — these verdicts on My Day, which is `/` — and
+// that already exists — these verdicts on My Day, now at /me — and
 // made age not optional: oldest first, and a row past its threshold
 // reads differently, not only with a bigger number (q2).
 //
@@ -15,6 +15,7 @@
 
 import { expect, test, type Page, type Route } from './_test';
 import { servePeopleRows } from './_smokeMocks';
+import { assignmentPage } from './_assignmentPage';
 
 const EMP = { id: 'emp-david', name: 'David', email: 'd@a', role: 'platform-admin',
   department: 'it', hire_date: '2023-01-01', status: 'active', location: 'loc-hq',
@@ -45,15 +46,15 @@ async function mocks(page: Page) {
   await servePeopleRows(page, [EMP]);
   await page.route(/\/api\/session$/, (r) =>
     json(r, { username: 'david', employee_id: 'emp-david', role: 'platform-admin' }));
-  await page.route(/\/api\/jobs\/assignments/, (r) => json(r, { data: [
+  await page.route(/\/api\/jobs\/assignments/, (r) => json(r, assignmentPage(r.request().url(), [
     verdict('11111111-0000-4000-8000-000000000001', 'Urgent and new', daysAgo(0), 'urgent'),
     verdict('22222222-0000-4000-8000-000000000002', 'Three drives, still waiting', daysAgo(20), 'standard'),
-  ] }));
+  ])));
 }
 
 test('the oldest verdict leads and reads stale; the new urgent one reads fresh below it', async ({ page }) => {
   await mocks(page);
-  await page.goto('/');
+  await page.goto('/me');
 
   const rows = page.locator('.myday-verdict-row');
   await expect(rows).toHaveCount(2);

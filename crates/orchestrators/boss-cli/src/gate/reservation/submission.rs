@@ -266,6 +266,7 @@ pub(super) async fn submit_on(
         "gate_queue_policy",
         "gate_queue_selection",
         "force_regate_reason",
+        crate::gate::workflow_scope::OBSERVATION_KEY,
     ] {
         patch.remove(key);
     }

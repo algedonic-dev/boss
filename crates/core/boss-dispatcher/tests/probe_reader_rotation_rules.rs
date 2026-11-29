@@ -65,8 +65,8 @@ fn the_rotation_fires_on_the_scope_step_of_a_packet_about_the_probe_reader_and_o
     let when = r.when.as_deref().unwrap_or_default();
     assert_eq!(
         when,
-        format!(r#"subject_id = "{CREDENTIAL}" OR metadata.credential = "{CREDENTIAL}""#),
-        "both spellings every broker rule matches, and no third way in"
+        format!(r#"subject_id = "{CREDENTIAL}""#),
+        "the packet's Subject is the credential, and no second way in (backlog fb38a691)"
     );
     assert_eq!(r.do_steps.len(), 1);
     assert_eq!(r.do_steps[0].handler, HANDLER);

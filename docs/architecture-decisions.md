@@ -518,7 +518,9 @@ row E of design `b08725c2`, the separate credential decision Q1
 asked for. The branch that began this design's core change
 (`fix/closed-native-evidence-gates-tenant-approval`) was never pushed.
 A protocol that later needs a closed cross-packet record before READY
-takes this decision's shape; until one is measured, no item is filed.
+takes the registry-declared external-evidence condition Q1 accepted
+(David 2026-10-04), not the runner-side check the tenant merge uses;
+until one is measured, no item is filed.
 
 **Sub-Jobs are a typed contract** (`delegate-subjob` — the one
 spelling): the parent step's completion *is* the child Job's
@@ -713,6 +715,24 @@ the core defaults give platform-admin alone — as well as the job write.
 A projected key the executor has since written is not overwritten; the
 record lists it as `kept`.
 
+**A packet translated into a successor moves in one transaction, judged
+against the sign-off it found unsigned** (design `429cf74a`, 2026-11-18,
+no questions; backlog `f375ae85`, under `62f27539`'s rule that a signed
+publish packet runs to its own terminal). One command names the source's
+pinned protocol, the guarded steps with their row versions, the
+successor's identity and the declared terminal. If an approval committed
+first, neither the source change nor the successor commits; if the
+translation committed first, a later approval refuses. Built as of 2026-11-28
+(main `54d97acff`) and called by nothing live: the decision and both
+adapters (`packet_translation.rs`, `translate_packet_at`, #1916, #1920),
+the pinned declaration (`5e763d0b5`), and actor-bound command receipts
+(`f9e0b48e2`). Not built: the HTTP door, any protocol row that declares a
+translation, and the handler's move onto it, so
+`jobs.supersede_stale_unsigned` still files the successor and then
+patches the source as two writes. The live caller waits on `64af6113`,
+because replay re-judges a stored receipt with today's `decide`; design
+`5159fa71` settles that replay, and `f375ae85` stays open.
+
 The brewery's `wholesale-keg-order` is the worked example of
 agent-gated fulfillment: an `availability-gate` reads finished-goods
 for the order's lines and forks fulfill|backorder — an order the cooler
@@ -895,15 +915,29 @@ counts open and closed Jobs per band and files one deduped alarm per Job
 over half; (7) `jobs.job.updated` stays a full row rather than a delta,
 because the budget bounds every state event without changing the replay
 contract every projection reads. Order (Q3): the budget, the repair door
-and its two specimen runs go ahead of other standard work. Built: the
-budget (`boss_jobs::packet_budget`, its warning a `boss-size-warning`
-header because the merge doors answer 204, pinned by
-`a_packet_keeps_a_reserve_under_its_event_bound`), and the shape with
-its writer and reader helpers behind the `EvidenceStore` port
-(`boss_core::evidence`). Not built: the CLI adapter and
-`dispatch_brief.rs` moving onto the helper, the `files.ref.pinned` fact
-and its GC skip, the repair door (every budget refusal already names
-it), the sensor, and the two specimen runs.
+and its two specimen runs go ahead of other standard work. **A Job's
+scratch area is purged at its close** (David's direction of 2026-11-24,
+extending this design): most of what grows job metadata is temporary
+working cache — dated checkpoints, handoffs, inline receipts — so every
+top-level key spelled `scratch.<name>` is in-process working state,
+written through the ordinary merge door, dropped from the row by every
+close (the step-driven close, the job PUT's hand close and cancel; a
+bounded close names the keys it purged, and the rebuild removes them
+before it checks the digest), and refused on a finished packet. The
+originals stay byte for byte in the earlier state events. Only the dotted
+prefix is scratch, so no existing key is purged (none of the 1,591 open
+Jobs held one that day); what must last goes in a structured key. Status
+as of 2026-11-24 — built: the budget (`boss_jobs::packet_budget`, its
+warning a `boss-size-warning` header because the merge doors answer 204,
+pinned by `a_packet_keeps_a_reserve_under_its_event_bound`), the bounded
+close of a packet already over the bound (b96df4f8), the shape with its
+writer and reader helpers behind the `EvidenceStore` port
+(`boss_core::evidence`), `boss job patch` and `dispatch_brief.rs` on
+that helper, and the scratch area (`boss_jobs::scratch`, pinned by
+`a_jobs_scratch_is_purged_at_its_close`). Not built: the
+`files.ref.pinned` fact and its GC skip, the repair door, the sensor, and
+the two specimen runs — backlog `4f8783fb` holds them. As of 2026-11-27,
+budget refusals name the reviewed migration tracked in that backlog.
 
 **A step may name a list of people as its audience.** Design `a00427ab`
 (backlog 4c550a4a): the ops runner can assign a rendered approval only when
@@ -2157,6 +2191,16 @@ Built as source by car `1ef711ce` (train #1135, 2026-10-13), in
 
 No roster read sits on the claim path, so no roster fence was owed.
 
+Live since train #1762 (2026-11-15). Until then the production jobs API
+built `PgJobs::with_urls` with no native store, so a claim-next that
+found a head answered 409 "native selection store is not configured"
+(read from source on build `b92a4399d`, 2026-11-13, not exercised). Car
+`d6c55730` closed both items that waited on that: the lock-order fix
+`f4479975` and the wiring `1f04d9c6`. `with_urls` now builds the store
+(`crates/core/boss-jobs/src/postgres.rs`). The pulls this section and
+`506e0a1c` build on (`df5c2ee6`, `dbb9c722`) are closed items, read
+2026-11-16.
+
 **The caller's identity and the machine mode are fixed at ingress and
 last until COMMIT dispatch, inside that one five-second budget**
 (design-doc "Define native selector identity and mode lifetime at commit
@@ -2173,17 +2217,13 @@ stays independent of the jobs API. Built by the same car, `1ef711ce`:
 mode, `SELECTION_PRE_COMMIT_BUDGET` is the five seconds, and
 `a_mode_move_changes_new_ingress_without_rewriting_the_admitted_operation`
 and `commit_completion_is_not_canceled_by_the_pre_dispatch_sql_budget`
-pin it. This settles the caller and mode halves of the writer-fence
-condition design `9c554429` places on the wiring, `1f04d9c6`; the
-policy half stands.
-
-Not live: the production jobs API builds `PgJobs::with_urls`, which holds
-no native store. On the running build (`b92a4399d`, 2026-11-13), a
-claim-next that finds a head therefore answers 409 "native selection store
-is not configured"; this was read from source, not exercised. The pulls
-this section and `506e0a1c` build on (`df5c2ee6`, `dbb9c722`) need two
-things first: the lock-order fix `f4479975`, then the wiring, item
-`1f04d9c6`.
+pin it. This settled the caller and mode halves of the writer-fence
+condition design `9c554429` placed on the wiring, item `1f04d9c6`. The
+policy half was answered when car `d6c55730` served the store (train
+#1762, 2026-11-15): the actor, alias and policy rows the claim reads
+under share locks are the fence, conflicting with their writers through
+the receipt's COMMIT, as the comment above `PgJobs::with_urls` in
+`crates/core/boss-jobs/src/bin/boss_jobs_api.rs` records.
 
 **The same store is one constructor's handle, and the serving
 composition stays refused until its policy-mode owner fences writers**
@@ -2204,11 +2244,12 @@ file hash or an open descriptor; a move to a native mode authority is
 its own reviewed activation. Built: (1), by car `1ef711ce` (the
 constructor-identity bullet above), pinned by
 `actual_shared_constructor_joins_one_transaction_but_same_pool_new_handle_refuses`;
-no cross-process record exists. (2) holds today only because nothing
-serves the store. It is therefore a condition on the wiring, `1f04d9c6`,
-and not a car of its own: before that item serves the store it must say
-whether the policy rows read under share locks and the machine mode the
-ingress fixes are that fence, or whether the activation needs one.
+no cross-process record exists. (2) held at this fold (train #1726,
+2026-11-13) only because nothing served the store, so it was made a
+condition on the wiring, item `1f04d9c6`, and not a car of its own. It
+was met when car `d6c55730` served the store (train #1762, 2026-11-15):
+the caller and mode halves were already settled by `ce447ce3` above, and
+the share-locked policy rows are the policy half's fence.
 
 ### IT retires as a department
 
@@ -2326,6 +2367,11 @@ must then be observed in fresh native region and alert output. An alarm
 clears when its tested predicate clears, while an open urgent packet
 keeps its owner until its protocol actually finishes.
 
+This fold records accepted meaning, not runtime clearance. Implementation
+and proof item [df8fe965](/jobs/df8fe965-8d0c-407b-a47b-532b5da20c0e)
+closed on 2026-10-17. The fold grants no private, provider, credential
+or activation authority and relaxes no alarm threshold.
+
 Undeclared moves remain engineering findings: urgent `814e6c66`
 records the measured non-packet sensor and lost-carriage cause; old
 `c8d22e63` is the distinct historical mover-provenance obligation.
@@ -2348,106 +2394,39 @@ deploy that carries a mover fix clears what its predecessor misread,
 instead of leaving a region TROUBLED for the 24h window. Nothing is
 rewritten or deleted: superseded rows, and rows written before the
 stamp (`NULL`, unknown), stay in the record and on `/api/yard/moves`
-naming their mover, and the correction ledger below still governs a
-current mover's row. The price is that any edit to either file restarts
+naming their mover. The price is that any edit to either file restarts
 the band's window; a genuine undeclared route is re-observed the next
 time a packet takes it, while a misreading could only ever age out.
 
-**Among the current mover's rows, a historical finding is superseded only by an exact diagnosis**
-(operational design `a34bc69e`, 2026-10-14, answers `c8d22e63`). This
-conservative coordination decision follows the already authorized alarm
-repairs and correctness rules; it does not claim a separate approval
-from David. A producer SHA, reader-model version, deployment or changed
-route map never clears findings — except the mover's own version, as
-David decided above. Originals and their audit causes stay
-immutable. Genuine historical faults recorded by the current mover, and
-missing proof, remain loud; a row written by a superseded mover version
-stops counting toward the band on the deploy that supersedes it, though
-it stays in the raw record (David's decision above).
+**The move-correction ledger is retired; its rules bind any successor**
+(backlog `a9c424ee`, 2026-11-21; folds designs `a34bc69e`, `ef8f9488`
+and `84ae79ae`, all answering `c8d22e63`). Under `c8d22e63` a ledger
+let an append-only diagnosis supersede a current mover's undeclared
+crossing, bound to its exact original and an independently recorded
+machine-run proof, with admission observations and withdrawals beside
+it. The version stamp above is how `c8d22e63` closed instead (David,
+2026-10-17), and the replay scrubber that read the ledger was deleted in
+7381cde96. Measured on 2026-11-21, it had recorded two diagnoses, both
+UNKNOWN and both naming original 13538 (unstamped, so already outside
+the band), and one admission observation, the newest from 2026-10-16.
+It recorded no correction or withdrawal, so it never changed a read.
+Its routes, its two tables, the frozen v2 handoff model with its pins,
+and the moves read's `corrections` key are deleted. The three events
+stay in audit_log, their kinds stay declared, and the jobs rebuild reads
+and skips them. Neither the 41-row witness inventory (`ef8f9488`) nor
+the evidence-loss disposition (`84ae79ae`) was built.
 
-Among the current mover's rows, only a falsely interpreted crossing may
-stop driving the current fault,
-after an append-only diagnosis binds its exact sequence, packet, audit
-cause and canonical original-record hash to the corrective artifact and
-an independently recorded machine-run proof. Resolve that proof from the
-record: require actual completion, successful execution, exact observed
-artifact, readable context and complete structured output naming those
-originals. Pasted output, missing tools, an override, clipped output,
-unrelated proof and a later correct crossing do not prove the past
-reading false. One invalid original refuses the entire bounded batch.
-
-Record the admitted diagnosis as an audit event and derive its projection
-from that event. Copy the validated original bindings and proof into the
-record so replay does not consult a changed reference, rerun a live probe
-or guess past placement from today's map. Retries are idempotent;
-withdrawals append records; unresolved conflicts remain visible. Use the
-existing packet update policy and exact packet/proof scope, with no new
-alarm-muting privilege or bypass.
-
-Raw reads retain every move. Give readers the separate correction and its
-evidence; partition counts into active, diagnosed-superseded and unknown
-or conflicted dispositions, conserving the raw total. Rows written by a
-superseded mover version are a fourth class: held in the raw record and
-the conserved total, excluded from the band. Among the current mover's
-rows, only a validated, unwithdrawn false reading leaves the fault count. Never rewrite its
-original declaration as true or infer missing dispatch context. The
-workflow version retained by `e95433aa` is dispatch provenance, not a
-reader version. No legacy row is automatically superseded in the ledger.
-
-**A historical placement reading is judged only against witnesses the
-record kept** (design `ef8f9488`, David 2026-10-16, both questions
-accepted as proposed; answers `c8d22e63`). Q1: the v2 handoff model
-(`registered-agent-handoff-v2`) and its cause cutoff stay as they are,
-and new evidence is never fed into it as invented historical state. A
-separately named observed-placement model may judge a crossing by the
-map's own read only when the original successful before and after read
-witnesses and their snapshot bounds were conserved. A later
-repeatable-read observation cannot stand in for an old witness, and
-where either witness is missing the reading stays UNKNOWN. So original
-13538, admitted after its cause, stays UNKNOWN: that ordering proves
-neither a phantom move nor an invalid dispatch. Had cause-cutoff-only
-semantics been chosen instead, such pre-admission cases would stay
-uncorrectable; v2 is never widened to reach them. Q2: reading a
-recorded admission observation needs less authority than creating one.
-The GET on `/api/yard/moves/{seq}/diagnoses/{diagnosis}/admission-observations/{request}`
-asks for a named actor and the whole-map ReadJob scope the moves record
-already uses (`move_admission.rs::get`, pinned by
-`exact_recorded_admission_is_readable_without_correction_authority`);
-the POST that creates one keeps the correction authority. No role, grant
-or credential was added. Q2 is built; Q1's model is not. No
-observed-placement or `historical-placement-snapshot-v1` evaluator
-exists, and `move_diagnosis.rs` still supports only the v2 handoff
-family. The design's next step was a witness inventory of the 41 legacy
-rows outside v2. It was never run: `c8d22e63` closed through the
-version stamp instead (David, 2026-10-17, above). Those rows predate
-the stamp and no longer count toward the band, so no evaluator is owed
-for them. Q1 binds any future historical model; none is pending.
-
-The ledger's typed validation, immutable projection and admission
-observation landed under `c8d22e63`. Its further native-proof
-acquisition (branch `feat/acknowledge-exact-historical-evidence-loss`)
-was set aside by David on 2026-10-17 in favour of the version stamp
-above, which is how `c8d22e63` closes.
-
-That branch was building design `84ae79ae` (David, 2026-10-16), which
-accepted an append-only "acknowledged historical evidence loss"
-disposition for exactly the 42 legacy UNKNOWN crossings whose original
-before/after reads the mover never retained: bound to that one manifest
-by a human authorization, never meaning corrected or genuine, and
-shown as a historical warning only after native proof of the repaired
-mover, a capturing producer and a clean window. It was never built: no
-acknowledgement disposition exists on main. The stamp made it
-unnecessary. Those 42 rows predate the stamp, so their `mover_version`
-is unknown and they no longer count toward the band, while they stay
-in the raw record unchanged. The decision admitted no reuse for later
-incidents, so any future evidence-loss disposition needs a decision of
+What still binds a future historical correction is the meaning these
+decisions accepted. A producer SHA, reader-model version, deployment or
+changed route map never clears a finding, except the mover's own version
+as decided above. Originals and their audit causes stay immutable. Raw
+reads keep every move and conserve the raw total across dispositions. A
+correction is an append-only record bound to its exact original and to a
+machine-run proof resolved from the record. A historical reading is
+judged only against witnesses the record kept: a missing witness stays
+UNKNOWN, and a later observation never stands in for it. Any such
+mechanism, an evidence-loss disposition included, needs a decision of
 its own.
-
-This fold records accepted meaning, not an implemented alarm classifier
-or runtime clearance. Urgent `df8fe965` stays open for implementation
-and proof. No alarm is muted, no red threshold is relaxed to meet a
-colour target, and no private, provider, credential or activation
-authority is granted.
 
 **The HUD frame answers about the whole system, one fixed row per third;
 the map answers about the parts** (design `00774ca8`, David 2026-09-24,
@@ -3388,8 +3367,20 @@ before any claim still lets the call proceed unrecorded, because a hook
 that blocks on an API outage makes every session depend on the API. If
 the deny itself cannot be printed, nothing is released, and the run is
 left to the died and unreported clocks, so a possibly-live agent never
-meets a second builder on its step. Decided, not built: `from_hook_at`
-still propagates the refusal with `?`.
+meets a second builder on its step. Built as of 2026-11-25 (backlog
+`63639424`): `dispatch_at` hands a refusal after the claim back undone
+as a `HandedRefusal`, and `from_hook_at` writes the deny before it ends
+and releases. "Printed" means printed where the harness reads it:
+`agent-start.sh` no longer takes the verb's stdout into `$(…)` to print
+after the verb exits, and says so with
+`BOSS_HOOK_ANSWER_IS_HOOK_STDOUT=1`; without that word the verb denies
+and releases nothing (review `cbe998fe` of car `97fac683`, 2026-11-25).
+As of 2026-11-26 (review `6cc2ab86` of the same car), a run create that
+answers success with no run id is a refusal after the claim as well: the
+call is denied and the claim KEPT for reconciliation, because a run may
+stand that nothing can name. The deny, written before the cleanup, says
+only what the hook will try, and the hook's outcome carries what read
+back.
 
 **A run's outcome is read from its terminal** (design `da8b2b9d`,
 2026-11-14, answering backlog `c1d9eacf`). `run_outcome` reads the run's
@@ -3402,8 +3393,18 @@ counts, the metering) calls `run_outcome`, and a tree-wide pin names any
 other reader of `building`'s `result`. A run ended at dispatch spent
 nothing and gets no `agent_runs` row, and now reads `cancelled` rather
 than unjudged. `--launch` prints its prompt only after its briefed writes
-read back. Decided, not built: `run_outcome` still reads
-`building_result` alone.
+read back. Built as of 2026-11-25: `run_outcome` reads the completed
+terminal first (`run_terminal`, the run's completed `outcome` step), the
+worktree release's `departed` reads the same `refused` or `died`
+terminal, and every declared terminal is held to the match by
+`every_value_the_protocol_admits_is_an_outcome_this_records`. The launch
+ordering was already on main (backlog `587f395a`): the prompt is written
+after `briefed` reads back. Orient and the agents board read no outcome
+off `building` (the board reads `agent_runs.outcome`; the shop floor
+reads only the `handed` hand-off, on open runs). Decided, not built as
+of 2026-11-25: the tree-wide pin naming
+any other reader of `building`'s `result`, which stays on item
+`c1d9eacf`.
 
 **A run is watched through an outbound stream, the remote-control shape**
 (design `5763e2ca`, David, 2026-10-22, answering feedback `a4e440f3`).
@@ -3479,9 +3480,39 @@ route nothing). It takes over only after that silence is measured,
 records the takeover on both work-session packets naming the silence and
 the alarm, and the old coordinator's first live write ends the takeover.
 The rule lives in `infra/platform/documents/coordinator-rules.md`, and
-the drain prompt points at it. Decided, not built: orient reads no
-handoff, no `boss handoff` verb exists, and the coordinator rules carry
-no takeover rule.
+the drain prompt points at it. The two verbs are built as of 2026-11-25
+(a partial car of `bb8e56e8`, `crates/orchestrators/boss-cli/src/handoff.rs`):
+orient's HANDOFF reads the caller's two newest work-sessions whole and
+prints the handoff e17c81c9's reader takes from each, then reads at
+most 12 packets the handoffs name by FULL id, each backlog item with its
+own newest handoff key. An 8-character prefix is not resolved there,
+because resolving one pages the whole job list, so `boss handoff
+--item` resolves it once and writes it in full under `items`. The verb
+adds `at` and `by`, refuses a file that types either, and refuses a
+handoff over 64 KiB. It writes through the conditional metadata door,
+so the key lands only while the session is still open and reads as the
+verb read it, under the write's own row lock (review `0f08a780`: a
+close between a read and an unguarded merge kept the handoff on a
+closed session). Not built as of 2026-11-25: the takeover rule
+(coordinator-rules.md carries none), and drain.md still reads and
+writes the handoff by hand rather than through the verbs.
+
+**A native invocation is execution provenance, and one root invocation
+at a time drives an actor's queue** (design `14b6efdf`, 2026-11-22, no
+questions; backlog `7bfa8db1`: a factory turn and a live app session
+signed as one agent and shared one handoff). The registered actor stays
+the audit and policy principal; a root executor names its work-session
+and an invocation, admission is a compare-and-set on a generation with
+exactly one winner, and only that invocation is to replace the session's
+handoff. A child run takes no root lease, a missing or unknown lifecycle
+refuses admission, an expired lease does not prove the old executor
+stopped, and the lease grants no authority. Built as of 2026-11-28
+(main `54d97acff`) and called by nothing: the kernel (`8d2e0619c`), its
+conformance suite (`c4799929f`) and PostgreSQL adapter (`b6faa89c2`),
+release only on the owner's observed stop (`0f25659a0`), and the actor
+resolved from the authenticated caller (`e34b1ca75`). Not built: the app
+and CLI lifecycle adapters, the admission guards and the bound handoff
+writer (`7bfa8db1`, open).
 
 **A dev-build worker starts from a warm target built from origin/main**
 (design `12559782`, 2026-11-13, answering backlog `db949aee`). This is
@@ -4046,9 +4077,14 @@ the page for a tenant without the warehouse module; (2) **the headline
 reads the ledger**, where packets already post revenue, because one
 source cannot disagree with itself; commerce invoices stay for tenants
 that sell goods, and hosting revenue (`8db1d6a6`) posts to the ledger
-the way sponsorships do. Not built: `receive-a-bill` exists in neither
-this tree nor the tenant's, and the page still reads commerce and
-inventory.
+the way sponsorships do. At the decision's measurement, `receive-a-bill`
+was absent and the page read commerce and inventory. The headline moved
+to the ledger in train #1764 (2026-11-15); at source `b6faa89c2`
+(2026-11-23), commerce and inventory sections are conditional on the
+tenant's modules. The delivery record is
+[801b6a7a](/jobs/801b6a7a-d726-420b-9931-c88de7130caa), whose record
+carries its status; this paragraph is no claim that every finance
+protocol has been implemented.
 
 **Finance shows the live Stripe balance as a gauge sensor, read
 through a `FinancialAccounts` port.** (Design `02894662`, David
@@ -4298,11 +4334,28 @@ and the dev door became an Access SSH application with short-lived
 certificates (`e4cedb46`, 2026-09-22). Row 1 is the declaration above.
 Rows 4 to 7, the hardening programme proper, are the estate's own SSH
 CA, the service-token machine door, the guest and OIDC exposure
-measured, and an audit of every door. David schedules them after the six
-department first-protocols are live, because going public is what makes
-the front door matter, and Access stays until then. The machine door's
-deferral to this programme is recorded under §Deployment, with the LAN
-machine door. This fold records the order, not the state of rows 4 to 7.
+measured, and an audit of every door. In September, David scheduled
+those four rows to follow the six department first-protocols. The machine
+door's deferral to this programme is recorded under §Deployment, with
+the LAN machine door.
+
+On 2026-11-29 David ranked securing the public website first for the
+launch of hosted BOSS (design `ca40acd4` Q1). Engineering and Operations
+own `public-front-door`, so BOSS can secure the site directly before
+Cloudflare Access is removed. Marketing owns `marketing-owns-www`, the
+www landing page as the primary marketing vehicle. Product owns
+`product-owns-catalog`, the SKUs and product catalog. Engineering,
+Operations, and Finance own `wired-and-measured`, the work of connecting
+the other outcomes to compliance and ongoing empirical improvement.
+Their ranks and owners are recorded in
+`crates/orchestrators/boss-cli/data/company-outcomes.toml`, which
+`boss orient` reads.
+
+Q3 sets the backlog classification at triage in `metadata.company_outcome`,
+with `upkeep` as the default for untagged items. The packet close owns
+`metadata.outcome`. The weekly scorecard will read delivery, qualifying
+protocol runs closed without a person's step, upkeep, and backlog intake
+and trend from the record.
 
 ### A denied job read refuses; a partial station view names its gaps
 
@@ -4788,7 +4841,7 @@ the User tier. A native producer adopting the resolvers before
 discovery, capture, acceptance, replay and reconciliation has not landed.
 
 **One audited door records or revokes an automation row's read tier, and
-recording it is a passkey act; decided, not built** (design-doc *One
+recording it is a passkey act; decided, the revoke half built** (design-doc *One
 audited door records or revokes an automation row read tier*,
 `308ccde1`, David 2026-11-14, its one question accepted as proposed;
 answers backlog `fdc9901d`). Only the seed's insert writes
@@ -4811,10 +4864,15 @@ table's one writer and its own grant is the narrowest that does the act.
 read authority, so it is approved on the website with David's passkey
 over a plan naming the row and the old and new tier; revoking narrows,
 which never widens exposure, so it runs on the door alone and records
-its event. Not built, measured on origin/main `b0aa242e2` 2026-11-17: no
-`automation.tier.*` kind or door exists, and
-`infra/platform/automations/README.md` still says there is none; item
-`fdc9901d` is open.
+its event. Built as of 2026-11-25 (the car answering item `fdc9901d`):
+the route, the verb, both declared kinds, the revoke's one-column
+conditional write with its `automation.tier.revoked` fact and read-back,
+every refusal, and the pin
+`only_the_seed_and_the_tier_door_write_an_automation_tier`. Not built
+as of 2026-11-25: the passkey approval a record needs. The door refuses
+every record, the port has no record path, and the pin holds the door's
+write to NULL until a car builds that approval; see item `fdc9901d` for
+where it stands.
 
 **A judged gate observation is kept only as prose; retaining it whole,
 as immutable chunk facts behind a verified manifest, is decided and
@@ -4939,7 +4997,8 @@ and a new execution is a new run. Not built, measured on origin/main
 declares `claim_records`. The build is item `a84ebe76`, the
 source-claim half of `ff17de8f`. It extends the specific-step claim
 door, which is live. The native selection commit that `4e61511c` binds
-is not served until `1f04d9c6`.
+has been served since train #1762 (2026-11-15, car `d6c55730`, item
+`1f04d9c6`).
 
 **A run reported as a bare total is priced at a declared blend, and
 says so** (design `91a9bfe7`, David 2026-09-20: "The blended rate for
@@ -5452,6 +5511,23 @@ hour. `Session::access_tier` answers operator whenever `elevated_at` is
 set, and an elevation keeps the cookie's own expiry of up to 24 hours;
 item `2a228d0c` is open.
 
+**A native app gets its own gateway session from a browser sign-in,
+through a one-use code** (design `a6811b70`, David 2026-11-22, both
+questions accepted as proposed; backlog `702eb491`). The system browser
+signs in and elevates as it does today; `/native/handoff` names the app
+and posts the consent, and the app redeems a 60-second code with its PKCE
+verifier for a `boss_session` marked with its client. The redirect comes
+from a versioned row in `infra/platform/native-auth-clients.toml`, never
+from the request, and a redeem consumes the code before it checks
+anything. (Q1) Operator tier is carried only from an elevation made in
+that same handoff; (Q2) the session lasts 24 hours at most and never past
+the browser session's expiry. Built: the gateway routes, the page, the
+code store and both events (`e06d70c0b`, 2026-11-23). As of 2026-11-28
+two things are owed: the Cockpit's half, which lives outside this tree
+(`edb8f5e6`), and one live round trip by David, which `702eb491` stays
+open for. The one-hour elevation above is not built, so it bounds no
+native session either.
+
 **Presence tickets are signed with their own derived key** (design-doc
 *Presence tickets get their own key*, `c22f36c6`, David 2026-09-26, both
 questions accepted as proposed; answers backlog `19f00800`, closed
@@ -5761,8 +5837,11 @@ is missing: `discover-admission-source` (this design's approved
 sanitized audit-source discovery, allowlisted output only),
 `probe-admission-source-access` (design `f927de0c`) and
 `probe-admission-reader-identity` (`ad504a45`). The access probe's live
-answer, twice on 2026-10-05 (ops-requests `979f54b4` and `0bc6a951`):
-history unavailable on all three control-plane nodes, reason
+answer, twice on 2026-10-05: history unavailable on all three
+control-plane nodes. The two receipts give different reasons.
+Ops-request `979f54b4` says `retained_file_size`, a generic refusal that
+an empty or non-bytes payload raises too, so its cause is not
+established. Ops-request `0bc6a951`, the repaired probe, says
 `retained_member_size_bound`, a retained audit file over the fixed
 1 MiB bound. Design-doc "Stream retained admission files within a fixed
 operator work budget" (`ad504a45`, its one question approved in session
@@ -5776,9 +5855,11 @@ constants in `infra/forge/admission-source.py`). Its prerequisite, the
 installed reader's identity, is car `47a035e5` (train #966) and has
 never been run live. The one access probe since the stream landed,
 ops-request `afc02a99` on 2026-10-10, answered `retained_member_size_bound`
-on all three nodes again: under the streamed bound, a member over
-32 MiB, which the design expected, since its ceilings sit below the
-configured 100 MiB rotation. No bound grows without a new decision.
+on all three nodes again. That receipt holds no source generation,
+artifact hash or byte bound, and the same reason was answered under
+1 MiB, so it does not establish a member over 32 MiB. In the source the
+streamed member bound is 32 MiB, below the configured 100 MiB rotation,
+so the design expected a refusal there. No bound grows without a new decision.
 Not built, and owed by nothing: the complete history
 reader of the design's phases 2 and 3, which counts a declared interval
 and judges coverage before outcome, and its native positive-and-denial
@@ -5887,7 +5968,10 @@ taken: boss-gcp holds no credential that may read a Secret, and a Role
 for it would be a credential fetched to fetch a credential. Each host
 instead holds all three slots of Secret `boss/boss-machine-token` in a
 ROOT-ONLY `/etc/boss/machine-token` (root:root 0700, slots 0600), and
-no new cluster grant was made. (1) **The forge** deposits it on every
+no host was given a Role. The boss-gcp half made the delivery's two new
+grants: the broker Role gained one Secret name, `machine-token-deposit-key`
+(get and patch), and the `boss-machine-token-push` CronJob mounts Secret
+`boss-machine-token` read-only. (1) **The forge** deposits it on every
 converge tick through the admin kubeconfig it already holds
 (`infra/forge/machine-token-deposit.sh`), and the units that ran as
 david (the host observer, the disk-floor sweep, the deploy runner) run
@@ -5898,15 +5982,17 @@ the cluster by the `boss-machine-token-push` CronJob, every ten minutes,
 on a deposit key of its own forced to the receiver's `machine-token`
 purpose, so the break-glass kubeconfig keeps its cannot-read-secrets
 proof. The key, cadence and enrollment are design `bdc60b65`'s
-`gcp-push`, whose own fold is still open. Each host's converge then
+`gcp-push`, folded below under "Row C, second round" (the same train,
+#1728). Each host's converge then
 verifies by effect, through the reader every caller uses, and records
 `machine_token_effect`. Built: cars `ca0f16af` (forge, 2026-10-06) and
 `fe480972` (boss-gcp, train #980, 2026-10-07). Live, read 2026-11-13:
 the forge's converge of 07:03Z and boss-gcp's of 06:51Z each record
 `matched current`, and the five newest of 5,229 push packets closed
 completed. Not built: an alarm when boss-gcp's effect reads anything
-but `matched current` (backlog `619e1850`, open, owed before row C of
-`b08725c2`). The design's third answer, who fetches the broker stage's
+but `matched current` (backlog `619e1850`, open as of 2026-11-29). It was
+owed before row C of `b08725c2`, and C enforced on 2026-10-26 without it.
+The design's third answer, who fetches the broker stage's
 signing keys, is folded under the broker stage decision below.
 
 **Who holds the forge registry push credential** (design-doc
@@ -7486,9 +7572,11 @@ does it, `formatLocalAndUtc` in the SPA's one date module
 (`libs/web-kit/src/ui/date.ts`), drawn by `LocalUtc.svelte`, and no page
 formats its own; relative ages ("12m ago") keep their form. Built by car
 3a01f5e2 (train #1699, 2026-11-12) for the Working column's since and the
-StationLine and StationMotion moves lists. Not built: the right rail's
-Moves list (`StationRail.svelte`, train #1704) still prints `hh:mm:ssZ`
-sliced from the ISO string, UTC alone, in its own code (backlog aa1b9ea6).
+moves list of the day. Car 54e6d587 (train #1701, 2026-11-12) drew
+StationLine's moves list with it. Both moves lists, and the right rail's
+(`StationRail.svelte`, train #1704), which printed UTC alone, are deleted
+(trains #1718 and #1865). As of 2026-11-29 the clock is drawn by
+`StationFloor.svelte` and `resources/ResourcesPage.svelte`.
 
 **The top board shows what David reads.** Design `b31eb68e` (feedback
 d0d46f02, David 2026-09-30), five questions decided as proposed on
@@ -7537,7 +7625,8 @@ and nothing replays. The right rail holds the waits ladder, Stuck, Needs
 you and the pools as one strip, with the caveat said once. A car's mark
 comes from its claim's `executor_kind`. Engineering has its own line
 colour, the IT blue it used to borrow (Q2). Amber means past the step's
-budget and red means stuck: an idle machine with a queue (Q3). Built as of
+budget and red means stuck: an idle machine with a queue, or dwell many
+times the budget (Q3). Built as of
 2026-11-12 (origin/main `0c15d43bc`): the station line, with admission
 columns, seats, gate bays read from `gate_bay` and `gate_reservation`,
 internal paths, executor marks and the tray (`StationLine.svelte`, train
@@ -7894,8 +7983,9 @@ tenant seed publishes "at every services-container start"
 (`infra/forge/merge-tenant-main.sh` and the `merge-tenant-main` verb's
 `about`), which item `69c8aee1` owns. The Marketing row
 (`measure-the-page`) went live on 2026-10-11 through the tenant seed,
-not a recorded publish, and item `9f69a057` still waits on its
-prove-delivery read-back.
+not a recorded publish. Item `9f69a057` closed 2026-11-13 on its
+prove-delivery read-back (`GET /api/workflows/measure-the-page`,
+version 1 active).
 
 **A module is on only when its tenant lists it `true`, and an instance
 says how many at boot** (design `1054c099`, David 2026-09-22). Measured:
@@ -9139,7 +9229,13 @@ verbs** — `node-status`, `pod-describe`, `pod-events`, `talos-ls`,
 bounded act**, `node-converge <node>`: `apply-config --dry-run` against
 the per-node file declared in the repo (non-secret entries only; PKI
 stays in `/etc/boss-ops`), the diff recorded on the packet, then apply.
-**Reboot, upgrade, reset and etcd membership never become verbs.** The
+**Reboot, upgrade, reset and etcd membership never become verbs** —
+reopened by David on 2026-10-18 for reboot and upgrade (backlog
+`1695feb6`: every infra act is a website-approved verb, and a rare,
+risky control-plane act is where a rendered plan and a quorum check help
+most). `reboot-node` is the first, under a signed `plan-a-node-reboot`
+that refuses a control plane whose reboot would break etcd's quorum;
+reset and etcd membership stay outside the verbs. The
 question of *how the operator's own terminal should carry the
 credentials* is not decided: David's answer asked what professionals
 do and whether a small standalone management tool should ship for
@@ -9477,6 +9573,22 @@ was lost — still reaches its car by the auto-park scan, and the
 re-gate repair CLAUDE.md §Doors describes (park flags, or `boss rerail
 <car> --finish`) is still the live door.
 
+**A re-gate renews the same gate step through one judged door** (design
+`8ec0a3e6`, Q1 answered on 2026-11-22 by agent-codex under David's
+standing design-review delegation; backlog `37111b65`, the mechanism car
+3 above lacked). The answer amends the proposal of a new attempt under
+the gate stage: no second gate step and no attempt primitive; the new
+gate-run's own packet id is the attempt. The renewal is admitted only on
+an unboarded, open car, for a step a recorded child fulfilled, and only
+where the pinned protocol permits it. It compares the old child, the
+recorded head and both rows, keeps the earlier child and its completion
+in the record, and lets no earlier release or proof make an unproven head
+boardable; the ordinary step door still refuses a backwards move, and no
+actor gains authority. Not built as of 2026-11-28 (main `54d97acff`):
+only a relaunched lost gate takes over its car's step by edge
+(`746d8b650`), and auto-park's `Refresh` and `rerail --finish` stay until
+the renewal is built, reviewed and qualified (`37111b65`, open).
+
 **A publication executes once, as an Operations child fulfilling the
 publication step.** Design-doc *Five further collapses of duplicated
 factory facts and packet handoffs*
@@ -9529,7 +9641,7 @@ bay no longer holds a run slot. *Superseded by the station tree (design
 bounded by one mechanism, its pool.
 
 In the station tree's words (4b27a65a, reconciled 2026-11-06) the bound
-is the `gates` station's capacity, 2 until the new drive is measured;
+is the `gates` station's capacity, read from its station row;
 `gate_max_concurrent` is already gone from the delivery policy, and
 `bay` is a retired word for new files.
 
@@ -9877,6 +9989,24 @@ exact deduplication the design permits, and the disk incident naming
 what the inventory retains, because no alarm reads its report yet.
 Backlog `25022367` stays open for the activation.
 
+As of 2026-11-24, David's `david_order_20261124T042209Z` narrows this
+rule for the exact worker observation family only (design `dd10cef9`,
+implementation owner `ca0349c1`). Failed or disputed builds and every
+build's latest receipt remain retained at any age; unknown outcome,
+ownership or ordering also retains. Routine observations of conclusively
+successful builds older than seven days may be compressed or dropped.
+Other receipt families, transcripts and the 31 existing observation
+archives keep their prior preservation contract. A command exit zero is
+not a successful-build verdict, and mtime is not authoritative receipt
+order. The initial observation source slice supplies an inert classifier
+and bounded verified archive copy only: no production caller, source
+release, restore, schedule or activation. Complete authoritative owner
+and ordering adapters, writer exclusion, real-reader restoration,
+independent exact-head review and native acceptance remain owed before
+an automatic pass can release plaintext. Interim weekly compression is
+still a separately registered protocol obligation; this source does not
+publish a schedule or claim it ran.
+
 **The estate registry is the hardware inventory, and hardware operations
 are protocols, not runbooks.** Design `60a8c155` (David, 2026-10-24: "I
 don't think we have an accurate understanding of all the physical
@@ -9945,17 +10075,22 @@ model tells them apart, and a reinstall applying a config that names
 `/dev/nvme0n1` after enumeration flips would install onto the other disk
 and wipe the gate volume. node-converge may now write one more Talos key,
 `machine.install.diskSelector`, as a read-and-write class of
-`check-declared.sh` limited to the literal selector fields `model`, `type`,
-`size` and `busPath` (never `disk`, `wipe`, `image` or `extraKernelArgs`),
+`check-declared.sh` (never `disk`, `wipe`, `image` or `extraKernelArgs`),
 so `w-1.yaml` declares its system disk by model and every apply remains a
 passkey-signed plan. The selector is the exact model, not a glob, serial
 or bus path, and an install that matches nothing refuses rather than
-picking a disk. The design's other decisions, made from the frame: no
-door reads machineconfig, redacted or otherwise; `talos-get` gains the
-read-only resource `systemdisk`; and the upgrade verb (1695feb6) refuses
-unless the systemdisk's model equals the declared one, so an upgrade
-proves the disk it will touch before it touches it. The rule applies to
-every node that gains a second disk.
+picking a disk. Built as of 2026-11-25 (backlog 25d682bd) with `model`
+as the class's only field, no glob character admitted: `type`, `size`
+and `busPath`, first named here as admissible too, each match both of
+w-1's 1 TB disks or move with a slot. w-3 declares its install model in
+the same car, and a pin holds every node the estate registry lists with
+a second drive to one. The design's other decisions, made from the
+frame: no door reads machineconfig, redacted or otherwise; `talos-get`
+gains the read-only resource `systemdisk` (built 2026-11-25); and the
+upgrade verb (1695feb6) refuses unless the systemdisk's model equals
+the declared one, so an upgrade proves the disk it will touch before it
+touches it — owed by that verb's car, which does not exist as of
+2026-11-25. The rule applies to every node that gains a second disk.
 
 **A gate's PostgreSQL data directory is memory, never the system disk.**
 Design-doc `3a8a44c1` ("Using both of w-1's drives properly: the gate's
@@ -10053,8 +10188,9 @@ not to pull drives from w-1 but to add a Micron 7400 PRO 960 GB in a PCIe
 slot as the gate volume, with a Dell Precision 5820 coming to run the
 database on its own node. As carried out: on 2026-11-07 the gate volume
 moved to a Micron 7400 PRO on w-1 through the volume doors with no reboot,
-and the Kingston was left blank. The gates stay at two seats until the new
-drive is measured.
+and the Kingston was left blank. That is the 2026-11-07 placement;
+the later `3c475a19` placement below supersedes it. The gates station row
+carries the concurrency bound, rather than this drive history.
 
 **Each drive carries what its endurance and durability fit, selected by
 what it is.** Design `3c475a19` turns David's approved hardware shape
@@ -10333,6 +10469,22 @@ says so, and `unjudged` for a started record from another pid namespace,
 whose process this reader cannot see. Not built: nothing under `crates/`
 names `preflight_receipt`, so `boss gate` neither records nor prints it.
 
+**An interrupted worker check frees what it started, and a turn waits
+for what it starts** (design `40517105`, 2026-11-19, no questions;
+backlog `8a8264f4`, closed 2026-11-20, building on `141be047`). Built in
+`4568b8250`: the caller's `exec` or `exec-auto` command runs as its own
+process group, and an interrupted controller sends that group one bounded
+SIGTERM, refused unless it can prove the group is its own, and records
+`worker_reap`; the outcome stays interrupted and unknown. A turn starts
+by reading `dev-build receipt --run` for its open runs and runs a `lost`
+or `interrupted` check again, its outcome recorded as unknown. Set aside:
+the design's detached controller, `exec --detach`, is not built, because
+rule 6 of `infra/dev/factory-drain.md` had already chosen the design's
+other arm (`89fcfb17b`): a worker-bound command runs to its answer inside
+the turn that started it, and a turn waits for a dispatched subagent's
+report. The 600 s bound on a builder's tool call, the detach's other
+reason, is backlog `54c772b6`.
+
 **A probe rule that tightens is swept by a verb, not by a rule off the
 merge** (design `acadeac5`, 2026-11-14, decided from the frame; the
 design half of backlog `a8f353fd`). A recorded proof stays pinned to
@@ -10512,8 +10664,15 @@ predecessor id is Absent, which needs a person; (D4) only a landed
 predecessor boards a car, and the edge promises "on main before me",
 never "converged"; (D5) the unread hold carries the full cause; (D6) an
 edge orders across merges while a fold (`2f75d67d`) makes two changes
-atomic, so the two do not overlap. Not built: `EdgeOutcome::BoardUnjudged`
-is still in `boss-jobs/src/car.rs` and its readers.
+atomic, so the two do not overlap. As of 2026-11-25 the car on backlog
+`c303aa90` builds D1-D5: `BoardUnjudged` is gone, an unread predecessor
+holds its car as `unread` with the read's cause, the dock troubles under
+its own `dock-edge-unread` band and the delivery third names the hold as
+unknown, and the map reads a malformed id as Absent. Two gaps it leaves:
+the region keeps no memory between reads, so the band fires on the read
+that saw the failure rather than the next one; and the conductor's own
+read of a malformed id (the jobs API answers it HTTP 400) still holds as
+`unread`, cause named, rather than as Absent.
 
 **A merge main lost ends its train, re-rides its car, and closes the
 door it came through** (design `d812f1b7`, David 2026-09-25, three
@@ -10664,10 +10823,17 @@ the method keys whose hashes moved, with a pin that every METHODS key
 is a file. And the hand `rollout undo` line leaves
 `infra/forge/OPERATIONS.md`, which names the `rollback-to` verb as the
 one lever: collapse the copy rather than pin it, so the no-log pin
-keeps its one spelling. Built: the refusal. Not built: the moved-key
-list on the caller's packet and a dedicated pin (a fixture in
-`admission-identity-test.py` copies every METHODS file and would fail
-on a missing one), and the docs line, still at `OPERATIONS.md:454`.
+keeps its one spelling. Built, as of 2026-11-25 (car
+`fix/a-refused-identity-read-names-the-moved-method`): the refusal; the
+moved keys, as `moved_methods` on the refused envelope the host door
+prints and so on the ops packet that records it, sorted METHODS keys
+only and absent when unknown; the docs line, gone, with the no-log
+pin's docstring naming what it deliberately does not read. No
+dedicated pin: `test_method_table_equals_the_derived_consumed_closure`
+in `admission-identity-test.py` already holds METHODS equal to the
+files the two doors consume, and a planted key naming no file fails it
+by name (and errors the `Scratch` fixture that copies every METHODS
+file), measured 2026-11-25.
 
 **A stale ops plan is refused before the passkey, not after it**
 (design `367777e5`, David 2026-11-16, Q1 accepted as proposed; backlog
@@ -10682,6 +10848,26 @@ files a fresh render; the execute-time re-render stays as the last
 line. Rejected: re-rendering on open, a mutating side effect of a read.
 Q1: one hour, as data on the row. The row is held, so the change is
 David's publish. Not built: neither key exists in the tree.
+
+**Unexplained disk use is attributed before any reclaim is proposed**
+(design `3627da44`, David 2026-11-22, Q1 accepted as proposed; backlog
+`7aeae95b`, some 106 GiB of cp-1's nodefs that no reader names). The
+reader stays read-only: a subtraction over figures whose overlap is not
+established is not a measured orphan, an unread or missing size is never
+zero, and no remainder is printed without disjoint, compatible inputs.
+Q1 permits engineering one door for one named orphan, with a signed plan
+and the owner's passkey on every destructive run, and it refuses
+control-plane targets until a separate scope decision and ownership
+evidence are recorded; it authorizes no cleanup. Built (`246b3e4a9`,
+2026-11-24): the verb `read-node-disk-evidence`, six fixed GETs whose
+original output is kept, with the allocated bytes printed UNKNOWN and the
+remainder UNAVAILABLE. Its one native run, on cp-2 on 2026-11-26
+(`ffe5b003`), refused because the complete evidence exceeds its 96 KiB
+output bound, so it has attributed nothing yet. Not built as of
+2026-11-28 (main `54d97acff`):
+`node-disk-usage` is unchanged, its replica total still counting a
+missing volume size as zero, and there is no reclaim door (`7aeae95b`,
+open; design `e4b0442f` applies the same contract to cp-2).
 
 ## Consolidation toward 1.0.0
 
@@ -11294,6 +11480,23 @@ as the file recorded it. References elsewhere in the tree now point
 here, except in applied migrations, whose checksums make their comments
 history.
 
+**The weekly fold is a station service with an age bound on each phase;
+its singleton guard stays** (design `9511808d`, no questions, accepted
+2026-11-22 by agent-codex under David's standing delegation with one
+amendment; backlog `d062aa5f`). Both folds run by then had outlived three
+weekly windows, the second taking 23.6 days to finish its survey. Decided:
+an open fold still stops a second writer of this record; a new `doc-flatten`
+version declares bounds from each step's ready time (survey 24 h, fold
+48 h, curate 24 h, verify 12 h, review 24 h to a recorded escalation);
+the existing unheld-review watch is extended by a declared selector, per
+the amendment with no `doc-flatten` branch in core and no wider set of
+signers; and a fresh arrival clears the cadence alarm without closing the
+remedy; ratification authority is unchanged. Built: a refresh clears the
+stale suppression fields after an authoritative no-holder read and keeps
+them on an unread one (`f900f7b23`). Not built as of 2026-11-28 (main
+`54d97acff`): no `doc-flatten` step declares `duration_hours`, and the
+watch still selects one kind and one profile (`d062aa5f`, open).
+
 ## Agent memory and the record
 
 **A memory corpus is a second copy of the record that cannot be
@@ -11838,8 +12041,29 @@ login (backlog `68e53553`), a published witnessed image, enrollment,
 activation and the RBAC grant. David parked the program on 2026-10-17
 (design-doc "Agents launched as cluster Jobs: continue, narrow, or
 park", `b922bd17`): parked, not closed, to return to option A, Codex in
-cluster Jobs. Backlog `3869107c` and `68e53553` stay open and carry the
-remaining cars.
+cluster Jobs. Backlog [3869107c](/jobs/3869107c-1ff5-462e-ae24-9b11dfc37d97)
+and `68e53553` carry the remaining cars and their status. Source work
+alone may resume since 2026-11-23 (`2dd0daf0`, next); activation is still
+parked.
+
+**Robots are launched by one station-pull path, and an exhausted account
+stops its own admissions** (design `2dd0daf0`, its one question answered
+on 2026-11-23 by agent-codex under David's standing design-review
+delegation, citing his order of 2026-11-22; backlog `2ae53ee2`). The
+answer resumes source preparation under option A and nothing else: the
+controller stays `enabled = false`, and no activation, enrollment,
+credential, spending or Claude process launch is authorized. Decided:
+`step.ready` may wake the pull's reconciliation but never claims or
+launches on its own, so `5898d076`'s separate launch trigger is to be
+re-scoped. Configured capacity, occupancy and account condition are three
+readings: an unknown or stale condition admits nothing, one account's
+exhaustion does not mark another account of the same model, and a reset
+time is not proof of restoration. Built as of 2026-11-28 (main
+`54d97acff`) and called by nothing: the account observations
+(`6f1b5279a`, scoped by `5c6bad00b`) and the pool projection
+(`efa92c43b`), in `boss_jobs::backend_condition`. Not built: trusted
+observers, durable storage, the pool and seat readers, and every native
+acceptance run (`2ae53ee2`, open).
 
 **So today** (origin/main `5f3cd40d0`, 2026-11-13): a launched agent
 runs in the dev pod as the session's Unix account. A `process` launch is
@@ -11992,8 +12216,9 @@ writer/body/durability/lost-acknowledgement controls, exact installer and
 archive witnesses, distinct review and actual installed effect evidence.
 Supported account/format verification, issuer installation and renewal,
 publication/recovery, controller acknowledgement and complete native agent
-acceptance remain separately owed. Urgent `3869107c-1ff5-462e-ae24-9b11dfc37d97`
-stays open; approval and this fold authorize no activation or enrollment.
+acceptance remain separately owed on
+[3869107c](/jobs/3869107c-1ff5-462e-ae24-9b11dfc37d97);
+approval and this fold authorize no activation or enrollment.
 
 ### Protected collector observation reads — source authority 916ea815
 
@@ -12037,8 +12262,8 @@ needs its own explicit decision.
 
 This amendment proves no installed grant, producer, TLS endpoint,
 credential/provider effect, enrollment or native READ/USE acceptance.
-Urgent `3869107c-1ff5-462e-ae24-9b11dfc37d97` remains open, and the
-existing isolation hold remains in force.
+The work belongs to [3869107c](/jobs/3869107c-1ff5-462e-ae24-9b11dfc37d97),
+whose record carries its status. The existing isolation hold remains in force.
 
 ### Retirement proves accepted authority, not issuance — bb59ee3d
 
@@ -12117,7 +12342,7 @@ test implementations in `observer/tests.rs`. `observer/retirement.rs`
 still requires the schema-1 closure, with original TokenRequest
 requests and `expirationTimestamp` replies (`retirement.rs:67`, `:117`,
 `:136`), so retirement refuses today. The producer and its consumers
-are owed red-first under urgent `3869107c`, alongside the installer
+are owed red-first under item `3869107c`, alongside the installer
 obligations listed above. Grant convergence, installation, enrollment
 and native acceptance stay under the existing holds.
 
@@ -12173,8 +12398,8 @@ manifests grant `boss/boss` only `get` and `patch` on named Secrets
 the `001fe8d0` observer Role is not declared. The cluster path stays
 disabled (`agent-controllers/codex-exec.toml`, `enabled = false`). The
 decision authorizes no grant, installation, enrollment or activation.
-Urgent `3869107c` stays open and carries the work, and the issuer stays
-on `68e53553`.
+The work belongs to [3869107c](/jobs/3869107c-1ff5-462e-ae24-9b11dfc37d97),
+whose record carries its status; the issuer belongs to `68e53553`.
 
 ### The installer deposits the original and hands off by append — de48ff01
 
@@ -12248,7 +12473,7 @@ successor path, so a broker rollout still strands the installation. No
 manifest declares `boss-managed-cache-server-tls`, nothing outside the
 module wires `managed_collector_tls`, and neither `runner_credential.rs`
 nor `forge-converge.sh` names an installer purpose. The work stays on
-urgent `3869107c` under the existing runtime and activation holds.
+item `3869107c` under the existing runtime and activation holds.
 
 ## Dev builds run in an uncredentialed worker
 
@@ -12481,8 +12706,10 @@ repairs.
   block has no `launch` key (`AgentSpec` refuses unknown keys). A later
   decision answers the same delay another way: an executor seated at a
   station pulls its next step, and a held car's review queues at a
-  review station (`506e0a1c` above, 2026-11-09). Nobody has decided
-  Q2's trigger again since then.
+  review station (`506e0a1c` above, 2026-11-09). Design `2dd0daf0`
+  (2026-11-23, in the section named above) then chose that pull as the
+  one admission path: a `step.ready` trigger may wake it but may not
+  launch a run of its own.
 - **Q3, where the garage line falls.** The machine relaunches a lost
   gate once, on the same sha, with its park intent; it retires a landed
   twin; and it cancels a train whose two verdict halves are red. Agents
@@ -12544,6 +12771,31 @@ the act to that person; a command typed into an agent's shell signs as
 the agent and gains no authority from who typed it. The intended release
 of car `10f1b77a` stands. This supersedes the automation-only reservation
 rule in `393bdef6` Q1; it adds no passkey requirement or other permission.
+
+**A reserved release the door would grant shows on the human-required
+view** (design `58c72d95`, 2026-11-20, no questions; backlog `8ad93d25`,
+closed). The line is derived on read and no step is written: it appears
+when the release door's own judge would grant the reserved actor, and it
+goes when that stops being true. It carries the real review step, with
+`act: "release"` and the actor it is reserved for, and the judge runs as
+that actor whoever reads it. Built in `f90e25764` (`reserved_release_line`
+in `http/release.rs`; both boards link it through one `needHref`). D5's
+link, `/it#held-cars`, opened no panel and was corrected in that car; it
+has been `/alarms?at=dock#held-cars` since `b68cd1eb7`.
+
+**A reservation is to name a native actor, and an old alias reservation
+may be corrected once by the founder** (design `2b3a267e`; David's
+answer, 2026-11-22, on approval `9885f815`, copied to Q1; backlog
+`c3e83668`). A reservation that holds only an agent's alias locks out the
+agent it names, and the release rule above refuses it on purpose.
+Decided: the server is to refuse a new alias reservation and offer the
+agent's id, and to refuse when it cannot read who a person is; the
+release rule does not change. Q1 approves building one fenced, one-use correction that changes
+only the reserved owner, and applying it to car `909a8593` needs its own
+exact approval. Not built as of 2026-11-28 (main `54d97acff`): the
+reservation write judges no identity and there is no correction door.
+The build is under a recorded safety stop on `c3e83668` (2026-11-23),
+which only the founder lifts, and the car is still held.
 
 ## Both review holds stay; the cost is the wait after a verdict (e2f42de3, 2026-11-15)
 

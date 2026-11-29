@@ -160,6 +160,129 @@ fn viable_spec(kind: &str) -> WorkflowSpec {
 }
 
 #[tokio::test]
+async fn publishing_an_invalid_translation_declaration_leaves_no_active_row_or_fact() {
+    let registry = InMemoryWorkflows::for_fixture();
+    let actor = boss_core::actor::ActorId::Automation("test".into());
+    let mut spec = viable_spec("invalid-translation");
+    spec.metadata = serde_json::json!({
+        "packet_translations": {
+            "contract_version": 1,
+            "translations": [{
+                "name": "replace",
+                "terminal": "missing-terminal",
+                "unsigned_steps": ["start"],
+                "source_fields": ["reading"],
+                "successor_kind": "next",
+                "successor_field": "successor",
+                "provenance_field": "translation"
+            }]
+        }
+    });
+    let result = registry
+        .publish_authored(spec, JobId::new(), &actor, chrono::Utc::now())
+        .await;
+    assert!(
+        matches!(result, Err(WorkflowError::Unviable(_))),
+        "an invalid declaration must refuse before publication: {result:?}"
+    );
+    assert!(registry.get_active("invalid-translation").await.is_err());
+    assert!(registry.recorded_events().is_empty());
+}
+
+#[tokio::test]
+async fn author_time_validation_reads_translation_metadata_without_writing() {
+    let registry = Arc::new(InMemoryWorkflows::for_fixture());
+    let app = build_app(registry.clone());
+    let spec = viable_spec("translation-dry-run");
+    let response = send_json(
+        app,
+        "POST",
+        "/api/workflows/_validate",
+        &cto(),
+        Some(serde_json::json!({
+            "kind": spec.kind,
+            "steps": spec.steps,
+            "metadata": {"packet_translations": {"contract_version": 987}}
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(
+        body["ok"], false,
+        "metadata must reach the shared validator: {body}"
+    );
+    assert!(registry.recorded_events().is_empty());
+}
+
+#[tokio::test]
+async fn a_valid_translation_declaration_survives_authoring_and_publication() {
+    let registry = Arc::new(InMemoryWorkflows::for_fixture());
+    let app = build_app(registry.clone());
+    let mut spec = viable_spec("translation-reader");
+    spec.steps[1].kind = "outcome".into();
+    spec.metadata = serde_json::json!({
+        "opaque": {"keep": "unchanged"},
+        "packet_translations": {"contract_version":1,"translations":[{
+            "name":"replace","terminal":"finish","unsigned_steps":["start"],
+            "source_fields":["reading"],"successor_kind":"next",
+            "successor_field":"successor","provenance_field":"translation"
+        }]}
+    });
+    for metadata in [
+        serde_json::Value::Null,
+        serde_json::json!({"opaque":{"keep":"unchanged"}}),
+        spec.metadata.clone(),
+    ] {
+        let response = send_json(
+            app.clone(),
+            "POST",
+            "/api/workflows/_validate",
+            &cto(),
+            Some(serde_json::json!({
+                "kind":spec.kind,"steps":spec.steps,"metadata":metadata
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["ok"], true, "{body}");
+        assert!(
+            registry.recorded_events().is_empty(),
+            "a dry run writes nothing"
+        );
+    }
+    let response = send_json(
+        app.clone(),
+        "POST",
+        "/api/workflows",
+        &cto(),
+        Some(serde_json::to_value(&spec).unwrap()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let response = send_json(
+        app,
+        "POST",
+        "/api/workflows/translation-reader/publish",
+        &cto(),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let stored = registry.get_active("translation-reader").await.unwrap();
+    assert_eq!(stored.metadata, spec.metadata);
+    assert!(
+        boss_jobs::packet_translation::declaration::read(
+            &stored,
+            &boss_jobs::step_registry::StepRegistry::v1()
+        )
+        .unwrap()
+        .is_some()
+    );
+}
+
+#[tokio::test]
 async fn publish_refuses_the_unviable_protocol_retro_spec() {
     let registry = Arc::new(InMemoryWorkflows::for_fixture());
     let app = build_app(registry.clone());

@@ -57,6 +57,24 @@ use boss_core::tenant_manifest::TenantToml;
 // from `infra/platform/workflows/*.toml` by build.rs, which carries
 // the reasoning.
 include!(concat!(env!("OUT_DIR"), "/platform_workflow_kinds.rs"));
+// `PLATFORM_STATION_FILES` — the platform's station rows as
+// (file name, text), compiled in from `infra/platform/stations/` by the
+// same build.rs (backlog e9bb77b3).
+include!(concat!(env!("OUT_DIR"), "/platform_station_files.rs"));
+
+/// The platform's station rows, parsed by the loader the seed publishes
+/// them with — what a tenant workflow's station audience and owner are
+/// judged against, because a tenant declares no stations of its own.
+fn platform_stations() -> Result<Vec<boss_jobs::stations::StationSpec>, String> {
+    let mut rows = Vec::new();
+    for (name, text) in PLATFORM_STATION_FILES {
+        let source = format!("infra/platform/stations/{name}");
+        rows.extend(
+            boss_jobs::seed_loader::parse_stations(text, &source).map_err(|e| e.to_string())?,
+        );
+    }
+    Ok(rows)
+}
 
 /// One file the product reads from a tenant directory. The order of
 /// [`CONTRACT`] is the order `check` reports and the doc's table.
@@ -479,9 +497,11 @@ pub const CONTRACT: &[Entry] = &[
                   `www-visits` reading per page view through POST /api/sensors/{id}/readings \
                   (backlog 0b5c5081)",
         shape: "`[[sensor]]` rows: id, source (`stripe` for succeeded charges and `stripe-payouts` \
-                for paid payouts, both polled on the same credential; `site` push-only), credential \
+                for paid payouts, both polled on the same credential; `stripe-balance` a gauge, \
+                polled and opening nothing; `site` push-only), credential \
                 (a `credentials` registry id; none on a push-only source), every_minutes (none on a \
-                push-only source), opens (the workflow kind one reading opens), subject_kind, \
+                push-only source), opens (the workflow kind one reading opens; none on a gauge), \
+                subject_kind (none on a gauge), \
                 enabled? — validated by `boss_jobs::sensors::load_sensors_toml`. Cross-file: \
                 `opens` must name a workflow this tenant declares or the platform ships, and \
                 `credential` a row `seeds/credentials.toml` declares — a dangling reference \
@@ -723,6 +743,21 @@ fn parse_workflows(path: &Path, ctx: &Ctx) -> Result<String, String> {
     let specs = boss_jobs::seed_loader::load_workflows_with_owning_team(path, &ctx.tenant_id)
         .map_err(|e| e.to_string())?;
     refuse_if_stray(&read(path)?, "workflow", specs.len())?;
+    // The publish gate's station half, run where the loader's lint
+    // cannot: a station audience naming no station, or an owner that is
+    // no standing station, would publish a step no queue holds. Tenant
+    // run ad88fe8f's draft named `marketing` on four steps and passed
+    // here, with no marketing station anywhere (backlog e9bb77b3).
+    let stations = platform_stations()?;
+    let refused: Vec<String> = specs
+        .iter()
+        .filter_map(|s| boss_jobs::workflow_lint::gate_active_at(s, &stations).err())
+        .flatten()
+        .map(|e| e.to_string())
+        .collect();
+    if !refused.is_empty() {
+        return Err(refused.join("; "));
+    }
     let kinds: Vec<&str> = specs.iter().map(|s| s.kind.as_str()).collect();
     Ok(match kinds.len() {
         0 => "0 workflows".to_string(),
@@ -914,7 +949,9 @@ fn parse_credentials(path: &Path, _: &Ctx) -> Result<String, String> {
 /// follow against the chart: the file the reference points into is the
 /// authority, and its absence is refused rather than excused.
 fn cross_check_sensor(s: &boss_jobs::sensors::SensorInput, ctx: &Ctx) -> Result<(), String> {
-    if !is_workflow(&s.opens, ctx) {
+    // A gauge opens nothing (design 02894662): the loader has already
+    // refused one that names a kind, so there is no reference to hold.
+    if !s.is_gauge() && !is_workflow(&s.opens, ctx) {
         return Err(format!(
             "sensor {}: opens `{}`, which is no workflow — seeds/workflows.toml does not \
              declare it and it is none of the {} kinds the product ships. Every reading of \
@@ -1062,7 +1099,14 @@ fn parse_sensors(path: &Path, ctx: &Ctx) -> Result<String, String> {
             rows.iter()
                 .map(|r| format!(
                     "{} ({} every {}m -> {})",
-                    r.id, r.source, r.every_minutes, r.opens
+                    r.id,
+                    r.source,
+                    r.every_minutes,
+                    if r.is_gauge() {
+                        "nothing, a gauge"
+                    } else {
+                        &r.opens
+                    }
                 ))
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -2203,6 +2247,10 @@ pub enum TenantAction {
         /// field.
         #[arg(long, value_name = "REGISTRY[,REGISTRY]")]
         take: Option<String>,
+        /// Exact tenant source commit from the forge's approved publish plan.
+        /// Omit it when the directory's source is unknown, as with a ConfigMap.
+        #[arg(long, requires = "door", value_parser = parse_tenant_sha)]
+        tenant_sha: Option<String>,
     },
     /// Write the instance's registries back into a tenant directory in
     /// the contract's shape — the inverse of `publish` (design e187198f
@@ -2236,6 +2284,11 @@ pub enum TenantAction {
     /// stamped, 1 no stamp, 2 the database could not be read — the
     /// launcher publishes on 1 and says why on 2 (backlog 6a8d4972).
     Published,
+}
+
+fn parse_tenant_sha(sha: &str) -> Result<String, String> {
+    boss_jobs::tenant_publishes::validate_tenant_sha(sha)?;
+    Ok(sha.to_owned())
 }
 
 /// The stamp store `boss tenant published` READS: the database
@@ -2291,6 +2344,7 @@ pub async fn dispatch(cmd: Cmd) -> Result<()> {
             door,
             dry_run,
             take,
+            tenant_sha,
         }) => {
             let take = crate::tenant_publish::Take::parse(take.as_deref())?;
             let plan = crate::tenant_publish::plan(&dir)?;
@@ -2336,6 +2390,7 @@ pub async fn dispatch(cmd: Cmd) -> Result<()> {
             let stamp = crate::tenant_stamp::NewStamp {
                 tenant_id: plan.tenant_id.clone(),
                 boss_commit: crate::built_from::built_from().to_string(),
+                tenant_sha,
                 took,
                 writes: plan.write_count() as i32,
             };
@@ -2413,6 +2468,44 @@ pub async fn dispatch(cmd: Cmd) -> Result<()> {
 mod tests {
     use super::*;
     use boss_testing::scratch::{scratch_dir, write_file};
+    use clap::Parser;
+
+    #[test]
+    fn tenant_publish_source_is_optional_and_requires_the_machine_door() {
+        let base = ["boss", "tenant", "publish", "."];
+        let door = ["--door", "http://127.0.0.1"];
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let legacy = crate::Cli::try_parse_from(base).unwrap();
+        assert!(matches!(
+            legacy.command,
+            crate::Commands::Tenant(Cmd::Tenant(TenantAction::Publish {
+                tenant_sha: None,
+                ..
+            }))
+        ));
+        let planned =
+            crate::Cli::try_parse_from([base.as_slice(), &door, &["--tenant-sha", sha]].concat())
+                .unwrap();
+        assert!(matches!(
+            planned.command,
+            crate::Commands::Tenant(Cmd::Tenant(TenantAction::Publish {
+                tenant_sha: Some(ref source),
+                ..
+            })) if source == sha
+        ));
+        assert!(
+            crate::Cli::try_parse_from([base.as_slice(), &["--tenant-sha", sha]].concat()).is_err()
+        );
+        for malformed in ["", &sha[..39], "0123456789aBcdef0123456789abcdef01234567"] {
+            assert!(
+                crate::Cli::try_parse_from(
+                    [base.as_slice(), &door, &["--tenant-sha", malformed]].concat()
+                )
+                .is_err(),
+                "{malformed}"
+            );
+        }
+    }
 
     fn status_of<'a>(r: &'a Report, path: &str) -> Option<&'a Row> {
         r.rows.iter().find(|row| row.path == path)
@@ -3020,6 +3113,38 @@ terminal = { outcome = "sponsored" }
             status_of(&r, "seeds/sensors.toml").unwrap().status,
             Status::Invalid
         );
+    }
+
+    /// A GAUGE opens nothing (design 02894662, backlog e955e8e9), so its
+    /// row names no workflow and the cross-check has no kind to look
+    /// for — Algedonic's `stripe-balance` sensor in the tenant's own
+    /// spelling passes. Its credential is still a reference into
+    /// another file, and still held.
+    #[test]
+    fn a_gauge_names_no_workflow_and_still_names_a_declared_credential() {
+        let dir = sensor_fixture("boss-cli-tenant-check-sensor-gauge");
+        put(
+            &dir,
+            "seeds/sensors.toml",
+            "[[sensor]]\nid = \"stripe-balance\"\nsource = \"stripe-balance\"\n\
+             credential = \"stripe-restricted-read\"\nevery_minutes = 15\n",
+        );
+        let row = status_of(&check(&dir), "seeds/sensors.toml")
+            .cloned()
+            .unwrap();
+        assert_eq!(row.status, Status::Ok, "{row:?}");
+
+        put(
+            &dir,
+            "seeds/sensors.toml",
+            "[[sensor]]\nid = \"stripe-balance\"\nsource = \"stripe-balance\"\n\
+             credential = \"stripe-write-key\"\nevery_minutes = 15\n",
+        );
+        let row = status_of(&check(&dir), "seeds/sensors.toml")
+            .cloned()
+            .unwrap();
+        assert_eq!(row.status, Status::Invalid, "{row:?}");
+        assert!(row.detail.contains("stripe-write-key"), "{row:?}");
     }
 
     /// The other reference of the same shape in the same file: the
@@ -3733,6 +3858,119 @@ terminal = { outcome = "sponsored" }
         let wf = status_of(&r, "seeds/workflows.toml").unwrap();
         assert_eq!(wf.status, Status::Invalid, "{wf:?}");
         assert!(!wf.detail.is_empty());
+    }
+
+    /// One tenant workflow whose task step is for `station`, and whose
+    /// `metadata` is `metadata` (a TOML inline-table body, may be empty).
+    fn station_audience_workflow(station: &str, metadata: &str) -> String {
+        format!(
+            "[[workflow]]\nkind = \"plan-a-campaign\"\nlabel = \"Plan a campaign\"\n\
+             category = \"marketing\"\nsubject_kinds = [\"custom\"]\nmetadata = {{ {metadata} }}\n\n\
+             [[workflow.step]]\ntitle = \"draft-brief\"\nkind = \"task\"\nready_when = \"true\"\n\
+             audience = {{ station = \"{station}\" }}\n\n\
+             [[workflow.step]]\ntitle = \"planned\"\nkind = \"outcome\"\n\
+             ready_when = \"steps.draft-brief.done\"\n\
+             metadata_defaults = {{ outcome_kind = \"completed\" }}\n\
+             terminal = {{ outcome = \"planned\" }}\n"
+        )
+    }
+
+    /// A station audience names a station that exists (backlog e9bb77b3).
+    /// Tenant run ad88fe8f's draft declared `{ station = "marketing" }` on
+    /// four steps and this check said PASS, though no marketing station
+    /// exists anywhere: published, those steps would sit in no queue. A
+    /// tenant declares no stations file, so the roster is the platform's
+    /// own bundle, compiled in. The refusal names the step and the
+    /// station; a station the bundle declares passes.
+    #[test]
+    fn a_station_audience_naming_no_station_is_invalid_naming_the_step_and_the_station() {
+        let dir = scratch_dir("boss-cli-tenant-check-station-audience-missing");
+        put(&dir, "tenant.toml", "[meta]\ntenant_id = \"t\"\n");
+        put(
+            &dir,
+            "seeds/workflows.toml",
+            &station_audience_workflow("marketing", ""),
+        );
+        let wf = status_of(&check(&dir), "seeds/workflows.toml")
+            .unwrap()
+            .clone();
+        assert_eq!(wf.status, Status::Invalid, "{wf:?}");
+        assert!(wf.detail.contains("draft-brief"), "{wf:?}");
+        assert!(wf.detail.contains("`marketing`"), "{wf:?}");
+
+        let dir = scratch_dir("boss-cli-tenant-check-station-audience-present");
+        put(&dir, "tenant.toml", "[meta]\ntenant_id = \"t\"\n");
+        put(
+            &dir,
+            "seeds/workflows.toml",
+            &station_audience_workflow("design-review", ""),
+        );
+        let wf = status_of(&check(&dir), "seeds/workflows.toml")
+            .unwrap()
+            .clone();
+        assert_eq!(wf.status, Status::Ok, "{wf:?}");
+    }
+
+    /// The compiled station rows ARE `infra/platform/stations/` as the
+    /// seed loads it (CLAUDE.md §9a): a stale build would judge tenant
+    /// audiences against a roster the deployment no longer runs.
+    #[test]
+    fn the_compiled_station_rows_are_the_platform_station_bundle() {
+        let bundle = boss_jobs::seed_loader::load_stations(
+            boss_jobs::station_seed::platform_stations_path(),
+        )
+        .expect("the platform station bundle parses");
+        let names = |rows: &[boss_jobs::stations::StationSpec]| {
+            let mut n: Vec<String> = rows.iter().map(|s| s.name.clone()).collect();
+            n.sort();
+            n
+        };
+        let compiled = platform_stations().expect("the compiled rows parse");
+        assert_eq!(
+            names(&compiled),
+            names(&bundle),
+            "PLATFORM_STATION_FILES is not infra/platform/stations/*.toml — rebuild"
+        );
+    }
+
+    /// The owner half, judged by `station_tree::validate_protocol_owners`:
+    /// an owner id no active standing station carries is invalid, and the
+    /// engineering station's id passes.
+    #[test]
+    fn an_owner_naming_no_standing_station_is_invalid_naming_the_owner() {
+        let ghost = "00000000-0000-4000-8000-000000000000";
+        let dir = scratch_dir("boss-cli-tenant-check-owner-missing");
+        put(&dir, "tenant.toml", "[meta]\ntenant_id = \"t\"\n");
+        put(
+            &dir,
+            "seeds/workflows.toml",
+            &station_audience_workflow("design-review", &format!("owner = \"{ghost}\"")),
+        );
+        let wf = status_of(&check(&dir), "seeds/workflows.toml")
+            .unwrap()
+            .clone();
+        assert_eq!(wf.status, Status::Invalid, "{wf:?}");
+        assert!(wf.detail.contains(ghost), "{wf:?}");
+
+        let engineering = boss_jobs::seed_loader::load_stations(
+            boss_jobs::station_seed::platform_stations_path(),
+        )
+        .expect("the platform station bundle parses")
+        .into_iter()
+        .find(|s| s.name == "engineering")
+        .and_then(|s| s.id)
+        .expect("the bundle declares the engineering station with an id");
+        let dir = scratch_dir("boss-cli-tenant-check-owner-present");
+        put(&dir, "tenant.toml", "[meta]\ntenant_id = \"t\"\n");
+        put(
+            &dir,
+            "seeds/workflows.toml",
+            &station_audience_workflow("design-review", &format!("owner = \"{engineering}\"")),
+        );
+        let wf = status_of(&check(&dir), "seeds/workflows.toml")
+            .unwrap()
+            .clone();
+        assert_eq!(wf.status, Status::Ok, "{wf:?}");
     }
 
     /// The demo roster had one reader, boss-observability, and it

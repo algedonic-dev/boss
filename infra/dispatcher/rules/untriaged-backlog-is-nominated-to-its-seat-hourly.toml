@@ -1,0 +1,51 @@
+# The oldest untriaged backlog items are nominated, a bounded batch at a
+# time, to the actor seated at the station that owns the backlog
+# (backlog 69461314; design 3f6b579f slice 7, decided by David
+# 2026-11-25).
+#
+# THE CASE. On 2026-11-24/25 about 400 agent-filed items sat untriaged at
+# roughly 50 a day until the cockpit's local agent ran batches by hand
+# (100, 43 and 37 items); on 2026-11-27 David noted the receiving desk had
+# had no crossing since 04:47Z, with about 411 waiting. Every one of those
+# `triage` steps was ready for the role platform-admin and nobody's. The
+# alarm-lane rule (an-alarm-item-is-nominated-to-its-owning-seat) gives an
+# alarm's item a reader at filing; nothing gave the rest one.
+#
+# THE ARGS ARE THE DECLARATION:
+#   - station, "algedonic": the station the backlog-item protocol names as
+#     its owner, whose ONE seated agent (the agents registry's `stations`,
+#     the field `boss dispatch --next` pulls from) triages. None or several
+#     nominate nobody and say so in the journal.
+#   - batch, 20: the seat's standing triage batch. Each firing counts the
+#     ready triage steps the seat already holds and tops them up to this
+#     many with the OLDEST untriaged items, never past it, so a seat that
+#     is not reading holds 20, not the backlog. At most 100.
+#   - stop_on_refusal, true: the first nomination the door refuses ends
+#     the batch, and the refusal names how many landed before it.
+#
+# HOURLY: the triage step's own analyst block and procedure
+# (backlog-item.toml) do the work and write its evidence; this rule only
+# puts the oldest of the queue in front of the seat. The cadence and the
+# batch are this row's to tune.
+[[rule]]
+name = "untriaged-backlog-is-nominated-to-its-seat-hourly"
+why = """
+A TIMER over a THRESHOLD, the standing exemption: the condition is items
+that were NOT triaged — a ready, unassigned triage step aging at its
+station — and no event says "an hour passed and nobody read the backlog".
+A Workflow can say who a step is for; it cannot notice that its station
+has no reader. Measured 2026-11-24/25 (design 3f6b579f slice 7) about 400
+items untriaged until batches were run by hand, and 2026-11-27 about 411
+with no crossing since 04:47Z. It routes nothing: it nominates only the
+oldest open items whose triage step is ready and held by nobody, only to
+the one agent the registry seats at the named station, only up to the
+declared batch counting what that seat already holds, with the
+nomination_requested record boss step nominate writes, and it writes no
+automatic_assignment key (the_dispatcher_nominates_nobody, e1eaf72b).
+The step's role still decides who may claim and complete it.
+"""
+version = 1
+schedule = { cadence = "hourly", anchor_date = "2026-11-28" }
+[[rule.do]]
+handler = "jobs.nominate_untriaged_batch"
+args = { station = "\"algedonic\"", batch = "20", stop_on_refusal = "true" }

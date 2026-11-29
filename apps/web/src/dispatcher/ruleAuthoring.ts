@@ -171,8 +171,12 @@ export function liveSource(versions: ReadonlyArray<RuleVersion>): string | null 
   return live?.source ?? null;
 }
 
-/** `POST /rules/_validate` result — a dry-run parse outcome. */
-export type ValidateResult = Readonly<{ ok: boolean; error: string | null }>;
+/** `POST /rules/_validate` reports whether the dry run included runtime handler names. */
+export type ValidateResult = Readonly<{
+  ok: boolean;
+  error: string | null;
+  handler_names_checked?: boolean;
+}>;
 
 async function ensureOk(r: Response): Promise<Response> {
   if (!r.ok) throw new Error(`HTTP ${r.status}: ${await r.text()}`);
@@ -188,6 +192,7 @@ export type ActiveRules = Readonly<{
   /** Handler name → the kinds it causes to be emitted: this build's
    *  roster, served beside the rules (backlog 0034d5ef). */
   handlerEmits: Readonly<Record<string, ReadonlyArray<string>>>;
+  handlerNames: ReadonlyArray<string> | null;
 }>;
 
 /** The ACTIVE rules — the same feed the cascade viz reads. The
@@ -202,6 +207,7 @@ export async function listActiveRules(): Promise<ActiveRules> {
     rules: payload.rules,
     authoredRegistry: payload.authored_registry ?? null,
     handlerEmits: payload.handler_emits ?? {},
+    handlerNames: payload.handler_names ?? null,
   };
 }
 

@@ -852,6 +852,8 @@ pub enum RegistryError {
     },
     #[error("duplicate rule name {0:?}")]
     DuplicateName(String),
+    #[error("rule {rule:?} names unregistered dispatcher handler {handler:?}")]
+    UnknownHandler { rule: String, handler: String },
     #[error("rule {0:?} has neither on_event nor schedule (exactly one required)")]
     MissingTrigger(String),
     #[error("rule {0:?} has both on_event and schedule (exactly one allowed)")]

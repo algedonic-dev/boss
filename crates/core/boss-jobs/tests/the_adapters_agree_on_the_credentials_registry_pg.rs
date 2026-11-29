@@ -122,7 +122,91 @@ boss_testing::adapters_agree! {
         a_rotation_of_an_unknown_credential_records_nothing,
         a_rotation_policy_the_schema_refuses_lands_nothing,
         an_original_observation_replays_exactly_and_conflicts_leave_no_new_fact,
+        a_retire_is_one_fact_and_a_retired_id_is_never_redeclared_live,
     }
+}
+
+/// Backlog eb88a82a. A retire stamps `retired_at` with the stamp's own
+/// instant and leaves ONE `credential.retired` naming the row, the
+/// reason and the actor; asked again it answers the row as it stands
+/// and leaves nothing; an unknown id is refused naming it. A later
+/// declaration naming the retired id keeps it retired, leaves no
+/// `credential.declared`, and names it in `kept_retired`.
+async fn a_retire_is_one_fact_and_a_retired_id_is_never_redeclared_live<W: World>(
+    w: &W,
+    adapter: &str,
+) {
+    w.repo()
+        .publish(
+            "acme",
+            &[declared("suite-retired"), declared("suite-live")],
+            &stamp(0),
+        )
+        .await
+        .expect("the declaration lands");
+    let done = w
+        .repo()
+        .retire("suite-retired", "nothing reads it", &stamp(60))
+        .await
+        .expect("the retire records");
+    let mut want = row_of(&declared("suite-retired"));
+    want.retired_at = Some(at(60));
+    assert!(done.recorded, "{adapter}");
+    assert_eq!(done.row, want, "{adapter}: the row as it now stands");
+    let again = w
+        .repo()
+        .retire("suite-retired", "a second ask", &stamp(120))
+        .await
+        .expect("a second retire answers");
+    assert!(!again.recorded, "{adapter}: already retired");
+    assert_eq!(again.row, want, "{adapter}: the first instant stands");
+    assert!(
+        matches!(
+            w.repo().retire("suite-ghost", "x", &stamp(130)).await,
+            Err(CredentialsError::UnknownCredential(id)) if id == "suite-ghost"
+        ),
+        "{adapter}"
+    );
+
+    let out = w
+        .repo()
+        .publish(
+            "acme",
+            &[declared("suite-retired"), declared("suite-new")],
+            &stamp(180),
+        )
+        .await
+        .expect("a redeclaration answers");
+    assert_eq!((out.received, out.inserted), (2, 1), "{adapter}");
+    assert_eq!(out.kept_retired, vec!["suite-retired"], "{adapter}");
+    assert_eq!(
+        w.repo().get("suite-retired").await.expect("get answers"),
+        Some(want),
+        "{adapter}: the seed door never revives a retired row"
+    );
+    assert_eq!(
+        w.repo()
+            .get("suite-live")
+            .await
+            .expect("get answers")
+            .and_then(|r| r.retired_at),
+        None,
+        "{adapter}"
+    );
+    assert_eq!(
+        fact_ids(w).await,
+        pairs(&[
+            (CREDENTIAL_DECLARED, "suite-retired"),
+            (CREDENTIAL_DECLARED, "suite-live"),
+            ("credential.retired", "suite-retired"),
+            (CREDENTIAL_DECLARED, "suite-new"),
+        ]),
+        "{adapter}"
+    );
+    let facts = w.facts().await;
+    let (_, retired) = &facts[2];
+    assert_eq!(retired["reason"], "nothing reads it", "{adapter}");
+    assert_eq!(retired["retired_by"], retired["_actor"], "{adapter}");
 }
 
 async fn an_original_observation_replays_exactly_and_conflicts_leave_no_new_fact<W: World>(
@@ -279,6 +363,7 @@ fn row_of(c: &CredentialInput) -> CredentialRow {
         rotation_policy: c.rotation_policy.clone(),
         rotated_at: None,
         notes: c.notes.clone(),
+        retired_at: None,
     }
 }
 

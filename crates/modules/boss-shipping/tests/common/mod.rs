@@ -48,6 +48,7 @@ impl ShippingTestApp {
             publisher: None,
             classes_client: None,
             clock: Arc::new(boss_clock_client::WallClockClient),
+            policy: Arc::new(boss_policy_client::PermissivePolicyClient),
         };
         let router = router(state);
         Self { router, shipping }

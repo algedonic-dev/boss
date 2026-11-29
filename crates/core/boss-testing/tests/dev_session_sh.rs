@@ -323,6 +323,11 @@ fn identity(alias: &str, who: &str, registered: bool) -> String {
     )
 }
 
+fn factory_identity(registered: bool) -> String {
+    identity("codex@algedonic.dev", "Codex (engineering)", registered)
+        .replace("BOSS_ACTOR=codex@algedonic.dev", "BOSS_ACTOR=agent-codex")
+}
+
 /// Options 2-4 each join or create their own session, running their own
 /// command, with the pod's HOME and the checkout as cwd. Joining reads
 /// no registry and passes the UNSIGNED identity — tmux ignores it on an
@@ -1140,7 +1145,6 @@ fn option_five_prepares_its_home_and_never_copies_a_credential() {
 /// the TUI, in its own session. Joined when it runs, created when not.
 #[test]
 fn option_six_runs_the_factory_loop_as_codex() {
-    let codex = "codex@algedonic.dev";
     for running in ["", "codex-factory"] {
         let f = Fixture::new(&format!("opt6-{}", running.len()), &["codex"]);
         let (rc, out) = f.run(running, "6\n", &[]);
@@ -1150,7 +1154,7 @@ fn option_six_runs_the_factory_loop_as_codex() {
             format!(
                 "tmux new-session -A -s codex-factory -c {} {} {}/infra/dev/factory-loop.sh HOME={}",
                 f.boss(),
-                identity(codex, "Codex (engineering)", running.is_empty()),
+                factory_identity(running.is_empty()),
                 f.boss(),
                 f.home()
             ),
@@ -1193,7 +1197,6 @@ fn the_codex_tui_and_the_factory_loop_never_start_beside_each_other() {
 /// session and its pane pid. No menu is shown.
 #[test]
 fn detached_six_starts_option_six_without_a_terminal() {
-    let codex = "codex@algedonic.dev";
     let f = Fixture::new("detached-6", &["codex"]);
     let tmux = format!("{},1,0", f.root.join("tmux-socket").display());
     let out = f
@@ -1211,7 +1214,7 @@ fn detached_six_starts_option_six_without_a_terminal() {
             "tmux new-session -d -P -F #{{session_name}} #{{pane_pid}} -s codex-factory -c {} {} \
              {}/infra/dev/factory-loop.sh HOME={}",
             f.boss(),
-            identity(codex, "Codex (engineering)", true),
+            factory_identity(true),
             f.boss(),
             f.home()
         )
@@ -1411,6 +1414,116 @@ fn login_stub(f: &Fixture, cli: &str, rc: i32) {
     );
 }
 
+/// The same coordinator row may select either reviewed adapter. No
+/// tmux server default supplies its identity (5c58d393).
+#[test]
+fn coordinator_row_selects_its_actor_and_refuses_identity_collisions() {
+    for (cli, actor, twin) in [
+        ("claude", "claude@algedonic.dev", "-"),
+        ("codex", "codex@algedonic.dev", "codex"),
+        ("codex", "agent-codex", "-"),
+    ] {
+        for running in ["", "codex", "codex-factory"] {
+            let f = Fixture::new("portable-coordinator", &["codex", "claude"]);
+            login_stub(&f, "codex", 0);
+            login_stub(&f, "claude", 0);
+            let rows = f.root.join("seats.tsv");
+            std::fs::write(&rows, format!(
+                "codex-factory codex agent-codex infra/dev/factory-drain.md 60 codex -\nconductor {cli} {actor} infra/dev/drain.md 600 {twin} -\n"
+            )).unwrap();
+            // The first seat is deliberately off, as on the actual pod.
+            create_dir(&f.root.join("home/.config/boss/seat-off"));
+            std::fs::write(f.root.join("home/.config/boss/seat-off/codex-factory"), "").unwrap();
+            let (rc, out) = boot(&f, &[("BOSS_DEV_SEATS", rows.to_str().unwrap())]);
+            assert_eq!(rc, 0, "{out}");
+            let log = f.log();
+            let created = log
+                .lines()
+                .find(|l| l.starts_with("ATTACHED ") && l.contains(" -s conductor "));
+            if cli == "codex" && !running.is_empty() {
+                // Run this same fixture with an existing identity holder.
+                let out = f
+                    .cmd(running, &[("BOSS_DEV_SEATS", rows.to_str().unwrap())])
+                    .arg("--boot")
+                    .output()
+                    .unwrap();
+                let (_, out) = collect(out);
+                assert!(out.contains("same agent"), "{running}: {out}");
+                assert_eq!(
+                    f.log().matches("ATTACHED ").count(),
+                    1,
+                    "no second creation: {}",
+                    f.log()
+                );
+            } else {
+                let created = created.unwrap_or_else(|| panic!("{out}\n{log}"));
+                assert!(
+                    created.contains(&format!("-e BOSS_ACTOR={actor} ")),
+                    "{created}"
+                );
+                assert!(created.contains("factory-loop.sh conductor"), "{created}");
+            }
+            assert!(out.contains("seat codex-factory: off"), "{out}");
+        }
+    }
+}
+
+#[test]
+fn coordinator_actor_is_confirmed_instead_of_inherited_from_the_server() {
+    let f = Fixture::new("coordinator-unknown", &["claude"]);
+    login_stub(&f, "claude", 0);
+    let rows = f.root.join("seats.tsv");
+    std::fs::write(
+        &rows,
+        "conductor claude absent@algedonic.dev infra/dev/drain.md 600 - -\n",
+    )
+    .unwrap();
+    let (rc, out) = boot(
+        &f,
+        &[
+            ("BOSS_DEV_SEATS", rows.to_str().unwrap()),
+            ("BOSS_DEV_BOOT_IDENTITY_WAIT", "0"),
+        ],
+    );
+    assert_eq!(rc, 0, "{out}");
+    assert!(out.contains("identity unconfirmed"), "{out}");
+    assert!(!f.log().contains("ATTACHED "), "{}", f.log());
+}
+
+#[test]
+fn an_interactive_alias_cannot_start_beside_its_canonical_coordinator() {
+    let f = Fixture::new("interactive-beside-coordinator", &["codex"]);
+    let rows = f.root.join("seats.tsv");
+    std::fs::write(
+        &rows,
+        "conductor codex agent-codex infra/dev/drain.md 600 - -\n",
+    )
+    .unwrap();
+    let (_, out) = collect(
+        f.cmd("conductor", &[("BOSS_DEV_SEATS", rows.to_str().unwrap())])
+            .args(["--detached", "2"])
+            .output()
+            .unwrap(),
+    );
+    assert!(out.contains("same agent"), "{out}");
+    assert!(!f.log().contains("ATTACHED "), "{}", f.log());
+}
+
+#[test]
+fn a_seat_never_uses_its_twins_login_with_another_declared_actor() {
+    let f = Fixture::new("coordinator-wrong-twin", &["codex"]);
+    login_stub(&f, "codex", 0);
+    let rows = f.root.join("seats.tsv");
+    std::fs::write(
+        &rows,
+        "conductor codex claude@algedonic.dev infra/dev/drain.md 600 codex -\n",
+    )
+    .unwrap();
+    let (_, out) = boot(&f, &[("BOSS_DEV_SEATS", rows.to_str().unwrap())]);
+    assert!(out.contains("identity unconfirmed"), "{out}");
+    assert!(!f.log().contains("ATTACHED "), "{}", f.log());
+}
+
 /// `--boot` (backlog b513514c, David's morning plan 2026-11-17 item 3):
 /// a pod roll brings back EVERY seat of infra/dev/seats.tsv, not only
 /// Codex's factory — on 2026-11-17 the conductor and Claude B stood idle
@@ -1479,16 +1592,12 @@ fn boot_starts_every_seat_of_the_list_supervised() {
         "Claude B's seat signs as Claude B, in its own login home: {log}"
     );
     assert!(
-        session("codex-factory").contains(&identity(
-            "codex@algedonic.dev",
-            "Codex (engineering)",
-            true
-        )),
+        session("codex-factory").contains(&factory_identity(true)),
         "{log}"
     );
     assert!(
-        !session("conductor").contains("BOSS_ACTOR"),
-        "the conductor signs as the pod's Claude, the server's own identity: {log}"
+        session("conductor").contains("-e BOSS_ACTOR=claude@algedonic.dev "),
+        "the conductor signs as its verified row actor: {log}"
     );
     assert!(
         log.contains(&format!("claude auth status config={}/.claude-b", f.home()))
@@ -1614,9 +1723,8 @@ fn boot(f: &Fixture, env: &[(&str, &str)]) -> (i32, String) {
     collect(out)
 }
 
-/// The seats that sign as an agent of their own (codex, Claude B), whose
-/// identity the registry must confirm before they start.
-const SIGNED_SEATS: [&str; 2] = ["codex-factory", "claude-b-factory"];
+/// Every seat, including the coordinator, confirms its row's actor.
+const SIGNED_SEATS: [&str; 3] = ["codex-factory", "claude-b-factory", "conductor"];
 
 /// No created session carries a BLANK BOSS_ACTOR: the stub tmux records
 /// every new-session, so a blank one is a line holding `-e BOSS_ACTOR= `.
@@ -1638,8 +1746,7 @@ fn no_seat_started_unsigned(log: &str, label: &str) {
 /// seat whose identity the registry does not confirm — a dark API, a
 /// non-2xx, an empty answer, or an alias the registry does not hold — is
 /// NOT started: its line says `not started - identity unconfirmed` and
-/// why, and no tmux session is created for it. A seat that signs as no
-/// agent of its own (the conductor) still starts. The interactive menu
+/// why, and no tmux session is created for it. The interactive menu
 /// keeps starting unsigned and saying so: a person is there to read it.
 #[test]
 fn a_boot_seat_never_starts_with_an_empty_boss_actor() {
@@ -1691,10 +1798,6 @@ fn a_boot_seat_never_starts_with_an_empty_boss_actor() {
             );
         }
         assert!(
-            out.contains("seat conductor: started"),
-            "{label}: a seat with no identity of its own is not held back: {out}"
-        );
-        assert!(
             !out.contains("The session starts with BOSS_ACTOR blank"),
             "{label}: {out}"
         );
@@ -1727,11 +1830,7 @@ fn a_boot_retries_an_unreadable_registry_and_starts_the_seat_signed() {
             .to_string()
     };
     assert!(
-        session("codex-factory").contains(&identity(
-            "codex@algedonic.dev",
-            "Codex (engineering)",
-            true
-        )),
+        session("codex-factory").contains(&factory_identity(true)),
         "{log}"
     );
     assert!(
@@ -1742,7 +1841,7 @@ fn a_boot_retries_an_unreadable_registry_and_starts_the_seat_signed() {
         )),
         "{log}"
     );
-    for seat in SIGNED_SEATS {
+    for seat in ["codex-factory", "claude-b-factory"] {
         assert!(
             out.contains(&format!("seat {seat}: waiting - identity unconfirmed")),
             "the first pass names the wait: {out}"

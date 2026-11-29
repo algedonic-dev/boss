@@ -1,7 +1,9 @@
 # Prune the forge registry's image versions, every day, unattended.
 #
-# THE DEFECT (backlog 8d77d670, design 97add747). Every train pushes a
-# boss:<sha> and a boss-ci:<sha> image to the forge's registry, and the
+# THE DEFECT (backlog 8d77d670, design 97add747). Every train pushed a
+# boss:<sha> and a boss-ci:<sha> image to the forge's registry (since
+# 2026-10-18 the boss-ci image is one boss-ci:<stamp> per recipe,
+# backlog 399ee6c3), and the
 # only thing that removes one is the MUTATING verb
 # `prune-registry-versions` — which ran only when someone filed it. The
 # registry was 17 GB after the 2026-09-18 prune and 92 GB on
@@ -26,7 +28,8 @@
 # script with `--for-real` fixed in its argv and no second argument, so
 # the keep set is the one the hand verb derives — the live images, the
 # named rollback target, the last 10 landed trains (the script's own
-# default) plus every sha an open train carries, latest, anything under
+# default) plus every sha an open train carries, main's CI recipe stamp
+# and the newest three (backlog 0f51be18), latest, anything under
 # 24 h, anything unclassifiable — and an underivable half is still a
 # refusal that deletes nothing. The `mirror-drift` /
 # `refresh-publish-drift-daily` pair is the precedent.

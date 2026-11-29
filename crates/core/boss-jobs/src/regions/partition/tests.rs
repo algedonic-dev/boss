@@ -365,8 +365,10 @@ fn a_train_stands_where_its_active_step_is_and_what_it_carries_rides_it() {
     for r in &out.regions {
         let (_, ids) = held.iter().find(|(n, _)| *n == r.name).unwrap();
         assert_eq!(
-            r.count
-                .map(|n| n + r.waiting.unwrap_or(0) + r.judged.unwrap_or(0)),
+            r.count.map(|n| n
+                + r.waiting.unwrap_or(0)
+                + r.judged.unwrap_or(0)
+                + r.alarms.unwrap_or(0)),
             ids.as_ref().map(Ids::len),
             "{}: its count, line and judged and its members disagree — {ids:?}",
             r.name
@@ -462,9 +464,8 @@ fn no_job_id_is_counted_in_two_regions() {
             ("build", "task", StepStatus::Ready),
         ],
     );
-    // An agent-run is an inbound kind by the registry's rule, and
-    // before `briefed` completes it has taken nothing in — but it is
-    // a run in flight, and the shop floor holds it.
+    // Supply the run to both inputs to test the shop floor's precedence
+    // before `briefed` completes.
     let run = admitted(
         crate::agent_budget::RUN_KIND,
         "a run",
@@ -637,8 +638,10 @@ fn no_job_id_is_counted_in_two_regions() {
     for r in &out.regions {
         let (_, ids) = held.iter().find(|(n, _)| *n == r.name).unwrap();
         assert_eq!(
-            r.count
-                .map(|n| n + r.waiting.unwrap_or(0) + r.judged.unwrap_or(0)),
+            r.count.map(|n| n
+                + r.waiting.unwrap_or(0)
+                + r.judged.unwrap_or(0)
+                + r.alarms.unwrap_or(0)),
             ids.as_ref().map(Ids::len),
             "{}: its count, line and judged and its members disagree — {ids:?}",
             r.name

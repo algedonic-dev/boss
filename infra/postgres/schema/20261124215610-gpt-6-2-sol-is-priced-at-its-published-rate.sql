@@ -1,0 +1,44 @@
+-- 20261124215610-gpt-6-2-sol-is-priced-at-its-published-rate.sql
+-- — agent-codex moves from gpt-6.1-sol to gpt-6.2-sol (backlog e80977eb,
+-- David 2026-11-24), and agents.default_model is TEXT NOT NULL
+-- REFERENCES agent_rate_card (model) (20260915212644): a default that
+-- cannot be priced cannot be registered, and a run on it would record
+-- no price. So the row lands before the registry names the model.
+--
+-- WHICH MODEL. gpt-6.2-sol is in the dev pod's installed codex-cli model
+-- catalog beside gpt-6.1-sol (read 2026-11-24 ~20:40Z by the item's
+-- triage). infra/dev/cli/codex-config.toml pins it and
+-- infra/dev/cli/agents.json prices agent-codex as it; boss-jobs
+-- the_cli_agents_are_registrable_and_priced holds the two equal.
+--
+-- WHERE THE NUMBERS CAME FROM, read 2026-11-24 by the builder of this
+-- car (agent-run fa42da51) from two raw pages, not from memory or by
+-- copying 6.1's row, and the two agree:
+--
+--   https://developers.openai.com/api/docs/pricing, Standard tier,
+--   short context, per 1M tokens, the gpt-6.2-sol row:
+--     input $2.00 / cached input $0.10 / cache writes $2.50 (30m) /
+--     output $10.00
+--   https://developers.openai.com/api/docs/models/gpt-6.2-sol, the
+--   model's own page: $2 input / $0.10 cached input / $2.50 cache
+--   writes / $10 output.
+--
+-- The pricing page lists gpt-6.1-sol at exactly the same figures on the
+-- same read, so this row equals 6.1's: the move changes what runs, not
+-- what a token costs.
+--
+-- WHAT THE CARD CANNOT SAY, as on 6.1's row (20261001183105): past 272K
+-- input tokens the page doubles input and cache rates and prices output
+-- at 1.5x ($4.00 / $0.20 / $5.00 / $15.00), and it prices a 12h cache
+-- write at $5.00. A row has one rate, so it carries the short-context,
+-- 30-minute one, and a run past either line is priced at a floor. These
+-- are API prices, a USD proxy for Codex execution, not this workspace's
+-- Codex credit spend or an invoice. No blend: a total-only run stays
+-- unpriced.
+--
+-- boss_jobs::agent_spec::known_models reads this file at compile time;
+-- every_rate_card_insert_in_the_schema_directory_is_known pins that.
+
+INSERT INTO agent_rate_card (model, input_usd_micros_per_mtok, output_usd_micros_per_mtok, cache_read_usd_micros_per_mtok, cache_write_usd_micros_per_mtok, note) VALUES
+  ('gpt-6.2-sol',     2000000, 10000000, 100000, 2500000, 'OpenAI GPT-6.2-Sol (agent-codex''s pinned model since backlog e80977eb) — $2.00 in / $10.00 out / $0.10 cached input / $2.50 cache writes (30m) per MTok, Standard tier, short context (<=272K); long context and 12h writes priced at this floor; an API USD proxy, not Codex credit spend (developers.openai.com/api/docs/pricing and /api/docs/models/gpt-6.2-sol, read 2026-11-24)')
+ON CONFLICT (model) DO NOTHING;

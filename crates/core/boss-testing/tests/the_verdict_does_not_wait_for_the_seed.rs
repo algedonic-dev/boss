@@ -31,6 +31,8 @@ const HELPER: &str = "infra/gate-runner/seed-refresh.sh";
 const RUN_SH: &str = "infra/gate-runner/run.sh";
 const HEAD: &str = "26b7e3081a52923879dd07cda85c2f3f74e7abdf";
 const OLD_HEAD: &str = "0000000000000000000000000000000000000001";
+const TRIAL: &str = "12345678-9abc-4def-8123-456789abcdef";
+const OTHER_TRIAL: &str = "22345678-9abc-4def-8123-456789abcdef";
 
 struct Rig {
     dir: PathBuf,
@@ -119,6 +121,64 @@ fn listing(dir: &Path) -> Vec<String> {
         .unwrap_or_default();
     names.sort();
     names
+}
+
+#[test]
+fn frozen_seed_preserves_the_snapshot_until_the_owning_trial_thaws_it() {
+    let r = rig("freeze-trial");
+    let wrong_head = helper(&r, &["freeze", HEAD, TRIAL], &[]);
+    assert!(!wrong_head.status.success(), "{}", text(&wrong_head));
+    let freeze = helper(&r, &["freeze", OLD_HEAD, TRIAL], &[]);
+    assert!(freeze.status.success(), "{}", text(&freeze));
+    let repeated = helper(&r, &["freeze", OLD_HEAD, TRIAL], &[]);
+    assert!(repeated.status.success(), "{}", text(&repeated));
+    let foreign = helper(&r, &["freeze", OLD_HEAD, OTHER_TRIAL], &[]);
+    assert!(!foreign.status.success(), "{}", text(&foreign));
+
+    let known = helper(&r, &["frozen", OLD_HEAD, TRIAL], &[]);
+    assert!(known.status.success(), "{}", text(&known));
+    let wrong_trial = helper(&r, &["thaw", OLD_HEAD, OTHER_TRIAL], &[]);
+    assert!(!wrong_trial.status.success(), "{}", text(&wrong_trial));
+
+    let refresh = helper(&r, &["refresh", HEAD], &[]);
+    assert_eq!(refresh.status.code(), Some(4), "{}", text(&refresh));
+    assert!(r.seed.join("target/debug/old-artifact").exists());
+    let thaw = helper(&r, &["thaw", OLD_HEAD, TRIAL], &[]);
+    assert!(thaw.status.success(), "{}", text(&thaw));
+    let absent = helper(&r, &["frozen", OLD_HEAD, TRIAL], &[]);
+    assert!(!absent.status.success(), "{}", text(&absent));
+    let refresh = helper(&r, &["refresh", HEAD], &[]);
+    assert!(refresh.status.success(), "{}", text(&refresh));
+    assert_eq!(
+        fs::read_to_string(r.seed.join(".seed-head"))
+            .unwrap()
+            .trim(),
+        HEAD
+    );
+}
+
+#[test]
+fn frozen_seed_maintenance_records_the_skip_and_still_cleans_up() {
+    let r = rig("freeze-maintain");
+    let freeze = helper(&r, &["freeze", OLD_HEAD, TRIAL], &[]);
+    assert!(freeze.status.success(), "{}", text(&freeze));
+    fs::write(r.ws.join(".seed-handoff"), format!("refresh {HEAD}\n")).unwrap();
+    let maintained = helper(&r, &["maintain"], &[]);
+    assert!(maintained.status.success(), "{}", text(&maintained));
+    let record = record(&r);
+    assert_eq!(field(&record, "refresh"), "skipped:frozen", "{record}");
+    assert_eq!(field(&record, "cleanup"), "done", "{record}");
+    assert!(listing(&r.ws).is_empty());
+    assert!(r.seed.join("target/debug/old-artifact").exists());
+}
+
+#[test]
+fn frozen_seed_refuses_to_certify_a_missing_target() {
+    let r = rig("freeze-missing-target");
+    fs::rename(r.seed.join("target"), r.seed.join("lost-target")).unwrap();
+    let freeze = helper(&r, &["freeze", OLD_HEAD, TRIAL], &[]);
+    assert!(!freeze.status.success(), "{}", text(&freeze));
+    assert!(!r.seed.join(".seed-freeze").exists());
 }
 
 /// The ordinary green: the helper installs the workspace's target as the

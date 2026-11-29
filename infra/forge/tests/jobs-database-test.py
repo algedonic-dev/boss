@@ -243,6 +243,19 @@ TOP = {'state': 'observed', 'database': 'boss', 'transaction_read_only': 'on', '
      'query': 'SELECT DISTINCT ON (pid,entity) id FROM audit_log WHERE id<=$1'}]}
 
 
+def memory_fixture(argv):
+    """Additional fixed native reads, shared by the older channel controls."""
+    if reader.POD_RESOURCES in argv:
+        raw = MemoryObservation().resources()[0].replace('w3', 'w-1')
+    elif reader.NODE_RESOURCES in argv:
+        raw = MemoryObservation().resources()[1].replace('w3', 'w-1')
+    elif reader.MEMORY_READ in argv:
+        raw = MemoryObservation().raw().replace('9 42', '29 12345')
+    else:
+        return None
+    return 0, raw.encode(), b'', True
+
+
 class FixedCollector(unittest.TestCase):
     def roster(self, source, statements=(0, json.dumps(TOP).encode()), optional_timeout=False):
         """The whole fixed roster against fixtures; `source` is what the
@@ -254,6 +267,9 @@ class FixedCollector(unittest.TestCase):
             calls.append(argv)
             self.assertGreater(timeout, 0)
             self.assertLessEqual(timeout, 20)
+            extra = memory_fixture(argv)
+            if extra is not None:
+                return extra
             if '--read-target' in argv:
                 return 0, json.dumps(target_observation()).encode(), b'', True
             self.assertEqual(argv[0], 'fixture-kubectl')
@@ -299,8 +315,8 @@ class FixedCollector(unittest.TestCase):
         self.assertEqual(result['state'], 'observed', result)
         self.assertEqual(result['io_accounting']['accounted_read_bytes'], 10)
         self.assertEqual(result['io_accounting']['accounted_write_bytes'], 20)
-        self.assertEqual(len(calls), 20)
-        self.assertEqual(len(result['readings']), 20)
+        self.assertEqual(len(calls), 26)
+        self.assertEqual(len(result['readings']), 26)
         self.assertTrue(all(reader.bounded.decode_record(row['stdout']) for row in result['readings']))
         self.assertFalse(result['samples'][0]['sql']['io_timing'])
 
@@ -321,7 +337,7 @@ class FixedCollector(unittest.TestCase):
         self.assertEqual(reads.count('statements.sql'), 1, reads)
         self.assertLess(reads.index('sample1.io'), reads.index('statements.sql'))
         self.assertLess(reads.index('statements.sql'), reads.index('after.pod'))
-        self.assertEqual(len(calls), 21)
+        self.assertEqual(len(calls), 27)
         self.assertEqual(result['temp_statements'], TOP)
         self.assertIn('jobs-database-statements.sql', reader.SOURCE_FILES)
         self.assertIn('jobs-database-statement-wal.sql', reader.SOURCE_FILES)
@@ -345,7 +361,7 @@ class FixedCollector(unittest.TestCase):
         self.assertEqual(result['state'], 'observed', result)
         self.assertEqual(result['temp_statements']['state'], 'unavailable')
     def test_optional_timeout_keeps_primary_io_and_after_and_raw_failure(self):
-        for source, count in ((ABSENT, 20), (PRESENT, 21)):
+        for source, count in ((ABSENT, 26), (PRESENT, 27)):
             with self.subTest(source=source):
                 calls, result = self.roster(source, optional_timeout=True)
                 self.assertEqual(result['state'], 'observed', result)
@@ -496,6 +512,9 @@ class TargetBinding(unittest.TestCase):
         replace_endpoints, endpoint_reads = False, 0
         def execute(argv, timeout):
             nonlocal target_reads, endpoint_reads
+            extra = memory_fixture(argv)
+            if extra is not None:
+                return extra
             if '--read-target' in argv:
                 target_reads += 1
                 value = target_observation('actual_database')
@@ -526,7 +545,7 @@ class TargetBinding(unittest.TestCase):
             if reader.SQL_BATCH in argv:
                 out += '\n{"primary_complete":true}\n' + json.dumps({'state': 'unavailable', 'why': 'fixture extension absent'})
             return 0, out.encode(), b'', True
-        recorder = reader.bounded.Recorder(execute=execute, limit=20,
+        recorder = reader.bounded.Recorder(execute=execute, limit=reader.READ_LIMIT - 1,
             sink=lambda value: operations.append(value.get('operation')))
         result = reader.collect(recorder, ['fixture-kubectl'], sleep=lambda _: None)
         self.assertEqual(result['state'], 'unavailable')
@@ -538,18 +557,18 @@ class TargetBinding(unittest.TestCase):
         failure = next(row for row in result['readings'] if row['operation'] == 'sample0.sql')
         self.assertEqual(reader.bounded.decode_record(failure['stderr']), b'exact native timeout\n')
         sql_fails, target_reads = False, 0
-        recorder = reader.bounded.Recorder(execute=execute, limit=21)
+        recorder = reader.bounded.Recorder(execute=execute, limit=reader.READ_LIMIT - 1)
         result = reader.collect(recorder, ['fixture-kubectl'], sleep=lambda _: None)
         self.assertEqual(result['state'], 'observed', result)
         self.assertEqual(result['samples'][0]['sql']['database'], 'actual_database')
-        self.assertEqual(len(result['readings']), 20)
+        self.assertEqual(len(result['readings']), 26)
         replace_process, target_reads = True, 0
-        recorder = reader.bounded.Recorder(execute=execute, limit=21)
+        recorder = reader.bounded.Recorder(execute=execute, limit=reader.READ_LIMIT - 1)
         result = reader.collect(recorder, ['fixture-kubectl'], sleep=lambda _: None)
         self.assertEqual(result['state'], 'unavailable')
         self.assertIn('lifetime changed', result['error'])
         replace_process, replace_endpoints, endpoint_reads = False, True, 0
-        recorder = reader.bounded.Recorder(execute=execute, limit=21)
+        recorder = reader.bounded.Recorder(execute=execute, limit=reader.READ_LIMIT - 1)
         result = reader.collect(recorder, ['fixture-kubectl'], sleep=lambda _: None)
         self.assertEqual(result['state'], 'unavailable')
         self.assertIn('lifetime changed', result['error'])
@@ -562,6 +581,9 @@ class EarlyFailure(unittest.TestCase):
             if argv[:2] == ['boss', 'attach']:
                 originals.append(json.loads(Path(argv[3]).read_text()))
                 return 0, b'fixture attachment\n', b'', True
+            extra = memory_fixture(argv)
+            if extra is not None:
+                return extra
             kind = ('target' if '--read-target' in argv else
                     argv[argv.index('get') + 1] if 'get' in argv else
                     'sql' if ('psql' in argv or reader.SQL_BATCH in argv) else 'io')
@@ -605,14 +627,14 @@ class EarlyFailure(unittest.TestCase):
             patch = (mock.patch.object(reader.bounded, 'observation_bounds', side_effect=ValueError('exact final stream incomplete'))
                      if final_error else contextlib.nullcontext())
             with patch:
-                result = reader.collect(factory(limit=21), ['fixture-kubectl'], sleep=lambda _: None)
+                result = reader.collect(factory(limit=reader.READ_LIMIT - 1), ['fixture-kubectl'], sleep=lambda _: None)
         self.assertEqual(result['state'], 'unavailable')
         self.assertEqual(counts.get('sql'), 2, 'early refusal must not discard independent SQL')
         self.assertEqual(counts.get('io'), 2, 'early refusal must not discard independent IO')
         self.assertEqual(counts.get('target'), 2, 'the final process read remains independent')
         self.assertIsNotNone(result.get('after'))
         self.assertEqual(len(result['samples']), 2)
-        self.assertLessEqual(len(result['readings']), 20)
+        self.assertLessEqual(len(result['readings']), 26)
         self.assertNotIn('lifetime changed', result['error'], 'unread is not evidence of replacement')
         if mode == 'timeout':
             self.assertIn('exact first-channel timeout', reader.bounded.decode_record(next(row for row in result['readings'] if row['exit'] == 124)['stderr']).decode())
@@ -645,12 +667,12 @@ class EarlyFailure(unittest.TestCase):
         ticks = iter([0])
         def clock(): return next(ticks, 150)
         def forbidden(argv, timeout): self.fail('expired total budget must not execute a native call')
-        recorder = reader.bounded.Recorder(execute=forbidden, clock=clock, limit=21)
+        recorder = reader.bounded.Recorder(execute=forbidden, clock=clock, limit=reader.READ_LIMIT - 1)
         result = reader.collect(recorder, ['fixture-kubectl'], sleep=lambda _: None)
         self.assertEqual(result['state'], 'unavailable')
         self.assertEqual(len(result['samples']), 2)
         self.assertTrue(all(row['state'] == 'not-attempted' for row in result['readings']))
-        self.assertLessEqual(len(result['readings']), 20)
+        self.assertLessEqual(len(result['readings']), 26)
 
 
 class IoFailure(unittest.TestCase):
@@ -660,6 +682,9 @@ class IoFailure(unittest.TestCase):
             if argv[:2] == ['boss', 'attach']:
                 attached.append(json.loads(Path(argv[3]).read_text()))
                 return 0, b'fixture-native-attachment-receipt\n', b'', True
+            extra = memory_fixture(argv)
+            if extra is not None:
+                return extra
             if '--read-target' in argv:
                 return 0, json.dumps(target_observation()).encode(), b'', True
             if 'get' in argv:
@@ -689,7 +714,7 @@ class IoFailure(unittest.TestCase):
             result = attached[0]
             self.assertEqual(json.loads(output.getvalue())['attachment_receipt'], 'fixture-native-attachment-receipt\n')
         else:
-            result = reader.collect(factory(limit=21), ['fixture-kubectl'], sleep=lambda _: None)
+            result = reader.collect(factory(limit=reader.READ_LIMIT - 1), ['fixture-kubectl'], sleep=lambda _: None)
         self.assertEqual(result['state'], 'unavailable')
         self.assertEqual(len(result['samples']), 2)
         self.assertTrue(all(s['sql']['fixture_sql_retained'] for s in result['samples']))
@@ -709,6 +734,183 @@ class IoFailure(unittest.TestCase):
     def test_collect_native_io_malformed_keeps_sql_and_after(self): self.scenario('malformed',False)
     def test_main_native_io_124_still_attaches(self): self.scenario('timeout',True)
     def test_main_native_io_malformed_still_attaches(self): self.scenario('malformed',True)
+
+
+class MemoryObservation(unittest.TestCase):
+    def resources(self):
+        return ('boss\tpostgres-0\t' + POD + '\t7\tw3\tcontainerd://' + 'a' * 64
+                + '\t0\tBurstable\t\t0\t500m\t3Gi\t\t\n',
+                'w3\t77777777-7777-4777-8777-777777777777\t8\t4\t8123456Ki\n')
+
+    def test_resource_projection_binds_native_uid_and_keeps_configured_absence(self):
+        pod, node = self.resources()
+        bound = reader.identity(native_rows())
+        bound = {**bound, 'node': 'w3', 'container_id': 'containerd://' + 'a' * 64, 'restarts': 0}
+        value = reader.memory_resources(pod, node, bound)
+        self.assertEqual(value['requests'], {'cpu': '500m', 'memory': '3Gi'})
+        self.assertEqual(value['limits'], {'cpu': None, 'memory': None})
+        self.assertEqual(value['node']['allocatable_memory'], '8123456Ki')
+        self.assertEqual(value['priority'], '0')
+        for altered in (pod.replace(POD, STS), pod.replace('Burstable', ''),
+                        pod.replace('\t7\t', '\t\t'), pod + pod):
+            with self.subTest(altered=altered), self.assertRaises(ValueError):
+                reader.memory_resources(altered, node, bound)
+
+    def raw(self):
+        return ('BOOT\n66666666-6666-4666-8666-666666666666\nCGROUP\n9 42\n'
+                'CURRENT\n9007199254740993\nMAX\nmax\nPEAK\nUNKNOWN\n'
+                'STAT\nanon 123\nfile 456\n')
+
+    def test_native_point_preserves_exact_bytes_and_unknown_peak_window(self):
+        value = reader.memory_sample(self.raw())
+        self.assertEqual(value['current_bytes'], '9007199254740993')
+        self.assertEqual(value['limit'], {'state': 'unlimited'})
+        self.assertEqual(value['peak'], {'state': 'unavailable', 'window': 'unknown'})
+        self.assertEqual(value['stat_bytes'], {'anon': '123', 'file': '456'})
+        self.assertNotIn('rss_bytes', value)
+
+    def test_native_missing_malformed_duplicate_and_negative_are_unavailable(self):
+        for raw in (self.raw().replace('CURRENT\n9007199254740993\n', ''),
+                    self.raw().replace('9007199254740993', '-1'),
+                    self.raw() + 'CURRENT\n1\n',
+                    self.raw().replace('file 456', 'anon 456'),
+                    self.raw().replace('max\n', 'unlimited\n')):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                reader.memory_sample(raw)
+
+    def test_zero_is_observed_and_peak_has_no_inferred_window(self):
+        value = reader.memory_sample(self.raw().replace('9007199254740993', '0').replace('UNKNOWN', '42').replace('MAX\nmax', 'MAX\n8192'))
+        self.assertEqual(value['current_bytes'], '0')
+        self.assertEqual(value['limit'], {'state': 'bounded', 'bytes': '8192'})
+        self.assertEqual(value['peak'], {'state': 'observed', 'bytes': '42', 'window': 'unknown'})
+
+    def test_actual_fixed_shell_reads_only_declared_files_without_mutation(self):
+        # Functions are the native external-command fixture: no production
+        # filesystem read or executable stub is needed to exercise the script.
+        fixture = r'''
+cat() {
+  printf 'read:%s\n' "$1" >&2
+  case "$1" in
+    /proc/sys/kernel/random/boot_id) printf '%s\n' '66666666-6666-4666-8666-666666666666';;
+    /sys/fs/cgroup/memory.current) printf '123\n';;
+    /sys/fs/cgroup/memory.max) printf 'max\n';;
+    /sys/fs/cgroup/memory.peak) printf '456\n';;
+    /sys/fs/cgroup/memory.stat) printf 'anon 42\nfile 81\npgfault 7\n';;
+    *) return 78;;
+  esac
+}
+stat() { [ "$*" = '-c %d %i /sys/fs/cgroup' ] || return 78; printf '9 42\n'; }
+test() { [ "$*" = '-r /sys/fs/cgroup/memory.peak' ] || return 78; return 0; }
+'''
+        observed = subprocess.run(['sh', '-c', fixture + reader.MEMORY_READ], capture_output=True)
+        self.assertEqual(observed.returncode, 0, observed.stderr)
+        value = reader.memory_sample(observed.stdout.decode())
+        self.assertEqual(value['current_bytes'], '123')
+        self.assertEqual(value['peak']['bytes'], '456')
+        self.assertEqual(value['stat_bytes'], {'anon': '42', 'file': '81'})
+        self.assertEqual(observed.stderr.decode().splitlines(), [
+            'read:/proc/sys/kernel/random/boot_id', 'read:/sys/fs/cgroup/memory.current',
+            'read:/sys/fs/cgroup/memory.max', 'read:/sys/fs/cgroup/memory.peak',
+            'read:/sys/fs/cgroup/memory.stat'])
+        missing = fixture.replace("return 0; }", "return 1; }")
+        observed = subprocess.run(['sh', '-c', missing + reader.MEMORY_READ], capture_output=True)
+        self.assertEqual(observed.returncode, 0, observed.stderr)
+        self.assertEqual(reader.memory_sample(observed.stdout.decode())['peak']['state'], 'unavailable')
+        denied = fixture.replace("printf '123\\n'", "printf 'fixture denied\\n' >&2; return 1")
+        observed = subprocess.run(['sh', '-c', denied + reader.MEMORY_READ], capture_output=True)
+        self.assertNotEqual(observed.returncode, 0)
+        self.assertIn(b'fixture denied', observed.stderr)
+        with self.assertRaises(ValueError):
+            reader.memory_sample(observed.stdout.decode())
+
+
+class MemoryCollection(unittest.TestCase):
+    def observe(self, fault=None):
+        seen = {}
+        def execute(argv, timeout):
+            if '--read-target' in argv:
+                seen['target'] = seen.get('target', 0) + 1
+                # Actual protected HTTP shape includes changing observation
+                # time and independently sampled pool counters, not identity.
+                target = {**target_observation(), 'observed_at': '2026-11-23T21:00:0' + str(seen['target']) + 'Z',
+                          'pool': {'size': 20, 'idle': seen['target'], 'max_connections': 40,
+                                   'closed': False, 'waiters': None,
+                                   'waiters_unavailable': 'SQLx has no public waiter or acquisition latency snapshot',
+                                   'consistency': 'size and idle are separately sampled atomics'}}
+                return 0, json.dumps(target).encode(), b'', True
+            if 'get' in argv:
+                kind = argv[argv.index('get') + 1]
+                key = 'resources' if getattr(reader, 'POD_RESOURCES', None) in argv else kind
+                seen[key] = seen.get(key, 0) + 1
+                if key == 'resources':
+                    raw = MemoryObservation().resources()[0].replace('w3', 'w-1')
+                    if fault == 'changed-resource' and seen[key] == 2:
+                        raw = raw.replace('3Gi', '4Gi')
+                    if fault == 'secret-fields':
+                        raw += 'env=SECRET\n'
+                elif key == 'node':
+                    raw = MemoryObservation().resources()[1].replace('w3', 'w-1')
+                    if fault == 'replaced-node' and seen[key] == 2:
+                        raw = raw.replace('77777777-7777-4777-8777-777777777777', STS)
+                elif kind in ('service', 'endpoints'):
+                    raw = json.dumps(service_fixture() if kind == 'service' else endpoints_fixture())
+                    if fault == 'unbound' and kind == 'endpoints':
+                        raw = raw.replace(POD, PVC)
+                else:
+                    name = {'pod': 'pod', 'statefulset': 'statefulset', 'pvc': 'pvc',
+                            'pv': 'pv', 'volumes.longhorn.io': 'volume'}[kind]
+                    raw = native_rows()[name] + '\n'
+                    if fault == 'replaced-pod' and kind == 'pod' and seen[key] == 2:
+                        raw = raw.replace(POD, STS)
+                return 0, raw.encode(), b'', True
+            if reader.SQL_BATCH in argv:
+                raw = json.dumps({'database': 'boss', 'transaction_read_only': 'on', 'statements_source': ABSENT})
+                return 0, (raw + '\n{"primary_complete":true}\n' + json.dumps({'state': 'unavailable'})).encode(), b'', True
+            if reader.MEMORY_READ in argv:
+                seen['memory'] = seen.get('memory', 0) + 1
+                raw = MemoryObservation().raw()
+                if fault == 'memory-denied':
+                    return 1, b'CURRENT\n', b'cat: memory.current: Permission denied\n', True
+                if fault == 'memory-partial':
+                    return 0, raw.encode(), b'', False
+                if fault == 'memory-oversized':
+                    raw += 'x' * 70000
+                if fault == 'changed-cgroup' and seen['memory'] == 2:
+                    raw = raw.replace('9 42', '9 43')
+                return 0, raw.encode(), b'', True
+            if reader.IO_READ in argv:
+                if fault == 'io-denied':
+                    return 1, b'', b'fixture IO denied\n', True
+                raw = ('BOOT\n' + BOOT + '\nCGROUP\n9 42\nMOUNT\n'
+                       '31 23 8:16 / /var/lib/postgresql/data rw - ext4 /dev/longhorn/pvc-' + PVC
+                       + ' rw\nIO_STAT\n8:16 rbytes=100 wbytes=200 rios=5 wios=7\nIO_PRESSURE\nsome total=1\n')
+                return 0, raw.encode(), b'', True
+            self.fail('unexpected native request: ' + repr(argv))
+        recorder = reader.bounded.Recorder(execute=execute, limit=reader.READ_LIMIT - 1)
+        return reader.collect(recorder, ['fixture-kubectl'], sleep=lambda _: None)
+
+    def test_actual_collector_projects_memory_with_unchanged_primary_lifetime(self):
+        result = self.observe()
+        self.assertEqual(result['state'], 'observed', result.get('error'))
+        self.assertEqual(result['memory']['state'], 'observed')
+        self.assertEqual(result['memory']['samples'][0]['current_bytes'], '9007199254740993')
+        self.assertEqual(result['memory']['resources']['limits']['memory'], None)
+        self.assertEqual(len(result['readings']), 26)
+
+    def test_io_refusal_keeps_independent_memory_evidence(self):
+        result = self.observe('io-denied')
+        self.assertEqual(result['state'], 'unavailable')
+        self.assertEqual(result['memory']['state'], 'observed')
+        self.assertIn('after.pod', [row['operation'] for row in result['readings']])
+
+    def test_unknown_incomplete_replaced_or_changed_memory_never_observed(self):
+        for fault in ('memory-denied', 'memory-partial', 'memory-oversized', 'changed-cgroup',
+                      'changed-resource', 'replaced-node', 'replaced-pod', 'unbound', 'secret-fields'):
+            with self.subTest(fault=fault):
+                result = self.observe(fault)
+                self.assertEqual(result['state'], 'unavailable')
+                self.assertEqual(result['memory']['state'], 'unavailable')
+                self.assertNotIn('samples', result['memory'])
 
 
 if __name__ == '__main__':

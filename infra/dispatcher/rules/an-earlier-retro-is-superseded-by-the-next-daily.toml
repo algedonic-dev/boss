@@ -1,0 +1,45 @@
+# A weekly packet left open is superseded when the next one opens
+# (design 47c74967 Q4, backlog 21679131).
+#
+# THE CASE. `department-retros-weekly` opens one retro per department
+# every Monday and deliberately has no open-packet guard, because such a
+# guard retires a cadence the first time one packet is left open
+# (measured 2026-09-10). Nothing closed the earlier weeks instead: on
+# 2026-11-28, 47 of the 57 department retros ever opened were still open
+# (W39 to W48), beside 6 protocol retros. David decided that day that a
+# retro whose next one opened closes as superseded, and that a cadence
+# opening work weekly declares what closes it.
+#
+# WHAT IT DOES. For each open packet of the named kind with a newer real
+# packet of the same kind on the same Subject, it merges `superseded_by`
+# (the newer packet's id) and `supersession_translation` onto the older
+# one. The row's own `superseded` terminal closes it; this rule completes
+# no step. It leaves alone a packet that is held, one whose step someone
+# holds active, one whose review is completed, one already marked, and
+# one pinned to a version that declares no `superseded` terminal — that
+# packet is named in the pass line and waits for `boss job convert`.
+#
+# DAILY, NOT ON THE MONDAY FIRING. `retro.open` NAKs its whole firing when
+# one department's read fails, and a packet held or worked on Monday must
+# be judged again before the week is out. A day's pass with nothing to
+# supersede writes nothing.
+[[rule]]
+name = "an-earlier-retro-is-superseded-by-the-next-daily"
+why = """
+A TIMER over a STATE: the event that makes a retro superseded is another
+packet's admission, and a retro held or being worked at that moment is
+judged again after it. The Workflow row declares the `superseded`
+terminal; it cannot see the newer packet that terminal must name.
+Measured on backlog 21679131: 47 department retros and 6 protocol retros
+stood open with nothing that could close them. No authority widened: its
+only write is the two supersession keys on the older packet.
+"""
+version = 1
+schedule = { cadence = "daily", anchor_date = "2026-11-30" }
+[[rule.do]]
+handler = "jobs.supersede_by_next"
+args = { kind = "\"department-retro\"" }
+
+[[rule.do]]
+handler = "jobs.supersede_by_next"
+args = { kind = "\"protocol-retro\"" }

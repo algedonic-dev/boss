@@ -275,7 +275,7 @@
   .sep { color: var(--static); }
   .climb { color: var(--on-troubled); background: var(--troubled); border-radius: 3px; padding: 1px 6px; font-size: 10.5px; }
   .grow { flex: 1; }
-  .view-toggle { display: inline-flex; margin-left: var(--s2); border: 1px solid var(--hairline); border-radius: 4px; overflow: hidden; }
+  .view-toggle { display: inline-flex; margin-left: var(--s2); border: 1px solid var(--hairline); border-radius: var(--radius); overflow: hidden; }
   .view-toggle > * { padding: 2px 10px; color: var(--fog); text-decoration: none; }
   .view-toggle .on { background: var(--fog); color: var(--void); }
   .floor-link { color: var(--signal); font-size: 11px; text-decoration: none; }
@@ -285,7 +285,7 @@
      the binding plate. */
   .head { margin-bottom: var(--s3); }
   .band { display: flex; align-items: stretch; flex-wrap: wrap; background: var(--band); color: var(--on-band);
-    border-radius: 4px; overflow: hidden; min-height: 56px; }
+    border-radius: var(--radius); overflow: hidden; min-height: 56px; }
   .band.adhoc { outline: 2px dashed var(--static); outline-offset: -2px; }
   .rail { width: 6px; flex: none; background: var(--line); }
   .rail.hollow { background: var(--band); box-shadow: inset 0 0 0 2px var(--line); }
@@ -332,6 +332,6 @@
   .list li { display: grid; grid-template-columns: 1fr auto; gap: 0 8px; padding: 4px 0; border-bottom: 1px solid var(--hairline); font-size: 12px; }
   .list li a { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
   .list li .s { grid-column: 1 / 3; font-size: 10.5px; color: var(--static); }
-  .failed-read { position: relative; padding: var(--s3) var(--s3) var(--s3) 18px; border: 1px solid var(--troubled); border-radius: 4px; color: var(--troubled-ink); }
-  .failed-read .rail { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 4px 0 0 4px; }
+  .failed-read { position: relative; padding: var(--s3) var(--s3) var(--s3) 18px; border: 1px solid var(--troubled); border-radius: var(--radius); color: var(--troubled-ink); }
+  .failed-read .rail { position: absolute; left: 0; top: 0; bottom: 0; border-radius: var(--radius) 0 0 var(--radius); }
 </style>

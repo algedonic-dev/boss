@@ -20,10 +20,12 @@ use boss_core::publisher::EventStamp;
 use sqlx::PgPool;
 
 use super::automations::{
-    AutomationActor, AutomationsSeedOutcome, RecordedTier, classify, validate_all,
+    AutomationActor, AutomationsSeedOutcome, RecordedTier, TierRecord, TierRevoke, classify,
+    validate_all,
 };
 use super::port::{
-    AgentsError, AgentsRegistry, automation_declared_event, declared_event, updated_event,
+    AgentsError, AgentsRegistry, automation_declared_event, automation_placed_event,
+    automation_tier_recorded_event, automation_tier_revoked_event, declared_event, updated_event,
 };
 use super::types::{AgentInput, AgentRow, AgentsBatchOutcome, KeptRow, SeatOutcome, UpdatedRow};
 
@@ -443,8 +445,245 @@ impl AgentsRegistry for PgAgents {
                 outcome.present.push(d.id.clone());
             }
         }
+        // PLACEMENT, the one field the seed brings into agreement on a
+        // held row (backlog 096a4354; `placement_differs` says why). The
+        // UPDATE is guarded on the row still standing elsewhere, so a
+        // racing seed places it once, and only the run whose UPDATE
+        // landed records the fact; `from` is read in the statement, not
+        // from the classify above.
+        let placing = std::mem::take(&mut outcome.placed);
+        for d in declared.iter().filter(|d| placing.contains(&d.id)) {
+            let Some(station) = d.station.as_deref() else {
+                continue;
+            };
+            let moved: Option<(Option<String>,)> = sqlx::query_as(
+                "UPDATE automation_actors AS a SET station = $2 \
+                 FROM (SELECT id, station FROM automation_actors WHERE id = $1 FOR UPDATE) AS before \
+                 WHERE a.id = before.id AND a.station IS DISTINCT FROM $2 \
+                 RETURNING before.station",
+            )
+            .bind(&d.id)
+            .bind(station)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage)?;
+            if let Some((from,)) = moved {
+                boss_events::outbox::record_event_in_tx(
+                    &mut tx,
+                    &automation_placed_event(stamp, &d.id, from.as_deref(), station),
+                )
+                .await
+                .map_err(AgentsError::Storage)?;
+                outcome.placed.push(d.id.clone());
+            }
+        }
         tx.commit().await.map_err(storage)?;
         Ok(outcome)
+    }
+
+    async fn revoke_automation_tier(
+        &self,
+        id: &str,
+        why: &str,
+        stamp: &EventStamp,
+    ) -> Result<TierRevoke, AgentsError> {
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        // Hold the row for the read AND the write (the seat door's shape,
+        // backlog fdc9901d): a concurrent revoke waits here, then reads
+        // no tier and is refused as a no-op, so two revokes leave one
+        // fact. A refusal returns before any write and the dropped
+        // transaction rolls back.
+        let held: Option<AutomationDbRow> =
+            sqlx::query_as(&format!("{SELECT_AUTOMATIONS} WHERE id = $1 FOR UPDATE"))
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(storage)?;
+        let Some(held) = held else {
+            return Ok(TierRevoke::NotHeld);
+        };
+        let before = AutomationActor::try_from(held)?;
+        let Some(old) = before.access_tier else {
+            return Ok(TierRevoke::NoTier);
+        };
+        // One column, conditional on the tier read under the lock, and
+        // the row read back by the write itself (design 308ccde1). The
+        // only other writer of the column is the seed's insert above;
+        // the tree-wide pin names any third.
+        let after: Option<AutomationDbRow> = sqlx::query_as(
+            "UPDATE automation_actors SET access_tier = NULL WHERE id = $1 AND access_tier = $2 \
+             RETURNING id, role, description, signs_for, access_tier, station",
+        )
+        .bind(id)
+        .bind(old.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage)?;
+        let Some(after) = after else {
+            return Err(AgentsError::Storage(format!(
+                "{id} no longer recorded access_tier {} under its own row lock; nothing was \
+                 written",
+                old.as_str()
+            )));
+        };
+        let after = AutomationActor::try_from(after)?;
+        boss_events::outbox::record_event_in_tx(
+            &mut tx,
+            &automation_tier_revoked_event(stamp, id, old, why),
+        )
+        .await
+        .map_err(AgentsError::Storage)?;
+        tx.commit().await.map_err(storage)?;
+        Ok(TierRevoke::Revoked {
+            old,
+            before: Box::new(before),
+            after: Box::new(after),
+        })
+    }
+
+    async fn record_automation_tier(
+        &self,
+        id: &str,
+        new: RecordedTier,
+        approval: uuid::Uuid,
+        approvers: &[String],
+        why: &str,
+        stamp: &EventStamp,
+    ) -> Result<TierRecord, AgentsError> {
+        use super::tier_approval::{APPROVE_STEP, ApproveStep, TierApproval, judge};
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        // The row first, then the approval, each held to the commit
+        // (design 308ccde1 Q1): a concurrent record of the same row waits
+        // on the row, and an edit or void of the approve step waits on
+        // the step, so what is judged is what is written. A refusal
+        // returns before any write; the dropped transaction rolls back.
+        let held: Option<AutomationDbRow> =
+            sqlx::query_as(&format!("{SELECT_AUTOMATIONS} WHERE id = $1 FOR UPDATE"))
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(storage)?;
+        let Some(held) = held else {
+            return Ok(TierRecord::NotHeld);
+        };
+        let before = AutomationActor::try_from(held)?;
+        if let Some(old) = before.access_tier {
+            return Ok(TierRecord::AlreadyRecorded(old));
+        }
+        let job: Option<(String, String)> =
+            sqlx::query_as("SELECT kind, status FROM jobs WHERE id = $1")
+                .bind(approval)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(storage)?;
+        let Some((kind, status)) = job else {
+            return Ok(TierRecord::NotApproved(format!(
+                "approval {approval} names no packet"
+            )));
+        };
+        type StepRow = (
+            String,
+            String,
+            Option<String>,
+            serde_json::Value,
+            serde_json::Value,
+            serde_json::Value,
+        );
+        let step: Option<StepRow> = sqlx::query_as(
+            "SELECT title, status, assurance_required, sign_offs_required, sign_offs, metadata \
+             FROM steps WHERE job_id = $1 AND spec_slug = $2 ORDER BY sort_order LIMIT 1 \
+             FOR UPDATE",
+        )
+        .bind(approval)
+        .bind(APPROVE_STEP)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage)?;
+        let approve = step.map(
+            |(title, status, assurance_required, required, sign_offs, metadata)| ApproveStep {
+                title,
+                status,
+                assurance_required,
+                sign_offs_required: required
+                    .as_array()
+                    .map(|r| {
+                        r.iter()
+                            .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                sign_offs,
+                metadata,
+            },
+        );
+        let packet = TierApproval {
+            id: approval,
+            kind,
+            status,
+            approve,
+        };
+        let approved_by = match judge(&packet, id, None, new, approvers) {
+            Ok(by) => by,
+            Err(why) => return Ok(TierRecord::NotApproved(why)),
+        };
+        // SPENT ONCE: the approval's id is the key, so a second record
+        // naming it — even after a revoke put the row back at the plan's
+        // old tier — conflicts here and writes nothing.
+        let spent: Option<uuid::Uuid> = sqlx::query_scalar(
+            "INSERT INTO automation_tier_approvals (approval, automation_id, new_tier, why) \
+             VALUES ($1, $2, $3, $4) ON CONFLICT (approval) DO NOTHING RETURNING approval",
+        )
+        .bind(approval)
+        .bind(id)
+        .bind(new.as_str())
+        .bind(why)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage)?;
+        if spent.is_none() {
+            let on: Option<String> = sqlx::query_scalar(
+                "SELECT automation_id FROM automation_tier_approvals WHERE approval = $1",
+            )
+            .bind(approval)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage)?;
+            return Ok(TierRecord::Spent {
+                on: on.unwrap_or_else(|| "an earlier record".to_string()),
+            });
+        }
+        // One column, only while the row still records no tier, and the
+        // row read back by the write itself. The pin
+        // `only_the_seed_and_the_tier_door_write_an_automation_tier`
+        // holds this as the one statement that puts a tier ON a held row.
+        let after: Option<AutomationDbRow> = sqlx::query_as(
+            "UPDATE automation_actors SET access_tier = $2 WHERE id = $1 AND access_tier IS NULL \
+             RETURNING id, role, description, signs_for, access_tier, station",
+        )
+        .bind(id)
+        .bind(new.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage)?;
+        let Some(after) = after else {
+            return Err(AgentsError::Storage(format!(
+                "{id} recorded a tier under its own row lock; nothing was written"
+            )));
+        };
+        let after = AutomationActor::try_from(after)?;
+        boss_events::outbox::record_event_in_tx(
+            &mut tx,
+            &automation_tier_recorded_event(stamp, id, new, approval, &approved_by, why),
+        )
+        .await
+        .map_err(AgentsError::Storage)?;
+        tx.commit().await.map_err(storage)?;
+        Ok(TierRecord::Recorded {
+            new,
+            approved_by,
+            before: Box::new(before),
+            after: Box::new(after),
+        })
     }
 
     async fn count_unresolved_login(&self, event: &Event) -> Result<(), AgentsError> {

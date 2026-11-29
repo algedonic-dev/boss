@@ -667,6 +667,7 @@ mod tests {
     impl ShippingClient for StubShipping {
         async fn outbound_shipment_summary(
             &self,
+            _caller: &boss_policy_client::User,
         ) -> Result<
             boss_shipping_client::OutboundShipmentSummary,
             boss_shipping_client::ShippingClientError,
@@ -677,7 +678,39 @@ mod tests {
         }
     }
 
+    /// boss-shipping as it judges a forwarded caller: a summary for the
+    /// role its policy lets read shipments, 403 for anyone else.
+    struct JudgingShipping;
+
+    #[async_trait::async_trait]
+    impl ShippingClient for JudgingShipping {
+        async fn outbound_shipment_summary(
+            &self,
+            caller: &boss_policy_client::User,
+        ) -> Result<
+            boss_shipping_client::OutboundShipmentSummary,
+            boss_shipping_client::ShippingClientError,
+        > {
+            if caller.id == "emp-reader" && caller.role == "shipment-reader" {
+                return Ok(boss_shipping_client::OutboundShipmentSummary {
+                    in_transit: 6,
+                    ..Default::default()
+                });
+            }
+            Err(boss_shipping_client::ShippingClientError::UnexpectedStatus(
+                403,
+            ))
+        }
+    }
+
     async fn warehouse_status_with(clients: Option<WarehouseClients>) -> (StatusCode, Value) {
+        warehouse_status_as(clients, None).await
+    }
+
+    async fn warehouse_status_as(
+        clients: Option<WarehouseClients>,
+        caller: Option<&str>,
+    ) -> (StatusCode, Value) {
         let inventory = Arc::new(InMemoryInventory::new(
             vec![test_item("PART-001"), test_item("PART-002")],
             vec![test_po("PO-001")],
@@ -689,12 +722,13 @@ mod tests {
             classes_client: None,
             clock: std::sync::Arc::new(boss_clock_client::WallClockClient),
         })
-        .oneshot(
-            Request::builder()
-                .uri("/api/inventory/warehouse-status")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot({
+            let mut req = Request::builder().uri("/api/inventory/warehouse-status");
+            if let Some(caller) = caller {
+                req = req.header("x-boss-user", caller);
+            }
+            req.body(Body::empty()).unwrap()
+        })
         .await
         .unwrap();
         let status = resp.status();
@@ -752,5 +786,43 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["outbound_shipments"]["kind"], "ok");
         assert_eq!(body["outbound_shipments"]["summary"]["in_transit"], 6);
+    }
+
+    // Backlog cda177ef: boss-shipping asks policy about the caller, so
+    // the projection forwards the one it was asked by. A caller it lets
+    // read keeps the summary; one it refuses loses that leg, named, and
+    // keeps inventory's own reads.
+    #[tokio::test]
+    async fn warehouse_status_forwards_its_caller_to_the_shipping_read() {
+        let reader = serde_json::json!({
+            "id": "emp-reader",
+            "role": "shipment-reader",
+            "access_tier": "user",
+            "department": null,
+        })
+        .to_string();
+        let shipping = || {
+            Some(WarehouseClients {
+                shipping: Arc::new(JudgingShipping),
+            })
+        };
+        let (status, body) = warehouse_status_as(shipping(), Some(&reader)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["outbound_shipments"]["summary"]["in_transit"], 6,
+            "the caller reached boss-shipping: {body}"
+        );
+
+        let (status, body) = warehouse_status_as(shipping(), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["parts_stock"]["total_skus"], 2);
+        assert_eq!(body["inbound_pos"]["total_open"], 1);
+        assert_eq!(body["outbound_shipments"]["kind"], "unavailable");
+        assert!(
+            body["outbound_shipments"]["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("403")),
+            "the refused leg names its refusal: {body}"
+        );
     }
 }

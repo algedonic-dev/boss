@@ -43,7 +43,7 @@ import { failedVerb, type FailedVerb } from '../../steps/failedVerb';
 // ---------------------------------------------------------------------
 
 /** The delivery pipeline: a packet of these kinds is a car in transit or
- *  the machinery moving it, never a request. The Train Yard shows them. */
+ *  the machinery moving it. The Train Yard and shop floor show them. */
 export const PIPELINE_KINDS: ReadonlySet<string> = new Set([
   'pr-train',
   'gate-run',
@@ -54,6 +54,7 @@ export const PIPELINE_KINDS: ReadonlySet<string> = new Set([
   'repair-a-train',
   'publish-request',
   'regenerate-deployment',
+  'agent-run',
 ]);
 
 export type WorkflowRow = Readonly<{ kind: string; category: string; status: string }>;

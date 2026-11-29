@@ -47,7 +47,7 @@ fn arg(args: &[(String, Value)], k: &str) -> Value {
 }
 
 #[test]
-fn a_monday_runs_retro_open_once_with_the_protocol_filters_args() {
+fn a_monday_opens_the_weeks_retros_and_reconciles_earlier_ones() {
     assert_eq!(monday().weekday(), Weekday::Mon);
     let matched = fire(monday());
     assert_eq!(
@@ -56,8 +56,10 @@ fn a_monday_runs_retro_open_once_with_the_protocol_filters_args() {
         "the rule fires once on a Monday: {matched:?}"
     );
     let inv = &matched[0].invocations;
-    assert_eq!(inv.len(), 1, "one handler: {inv:?}");
+    assert_eq!(inv.len(), 2, "two handlers: {inv:?}");
     assert_eq!(inv[0].handler, "retro.open");
+    assert_eq!(inv[1].handler, "retro.cancel_absent");
+    assert!(inv[1].args.is_empty());
     let args = &inv[0].args;
     assert_eq!(
         arg(args, "department_kind"),
@@ -141,4 +143,25 @@ fn the_opened_kinds_are_the_platform_bundles_retros() {
             "{key} vs {file}"
         );
     }
+}
+
+#[test]
+fn the_department_retro_cancellation_is_a_declared_abort() {
+    let path = boss_testing::repo_root().join("infra/platform/workflows/department-retro.toml");
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let doc: toml::Value = toml::from_str(&text).expect("the workflow file parses");
+    let steps = doc["workflow"][0]["step"]
+        .as_array()
+        .expect("workflow steps");
+    let cancelled = steps
+        .iter()
+        .find(|step| step["title"].as_str() == Some("cancelled"))
+        .expect("cancelled step");
+    assert_eq!(cancelled["kind"].as_str(), Some("outcome"));
+    assert_eq!(
+        cancelled["metadata_defaults"]["outcome_kind"].as_str(),
+        Some("aborted")
+    );
+    assert_eq!(cancelled["terminal"]["outcome"].as_str(), Some("cancelled"));
 }

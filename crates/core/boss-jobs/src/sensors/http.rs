@@ -3,7 +3,9 @@
 //! what still owes a packet, stamp the packet, mark the poll — plus the
 //! retention sweep, and a retro's one read: the readings a sensor
 //! observed over a window, counted with the packets they opened
-//! (`GET /api/sensors/{id}/readings?since=…`, backlog 35baed54). Dispatcher handlers own no database (the census-door
+//! (`GET /api/sensors/{id}/readings?since=…`, backlog 35baed54) — and a
+//! gauge's projection's one read: the newest reading whole
+//! (`GET /api/sensors/{id}/readings/latest`, design 02894662). Dispatcher handlers own no database (the census-door
 //! precedent), so every write the `sensor.poll` handler makes lands
 //! here, signed as the sensor's own actor.
 //!
@@ -69,6 +71,7 @@ pub fn router(state: SensorsApiState) -> Router {
                     super::types::READINGS_HTTP_BODY_LIMIT_BYTES,
                 )),
         )
+        .route("/api/sensors/{id}/readings/latest", get(latest))
         .route(
             "/api/sensors/{id}/readings/{external_id}/packet",
             put(stamp),
@@ -232,6 +235,27 @@ async fn readings(
              counted, with the packets they opened) — one or the other",
         )
             .into_response(),
+    }
+}
+
+/// A gauge's reader (design 02894662, backlog e955e8e9): the newest
+/// reading of one sensor, whole, as `{"data": <reading>}` — `{"data":
+/// null}` before the first, so "nothing read yet" is an answer, and a
+/// sensor the registry does not hold is the named 404, so it is never
+/// that answer. The readings door counts; this one hands over the
+/// payload a projection is a pure function of (boss-ledger's
+/// `FinancialAccounts` reads the Stripe balance through it).
+async fn latest(
+    State(state): State<Arc<SensorsApiState>>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<String>,
+) -> Response {
+    if !can_read(&user) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match state.repo.latest(&id).await {
+        Ok(row) => Json(serde_json::json!({ "data": row })).into_response(),
+        Err(e) => err_response(e),
     }
 }
 
@@ -677,6 +701,84 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    /// The gauge's door (design 02894662): `GET
+    /// /api/sensors/{id}/readings/latest` answers the newest reading
+    /// whole, `{"data": null}` before the first, a named 404 for a
+    /// sensor the registry does not hold, and admits the probe reader —
+    /// it is the read the Finance station's balance is a projection of.
+    #[tokio::test]
+    async fn the_latest_reading_is_served_whole_and_null_before_the_first() {
+        let repo = Arc::new(InMemorySensors::new());
+        let gauge = json!({
+            "tenant_id": "acme",
+            "sensors": [{
+                "id": "stripe-balance", "source": "stripe-balance",
+                "credential": "stripe-restricted-read", "every_minutes": 15
+            }]
+        });
+        let (status, body) = send(
+            app(&repo),
+            "POST",
+            "/api/sensors/batch",
+            Some(gauge),
+            seed(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let path = "/api/sensors/stripe-balance/readings/latest";
+        let (status, body) = send(app(&repo), "GET", path, None, probe_reader()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap(),
+            json!({"data": null})
+        );
+
+        let poll = Some(header(
+            "automation:sensor:stripe-balance",
+            "platform-admin",
+            AccessTier::Operator,
+        ));
+        let readings = json!([
+            {"external_id": "balance@2026-11-18T02:00:00Z", "observed_at": "2026-11-18T02:00:00Z",
+             "payload": {"available": [{"currency": "usd", "amount_cents": 100}]}},
+            {"external_id": "balance@2026-11-18T02:15:00Z", "observed_at": "2026-11-18T02:15:00Z",
+             "payload": {"available": [{"currency": "usd", "amount_cents": 250}]}}
+        ]);
+        let (status, body) = send(
+            app(&repo),
+            "POST",
+            "/api/sensors/stripe-balance/readings",
+            Some(readings),
+            poll,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = send(app(&repo), "GET", path, None, probe_reader()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v["data"]["external_id"], "balance@2026-11-18T02:15:00Z",
+            "{v}"
+        );
+        assert_eq!(
+            v["data"]["payload"]["available"][0]["amount_cents"], 250,
+            "{v}"
+        );
+
+        let (status, body) = send(
+            app(&repo),
+            "GET",
+            "/api/sensors/nobody/readings/latest",
+            None,
+            probe_reader(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains("nobody"), "{body}");
+        let (status, _) = send(app(&repo), "GET", path, None, guest_session()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     /// A retro counts a sensor's week through the door (backlog

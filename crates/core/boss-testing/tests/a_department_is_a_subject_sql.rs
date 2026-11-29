@@ -70,6 +70,36 @@ fn home_department(opener: &str) -> String {
         .to_string()
 }
 
+/// `STATION_OWNERS` as the opener spells it: the owners that are tier-1
+/// stations with no department row yet (backlog 92bfcb04, IT retiring as
+/// a department), whose pages' packets name `HOME_DEPARTMENT`.
+fn station_owners(opener: &str) -> BTreeSet<String> {
+    let marker = "export const STATION_OWNERS: ReadonlySet<string> = new Set([";
+    let rest = opener
+        .split_once(marker)
+        .unwrap_or_else(|| {
+            panic!("{OPENER} no longer declares {marker}… — re-derive this test before trusting it")
+        })
+        .1;
+    let list = rest
+        .split_once("])")
+        .expect("STATION_OWNERS is an unterminated set literal")
+        .0;
+    let owners: BTreeSet<String> = list
+        .split('\'')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_string)
+        .collect();
+    // A control on an owner the opener is known to name, not a count.
+    assert!(
+        owners.contains("engineering"),
+        "{OPENER}'s STATION_OWNERS yielded no `engineering` (read {owners:?}) — the spelling \
+         changed and this test is reading nothing"
+    );
+    owners
+}
+
 /// The `owner` codes the catalog assigns its routes (its `app` field
 /// until car 2 of design 8c3e9599 made one field of two) — every
 /// department code the SPA knows, plus the two non-department codes the
@@ -84,7 +114,9 @@ fn catalog_apps(catalog: &str) -> BTreeSet<String> {
     // the count fell from fourteen to four when step 1 of design 01fa5bdf
     // removed the /ux business pages, and a count is what a parser that
     // read the wrong thing could still satisfy.
-    for known in ["home", "it", "finance"] {
+    // `it` owned IT's pages until backlog 92bfcb04 re-owned them by
+    // their host stations; `engineering` is one of those owners now.
+    for known in ["home", "engineering", "finance"] {
         assert!(
             apps.contains(known),
             "{CATALOG} yielded no `{known}` owner (read {apps:?}) — the spelling changed and \
@@ -115,20 +147,25 @@ const PAGELESS_DEPARTMENTS: &[&str] = &[
 ];
 
 /// `departmentFor` in the opener, in Rust: the department a route's
-/// packet carries, given the `owner` the catalog assigned it.
-fn department_for(app: &str, home: &str) -> String {
+/// packet carries, given the `owner` the catalog assigned it. A station
+/// owner with no department row (backlog 92bfcb04) maps to Home's
+/// department, as `departmentFor` maps it.
+fn department_for(app: &str, home: &str, stations: &BTreeSet<String>) -> String {
     match app {
         "home" | "simulator" => home.to_string(),
+        other if stations.contains(other) => home.to_string(),
         other => other.to_string(),
     }
 }
 
 /// Every department code a page-audit packet can carry today.
 fn expected_departments() -> BTreeSet<String> {
-    let home = home_department(&read(OPENER));
+    let opener = read(OPENER);
+    let home = home_department(&opener);
+    let stations = station_owners(&opener);
     catalog_apps(&read(CATALOG))
         .iter()
-        .map(|app| department_for(app, &home))
+        .map(|app| department_for(app, &home, &stations))
         .collect()
 }
 

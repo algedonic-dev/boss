@@ -71,6 +71,7 @@ NS=boss-dev
 CLAIM=gate
 JOB=gate-volume-proof
 MANIFEST="$HERE/../gate-runner/gate-volume-proof.yaml"
+RUNNER="$HERE/../gate-runner/gate-runner.yaml"
 POLL_S=5
 MARGIN_S=60
 # Consecutive polls that could not read the cluster before the wait
@@ -96,8 +97,28 @@ esac
 TTL="$(sed -n 's/^  ttlSecondsAfterFinished: *//p' "$MANIFEST")"
 [ "$(grep -v '^ *#' "$MANIFEST" | grep -c '[$]GATE_PROOF_NODE')" = 1 ] \
     || node_refuse "the proof manifest does not carry exactly one code line naming GATE_PROOF_NODE — the node it would be pinned to cannot be filled in"
-# The node is one DNS label (node_check_id), so it is safe inside sed.
-sed "s/[$]GATE_PROOF_NODE/$NODE/g" "$MANIFEST" > "$WORK/job.yaml"
+[ "$(grep -v '^ *#' "$MANIFEST" | grep -c '[$]GATE_PROOF_IMAGE')" = 1 ] \
+    || node_refuse "the proof manifest does not carry exactly one code line naming GATE_PROOF_IMAGE — the gate's image cannot be filled in"
+# THE GATE'S IMAGE, READ WHERE THE GATE NAMES IT (backlog dafb35b4). The
+# proof must run in the image the gate runs in — resident on the build
+# node, the gate's coreutils — and gate-runner.yaml spells it once, on the
+# line right after `- name: gate`, the line image-witness.py reads too. A
+# copy in the proof manifest was left on the old tag when that line moved
+# to a digest, so this reads it. Exactly one such line, holding one image
+# reference in characters a sed replacement cannot misread, or refused.
+[ -r "$RUNNER" ] \
+    || node_refuse "this checkout carries no infra/gate-runner/gate-runner.yaml — the gate's image, which the proof runs in, cannot be read"
+GATE_IMAGE="$(awk '
+    pending { if (index($0, ind "  image: ") == 1) { v = substr($0, length(ind) + 10); sub(/[ \t]+$/, "", v); print v } else { print "" }; pending = 0 }
+    /^[ \t]*- name: gate[ \t]*$/ { match($0, /^[ \t]*/); ind = substr($0, 1, RLENGTH); pending = 1 }
+    END { if (pending) print "" }
+' "$RUNNER")"
+[ "$(printf '%s\n' "$GATE_IMAGE" | wc -l)" = 1 ] \
+    && [[ "$GATE_IMAGE" =~ ^[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._/-]+(:[A-Za-z0-9._-]+|@sha256:[0-9a-f]{64})$ ]] \
+    || node_refuse "infra/gate-runner/gate-runner.yaml does not name the gate's image as one reference on the line after its one '- name: gate' (read: '$(printf '%s' "$GATE_IMAGE" | tr '\n' ' ')') — the proof would not run in the gate's image"
+# The node is one DNS label (node_check_id) and the image matched the
+# pattern above (no '|', '&' or '\'), so both are safe inside sed.
+sed -e "s/[$]GATE_PROOF_NODE/$NODE/g" -e "s|[$]GATE_PROOF_IMAGE|$GATE_IMAGE|g" "$MANIFEST" > "$WORK/job.yaml"
 WAIT_S=$((DEADLINE + MARGIN_S))
 
 # --- the node -----------------------------------------------------------
@@ -221,6 +242,7 @@ fi
 
 # --- the one write ------------------------------------------------------
 echo "$ME: every bound holds — $NODE is a talos-worker at $NODE_ADDRESS, not cordoned; claim $NS/$CLAIM is Bound to $PV ($PV_PATH) on $NODE; no gate in flight on it; no proof running ($STOOD). Creating Job $NS/$JOB from infra/gate-runner/gate-volume-proof.yaml, pinned to $NODE."
+echo "$ME: the proof runs in the gate's image $GATE_IMAGE, read from infra/gate-runner/gate-runner.yaml"
 read -r -a KI <<< "$(ops_kubectl --stdin)"
 if ! "${KI[@]}" create -f - -n "$NS" -o json --request-timeout=30s \
         < "$WORK/job.yaml" > "$WORK/created.json" 2> "$WORK/create.err"; then

@@ -17,12 +17,17 @@
 # the verb that answers the sweep's own question, in the shape the
 # allowlist demands: one fixed script, no arguments, nothing mutated.
 #
-# WHAT IT COMPARES. CI pins every job to `boss-ci:<commit sha>`
-# (.forgejo/workflows/ci.yml), which cannot be served stale — the
-# runner has never seen the tag, so it pulls. The tag that CAN drift
-# is the FLOATING one build.sh and build-image both push (`rust1.96`,
-# the tag the gate runner and the dev pod pull), served from the
-# runner's local cache once it holds one. So: the repo digest the
+# WHAT IT COMPARES. CI pins its locomotive and web jobs to
+# `boss-ci:<stamp>`, the sha256 of the image's own recipe
+# (.forgejo/workflows/ci.yml; until 2026-10-18 it was
+# `boss-ci:<commit sha>`, backlog 399ee6c3). A runner reuses a stamp
+# tag it already holds, and that cannot be stale in the way that
+# matters: whatever it holds under the stamp was built from that
+# recipe, and locomotive.sh reds when the baked stamp disagrees with
+# the tree. The tag that CAN drift is the FLOATING one build.sh and
+# build-image both push (`rust1.96`, the tag the gate runner, the dev
+# pod and CI's own delivery-plan and lighter-validation jobs pull),
+# served from the runner's local cache once it holds one. So: the repo digest the
 # SYSTEM docker daemon holds under `<repo>:<tag>` (the daemon Forgejo
 # Actions jobs run in — `sudo -n docker`, the same read disk-report
 # and disk-floor-sweep take, refused loudly when the daemon reached is

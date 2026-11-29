@@ -18,9 +18,9 @@ fn test_stamp() -> boss_core::publisher::EventStamp {
 use std::sync::Arc;
 
 use boss_content::files::{
-    AuditMismatchKind, FileRef, FileRefDraft, FileRepository, FileStorage, InMemoryFileStorage,
-    PgFileRepository, ResourceKind, ResourceRef, audit_sample, gc_orphan_objects,
-    rebuild_file_refs,
+    AuditMismatchKind, FileError, FilePin, FileRef, FileRefDraft, FileRepository, FileStorage,
+    InMemoryFileStorage, PgFileRepository, PinOutcome, ResourceKind, ResourceRef, audit_sample,
+    gc_orphan_objects, rebuild_file_refs,
 };
 use boss_testing::TestDb;
 use bytes::Bytes;
@@ -77,6 +77,7 @@ async fn pg_rebuild_replays_attached_then_detached_events() {
         uploaded_by: "emp-001".into(),
         uploaded_at: at(0),
         deleted_at: None,
+        pin: None,
     };
     let row_b = FileRef {
         id: id_b,
@@ -90,6 +91,7 @@ async fn pg_rebuild_replays_attached_then_detached_events() {
         uploaded_by: "emp-002".into(),
         uploaded_at: at(60),
         deleted_at: None,
+        pin: None,
     };
     let detach_at = at(3600);
 
@@ -151,6 +153,7 @@ async fn pg_rebuild_is_idempotent_under_re_application() {
         uploaded_by: "emp-001".into(),
         uploaded_at: at(0),
         deleted_at: None,
+        pin: None,
     };
     insert_audit_event(
         &pool,
@@ -327,6 +330,152 @@ async fn pg_gc_within_grace_does_not_delete() {
         .expect("gc");
     assert_eq!(report.examined, 0);
     assert!(!storage.is_empty(), "bytes survive the grace window");
+}
+
+// ---- Evidence pins (design 6ab85352 car 3, backlog 4f8783fb) -------------
+
+fn pin_for(packet: &str, key: &str) -> FilePin {
+    FilePin {
+        packet: packet.into(),
+        key: key.into(),
+        pinned_by: "emp-pinner".into(),
+        pinned_at: at(30),
+    }
+}
+
+/// The adapter's own outbox rows, in the order it recorded them, moved
+/// into audit_log the way the relay would — so the rebuild reads what
+/// the writer wrote, not a payload this test spelled by hand.
+async fn relay_outbox(pool: &sqlx::PgPool) -> Vec<(String, serde_json::Value)> {
+    sqlx::query(
+        "INSERT INTO audit_log (timestamp, source, kind, payload, event_id) \
+         SELECT timestamp, source, kind, payload, event_id FROM event_outbox ORDER BY id",
+    )
+    .execute(pool)
+    .await
+    .expect("relay outbox into audit_log");
+    sqlx::query_as("SELECT kind, payload FROM event_outbox ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .expect("read outbox")
+}
+
+/// A pin records ONE `content.file.pinned` naming the file, its sha256,
+/// the packet, the key, who and when — a re-pin records none — and a
+/// rebuild from the log alone reproduces the pinned row exactly, so the
+/// pin survives a rebuild and still refuses the detach afterwards.
+#[tokio::test]
+async fn pg_a_pin_is_recorded_once_and_a_rebuild_reproduces_it() {
+    let db = TestDb::new().await;
+    let pool = db.pool.clone();
+    let repo = PgFileRepository::new(pool.clone());
+    let id = Uuid::new_v4();
+    repo.insert(draft(id, job_target("job-1"), "ev", "test"), &test_stamp())
+        .await
+        .unwrap();
+    let pinned = match repo
+        .pin(id, pin_for("6cd6c935", "receipt"), &test_stamp())
+        .await
+        .unwrap()
+    {
+        PinOutcome::Pinned(row) => row,
+        other => panic!("first pin answered {other:?}"),
+    };
+    assert!(matches!(
+        repo.pin(id, pin_for("other", "key"), &test_stamp())
+            .await
+            .unwrap(),
+        PinOutcome::AlreadyPinned(_)
+    ));
+
+    let events = relay_outbox(&pool).await;
+    let kinds: Vec<&str> = events.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(kinds, vec!["content.file.attached", "content.file.pinned"]);
+    // The stamp signs every payload with `_actor`; the rest is the pin.
+    let mut pinned_payload = events[1].1.clone();
+    let actor = pinned_payload
+        .as_object_mut()
+        .and_then(|o| o.remove("_actor"));
+    assert_eq!(actor, Some(serde_json::json!("automation:test")));
+    assert_eq!(
+        pinned_payload,
+        serde_json::json!({
+            "file_id": id,
+            "sha256": "ev",
+            "packet": "6cd6c935",
+            "key": "receipt",
+            "pinned_by": "emp-pinner",
+            "pinned_at": at(30),
+        })
+    );
+    // The attached payload is unchanged by the pin field: an unpinned
+    // row serialises without it.
+    assert!(events[0].1.get("pin").is_none(), "{}", events[0].1);
+
+    let report = rebuild_file_refs(&pool).await.expect("rebuild");
+    assert_eq!(report.refs_inserted, 1);
+    assert_eq!(report.refs_pinned, 1);
+    assert_eq!(repo.get(id).await.unwrap(), Some(pinned));
+    assert!(matches!(
+        repo.soft_delete(id, at(60), "emp-x", &test_stamp()).await,
+        Err(FileError::Conflict(_))
+    ));
+}
+
+/// The sweep never deletes bytes a pinned row holds: a detached row past
+/// its grace whose sha256 a pinned row shares keeps the object.
+#[tokio::test]
+async fn pg_gc_keeps_bytes_a_pinned_row_shares() {
+    let db = TestDb::new().await;
+    let repo = PgFileRepository::new(db.pool.clone());
+    let storage = Arc::new(InMemoryFileStorage::new());
+    storage
+        .put("sha256/held", Bytes::from_static(b"evidence"), "text/plain")
+        .await
+        .unwrap();
+    let dead = Uuid::new_v4();
+    let held = Uuid::new_v4();
+    repo.insert(
+        FileRefDraft {
+            bucket: "a".into(),
+            ..draft(dead, job_target("job-1"), "held", "test")
+        },
+        &test_stamp(),
+    )
+    .await
+    .unwrap();
+    repo.insert(
+        FileRefDraft {
+            bucket: "b".into(),
+            ..draft(held, job_target("job-2"), "held", "test")
+        },
+        &test_stamp(),
+    )
+    .await
+    .unwrap();
+    repo.pin(held, pin_for("job-2", "receipt"), &test_stamp())
+        .await
+        .unwrap();
+    repo.soft_delete(dead, at(-31 * 86_400), "emp-test", &test_stamp())
+        .await
+        .unwrap();
+    // A pinned row the log marks detached — only an out-of-order or
+    // hand-loaded log can say so, since the door refuses that detach —
+    // is still not a GC candidate and still holds its bytes.
+    sqlx::query("UPDATE file_refs SET deleted_at = $2 WHERE id = $1")
+        .bind(held)
+        .bind(at(-40 * 86_400))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let report = gc_orphan_objects(&db.pool, storage.clone(), at(0), chrono::Duration::days(30))
+        .await
+        .expect("gc");
+    assert_eq!(report.examined, 1, "the pinned row is not a candidate");
+    assert_eq!(report.kept_dedup, 1);
+    assert_eq!(report.bytes_deleted, 0);
+    assert_eq!(storage.len(), 1, "pinned bytes survive the sweep");
 }
 
 // ---- Audit-sample --------------------------------------------------------

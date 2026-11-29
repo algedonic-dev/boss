@@ -5,7 +5,8 @@
 # yes").
 #
 # The SAME steps as protocol-retro — collect → analyze → gaps → report →
-# review, `cancelled` for a week with nothing to say — parameterised by
+# review, `cancelled` for a week with nothing to say, `superseded` once
+# the next one opened — parameterised by
 # `department` on the packet (`metadata_schema` below requires it; the
 # value is a code of the departments registry, `GET /api/departments` —
 # it said a department Class code until backlog c87e3d6d retired those,
@@ -31,6 +32,15 @@
 # not kill every later week (a-dedup-guard-silently-retires-a-cadence,
 # measured 2026-09-10: nineteen days of no mirror check behind one
 # undrained packet).
+#
+# WHAT CLOSES IT (design 47c74967 Q4, backlog 21679131, 2026-11-29; v12
+# is the version before it). With no open-packet guard, 47 of the 57
+# retros ever opened stood open on 2026-11-28. `superseded` closes one
+# whose next one opened (an-earlier-retro-is-superseded-by-the-next-daily
+# writes the newer packet's id as `superseded_by`) or whose department
+# retired (`retro.cancel_absent` writes `department-retired:<code>`).
+# Both write `supersession_translation` too, and a completed review wins:
+# that retro is recorded.
 #
 # For the `it` department the retro also reads the agent WORK PROFILE
 # (backlog 2f23f4c6): `boss dispatch --report` records, per run, where
@@ -178,3 +188,11 @@ ready_when = "steps.collect.done AND job.metadata.cancelled = \"true\""
 title_template = "Cancelled"
 metadata_defaults = { outcome_kind = "aborted" }
 terminal = { outcome = "cancelled" }
+
+[[workflow.step]]
+title = "superseded"
+kind = "outcome"
+ready_when = "steps.opened.done AND NOT steps.review.done AND job.metadata.superseded_by > \"\" AND job.metadata.supersession_translation > \"\""
+title_template = "Superseded — the next retro opened, or the department retired"
+metadata_defaults = { outcome_kind = "withdrawn" }
+terminal = { outcome = "superseded" }

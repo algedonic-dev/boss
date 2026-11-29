@@ -538,12 +538,8 @@ async fn unless_a_policy_outage(
 /// cannot share one signature, so each test names its twin
 /// (CLAUDE.md §9a).
 pub(crate) fn holds_the_track(train: &Value) -> bool {
-    // `is_none_or`: no step, or no readable status, holds (fail closed);
-    // only a `completed` merge releases.
-    find_step(train, "merged", "Merged into main")
-        .and_then(|s| s.get("status"))
-        .and_then(Value::as_str)
-        .is_none_or(|s| s != "completed")
+    // Also read by the independent board-lock alarm (30590b0d).
+    boss_jobs::board_decision::train_holds_track(train)
 }
 
 /// The train holding the track, named for the journal, or None when

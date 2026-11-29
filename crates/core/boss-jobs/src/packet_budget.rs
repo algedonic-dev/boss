@@ -19,15 +19,15 @@
 //! - at [`WARN_AT`] (half the bound) a write lands and its answer carries
 //!   a [`SizeWarning`], so nobody learns of the wall by hitting it;
 //! - at [`BUDGET`] (three quarters) a write that GROWS the row is
-//!   refused, naming the size, the budget, the bound and [`REPAIR_DOOR`];
+//!   refused, naming the size, the budget, the bound and the recovery dependency;
 //! - a write that holds or shrinks the row, and a close or a status move,
 //!   is never refused by the budget. The 25% reserve (245,760 bytes) is
 //!   far more than any close adds (a date, an instant, an outcome: under
 //!   a hundred bytes), so closure is guaranteed by construction for every
 //!   packet that stayed under its budget;
 //! - over the bound itself no write that carries the row can be staged —
-//!   the bus could never carry it — and that refusal names the repair
-//!   door too, instead of reading as a storage outage;
+//!   the bus could never carry it — and that refusal names the recovery
+//!   dependency too, instead of reading as a storage outage;
 //! - EXCEPT THE CLOSE (backlog b96df4f8). A packet that grew past the
 //!   bound before this budget existed had no reserve to spend, and its
 //!   close was refused like any write: 044b189b (~984 KB, 762 keys, used
@@ -57,11 +57,11 @@ pub const WARN_AT: usize = BOUND / 2;
 /// Three quarters of the bound: a write at or past it that grows the
 /// packet is refused (737,280).
 pub const BUDGET: usize = BOUND / 4 * 3;
-/// The recorded door that moves a packet's large values to the file
-/// store by hash-verified reference and shrinks the row (design
-/// 6ab85352, car 4). Named by every refusal, before it exists, so the
-/// refusal says where the way out is rather than that there is none.
-pub const REPAIR_DOOR: &str = "boss job externalise";
+/// The inclusive lower edge of the cohort within 10% below the budget.
+pub(crate) const NEAR_BUDGET: usize = BUDGET - BUDGET / 10;
+/// Existing values need the migration in design 6ab85352, car 4.
+const RECOVERY: &str =
+    "Externalising existing values requires the reviewed migration tracked in backlog 4f8783fb.";
 /// The response header a write past [`WARN_AT`] carries: a
 /// [`SizeWarning`] as JSON. A header, not a body, because the merge
 /// doors answer 204, which carries no body.
@@ -74,7 +74,7 @@ pub const REFUSAL_PREFIX: &str = "packet event budget refused:";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     /// The packet (Job id) the event is about — a step event names its
-    /// Job, because the repair door works on the packet.
+    /// Job, because recovery works on the packet.
     pub packet: String,
     /// The state event's kind (`jobs.job.updated`, `jobs.step.updated`).
     pub kind: String,
@@ -86,35 +86,32 @@ pub struct Refusal {
     pub over_bound: bool,
 }
 
-impl Refusal {
-    /// The repair door, spelled for this packet.
-    pub fn door(&self) -> String {
-        door_for(&self.packet)
-    }
-}
-
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (packet, kind, bytes, door) = (&self.packet, &self.kind, self.event_bytes, self.door());
+        let (packet, kind, bytes) = (&self.packet, &self.kind, self.event_bytes);
         if self.over_bound {
             write!(
                 f,
                 "{REFUSAL_PREFIX} job {packet}: its {kind} event would encode to {bytes} bytes, \
                  over the {BOUND}-byte event bound, which the bus (NATS max_payload, 1 MiB) \
-                 could never carry; the packet budget is {BUDGET} bytes. Nothing was written. \
-                 Shrink the packet with `{door}`, which keeps every original, then send this \
-                 write again"
-            )
+                 could never carry; the packet budget is {BUDGET} bytes."
+            )?;
         } else {
             write!(
                 f,
                 "{REFUSAL_PREFIX} this write grows job {packet}, and its {kind} event would \
                  encode to {bytes} bytes, at or over the packet budget of {BUDGET} bytes (three \
-                 quarters of the {BOUND}-byte event bound). Nothing was written. A write that \
-                 holds or shrinks the packet, a step transition and its close are still \
-                 admitted. Move its large values out with `{door}`, which keeps every original"
-            )
+                 quarters of the {BOUND}-byte event bound)."
+            )?;
         }
+        f.write_str(" Nothing was written. Existing packet data was retained.")?;
+        if !self.over_bound {
+            f.write_str(
+                " Within the event bound, this budget permits writes that hold or shrink the \
+                 packet, step transitions and closure.",
+            )?;
+        }
+        write!(f, " {RECOVERY}")
     }
 }
 
@@ -125,11 +122,8 @@ pub struct SizeWarning {
     pub warn_at: usize,
     pub budget: usize,
     pub bound: usize,
+    /// Recovery guidance in the legacy string field.
     pub door: String,
-}
-
-fn door_for(packet: &str) -> String {
-    format!("{REPAIR_DOOR} {packet}")
 }
 
 /// The packet a state event is about: a step's names its Job
@@ -148,7 +142,40 @@ fn bytes_of(event: &Event) -> usize {
     encoded_len(event).unwrap_or(usize::MAX)
 }
 
-fn metadata_bytes(metadata: &Value) -> usize {
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct JobUpdateBudgetCounts {
+    pub(crate) warning_band: usize,
+    pub(crate) near_budget: usize,
+    pub(crate) at_or_over_budget: usize,
+}
+
+/// Count disjoint budget bands on a bounded page of current job updates
+/// the caller has already authorized. The stamp describes
+/// this measurement's envelope, since a future write may change it.
+pub(crate) fn count_current_job_updates(
+    jobs: impl IntoIterator<Item = Job>,
+    stamp: &EventStamp,
+) -> Result<JobUpdateBudgetCounts, String> {
+    let mut counts = JobUpdateBudgetCounts::default();
+    for job in jobs {
+        let row = serde_json::to_value(&job).map_err(|error| error.to_string())?;
+        let event = stamp
+            .clone()
+            .with_partition(job.partition)
+            .event(crate::events::JOB_UPDATED, row);
+        let bytes = encoded_len(&event)?;
+        if bytes >= BUDGET {
+            counts.at_or_over_budget += 1;
+        } else if bytes >= NEAR_BUDGET {
+            counts.near_budget += 1;
+        } else if bytes >= WARN_AT {
+            counts.warning_band += 1;
+        }
+    }
+    Ok(counts)
+}
+
+pub(crate) fn metadata_bytes(metadata: &Value) -> usize {
     serde_json::to_vec(metadata).map_or(usize::MAX, |b| b.len())
 }
 
@@ -213,6 +240,12 @@ pub struct BoundedClose {
     /// merged over the row as it stood — the same merge the close's one
     /// UPDATE made.
     pub merged: Map<String, Value>,
+    /// The scratch keys the close purged from the row
+    /// ([`crate::scratch`]), which the rebuild removes after the merge.
+    /// Absent on a close that purged none, so every delta recorded before
+    /// the scratch area existed reads as one that purged nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub purged: Vec<String>,
     /// [`row_digest`] of the post-close row.
     pub row_sha256: String,
     pub row_bytes: usize,
@@ -251,6 +284,19 @@ pub fn close_event(
     closed: &Job,
     merged: &Map<String, Value>,
 ) -> Result<Event, Refusal> {
+    close_event_purging(stamp, closed, merged, &[])
+}
+
+/// [`close_event`] for a close that purged `purged`, the scratch keys
+/// ([`crate::scratch`]) it dropped from the row: `closed` is the row
+/// without them, and a bounded delta names them so the rebuild reaches
+/// the row its digest names.
+pub fn close_event_purging(
+    stamp: &EventStamp,
+    closed: &Job,
+    merged: &Map<String, Value>,
+    purged: &[String],
+) -> Result<Event, Refusal> {
     let row = serde_json::to_value(closed).unwrap_or_default();
     let whole = stamp.event(crate::events::JOB_UPDATED, row.clone());
     let whole_row_event_bytes = match admit(&whole, false) {
@@ -263,6 +309,7 @@ pub fn close_event(
         status: closed.status,
         closed_on: closed.closed_on,
         merged: merged.clone(),
+        purged: purged.to_vec(),
         row_sha256,
         row_bytes,
         whole_row_event_bytes,
@@ -284,7 +331,7 @@ pub fn warning(event: &Event) -> Option<SizeWarning> {
         warn_at: WARN_AT,
         budget: BUDGET,
         bound: BOUND,
-        door: door_for(&packet_of(event)),
+        door: format!("Job {}. {RECOVERY}", packet_of(event)),
     })
 }
 
@@ -311,6 +358,51 @@ mod tests {
         assert_eq!(WARN_AT, 491_520);
         assert_eq!(BUDGET, 737_280);
         assert_eq!(BOUND - BUDGET, 245_760, "the reserve a close draws on");
+    }
+
+    #[test]
+    fn current_job_update_count_classifies_inclusive_byte_thresholds() {
+        use boss_core::actor::ActorId;
+        use boss_core::job::{Priority, Subject};
+
+        let stamp = EventStamp::new("jobs", ActorId::Human("emp-operator".into()));
+        let row_at = |target: usize| {
+            let mut job = Job::new(
+                "fixture",
+                Subject::new("asset", "fixture"),
+                "synthetic packet",
+                "emp-operator",
+                Priority::Standard,
+                stamp.timestamp.date_naive(),
+            );
+            job.metadata = json!({"padding": ""});
+            let empty = stamp.clone().with_partition(job.partition).event(
+                crate::events::JOB_UPDATED,
+                serde_json::to_value(&job).unwrap(),
+            );
+            job.metadata["padding"] = json!("a".repeat(target - encoded_len(&empty).unwrap()));
+            job
+        };
+
+        for (size, (warning_band, near_budget, at_or_over_budget)) in [
+            (WARN_AT - 1, (0, 0, 0)),
+            (WARN_AT, (1, 0, 0)),
+            (NEAR_BUDGET - 1, (1, 0, 0)),
+            (NEAR_BUDGET, (0, 1, 0)),
+            (BUDGET - 1, (0, 1, 0)),
+            (BUDGET, (0, 0, 1)),
+            (BOUND + 1, (0, 0, 1)),
+        ] {
+            assert_eq!(
+                count_current_job_updates([row_at(size)], &stamp),
+                Ok(JobUpdateBudgetCounts {
+                    warning_band,
+                    near_budget,
+                    at_or_over_budget,
+                }),
+                "{size}-byte event"
+            );
+        }
     }
 
     #[test]
@@ -355,11 +447,11 @@ mod tests {
         );
         let refusal = admit(&step, true).expect_err("refused");
         assert_eq!(refusal.packet, "job-1");
-        assert_eq!(refusal.door(), "boss job externalise job-1");
+        assert!(refusal.to_string().contains("job job-1"));
     }
 
     #[test]
-    fn a_refusal_names_its_size_the_budget_the_bound_and_the_door() {
+    fn a_refusal_names_its_size_the_budget_the_bound_and_recovery() {
         for (n, grows) in [(BUDGET, true), (BOUND, false)] {
             let refusal = admit(&job_event(n), grows).expect_err("refused");
             let text = refusal.to_string();
@@ -368,8 +460,9 @@ mod tests {
                 refusal.event_bytes.to_string(),
                 BUDGET.to_string(),
                 BOUND.to_string(),
-                "boss job externalise job-1".to_string(),
+                RECOVERY.to_string(),
                 "Nothing was written".to_string(),
+                "Existing packet data was retained".to_string(),
             ] {
                 assert!(text.starts_with(REFUSAL_PREFIX), "{text}");
                 assert!(text.contains(&needle), "names {needle}: {text}");
@@ -381,10 +474,8 @@ mod tests {
     fn a_warning_starts_at_half_the_bound() {
         assert!(warning(&job_event(WARN_AT - 1_000)).is_none());
         let w = warning(&job_event(WARN_AT)).expect("a warning at half");
-        assert_eq!(
-            (w.warn_at, w.budget, w.bound, w.door.as_str()),
-            (WARN_AT, BUDGET, BOUND, "boss job externalise job-1")
-        );
+        assert_eq!((w.warn_at, w.budget, w.bound), (WARN_AT, BUDGET, BOUND));
+        assert_eq!(w.door, format!("Job job-1. {RECOVERY}"));
         assert!(w.event_bytes >= WARN_AT);
     }
 }

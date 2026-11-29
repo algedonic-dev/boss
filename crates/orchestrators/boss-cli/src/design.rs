@@ -189,6 +189,13 @@ pub(crate) fn design_job_body(
             "questions": questions,
             // Always present, never omitted — see the module header.
             "no_open_questions": if no_open_questions { "true" } else { "false" },
+            // The lane, stamped by the one door that files designs
+            // (backlog 4fd2fa99): all 86 design-docs in the 2026-09-26
+            // window recorded none, so the server's `lane_of` read every
+            // one as unclassified. Spelled through the shared vocabulary,
+            // never as a literal.
+            (boss_jobs::channels::RECORDED_KEY):
+                boss_jobs::channels::InputChannel::DesignResolution.label(),
         },
     });
     // The feedback (or backlog item) this design answers, as the
@@ -421,10 +428,12 @@ pub(crate) fn draft_done_writes(
     design_id: &str,
     recorded: bool,
 ) -> [StepWrite; 2] {
-    let mut md = json!({ "design_id": design_id });
-    if recorded {
-        md["disposition"] = json!(RECORDED);
-    }
+    // NULL, the merge door's delete, when not recorded: the merge keeps
+    // every key it omits, so a `recorded` an earlier attempt left on the
+    // open draft would stand beside this design and open the build on
+    // questions nobody has decided (backlog 52eb2526, review 9c1fa178).
+    let disposition = recorded.then_some(RECORDED);
+    let md = json!({ "design_id": design_id, "disposition": disposition });
     [
         step_merge(feedback, draft_step, md),
         step_flip(feedback, draft_step),
@@ -1131,6 +1140,26 @@ mod tests {
         assert_eq!(job.metadata["answers"], json!(FEEDBACK));
     }
 
+    /// THE DESIGN DOOR STAMPS ITS LANE (backlog 4fd2fa99). Measured in
+    /// the 1eea4554 window (2026-09-26), all 86 design-docs recorded no
+    /// `input_channel`, so the server's one rule (`lane_of`) read every
+    /// one as unclassified though this door knows exactly what it files.
+    /// The stamp is read back through that same rule, so a label this
+    /// door spells and the server cannot read fails here, not on a board.
+    #[test]
+    fn a_design_is_filed_in_the_design_resolution_lane() {
+        for answers in [None, Some("61366e5a-d15f-472c-a667-f4cc007ef8f8")] {
+            let body = design_job_body("t", "m", &[], false, answers, "emp-owner");
+            let read = boss_jobs::channels::lane_of(&body["metadata"]);
+            assert_eq!(read.lane, "design-resolution", "{answers:?}");
+            assert_eq!(
+                read.basis,
+                boss_jobs::channels::LaneBasis::Recorded,
+                "{answers:?}"
+            );
+        }
+    }
+
     /// The feedback's design-review step is an `answer-question` with
     /// no question — the design IS the question, and it lives on the
     /// other packet. So the verb writes a real one, naming the design
@@ -1469,9 +1498,14 @@ mod tests {
         let (method, path, body) = &writes[0];
         assert_eq!(*method, reqwest::Method::PATCH);
         assert_eq!(path, "/api/jobs/fb-1/steps/s-draft/metadata");
+        // AND IT CLEARS THE DISPOSITION (backlog 52eb2526, review 9c1fa178):
+        // the design just filed asks a question, and a `recorded` an
+        // earlier attempt left on the open draft would stand through a
+        // merge that omits it — opening the build unreviewed on a design
+        // nobody has decided. A null is the merge door's delete.
         assert_eq!(
             body,
-            &json!({ "design_id": "5fc71f03-db4f-4be2-9839-484ccf29781a" })
+            &json!({ "design_id": "5fc71f03-db4f-4be2-9839-484ccf29781a", "disposition": null })
         );
         let (method, path, body) = &writes[1];
         assert_eq!(*method, reqwest::Method::PUT);

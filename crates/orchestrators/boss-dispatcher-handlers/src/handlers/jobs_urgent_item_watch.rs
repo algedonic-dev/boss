@@ -46,15 +46,12 @@
 //!
 //! HALF TWO — A LONG ONE ASKS FOR A FINISH LINE. An item open longer
 //! than `rescope_after_days` that has landed at least one car, or that
-//! carries more than `rescope_runs_over` agent runs, files ONE alarm
-//! naming the item, its age and its run and car counts, and asking for
-//! `finish_line` metadata — a checkable statement of done — instead of
-//! another run. An item that already states one is not asked. The dedup
-//! read takes EVERY status, so an item is asked once, ever: an open
-//! alarm is not refiled, and a person's close is final (the
-//! `jobs.agent_step_overdue` rule for the same reason — no tick nags).
-//! The alarm is itself an urgent backlog-item, and carries
-//! [`ITEM_KEY`], which keeps it out of its own watch.
+//! carries more than `rescope_runs_over` agent runs gets one outstanding
+//! request on the item itself (design 47c74967 D2). The request records
+//! the measured counts and asks for checkable `finish_line` metadata.
+//! A conditional merge protects an existing request or an answer
+//! written while the watch was reading. Legacy request packets remain
+//! excluded from the watch until their own retirement.
 //!
 //! COUNTS ARE READ, NEVER TRUSTED. Runs and cars are read per item by
 //! metadata containment (`metadata={"packet": <id>}`), and every row is
@@ -65,19 +62,20 @@
 //! answers the item only through `also_answers` is seen IN FLIGHT (the
 //! open-car read covers all three keys) but not counted as landed.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use boss_dispatcher::rules::expr::Value;
 use boss_dispatcher::rules::handler::{Handler, HandlerError, InvocationContext, arg};
-use boss_jobs::channels::InputChannel;
+use boss_jobs::conditional_metadata::{Command, Expected};
+use boss_jobs::rescope::{FINISH_LINE, REQUEST, finish_line_stated};
 use chrono::{DateTime, Utc};
 use serde_json::{Value as Json, json};
 
 use super::common::{
-    api_client, empty_roster_refusal, get_json, jobs_where_slim, owner_for_filing, post_json,
-    row_or_refuse, rows_or_refuse, with_lane, write_json,
+    api_client, empty_roster_refusal, get_json, jobs_where_slim, row_or_refuse, rows_or_refuse,
+    write_json,
 };
 use super::jobs_age_out_step::last_moved;
 use super::jobs_agent_step_overdue::agent_identities;
@@ -108,15 +106,9 @@ const LINK: &str = "agent_run";
 /// can tell which door freed it.
 pub const RELEASE_KEY: &str = "released_unrun";
 
-/// The alarm's dedup key: the item it asks about.
-pub const ITEM_KEY: &str = "rescope_item";
-
-/// The item metadata key the alarm asks for, and whose presence answers
-/// it: a checkable statement of when the item is done.
-pub const FINISH_LINE_KEY: &str = "finish_line";
-
-/// The `scope` every alarm this handler files carries.
-pub const SCOPE: &str = "rescope-urgent-item";
+/// The item named by a legacy RESCOPE packet. Such packets cannot
+/// themselves accumulate requests while awaiting migration.
+const LEGACY_ITEM_KEY: &str = "rescope_item";
 
 /// The key the schedule runner writes the firing instant under, on
 /// every sub-day tick (`schedule_runner::tick`).
@@ -186,13 +178,12 @@ pub fn bounds(args: &[(String, Value)]) -> Result<Bounds, String> {
     })
 }
 
-/// Is this listed packet one the watch reads: of a declared priority,
-/// and not one of this handler's own alarms.
+/// Watch the declared priorities, excluding legacy RESCOPE packets.
 fn watched(item: &Json, b: &Bounds) -> bool {
     item.get("priority")
         .and_then(Json::as_str)
         .is_some_and(|p| b.priorities.contains(p))
-        && item.pointer(&format!("/metadata/{ITEM_KEY}")).is_none()
+        && item["metadata"].get(LEGACY_ITEM_KEY).is_none()
 }
 
 fn text<'a>(v: &'a Json, k: &str) -> &'a str {
@@ -213,15 +204,6 @@ fn agent_claim<'a>(item: &'a Json, agents: &BTreeSet<String>) -> Option<&'a Json
         .filter(|s| text(s, "status") == "active" && agents.contains(text(s, "assignee_id")))
 }
 
-fn finish_line_stated(item: &Json) -> bool {
-    item.pointer(&format!("/metadata/{FINISH_LINE_KEY}"))
-        .is_some_and(|v| match v {
-            Json::Null => false,
-            Json::String(s) => !s.trim().is_empty(),
-            _ => true,
-        })
-}
-
 fn opened(item: &Json) -> Option<DateTime<Utc>> {
     [item.pointer("/metadata/opened_at"), item.get("opened_at")]
         .into_iter()
@@ -235,10 +217,10 @@ fn hours(from: DateTime<Utc>, to: DateTime<Utc>) -> f64 {
     (to - from).num_seconds() as f64 / 3600.0
 }
 
-/// Past the age bound with no finish line stated — an item whose run
-/// and car counts are worth reading.
+/// Past the age bound with no answer or outstanding request.
 fn aged(item: &Json, b: &Bounds, now: DateTime<Utc>) -> bool {
-    !finish_line_stated(item)
+    !finish_line_stated(item["metadata"].get(FINISH_LINE))
+        && item["metadata"].get(REQUEST).is_none_or(Json::is_null)
         && opened(item).is_some_and(|t| hours(t, now) > (b.rescope_after_days * 24) as f64)
 }
 
@@ -308,14 +290,9 @@ pub struct Release {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rescope {
     pub item: String,
-    pub title: String,
-    pub priority: String,
-    pub opened: DateTime<Utc>,
     pub age_days: f64,
     pub runs: usize,
     pub landed_cars: usize,
-    pub bound_days: i64,
-    pub bound_runs: i64,
 }
 
 /// What the record holds about one item's executions: its agent runs
@@ -410,9 +387,8 @@ pub fn release_due(
     })
 }
 
-/// The rescope alarm one item is due, if any. Pure: past the age bound,
-/// no finish line stated, and either a landed car or more runs than the
-/// bound.
+/// A request is due past the age bound with no answer or outstanding
+/// request, and either a landed car or more runs than the bound.
 pub fn rescope_due(item: &Json, h: &History, b: &Bounds, now: DateTime<Utc>) -> Option<Rescope> {
     if !aged(item, b, now) {
         return None;
@@ -423,99 +399,22 @@ pub fn rescope_due(item: &Json, h: &History, b: &Bounds, now: DateTime<Utc>) -> 
     let opened = opened(item)?;
     Some(Rescope {
         item: text(item, "id").to_string(),
-        title: text(item, "title").to_string(),
-        priority: text(item, "priority").to_string(),
-        opened,
         age_days: (hours(opened, now) / 24.0 * 10.0).round() / 10.0,
         runs: h.runs,
         landed_cars: h.landed_cars,
-        bound_days: b.rescope_after_days,
-        bound_runs: b.rescope_runs_over,
     })
-}
-
-/// The alarm one rescope files.
-pub fn alarm_body(r: &Rescope, owner: &str, now: DateTime<Utc>, rule: &str) -> Json {
-    let id8 = &r.item[..r.item.len().min(8)];
-    let detail = format!(
-        "Raised by {HANDLER} (rule {rule}, backlog 9788e22d) at {now}: {priority} item \
-         {item} ({title}) has been open {age} days, since {opened}, past the {days} days this \
-         rule declares; it has landed {cars} car(s) and carried {runs} agent run(s) (the bound \
-         is more than {bound_runs}) without closing. Another run is not the answer — nothing \
-         checkable says when this item is done. Write its finish line: `boss job patch {item} \
-         <file.json>` with {{\"{FINISH_LINE_KEY}\": \"<the observable fact that closes it — a \
-         test that passes, a probe that prints, a count that reaches zero>\"}}, then rescope or \
-         split what remains. This alarm is filed once per item; it refuses nothing and \
-         dispatches nothing.",
-        now = now.to_rfc3339(),
-        priority = r.priority,
-        item = r.item,
-        title = r.title,
-        age = r.age_days,
-        opened = r.opened.to_rfc3339(),
-        days = r.bound_days,
-        cars = r.landed_cars,
-        runs = r.runs,
-        bound_runs = r.bound_runs,
-    );
-    let metadata = json!({
-        "area": "delivery",
-        "scope": SCOPE,
-        ITEM_KEY: r.item,
-        "item_title": r.title,
-        "item_priority": r.priority,
-        "age_days": r.age_days,
-        "runs": r.runs,
-        "landed_cars": r.landed_cars,
-        "bound_days": r.bound_days,
-        "bound_runs": r.bound_runs,
-        "asks": FINISH_LINE_KEY,
-        "measured_at": now.to_rfc3339(),
-        "detail": detail,
-    });
-    json!({
-        "kind": "backlog-item",
-        "title": format!(
-            "RESCOPE: {} item {id8} open {}d, {} runs, {} cars landed — state its finish line",
-            r.priority, r.age_days, r.runs, r.landed_cars
-        ),
-        "subject": {"subject_kind": "custom", "id": r.item},
-        "owner_id": owner,
-        "priority": "urgent",
-        "status": "open",
-        "tags": [],
-        "metadata": with_lane(metadata, InputChannel::Telemetry),
-    })
-}
-
-/// Every alarm this handler has filed, keyed by the item it names.
-fn alarms_by_item(rows: &[Json]) -> BTreeMap<String, Json> {
-    rows.iter()
-        .filter_map(|row| {
-            let item = row
-                .pointer(&format!("/metadata/{ITEM_KEY}"))
-                .and_then(Json::as_str)
-                .filter(|s| !s.is_empty())?;
-            Some((item.to_string(), row.clone()))
-        })
-        .collect()
 }
 
 pub struct JobsUrgentItemWatch {
     client: boss_core::machine_token::Client,
     jobs_base: String,
-    owner: Arc<dyn boss_core::platform_owner::PlatformOwner>,
 }
 
 impl JobsUrgentItemWatch {
-    pub fn new(
-        jobs_base: impl Into<String>,
-        owner: Arc<dyn boss_core::platform_owner::PlatformOwner>,
-    ) -> Arc<Self> {
+    pub fn new(jobs_base: impl Into<String>) -> Arc<Self> {
         Arc::new(Self {
             client: api_client(),
             jobs_base: jobs_base.into(),
-            owner,
         })
     }
 
@@ -545,6 +444,70 @@ impl JobsUrgentItemWatch {
             );
         }
         history(item, &runs, &cars).map_err(HandlerError::Downstream)
+    }
+
+    async fn request_rescope(
+        &self,
+        r: &Rescope,
+        b: &Bounds,
+        now: DateTime<Utc>,
+        rule: &str,
+    ) -> Result<bool, HandlerError> {
+        let path = format!("/api/jobs/{}", r.item);
+        let url = format!("{}{path}", self.base());
+        let row = get_json(&self.client, &url, rule).await?;
+        let row = row_or_refuse(row, &format!("GET {path}")).map_err(HandlerError::Downstream)?;
+        if text(&row, "id") != r.item {
+            return Err(HandlerError::Downstream(format!(
+                "GET {path} answered a different item {}",
+                text(&row, "id")
+            )));
+        }
+        if text(&row, "status") != "open" || !watched(&row, b) || !aged(&row, b, now) {
+            return Ok(false);
+        }
+
+        let expected = [FINISH_LINE, REQUEST]
+            .into_iter()
+            .map(|key| {
+                let value = row["metadata"].get(key);
+                (
+                    key.to_owned(),
+                    Expected {
+                        present: value.is_some(),
+                        value: value.cloned().unwrap_or(Json::Null),
+                    },
+                )
+            })
+            .collect();
+        let patch = serde_json::Map::from_iter([(
+            REQUEST.into(),
+            json!({
+                "at": now.to_rfc3339(),
+                "rule": rule,
+                "runs": r.runs,
+                "cars_landed": r.landed_cars,
+                "age_days": r.age_days,
+                "ask": "Write this item's finish_line as an observable outcome, such as a passing test, a probe result, or a count that reaches zero. Narrow or split the remaining work if needed.",
+            }),
+        )]);
+        let command = Command {
+            contract_version: 1,
+            idempotency_key: uuid::Uuid::new_v4(),
+            expected,
+            patch,
+            immutable_keys: Vec::new(),
+            guarded_keys: Vec::new(),
+        };
+        write_json(
+            &self.client,
+            reqwest::Method::POST,
+            &format!("{url}/metadata/conditional"),
+            &json!(command),
+            rule,
+        )
+        .await?;
+        Ok(true)
     }
 
     /// Free one claim: re-read the item whole (the listing was slim),
@@ -693,23 +656,11 @@ impl Handler for JobsUrgentItemWatch {
             )
             .await?,
         );
-        // EVERY status: an item asked once is never asked again.
-        let asked = alarms_by_item(
-            &jobs_where_slim(
-                &self.client,
-                self.base(),
-                &format!("kind={ITEM_KIND}&metadata_has={ITEM_KEY}"),
-                rule,
-            )
-            .await?,
-        );
-
-        let owner = owner_for_filing(self.owner.as_ref(), rule).await;
-        let (mut released, mut raised) = (0usize, 0usize);
+        let (mut released, mut requested) = (0usize, 0usize);
         for item in &items {
             let id = text(item, "id");
             let claimed = agent_claim(item, &agents).is_some() && !flying.contains(id);
-            let long = !asked.contains_key(id) && aged(item, &b, now);
+            let long = aged(item, &b, now);
             if !claimed && !long {
                 continue;
             }
@@ -722,22 +673,18 @@ impl Handler for JobsUrgentItemWatch {
             {
                 released += 1;
             }
-            if long && let Some(r) = rescope_due(item, &h, &b, now) {
-                post_json(
-                    &self.client,
-                    &format!("{}/api/jobs", self.base()),
-                    &alarm_body(&r, &owner, now, rule),
-                    rule,
-                )
-                .await?;
-                raised += 1;
+            if long
+                && let Some(r) = rescope_due(item, &h, &b, now)
+                && self.request_rescope(&r, &b, now, rule).await?
+            {
+                requested += 1;
             }
         }
         tracing::info!(
             rule,
             watched = items.len(),
             released,
-            raised,
+            requested,
             "{HANDLER}: read the {} item(s) of priority {:?}",
             items.len(),
             b.priorities
@@ -1019,7 +966,7 @@ mod tests {
             "inside three days nothing is asked"
         );
         let mut stated = it.clone();
-        stated["metadata"][FINISH_LINE_KEY] = json!("the gate refuses X, pinned by test Y");
+        stated["metadata"][FINISH_LINE] = json!("the gate refuses X, pinned by test Y");
         assert!(
             rescope_due(
                 &stated,
@@ -1052,13 +999,9 @@ mod tests {
     const AGENTS: &str = "/api/agents";
     const ITEMS: &str = "/api/jobs?kind=backlog-item&status=open";
     const CARS_OPEN: &str = "/api/jobs?kind=ship-a-change&status=open";
-    const ALARMS: &str = "/api/jobs?kind=backlog-item&metadata_has=rescope_item";
 
     fn handler(stub: &listing_stub::Stub) -> Arc<JobsUrgentItemWatch> {
-        JobsUrgentItemWatch::new(
-            stub.base.clone(),
-            Arc::new(boss_core::platform_owner::Fixed("emp-owner".into())),
-        )
+        JobsUrgentItemWatch::new(stub.base.clone())
     }
 
     fn agents_listing() -> Json {
@@ -1081,7 +1024,6 @@ mod tests {
         runs: Vec<Json>,
         cars: Vec<Json>,
         open_cars: Vec<Json>,
-        alarms: Vec<Json>,
         full_row: Json,
     ) -> listing_stub::Stub {
         listing_stub::serve(vec![
@@ -1090,7 +1032,6 @@ mod tests {
             (contains("ship-a-change", "backlog_item"), listing(cars)),
             (contains("ship-a-change", "partial_item"), listing(vec![])),
             (CARS_OPEN, listing(open_cars)),
-            (ALARMS, listing(alarms)),
             (ITEMS, listing(items)),
             ("/api/jobs/item-1", full_row),
         ])
@@ -1110,7 +1051,6 @@ mod tests {
                 Some("2026-10-18T10:00:00Z"),
                 "refused",
             )],
-            vec![],
             vec![],
             vec![],
             full(it, Some("r1")),
@@ -1145,7 +1085,6 @@ mod tests {
             vec![run("r1", "2026-10-16T09:00:00Z", None, "")],
             vec![],
             vec![],
-            vec![],
             full(it.clone(), Some("r1")),
         )
         .await;
@@ -1163,7 +1102,6 @@ mod tests {
             )],
             vec![in_flight.clone()],
             vec![in_flight],
-            vec![],
             full(it, Some("r1")),
         )
         .await;
@@ -1201,7 +1139,6 @@ mod tests {
             runs,
             vec![car("c1", "backlog_item", "closed", true)],
             vec![],
-            vec![],
             full(it, None),
         )
         .await;
@@ -1209,10 +1146,9 @@ mod tests {
         assert!(stub.writes().is_empty(), "{:?}", stub.writes());
     }
 
-    /// PINNED: single alarm — one POST naming the item, its age, its run
-    /// and car counts, and asking for a finish line.
+    /// The watch asks on the item and creates no new backlog packet.
     #[tokio::test]
-    async fn a_long_item_files_one_rescope_alarm() {
+    async fn a_long_item_records_the_rescope_request_in_place() {
         let it = item("urgent", "2026-09-28T00:30:00Z", "ready", "agent-claude");
         let stub = serve(
             vec![it.clone()],
@@ -1227,54 +1163,45 @@ mod tests {
                 car("c2", "backlog_item", "closed", true),
             ],
             vec![],
-            vec![],
             full(it, None),
         )
         .await;
         handler(&stub).invoke(&args(), &ctx()).await.unwrap();
         let sent = stub.sent();
         assert_eq!(sent.len(), 1, "{sent:?}");
-        assert_eq!(sent[0].0, "POST /api/jobs");
+        assert_eq!(sent[0].0, "POST /api/jobs/item-1/metadata/conditional");
         let body = &sent[0].1;
-        assert_eq!(body["kind"], "backlog-item");
-        assert_eq!(body["owner_id"], "emp-owner");
-        let m = &body["metadata"];
-        assert_eq!(m[ITEM_KEY], ITEM);
-        assert_eq!(m["scope"], SCOPE);
+        assert_eq!(body["expected"][REQUEST]["present"], false);
+        assert_eq!(body["expected"][FINISH_LINE]["present"], false);
+        let m = &body["patch"][REQUEST];
+        assert_eq!(at(m["at"].as_str().unwrap()), at(NOW));
+        assert_eq!(m["rule"], ctx().rule_name);
         assert_eq!(m["runs"], 1);
-        assert_eq!(m["landed_cars"], 2);
-        assert_eq!(m["asks"], FINISH_LINE_KEY);
-        assert_eq!(m["input_channel"], "telemetry/monitoring");
-        let title = body["title"].as_str().unwrap();
-        assert!(
-            title.contains("item-1") && title.contains("finish line"),
-            "{title}"
-        );
-        assert!(m["detail"].as_str().unwrap().contains(FINISH_LINE_KEY));
+        assert_eq!(m["cars_landed"], 2);
+        assert_eq!(m["age_days"], 20.7);
+        assert!(m["ask"].as_str().unwrap().contains("finish_line"));
     }
 
-    /// PINNED: no refire — an alarm already filed for the item, open or
-    /// closed by a person, holds the next tick.
+    /// A second request or an answer written since the listing is kept.
     #[tokio::test]
-    async fn an_item_already_asked_is_not_asked_again() {
-        for (status, triage) in [("open", "ready"), ("closed", "completed")] {
+    async fn an_item_with_an_existing_request_or_answer_is_not_asked_again() {
+        for (key, value) in [
+            (REQUEST, json!({"ask": "State this item's finish line."})),
+            (FINISH_LINE, json!("The probe passes.")),
+        ] {
             let it = item("urgent", "2026-09-28T00:30:00Z", "ready", "agent-claude");
-            let alarm = json!({
-                "id": "al-1", "status": status,
-                "metadata": {"scope": SCOPE, ITEM_KEY: ITEM},
-                "steps": [{"id": "al-1-triage", "spec_slug": "triage", "status": triage}],
-            });
+            let mut full_row = full(it.clone(), None);
+            full_row["metadata"][key] = value;
             let stub = serve(
-                vec![it.clone()],
+                vec![it],
                 vec![],
                 vec![car("c1", "backlog_item", "closed", true)],
                 vec![],
-                vec![alarm],
-                full(it, None),
+                full_row,
             )
             .await;
             handler(&stub).invoke(&args(), &ctx()).await.unwrap();
-            assert!(stub.writes().is_empty(), "{status}: {:?}", stub.writes());
+            assert!(stub.writes().is_empty(), "{key}: {:?}", stub.writes());
         }
     }
 
@@ -1348,10 +1275,7 @@ mod tests {
 
     #[test]
     fn the_handler_is_registered_under_its_name() {
-        let h = JobsUrgentItemWatch::new(
-            "http://unused",
-            Arc::new(boss_core::platform_owner::Fixed("emp-owner".into())),
-        );
+        let h = JobsUrgentItemWatch::new("http://unused");
         assert_eq!(h.name(), HANDLER);
         assert!(
             crate::cascade::handler_emits().contains_key(HANDLER),

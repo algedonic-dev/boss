@@ -323,7 +323,7 @@ mod postgres {
                     })
                 })
                 .transpose()?;
-                let mut plan = plan_row(held.as_ref(), d, mode);
+                let plan = plan_row(held.as_ref(), d, mode);
                 match &plan {
                     RowPlan::Insert => {
                         let landed = sqlx::query(
@@ -368,7 +368,8 @@ mod postgres {
                             // and the write: nothing of ours landed, so
                             // nothing is recorded, and the row is named
                             // rather than counted as ours.
-                            plan = RowPlan::Keep(vec!["inserted concurrently".into()]);
+                            out.insert_conflicts.push(d.code.clone());
+                            continue;
                         }
                     }
                     RowPlan::Take(changes) => {
@@ -390,6 +391,20 @@ mod postgres {
                         .execute(&mut *tx)
                         .await
                         .map_err(storage)?;
+                        if changes.iter().any(|change| change.field == "display_name") {
+                            // Subject replay applies explicit label facts in audit order.
+                            // Stage the rename there with the same actor and transaction.
+                            boss_subject_kinds::subjects::publish_subject_in_tx(
+                                &mut tx,
+                                "department",
+                                &d.code,
+                                Some(&d.display_name),
+                                PublishMode::Take,
+                                stamp,
+                            )
+                            .await
+                            .map_err(DepartmentsError::Storage)?;
+                        }
                         boss_events::outbox::record_event_in_tx(
                             &mut tx,
                             &updated_event(stamp, d, changes)?,

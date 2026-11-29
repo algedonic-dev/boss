@@ -10,6 +10,7 @@ import {
   type Api,
   type ExistingAudit,
   FIRST_DEPARTMENTS,
+  STATION_OWNERS,
   HOME_DEPARTMENT,
   actorId,
   catalogRoutes,
@@ -27,7 +28,9 @@ import {
 // page's route is its host station's address plus its slug).
 const AT = addressesOf(parseTree(treeRead()));
 const CATALOG = resolvedCatalog(AT);
-const IT_ROUTES = new Set(Object.values(ROUTE_CATALOG).filter((e) => e.owner === 'it').map((e) => pagePath(e as NavItem, AT) ?? `unplaced:${e.id}`));
+// The pages IT built, owned by Engineering and Operations since backlog
+// 92bfcb04: audited under `it`, and the march's tail.
+const IT_ROUTES = new Set(Object.values(ROUTE_CATALOG).filter((e) => e.owner !== undefined && STATION_OWNERS.has(e.owner)).map((e) => pagePath(e as NavItem, AT) ?? `unplaced:${e.id}`));
 
 describe('the roster is the catalog', () => {
   it('one audit per catalogued path, once, and nothing the catalog does not list', () => {
@@ -108,7 +111,8 @@ describe('the march order', () => {
     const lastHead = Math.max(...present.map((d) => depts.lastIndexOf(d)));
     const firstOther = depts.findIndex((d) => !FIRST_DEPARTMENTS.includes(d));
     expect(firstOther).toBeGreaterThan(lastHead);
-    // IT's own surfaces are the tail, and Home's sit just before them.
+    // The pages IT built are the tail, and Home's sit just before them.
+    expect(IT_ROUTES.size).toBeGreaterThan(0);
     const its = order.filter((r) => IT_ROUTES.has(r.route));
     expect(order.slice(-its.length)).toEqual(its);
     const homes = order.filter((r) => r.department === HOME_DEPARTMENT && !IT_ROUTES.has(r.route));

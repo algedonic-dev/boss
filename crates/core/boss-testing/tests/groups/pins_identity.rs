@@ -25,5 +25,7 @@ mod no_default_service_account_reads_a_secret;
 mod no_test_builds_a_client_on_the_live_token;
 #[path = "../no_test_reads_the_live_machine_token.rs"]
 mod no_test_reads_the_live_machine_token;
+#[path = "../only_the_seed_and_the_tier_door_write_an_automation_tier.rs"]
+mod only_the_seed_and_the_tier_door_write_an_automation_tier;
 #[path = "../the_agent_role_word_is_not_enforce_until_the_rows_are_read_back.rs"]
 mod the_agent_role_word_is_not_enforce_until_the_rows_are_read_back;

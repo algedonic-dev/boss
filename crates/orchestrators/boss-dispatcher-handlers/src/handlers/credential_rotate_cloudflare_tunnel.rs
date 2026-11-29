@@ -104,6 +104,7 @@ use super::credential_issuer::{
     CloudflareTunnels, SecretStore, TunnelInfo, WorkloadRestarter, fresh_tunnel_secret_b64,
     installed_tunnel_id, tunnel_credentials_json,
 };
+use super::credential_subject::{is_about_credential, judge_event, judge_packet};
 
 /// The public path verified through the edge: the gateway's
 /// unauthenticated health route (`boss-gateway` `is_public_path`).
@@ -442,26 +443,6 @@ pub(super) fn steps_of(body: &JsonValue) -> HashMap<String, StepView> {
     out
 }
 
-/// PURE: is this open packet about the credential the rule declares?
-/// The same two spellings the rotation rule's `when` matches: opened ON
-/// the credential (the subject), or naming it on the scope step.
-pub(super) fn is_about_credential(
-    job: &JsonValue,
-    steps: &HashMap<String, StepView>,
-    credential_id: &str,
-) -> bool {
-    let subject = job
-        .get("subject")
-        .and_then(|s| s.get("id"))
-        .and_then(|v| v.as_str());
-    subject == Some(credential_id)
-        || steps
-            .get("scope")
-            .and_then(|s| s.metadata.get("credential"))
-            .and_then(|v| v.as_str())
-            == Some(credential_id)
-}
-
 /// One jobs-API read as the dispatcher's reader, any non-2xx an error
 /// carrying the body. Shared with the self-issued handler.
 pub(super) async fn get_json(
@@ -559,11 +540,18 @@ impl CredentialRotateCloudflareTunnel {
         self.jobs_base.trim_end_matches('/')
     }
 
-    /// The packet's steps keyed by spec slug. One read serves every
-    /// completion below.
-    async fn fetch_steps(&self, job_id: &str) -> Result<HashMap<String, StepView>, HandlerError> {
+    /// The packet's steps keyed by spec slug, of a packet that is this
+    /// credential's ([`judge_packet`]). One read serves every completion
+    /// below.
+    async fn fetch_steps(
+        &self,
+        job_id: &str,
+        credential_id: &str,
+    ) -> Result<HashMap<String, StepView>, HandlerError> {
         let url = format!("{}/api/jobs/{job_id}", self.jobs());
-        Ok(steps_of(&get_json(&self.client, &url).await?))
+        let packet = get_json(&self.client, &url).await?;
+        judge_packet(&packet, credential_id)?;
+        Ok(steps_of(&packet))
     }
 
     async fn open_rotations(&self) -> Result<Vec<JsonValue>, HandlerError> {
@@ -945,7 +933,7 @@ impl CredentialRotateCloudflareTunnel {
         let mut failures: Vec<String> = Vec::new();
         for job in self.open_rotations().await? {
             let steps = steps_of(&job);
-            if !is_about_credential(&job, &steps, decl.credential_id) {
+            if !is_about_credential(&job, decl.credential_id) {
                 continue;
             }
             let Some(job_id) = job.get("id").and_then(|v| v.as_str()) else {
@@ -958,6 +946,10 @@ impl CredentialRotateCloudflareTunnel {
                 continue;
             }
             swept += 1;
+            if let Err(e) = judge_packet(&job, decl.credential_id) {
+                failures.push(e.to_string());
+                continue;
+            }
             let inputs = RevokeInputs {
                 job_id,
                 current_id: &current_id,
@@ -1000,6 +992,7 @@ impl CredentialRotateCloudflareTunnel {
         let verify_hostname = decl
             .verify_hostname
             .ok_or_else(|| HandlerError::MissingArg("verify_hostname".into()))?;
+        judge_event(ev, decl.credential_id)?;
         // Per-rotation facts off the scope step: the old tunnel's
         // NAME (never a value), if the scoper knows it — one more
         // revoke candidate beside what the phase discovers.
@@ -1018,7 +1011,7 @@ impl CredentialRotateCloudflareTunnel {
         // One read serves the event-emission guards AND the step
         // completions: a completed step means its event already
         // landed (events land before steps), so do not re-emit.
-        let steps = self.fetch_steps(ev.job_id).await?;
+        let steps = self.fetch_steps(ev.job_id, decl.credential_id).await?;
         let step_done = |slug: &str| steps.get(slug).is_some_and(|s| s.status == "completed");
 
         let (zone_id, account_id) = self.account_id(decl).await?;
@@ -1394,6 +1387,7 @@ impl Handler for CredentialRotateCloudflareTunnel {
 mod tests {
     use super::*;
     use crate::handlers::credential_issuer::{DnsRecord, ZoneInfo};
+    use crate::handlers::credential_subject::stub::{About, ELSEWHERE, steerings};
     use std::sync::Mutex;
 
     // ----- pure planning -----
@@ -1919,6 +1913,14 @@ mod tests {
     async fn stub_jobs_api(
         step_statuses: &'static [(&'static str, &'static str)],
     ) -> (String, Captured, Captured) {
+        stub_jobs_api_about(About::of(CREDENTIAL), step_statuses).await
+    }
+
+    /// The same packet, opened on and restating what the test names.
+    async fn stub_jobs_api_about(
+        about: About,
+        step_statuses: &'static [(&'static str, &'static str)],
+    ) -> (String, Captured, Captured) {
         use axum::extract::Path;
         use axum::{Json, Router, routing::get, routing::post};
 
@@ -1929,19 +1931,22 @@ mod tests {
         let jobs = Router::new()
             .route(
                 "/api/jobs/{id}",
-                get(move |Path(id): Path<String>| async move {
-                    let steps: Vec<JsonValue> = step_statuses
-                        .iter()
-                        .map(|(slug, status)| {
-                            json!({
-                                "id": format!("step-{slug}"),
-                                "spec_slug": slug,
-                                "status": status,
-                                "metadata": { "kept": "yes" },
+                get(move |Path(id): Path<String>| {
+                    let about = about.clone();
+                    async move {
+                        let steps: Vec<JsonValue> = step_statuses
+                            .iter()
+                            .map(|(slug, status)| {
+                                json!({
+                                    "id": format!("step-{slug}"),
+                                    "spec_slug": slug,
+                                    "status": status,
+                                    "metadata": { "kept": "yes" },
+                                })
                             })
-                        })
-                        .collect();
-                    Json(json!({ "id": id, "steps": steps }))
+                            .collect();
+                        Json(about.stamp(json!({ "id": id, "steps": steps })))
+                    }
                 }),
             )
             .merge(step_routes(cap.clone()))
@@ -2001,11 +2006,13 @@ mod tests {
                 "step_id": "step-scope",
                 "kind": "credential-rotation",
                 "subject_kind": "custom",
-                "subject_id": "bosspipeline",
+                "subject_id": CREDENTIAL,
                 "metadata": metadata,
             }),
         }
     }
+
+    const CREDENTIAL: &str = "cloudflare-tunnel-credentials";
 
     const PENDING_PHASES: &[(&str, &str)] = &[
         ("scope", "completed"),
@@ -2171,9 +2178,8 @@ mod tests {
         );
 
         // Evented: one credential.* event per phase, in protocol
-        // order, addressed to the credential the RULE declares (the
-        // packet's Subject is `bosspipeline`, not the credential) —
-        // and no secret value in any of them.
+        // order, addressed to the credential the RULE declares, which
+        // is the packet's Subject — and no secret value in any of them.
         let events = rotations.lock().unwrap().clone();
         let order: Vec<&str> = events.iter().map(|(path, _)| path.as_str()).collect();
         assert_eq!(
@@ -2730,7 +2736,7 @@ mod tests {
         ]);
         let secrets = installed_secret("t-new");
         let restarter = FakeRestarter::live(cf.clone());
-        let packet = packet_at_revoke(JOB, "bosspipeline", about_the_tunnel(), "t-prev", "ready");
+        let packet = packet_at_revoke(JOB, CREDENTIAL, about_the_tunnel(), "t-prev", "ready");
         let (jobs_url, captured, rotations) = stub_sweep_api(vec![packet]).await;
 
         let h = handler(jobs_url, cf.clone(), secrets, restarter.clone());
@@ -2789,6 +2795,108 @@ mod tests {
         assert_eq!(events[0].1["deleted"].as_array().unwrap().len(), 2);
     }
 
+    /// Backlog fb38a691. The packet's Subject is the credential: a scope
+    /// step edited to name another one, or another Subject's scope step
+    /// naming this tunnel, creates no tunnel, moves no name and deletes
+    /// nothing — from the firing's own fields or from the record's.
+    #[tokio::test]
+    async fn a_packet_steered_off_its_subject_mints_nothing_and_revokes_nothing() {
+        for (subject, restated) in steerings(CREDENTIAL) {
+            for on_the_packet in [false, true] {
+                let cf = FakeCloudflare::with_tunnels(vec![tun("t-old", "boss-gcp-tunnel", 0)]);
+                let secrets = Arc::new(FakeSecrets::default());
+                let restarter = FakeRestarter::live(cf.clone());
+                let about = About::of(CREDENTIAL);
+                let mut ctx = scope_done_ctx(Some("boss-gcp-tunnel"));
+                if on_the_packet {
+                    about.set(&subject, restated.clone());
+                } else {
+                    ctx.event_payload["subject_id"] = json!(subject);
+                    ctx.event_payload["metadata"]["credential"] = restated.clone();
+                }
+                let (jobs_url, captured, rotations) =
+                    stub_jobs_api_about(about, PENDING_PHASES).await;
+                let h = handler(jobs_url, cf.clone(), secrets, restarter);
+                let r = h.invoke(&rotation_args(), &ctx).await;
+                let why = format!("{subject} restated {restated}, on_the_packet {on_the_packet}");
+                assert!(
+                    r.as_ref().is_err_and(HandlerError::is_permanent),
+                    "{why}: {r:?}"
+                );
+                assert!(cf.created.lock().unwrap().is_empty(), "{why}");
+                assert!(cf.dns_writes.lock().unwrap().is_empty(), "{why}");
+                assert!(cf.has_tunnel("boss-gcp-tunnel"), "{why}");
+                assert!(captured.lock().unwrap().is_empty(), "{why}");
+                assert!(rotations.lock().unwrap().is_empty(), "{why}");
+            }
+        }
+    }
+
+    /// The daily sweep acts on the Subject too: a packet that only names
+    /// this tunnel on its scope step is not this credential's, and one on
+    /// the tunnel whose scope step names another is refused by name and
+    /// does not hold the packet beside it.
+    #[tokio::test]
+    async fn a_clock_re_fire_revokes_nothing_for_a_packet_steered_off_its_subject() {
+        const GOOD: &str = "cccccccc-0000-4000-8000-000000000003";
+        let idle = || {
+            FakeCloudflare::with_tunnels(vec![
+                tun("t-new", NEW_NAME, 2),
+                tun("t-old", "boss-cluster-e202c7c3", 0),
+            ])
+        };
+        let only_named = packet_at_revoke(JOB, ELSEWHERE, about_the_tunnel(), "", "ready");
+        let edited = packet_at_revoke(
+            JOB,
+            CREDENTIAL,
+            json!({ "credential": ELSEWHERE }),
+            "",
+            "ready",
+        );
+
+        let cf = idle();
+        let restarter = FakeRestarter::live(cf.clone());
+        let (url, captured, rotations) = stub_sweep_api(vec![only_named]).await;
+        handler(url, cf.clone(), installed_secret("t-new"), restarter)
+            .invoke(&sweep_args(), &clock_ctx())
+            .await
+            .expect("another credential's packet is not this sweep's");
+        assert!(cf.deleted.lock().unwrap().is_empty());
+        assert!(captured.lock().unwrap().is_empty() && rotations.lock().unwrap().is_empty());
+
+        let cf = idle();
+        let restarter = FakeRestarter::live(cf.clone());
+        let (url, captured, rotations) = stub_sweep_api(vec![edited.clone()]).await;
+        let err = handler(url, cf.clone(), installed_secret("t-new"), restarter)
+            .invoke(&sweep_args(), &clock_ctx())
+            .await
+            .expect_err("an edited scope step is refused, never swept");
+        assert!(
+            err.to_string().contains(JOB) && err.to_string().contains(ELSEWHERE),
+            "{err}"
+        );
+        assert!(cf.deleted.lock().unwrap().is_empty());
+        assert!(captured.lock().unwrap().is_empty() && rotations.lock().unwrap().is_empty());
+
+        let cf = idle();
+        let restarter = FakeRestarter::live(cf.clone());
+        let good = packet_at_revoke(GOOD, CREDENTIAL, about_the_tunnel(), "", "ready");
+        let (url, _captured, rotations) = stub_sweep_api(vec![edited, good]).await;
+        handler(url, cf.clone(), installed_secret("t-new"), restarter)
+            .invoke(&sweep_args(), &clock_ctx())
+            .await
+            .expect_err("the edited one is still named");
+        assert_eq!(
+            cf.deleted.lock().unwrap().clone(),
+            vec!["t-old".to_string()]
+        );
+        let events = rotations.lock().unwrap().clone();
+        assert!(
+            !events.is_empty() && events.iter().all(|(_, e)| e["job_id"] == GOOD),
+            "{events:?}"
+        );
+    }
+
     /// An open-rotation read with no `data` array is no answer (backlog
     /// 37fc5837). The paged loop stopped on `got == 0` and returned NO
     /// ROTATIONS, so the clock door ACKed a sweep that looked at nothing
@@ -2828,7 +2936,7 @@ mod tests {
             "credential": "cloudflare-tunnel-credentials",
             "old_token": "boss-gcp-tunnel",
         });
-        let packet = packet_at_revoke(JOB, "bosspipeline", scope, "t-prev", "ready");
+        let packet = packet_at_revoke(JOB, CREDENTIAL, scope, "t-prev", "ready");
         let (jobs_url, captured, rotations) = stub_sweep_api(vec![packet]).await;
 
         let h = handler(jobs_url, cf.clone(), secrets, restarter);
@@ -2867,7 +2975,7 @@ mod tests {
         ]);
         let secrets = installed_secret("t-new");
         let restarter = FakeRestarter::live(cf.clone());
-        let packet = packet_at_revoke(JOB, "bosspipeline", about_the_tunnel(), "", "ready");
+        let packet = packet_at_revoke(JOB, CREDENTIAL, about_the_tunnel(), "", "ready");
         let (jobs_url, captured, rotations) = stub_sweep_api(vec![packet]).await;
 
         let h = handler(jobs_url, cf.clone(), secrets, restarter);
@@ -2904,7 +3012,7 @@ mod tests {
         ]);
         let secrets = installed_secret("t-new");
         let restarter = FakeRestarter::live(cf.clone());
-        let packet = packet_at_revoke(JOB, "bosspipeline", about_the_tunnel(), "t-new", "ready");
+        let packet = packet_at_revoke(JOB, CREDENTIAL, about_the_tunnel(), "t-new", "ready");
         let (jobs_url, _captured, _rotations) = stub_sweep_api(vec![packet]).await;
 
         let h = handler(jobs_url, cf.clone(), secrets, restarter);
@@ -2956,7 +3064,7 @@ mod tests {
         let cf = FakeCloudflare::with_tunnels(vec![tun("t-old", "boss-cluster-e202c7c3", 0)]);
         let secrets = Arc::new(FakeSecrets::default());
         let restarter = FakeRestarter::live(cf.clone());
-        let packet = packet_at_revoke(JOB, "bosspipeline", about_the_tunnel(), "", "ready");
+        let packet = packet_at_revoke(JOB, CREDENTIAL, about_the_tunnel(), "", "ready");
         let (jobs_url, captured, _rotations) = stub_sweep_api(vec![packet]).await;
 
         let h = handler(jobs_url, cf.clone(), secrets, restarter);

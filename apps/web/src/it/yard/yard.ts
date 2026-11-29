@@ -310,7 +310,7 @@ import type { Partition } from '@boss/web-kit/ui/packet-card';
 // The server-computed read model. The approach lane's verdict rows are
 // ITS lanes, not this lens's derivation — see [`approach`].
 import type { YardStatus } from './yard-status';
-import { fetchEvery } from '../../data/paginated';
+import { fetchEvery, jobsWindowUrl } from '../../data/paginated';
 import { readEnvelope } from '../../data/shape';
 export { isSim, partitionOf, PROTOCOL_PALETTE, protocolHue, redTrainsPhrase } from '@boss/web-kit/ui/packet-card';
 export type { Partition } from '@boss/web-kit/ui/packet-card';
@@ -1518,6 +1518,7 @@ async function fetchStationQueue(name: string): Promise<StationQueueEnvelope | n
  *  outside it still draws as "(car not in window)" (`toTrainRow`). The
  *  conductor's feed names its cars from the same read. */
 export const CARS_QUERY = '/api/jobs?kind=ship-a-change&closed_within=1';
+const TRAIN_WINDOW_URL = jobsWindowUrl('/api/jobs?kind=pr-train', 40, { full: true });
 
 export type YardRead =
   | Readonly<{ kind: 'ready'; data: YardState; observedAt: number }>
@@ -1545,7 +1546,7 @@ async function fetchYardOrThrow(): Promise<YardState> {
     // arrivals the board shows, AND the arrivals the ETA medians are
     // taken over — cancelled trains sit in the same list and would
     // otherwise crowd the samples out.
-    fetch('/api/jobs?kind=pr-train&limit=40&full=true'),
+    fetch(TRAIN_WINDOW_URL),
     // Load-bearing, like the trains: a car read that failed OR stopped
     // short of its total is no yard, never a yard missing cars. Whole
     // steps (`full=true`, backlog 9b473d4a): the floor reads the proof
@@ -1563,7 +1564,7 @@ async function fetchYardOrThrow(): Promise<YardState> {
     // longer reads it — that is `/api/yard/status`'s four lanes — so
     // these packets are held for the SIGNALS panel's stamps alone; 60 is
     // two days of heavy gating, which is the window a signal reads over.
-    fetch('/api/jobs?kind=gate-run&limit=60&full=true')
+    fetch(jobsWindowUrl('/api/jobs?kind=gate-run', 60, { full: true }))
       .then((r) => (r.ok ? (r.json() as Promise<{ data?: JobLite[] }>) : null))
       .then((b) => b?.data ?? [])
       .catch(() => [] as JobLite[]),
@@ -1588,7 +1589,7 @@ async function fetchYardOrThrow(): Promise<YardState> {
   ]);
   if (!tr.ok) throw new Error(`Train reading: HTTP ${tr.status}`);
   if (cars.kind !== 'ready') throw new Error(cars.kind === 'failed' ? cars.error : cars.why);
-  const trains = readEnvelope('/api/jobs?kind=pr-train&limit=40&full=true', await tr.json()).data as JobLite[];
+  const trains = readEnvelope(TRAIN_WINDOW_URL, await tr.json()).data as JobLite[];
   const ships = cars.data;
   return assembleYard(trains, ships, dockQueue, Date.now(), report, gateRuns, publishRequests, dayPage);
 }

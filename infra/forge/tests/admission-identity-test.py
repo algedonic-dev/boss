@@ -195,6 +195,11 @@ else:
                "state":"unavailable","history_verdict":"unavailable","reason":"client_version_unavailable"}
         if mode=="inner_unknown": value["reason"]="PRIVATE-DIAGNOSTIC"
         if mode=="inner_extra": value["raw"]="PRIVATE-DIAGNOSTIC"
+        if mode.startswith("inner_moved"):
+            value["reason"]="identity_method_changed"
+            value["moved_methods"]={"inner_moved":["operator","reader"],"inner_moved_private":["PRIVATE"],
+                                    "inner_moved_other_reason":["reader"]}.get(mode)
+            if mode=="inner_moved_other_reason": value["reason"]="client_version_unavailable"
         if mode=="inner_diagnostic": print("PRIVATE-DIAGNOSTIC",file=sys.stderr)
         text=json.dumps(value)
         if mode=="inner_duplicate": text=text[:-1]+',"reason":"client_version_unavailable"}'
@@ -250,7 +255,8 @@ else:
             for forbidden in ["dst=/tc", "dst=/kc", "--network host", " pull ", " create "]:
                 self.assertNotIn(forbidden, joined)
             for mode in ["stderr", "overflow", "raw", "failure", "same_bytes_replaced", "same_inode_restored", "changed",
-                         "inner_unavailable", "inner_unknown", "inner_extra", "inner_duplicate", "inner_malformed", "inner_diagnostic"]:
+                         "inner_unavailable", "inner_unknown", "inner_extra", "inner_duplicate", "inner_malformed", "inner_diagnostic",
+                         "inner_moved", "inner_moved_private", "inner_moved_other_reason"]:
                 binary.write_bytes(b"nonsecret-executable-fixture")
                 result = subprocess.run(["bash", str(door)], env=dict(environment, FIXTURE_MODE=mode),
                                         capture_output=True, check=False)
@@ -264,8 +270,14 @@ else:
                             "same_inode_restored": "identity_file_changed", "inner_unavailable": "client_version_unavailable",
                             "inner_unknown": "identity_report_unavailable", "inner_extra": "identity_report_unavailable",
                             "inner_duplicate": "identity_report_unavailable", "inner_malformed": "identity_report_unavailable",
-                            "inner_diagnostic": "native_read_diagnostic"}
+                            "inner_diagnostic": "native_read_diagnostic", "inner_moved": "identity_method_changed",
+                            "inner_moved_private": "identity_report_unavailable",
+                            "inner_moved_other_reason": "identity_report_unavailable"}
                 self.assertEqual(json.loads(result.stdout)["reason"], expected[mode])
+                # Design eaf0772b: the keys the container saw move reach the
+                # door's own output, which is what the ops packet records.
+                self.assertEqual(json.loads(result.stdout).get("moved_methods"),
+                                 ["operator", "reader"] if mode == "inner_moved" else None, mode)
             result = subprocess.run(["bash", str(door), "/arbitrary/path"], env=environment,
                                     capture_output=True, check=False)
             self.assertEqual(result.returncode, 4)
@@ -500,6 +512,85 @@ class Bound(unittest.TestCase):
                 source = fixture.forge / "admission-source.py"
                 source.write_bytes(source.read_bytes() + b"\n# replaced after this entry compiled it\n")
                 self.assertEqual(fixture.refused(call), "identity_method_changed")
+
+    def test_a_method_refusal_names_the_keys_that_moved(self):
+        """Design eaf0772b (backlog ff502049): a refused read says WHICH
+        METHODS keys moved, so the packet that records it names what to
+        re-read instead of leaving a person to re-derive it."""
+        def moved(fixture, call, **arguments):
+            with self.assertRaises(fixture.loaded.Unavailable) as caught:
+                call(**arguments)
+            return str(caught.exception), getattr(caught.exception, "moved_methods", None)
+        for boundary in ["host", "inside"]:
+            with self.subTest(boundary=boundary):
+                fixture = Scratch(self)
+                call = getattr(fixture, boundary)
+                self.assertEqual(call()["state"], "available")
+                source = fixture.forge / "admission-source.py"
+                source.write_bytes(source.read_bytes() + b"\n# replaced after this entry compiled it\n")
+                self.assertEqual(moved(fixture, call), ("identity_method_changed", ["source"]))
+        fixture = Scratch(self)
+        fixture.replace_same_bytes(fixture.target)
+        self.assertEqual(moved(fixture, fixture.host), ("identity_method_changed", ["identity"]))
+        # The container's report against the host's own hashes: exactly the
+        # keys that differ, sorted, and never a value from the report.
+        methods = d.method_hashes()
+        report = {"schema": d.SCHEMA, "scope": "installed_reader_identity", "state": "available",
+                  "history_verdict": "unavailable", "image_id": IMAGE, "talos_sha256": "c" * 64,
+                  "client": CLIENT, "methods": dict(methods, operator="0" * 64, identity="1" * 64)}
+        with self.assertRaises(d.Unavailable) as caught:
+            d.validate_report(json.dumps(report).encode(), IMAGE, methods)
+        self.assertEqual((str(caught.exception), caught.exception.moved_methods),
+                         ("identity_method_changed", ["identity", "operator"]))
+        # The host door's envelope carries them; nothing else rides along.
+        with patch.object(d, "host", side_effect=caught.exception), patch.object(d.sys, "argv", ["identity"]):
+            captured = io.StringIO()
+            with contextlib.redirect_stdout(captured):
+                self.assertEqual(d.main(), 4)
+        self.assertEqual(json.loads(captured.getvalue()), {
+            "schema": d.SCHEMA, "scope": "installed_reader_identity", "state": "unavailable",
+            "history_verdict": "unavailable", "reason": "identity_method_changed",
+            "moved_methods": ["identity", "operator"]})
+        # The container's own refusal crosses to the host only in its fixed
+        # shape: sorted, distinct METHODS keys, on this one reason.
+        envelope = {"schema": d.SCHEMA, "scope": "installed_reader_identity", "state": "unavailable",
+                    "history_verdict": "unavailable", "reason": "identity_method_changed",
+                    "moved_methods": ["operator", "reader"]}
+        self.assertEqual(d.validate_report(json.dumps(envelope).encode(), IMAGE, methods), envelope)
+        for changed in [["reader", "operator"], ["reader", "reader"], [], "reader", ["PRIVATE"], [1]]:
+            with self.subTest(moved=changed), self.assertRaises(d.Unavailable) as refused:
+                d.validate_report(json.dumps(dict(envelope, moved_methods=changed)).encode(), IMAGE, methods)
+            self.assertEqual(str(refused.exception), "identity_report_unavailable")
+        with self.assertRaises(d.Unavailable) as refused:
+            d.validate_report(json.dumps(dict(envelope, reason="client_version_unavailable")).encode(),
+                              IMAGE, methods)
+        self.assertEqual(str(refused.exception), "identity_report_unavailable")
+
+    def test_a_malformed_methods_field_names_no_moved_method(self):
+        """Review c89e18a4 (car acdf5e0f): a methods field that is not the
+        fixed METHODS key set of sha256 digests supplies no comparison
+        evidence, so it is refused as a malformed report and names no moved
+        method. Only a well-formed digest that differs is an observed move,
+        and only that key is named."""
+        methods = d.method_hashes()
+        report = {"schema": d.SCHEMA, "scope": "installed_reader_identity", "state": "available",
+                  "history_verdict": "unavailable", "image_id": IMAGE, "talos_sha256": "c" * 64,
+                  "client": CLIENT, "methods": methods}
+        self.assertEqual(d.validate_report(json.dumps(report).encode(), IMAGE, methods), report)
+        missing = {key: value for key, value in methods.items() if key != "operator"}
+        for malformed in [None, "PRIVATE", ["source"], 7, {}, missing,
+                          dict(methods, PRIVATE="0" * 64), dict(methods, operator="PRIVATE"),
+                          dict(methods, operator="0" * 63), dict(methods, operator="A" * 64),
+                          dict(methods, operator=None)]:
+            with self.subTest(methods=malformed), self.assertRaises(d.Unavailable) as refused:
+                d.validate_report(json.dumps(dict(report, methods=malformed)).encode(), IMAGE, methods)
+            self.assertEqual((str(refused.exception), getattr(refused.exception, "moved_methods", None)),
+                             ("identity_report_unavailable", None))
+        with self.assertRaises(d.Unavailable) as caught:
+            d.validate_report(json.dumps(dict(report, methods=dict(methods, operator="0" * 64))).encode(),
+                              IMAGE, methods)
+        self.assertEqual((str(caught.exception), caught.exception.moved_methods),
+                         ("identity_method_changed", ["operator"]))
 
     def test_image_changed_or_mismatched_is_refused(self):
         fixture = Scratch(self)

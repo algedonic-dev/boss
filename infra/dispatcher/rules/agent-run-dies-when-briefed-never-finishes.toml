@@ -1,0 +1,72 @@
+# A run left at `briefed` with `building` PENDING is a run that dies
+# (backlog 130ecb26, found by builder run e091c287 on f8bed383).
+#
+# THE CASE. `boss dispatch` prints the prompt, then completes `briefed`.
+# When that completion is refused after the prompt is out — the field
+# does not read back (e381689d), the completion loses its race past the
+# bound (deba68e8) — the verb keeps the run to be finished, because the
+# printed prompt names it, and prints the two writes that finish it.
+# If nobody runs them the run sits at `briefed` READY, `building`
+# PENDING behind it, and the work step it claimed held. Nothing aged
+# it: `agent-run-dies-when-building-is-silent` judges an OPEN
+# `building`, nothing judged `briefed`, and the reclaim waits for a
+# death. dispatch.rs said so in three places ("the silence clock ages
+# only an OPEN building, no rule ages `briefed`").
+#
+# THE SAME CLOCK, AIMED AT THE STEP THE RUN IS STUCK AT. Same handler,
+# same four-hour bound (2x `building`'s duration, pinned equal by
+# platform_bundle_agent_run.rs, so the `died` terminal's title, "silent
+# past twice the build's duration", stays true of this ending), same
+# progress guard. `while_open = "briefed"` makes the handler judge the
+# packet by `briefed` being open, and `step` names what it completes.
+#
+# WHY IT COMPLETES `died`, NOT `building`. `building` behind an open
+# `briefed` has an unresolved blocker, and the step PUT refuses it as
+# completed out of order. The `died` terminal is an `aborted` outcome,
+# which the server completes from any open state (fd0f92ae) — the same
+# door `boss dispatch` itself uses to end a run on `refused`
+# (end_run_refused). It writes `result = died` and the `aged_out`
+# measurement onto that terminal, `while_open = briefed` among it, so
+# the record says which step the run never got past.
+#
+# THE FLIP IS JUDGED ON `briefed`, AT THE WRITE (the review of car
+# 3cf75d5b). `died` is not the step judged, so a listing that read
+# `briefed` open licenses nothing once the executor completes it and
+# starts `building`. The flip names `briefed` in the jobs API's
+# watched-step header and lands only while `briefed` is still open,
+# under the write's own lock; refused, the run is left alone and the
+# evidence merged onto `died` is put back as it was read — each key
+# only while it still reads as the clock wrote it, so a value another
+# writer landed in between stays theirs (reviewer run 8daca533).
+#
+# `died`, NOT `refused`. `refused` is written by a hand that is present
+# and can release the step in the same breath; this is a clock that
+# observed silence, which is what `died` means. And it is what the
+# reclaim reads: `an-abandoned-step-is-reclaimed-when-its-unbriefed-run-
+# died` frees the claimed work step two hours after this death, the
+# same split into two facts at two bounds the building pair keeps.
+#
+# THE GUARD STAYS. A gate born linked to this run, queued, launched
+# inside the bound or open, defers the death exactly as it does for a
+# silent build. A run whose gate went GREEN while `briefed` was open is
+# deferred too and still cannot land (the landing rule completes an
+# OPEN `building`); that residue is named on this car's excludes.
+#
+# Idempotent by construction: a completed `died` closes the run, and
+# the next tick finds no open run to judge.
+[[rule]]
+name = "agent-run-dies-when-briefed-never-finishes"
+why = """
+A TIMER, the standing exemption: the condition is a run whose briefed
+step was NOT completed, and no event says "four hours passed with the
+prompt printed and the run never started". Measured on origin/main
+0566d48a (backlog 130ecb26): dispatch.rs and dispatch_launch.rs each
+state that no rule ages `briefed` with `building` pending, and the
+building clock reaches only an open `building`. It adds no routing: one
+firing ends every such run on its own `died` terminal.
+"""
+version = 1
+schedule = { cadence = "hourly", anchor_date = "2026-11-14" }
+[[rule.do]]
+handler = "jobs.age_out_step"
+args = { kind = "\"agent-run\"", step = "\"died\"", while_open = "\"briefed\"", hours = "\"4\"", done_metadata = '"{\"result\": \"died\"}"', unless_linked_job_proves_progress = '"{\"kind\":\"gate-run\",\"link\":\"agent_run\",\"started_step\":\"launched\",\"live_step\":\"record-verdict\",\"success_step\":\"green\",\"metadata_formats\":{\"branch\":\"nonblank\",\"sha\":\"git-sha\",\"launched_at\":\"timestamp\"},\"queued_formats\":{\"branch\":\"nonblank\",\"sha\":\"git-sha\",\"queued_at\":\"timestamp\"}}"' }

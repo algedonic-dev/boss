@@ -16,7 +16,10 @@
 //!   sentence and asserting it reaches nothing. Then it prints the
 //!   session's working window, read off the packet by `boss session
 //!   window` (backlog 37e3295c) — the one line it puts on the model's
-//!   context, so the session's end comes from the record.
+//!   context, so the session's end comes from the record. A packet the
+//!   clock has already ended gets a successor first, and the beat goes
+//!   there (backlog 75c13c8f) — the open continuation already naming it
+//!   when there is one, filed only when there is not (backlog 1dee1804).
 //! - `agent-start.sh` pipes a PreToolUse payload into `boss dispatch
 //!   <session> --from-hook`, prints the verb's stdout (the updatedInput
 //!   answer) and nothing else, and stores the run id the verb names
@@ -74,6 +77,17 @@ impl Fixture {
     /// the real confirmation line, and `dispatch --from-hook` with an
     /// updatedInput answer on stdout and the run line on stderr. With
     /// `fails`, every call exits 1 after recording.
+    ///
+    /// Each call claims its record directory with `mkdir`, which is
+    /// atomic, so two hooks running at once never share a slot: the
+    /// count a `ls | wc -l` took could hand both the same number, and
+    /// the concurrent-prompt pin below would then read one filing where
+    /// two were made. With a `filed-distinct` file present, `job file`
+    /// answers an id of its own per call — the real verb never hands
+    /// two filings one id (review of car 8e841219). With a `patch-hold`
+    /// directory present, the first `job patch` stops before it reads the
+    /// file it was handed, until `patch-hold/release` is there (thirty
+    /// seconds at most).
     fn stub_boss(&self, fails: bool) {
         let log = self.root.join("boss-calls");
         let exit = if fails { "exit 1" } else { "exit 0" };
@@ -81,15 +95,21 @@ impl Fixture {
             &self.bin.join("boss"),
             &format!(
                 "#!/usr/bin/env bash\n\
-                 n=$(ls \"{log}\" 2>/dev/null | wc -l)\n\
-                 d=\"{log}/$n\"; mkdir -p \"$d\"\n\
+                 mkdir -p \"{log}\"; n=0\n\
+                 until mkdir \"{log}/$n\" 2>/dev/null; do n=$((n + 1)); done\n\
+                 d=\"{log}/$n\"\n\
                  for a in \"$@\"; do printf '%s\\0' \"$a\"; done > \"$d/argv\"\n\
                  printf '%s' \"${{BOSS_SESSION_AGENT_DEFINITIONS:-}}\" > \"$d/definitions_env\"\n\
                  cat > \"$d/stdin\"\n\
+                 if [ \"$2\" = patch ] && mkdir \"{hold}/taken\" 2>/dev/null; then\n\
+                   i=0; while [ ! -e \"{hold}/release\" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done\n\
+                 fi\n\
                  [ \"$2\" = patch ] && cp \"$4\" \"$d/body\"\n\
                  {exit_early}\n\
+                 filed=$(cat \"{filed}\" 2>/dev/null || echo {SESSION})\n\
+                 [ -e \"{distinct}\" ] && filed=$(printf '9c0d1e2f-0000-4000-8000-%012d' \"$n\")\n\
                  case \"$1 $2\" in\n\
-                   'job file') echo 'boss job: filed {SESSION}  \"Session: emp-david on boss-dev-0\" — confirmed by reading it back' ;;\n\
+                   'job file') echo \"boss job: filed $filed  \\\"Session: emp-david on boss-dev-0\\\" — confirmed by reading it back\" ;;\n\
                    'session window') echo '{WINDOW_LINE}' ;;\n\
                    'dispatch {SESSION}'|'dispatch -') \n\
                       if grep -q Packet: \"$d/stdin\"; then\n\
@@ -101,26 +121,51 @@ impl Fixture {
                  esac\n\
                  exit 0\n",
                 log = log.display(),
+                hold = self.root.join("patch-hold").display(),
+                filed = self.root.join("filed-id").display(),
+                distinct = self.root.join("filed-distinct").display(),
                 exit_early = if fails { exit } else { ":" },
             ),
         );
+        // `get-answer.<id>` answers a GET of that one packet, ahead of
+        // `get-answer` for any — `<id>` is the path's last segment, so
+        // a list read's query is part of it — and `get-answer.<id>.fails`
+        // makes that one GET fail. With `get-barrier` present, a GET of a
+        // packet answered by its own file waits — up to two seconds —
+        // until a second hook's GET of the same packet has arrived: the
+        // interleaving the review of car 8e841219 reproduced, two
+        // prompts each reading the one ended packet before either
+        // remembers a successor.
         let api_log = self.root.join("api-calls");
         write_exec(
             &self.bin.join("boss-api"),
             &format!(
                 "#!/usr/bin/env bash\n\
-                 n=$(ls \"{log}\" 2>/dev/null | wc -l)\n\
-                 d=\"{log}/$n\"; mkdir -p \"$d\"\n\
+                 mkdir -p \"{log}\"; n=0\n\
+                 until mkdir \"{log}/$n\" 2>/dev/null; do n=$((n + 1)); done\n\
+                 d=\"{log}/$n\"\n\
                  for a in \"$@\"; do printf '%s\\0' \"$a\"; done > \"$d/argv\"\n\
                  [ -n \"$3\" ] && cp \"$3\" \"$d/body\"\n\
                  printf '%s' \"${{BOSS_DOOR_FRESHNESS:-}}\" > \"$d/freshness\"\n\
                  {exit_early}\n\
                  case \"$1\" in\n\
-                   GET) printf '%s' '{{\"id\":\"{SESSION}\",\"kind\":\"work-session\",\"steps\":[{{\"id\":\"st-opened\",\"spec_slug\":\"opened\",\"status\":\"completed\"}},{{\"id\":\"st-active\",\"spec_slug\":\"active\",\"status\":\"ready\",\"metadata\":{{\"authority_role\":\"platform-admin\"}}}}]}}' ;;\n\
+                   GET) if [ -e \"{get_fails}\" ]; then echo 'HTTP:503' >&2; exit 1; fi\n\
+                        one=\"{get_answer}.${{2##*/}}\"\n\
+                        if [ -e \"$one.fails\" ]; then echo 'HTTP:503' >&2; exit 1; fi\n\
+                        if [ -s \"$one\" ] && [ -e \"{barrier}\" ]; then\n\
+                          : > \"{barrier}.$$\"; i=0\n\
+                          while [ \"$(ls \"{barrier}\".* | wc -l)\" -lt 2 ] && [ $i -lt 20 ]; do sleep 0.1; i=$((i + 1)); done\n\
+                        fi\n\
+                        if [ -s \"$one\" ]; then cat \"$one\"\n\
+                        elif [ -s \"{get_answer}\" ]; then cat \"{get_answer}\"; else\n\
+                        printf '%s' '{{\"id\":\"{SESSION}\",\"kind\":\"work-session\",\"status\":\"open\",\"steps\":[{{\"id\":\"st-opened\",\"spec_slug\":\"opened\",\"status\":\"completed\"}},{{\"id\":\"st-active\",\"spec_slug\":\"active\",\"status\":\"ready\",\"metadata\":{{\"authority_role\":\"platform-admin\"}}}}]}}'; fi ;;\n\
                  esac\n\
                  echo 'HTTP:200' >&2\n\
                  exit 0\n",
                 log = api_log.display(),
+                get_fails = self.root.join("get-fails").display(),
+                get_answer = self.root.join("get-answer").display(),
+                barrier = self.root.join("get-barrier").display(),
                 exit_early = if fails { exit } else { ":" },
             ),
         );
@@ -238,6 +283,65 @@ impl Fixture {
             String::from_utf8_lossy(&out.stderr).into_owned(),
         )
     }
+
+    /// What the stub `boss-api` answers a GET whose last path segment
+    /// (query included) is `tail`.
+    fn answer(&self, tail: &str, body: &str) {
+        std::fs::write(self.root.join(format!("get-answer.{tail}")), body).unwrap();
+    }
+
+    /// The record a heartbeat reads when nothing continues `ended`, filed
+    /// by `owner`: an agents registry that ties nothing to `owner`, the
+    /// control read holding the ended packet itself, and each of the
+    /// three link reads whole and empty — a CONFIRMED absence, the one
+    /// answer that may file a successor (review b138eb0e, finding 2).
+    fn no_continuation(&self, ended: &str, owner: &str) {
+        self.answer("agents", r#"{"data":[],"total":0}"#);
+        self.answer(
+            &filed_by(owner),
+            &format!(
+                r#"{{"total":3,"data":[{{"id":"{ended}","status":"closed","metadata":{{"opened_by":"{owner}"}}}}]}}"#
+            ),
+        );
+        for key in LINK_KEYS {
+            self.answer(&naming(key, ended), r#"{"total":0,"data":[]}"#);
+        }
+    }
+}
+
+/// The three keys a work-session names its predecessor under today
+/// (lib.sh `adopt_successor`).
+const LINK_KEYS: [&str; 3] = ["previous_session", "predecessor", "previous_work_session"];
+
+/// `s` percent-encoded the way jq's `@uri` encodes it: every byte but
+/// the unreserved ones, upper-case hex.
+fn uri(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+/// The list read of the open work-sessions naming `ended` under `key`.
+fn naming(key: &str, ended: &str) -> String {
+    format!(
+        "jobs?kind=work-session&status=open&limit=50&metadata={}",
+        uri(&format!(r#"{{"{key}":"{ended}"}}"#))
+    )
+}
+
+/// The control read: one work-session `owner` filed, which the ended
+/// packet itself guarantees exists.
+fn filed_by(owner: &str) -> String {
+    format!(
+        "jobs?kind=work-session&limit=1&metadata={}",
+        uri(&format!(r#"{{"opened_by":"{owner}"}}"#))
+    )
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -479,6 +583,1004 @@ fn prompt_submit_heartbeats_without_the_prompt_text() {
     }
 }
 
+/// A LIVE SESSION ON AN ENDED PACKET OPENS ITS SUCCESSOR (backlog
+/// 75c13c8f). Measured 2026-11-17: the clock rule ended work-session
+/// 48c007cc at 14:02Z after 6.9 h without a prompt, and from 14:45Z
+/// the same session's heartbeats landed on the closed packet — 18 by
+/// 15:58Z — while every reader saw a session that had ended; 19d78f83
+/// the same from 01:06Z. A closed packet is never reopened, so the
+/// heartbeat that finds its packet's `active` step no longer open files
+/// a successor (the same filing SessionStart does, `source =
+/// successor`, `predecessor` naming the old packet), points the old
+/// packet at it, remembers it, and beats THERE; the next prompt beats
+/// the successor and files nothing.
+#[test]
+fn a_heartbeat_on_an_ended_packet_opens_its_successor() {
+    const SUCCESSOR: &str = "9c0d1e2f-0000-4000-8000-00000000beef";
+    let f = Fixture::new("successor");
+    f.stub_boss(false);
+    let s = f.state.join("s-1");
+    std::fs::create_dir_all(&s).unwrap();
+    std::fs::write(s.join("packet"), format!("{SESSION}\n")).unwrap();
+    std::fs::write(s.join("prompts"), "253\n").unwrap();
+    // The packet as the clock left it: closed, `active` completed silent.
+    std::fs::write(
+        f.root.join("get-answer"),
+        format!(
+            r#"{{"id":"{SESSION}","kind":"work-session","status":"closed","metadata":{{"opened_by":"emp-david"}},"steps":[{{"id":"st-opened","spec_slug":"opened","status":"completed"}},{{"id":"st-active","spec_slug":"active","status":"completed","metadata":{{"ended":"silent"}}}},{{"id":"st-ended","spec_slug":"ended","status":"completed"}}]}}"#
+        ),
+    )
+    .unwrap();
+    f.no_continuation(SESSION, "emp-david");
+    std::fs::write(f.root.join("filed-id"), SUCCESSOR).unwrap();
+    let payload = r#"{"session_id":"s-1","cwd":"/work/boss","hook_event_name":"UserPromptSubmit","prompt":"hi"}"#;
+    let (code, out, err) = f.run("prompt-submit.sh", payload, true);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out,
+        format!("{WINDOW_LINE}\n"),
+        "stdout is the window line only"
+    );
+    assert!(
+        err.contains(SESSION) && err.contains(SUCCESSOR),
+        "the journal names both packets: {err}"
+    );
+
+    let calls = f.calls("boss-calls");
+    let argvs: Vec<&[String]> = calls.iter().map(|(a, _)| a.as_slice()).collect();
+    assert_eq!(argvs.len(), 4, "file, point, beat, window: {argvs:?}");
+    assert_eq!(&argvs[0][..4], ["job", "file", "--kind", "work-session"]);
+    let title = argvs[0]
+        .iter()
+        .position(|a| a == "--title")
+        .map(|i| argvs[0][i + 1].clone())
+        .expect("--title");
+    assert!(
+        title.ends_with(&format!("(successor of {})", &SESSION[..8])),
+        "{title}"
+    );
+    let md_path = argvs[0]
+        .iter()
+        .position(|a| a == "--metadata")
+        .map(|i| argvs[0][i + 1].clone())
+        .expect("--metadata <file>");
+    let md: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(md_path).expect("metadata file"))
+            .expect("metadata is JSON");
+    assert_eq!(md["predecessor"], SESSION);
+    assert_eq!(md["source"], "successor");
+    assert_eq!(md["session_id"], "s-1");
+    assert_eq!(md["actor"], "emp-david");
+    assert_eq!(md["prompt_count"], 0);
+
+    assert_eq!(
+        &argvs[1][..3],
+        ["job", "patch", SESSION],
+        "the old packet points on"
+    );
+    let pointer: serde_json::Value = serde_json::from_str(&calls[1].1).expect("JSON");
+    assert_eq!(pointer, serde_json::json!({ "successor": SUCCESSOR }));
+
+    assert_eq!(
+        &argvs[2][..3],
+        ["job", "patch", SUCCESSOR],
+        "the beat lands on the successor"
+    );
+    let beat: serde_json::Value = serde_json::from_str(&calls[2].1).expect("JSON");
+    assert_eq!(
+        beat["prompt_count"], 1,
+        "the successor counts from its own start"
+    );
+    assert_eq!(argvs[3], ["session", "window", SUCCESSOR]);
+    assert_eq!(
+        std::fs::read_to_string(s.join("packet")).unwrap().trim(),
+        SUCCESSOR,
+        "the session remembers its successor, so SessionEnd and dispatch find it"
+    );
+
+    // The successor is live: the next prompt beats it and files nothing.
+    std::fs::remove_file(f.root.join("get-answer")).unwrap();
+    let (code, _, err) = f.run("prompt-submit.sh", payload, true);
+    assert_eq!(code, 0, "{err}");
+    let calls = f.calls("boss-calls");
+    assert_eq!(calls.len(), 6, "{calls:?}");
+    assert_eq!(&calls[4].0[..3], ["job", "patch", SUCCESSOR]);
+    let beat: serde_json::Value = serde_json::from_str(&calls[4].1).expect("JSON");
+    assert_eq!(beat["prompt_count"], 2);
+}
+
+/// A packet the door cannot read is not judged ended: the heartbeat
+/// goes to the packet the session remembers and nothing is filed — an
+/// unreadable answer is not a licence to open a second session.
+#[test]
+fn a_heartbeat_that_cannot_read_its_packet_files_no_successor() {
+    let f = Fixture::new("unread");
+    f.stub_boss(false);
+    let s = f.state.join("s-1");
+    std::fs::create_dir_all(&s).unwrap();
+    std::fs::write(s.join("packet"), format!("{SESSION}\n")).unwrap();
+    std::fs::write(f.root.join("get-fails"), "").unwrap();
+    let payload = r#"{"session_id":"s-1","cwd":"/work/boss","hook_event_name":"UserPromptSubmit","prompt":"hi"}"#;
+    let (code, _, err) = f.run("prompt-submit.sh", payload, true);
+    assert_eq!(code, 0, "{err}");
+    let calls = f.calls("boss-calls");
+    assert_eq!(
+        calls.len(),
+        2,
+        "a beat and a window, nothing filed: {calls:?}"
+    );
+    assert_eq!(&calls[0].0[..3], ["job", "patch", SESSION]);
+    assert!(
+        f.calls("api-calls").iter().any(|(a, _)| a[0] == "GET"),
+        "the packet was asked for"
+    );
+}
+
+/// TWO PROMPTS AT ONCE ON AN ENDED PACKET OPEN ONE SUCCESSOR (review of
+/// car 8e841219, run 0789f632, 2026-11-18). Reproduced against the car
+/// at 6a95ad46: two prompt hooks each read the one ended packet, each
+/// filed a successor and beat it, and the session remembered only the
+/// last — so the other stood open on the record with nothing that would
+/// ever end it but the clock, and SessionEnd and dispatch could not see
+/// it. The read, the filing and the remembering are one transition the
+/// session owns: the second hook waits for the first, reads the packet
+/// the session remembers NOW, finds the successor open, and beats it.
+/// The stub holds the first GET of the ended packet until a second one
+/// arrives (two seconds at most), so the interleaving the review
+/// measured is what this test runs whenever the hook permits it.
+#[test]
+fn two_prompts_at_once_on_an_ended_packet_open_one_successor() {
+    let f = Fixture::new("successor-race");
+    f.stub_boss(false);
+    let s = f.state.join("s-1");
+    std::fs::create_dir_all(&s).unwrap();
+    std::fs::write(s.join("packet"), format!("{SESSION}\n")).unwrap();
+    std::fs::write(
+        f.root.join(format!("get-answer.{SESSION}")),
+        format!(
+            r#"{{"id":"{SESSION}","kind":"work-session","status":"closed","metadata":{{"opened_by":"emp-david"}},"steps":[{{"id":"st-opened","spec_slug":"opened","status":"completed"}},{{"id":"st-active","spec_slug":"active","status":"completed","metadata":{{"ended":"silent"}}}},{{"id":"st-ended","spec_slug":"ended","status":"completed"}}]}}"#
+        ),
+    )
+    .unwrap();
+    f.no_continuation(SESSION, "emp-david");
+    std::fs::write(f.root.join("filed-distinct"), "").unwrap();
+    std::fs::write(f.root.join("get-barrier"), "").unwrap();
+    let payload = r#"{"session_id":"s-1","cwd":"/work/boss","hook_event_name":"UserPromptSubmit","prompt":"hi"}"#;
+    let results = std::thread::scope(|t| {
+        let a = t.spawn(|| f.run("prompt-submit.sh", payload, true));
+        let b = t.spawn(|| f.run("prompt-submit.sh", payload, true));
+        [a.join().expect("hook a"), b.join().expect("hook b")]
+    });
+    for (code, _, err) in &results {
+        assert_eq!(*code, 0, "{err}");
+    }
+
+    let calls = f.calls("boss-calls");
+    let filings: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, (argv, _))| argv.len() > 1 && argv[..2] == ["job", "file"])
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        filings.len(),
+        1,
+        "one ended packet, one successor — every filing is a session on the record: {calls:?}"
+    );
+    let successor = format!("9c0d1e2f-0000-4000-8000-{:012}", filings[0]);
+    assert_eq!(
+        std::fs::read_to_string(s.join("packet")).unwrap().trim(),
+        successor,
+        "the session remembers the one successor it filed"
+    );
+    let pointers: Vec<&str> = calls
+        .iter()
+        .filter(|(argv, body)| argv.len() > 2 && argv[1] == "patch" && body.contains("successor"))
+        .map(|(argv, _)| argv[2].as_str())
+        .collect();
+    assert_eq!(pointers, [SESSION], "the ended packet points on once");
+    let mut beats: Vec<(String, u64)> = calls
+        .iter()
+        .filter(|(argv, body)| {
+            argv.len() > 2 && argv[1] == "patch" && body.contains("last_active_at")
+        })
+        .map(|(argv, body)| {
+            let v: serde_json::Value = serde_json::from_str(body).expect("JSON");
+            (
+                argv[2].clone(),
+                v["prompt_count"].as_u64().expect("prompt_count"),
+            )
+        })
+        .collect();
+    beats.sort_by_key(|(_, n)| *n);
+    assert_eq!(
+        beats,
+        [(successor.clone(), 1), (successor.clone(), 2)],
+        "both prompts beat the one successor, counted in turn"
+    );
+}
+
+/// AN ENDED PACKET'S OPEN CONTINUATION IS ADOPTED, NOT DUPLICATED
+/// (backlog 1dee1804, the behaviour 8228e66b asked for and car b007e3e3
+/// carried, which never landed). A session's successor is not always
+/// the hook's to file: `boss handoff` refuses a closed session and
+/// sends its writer to "open a successor naming it as previous_session"
+/// (handoff.rs; infra/dev/drain.md), and work-session 05b08868 stood
+/// open on 2026-11-27 naming its predecessor that way. Continuation
+/// c8918260 (2026-10-24) aged out six hours after it opened because no
+/// heartbeat ever reached it; until this, a heartbeat on its ended
+/// predecessor filed a SECOND successor beside it, so the continuation
+/// holding the handoff still aged out. The hook now asks for the open
+/// work-sessions naming the ended packet under each of the three link
+/// keys written today (`previous_session` by hand, `predecessor` by
+/// this hook, `previous_work_session` by the 10-24 continuation) and
+/// adopts the newest one the same filer opened: no filing, the old
+/// packet points at it, and the beat lands there.
+///
+/// WHO "THE SAME FILER" IS (review b138eb0e, finding 1): `opened_by`,
+/// which admission stamps from the signed caller and no PATCH may set
+/// (opened_by.rs; jobs.rs refuses the key) — never `metadata.actor`, a
+/// free string any writer may PATCH. THEIRS below names the ended
+/// packet, carries this session's `actor` and is the newest, and is
+/// still another filer's. And the count (finding 3): the adopted
+/// continuation keeps the prompts it already holds, so the beat is its
+/// count plus one — not this session's local count, and never a reset
+/// to 1 that would write a smaller number over a larger one.
+#[test]
+fn a_heartbeat_on_an_ended_packet_adopts_its_open_continuation() {
+    const MINE: &str = "c8918260-665a-4aa6-814f-99bd07db9d57";
+    const OLDER: &str = "c8918260-0000-4000-8000-0000000000aa";
+    const THEIRS: &str = "c8918260-0000-4000-8000-0000000000bb";
+    let f = Fixture::new("adopt");
+    f.stub_boss(false);
+    let s = f.state.join("s-1");
+    std::fs::create_dir_all(&s).unwrap();
+    std::fs::write(s.join("packet"), format!("{SESSION}\n")).unwrap();
+    std::fs::write(s.join("prompts"), "7\n").unwrap();
+    f.answer(
+        SESSION,
+        &format!(
+            r#"{{"id":"{SESSION}","kind":"work-session","status":"closed","metadata":{{"actor":"emp-david","opened_by":"emp-david"}},"steps":[{{"id":"st-opened","spec_slug":"opened","status":"completed"}},{{"id":"st-active","spec_slug":"active","status":"completed","metadata":{{"ended":"silent"}}}}]}}"#
+        ),
+    );
+    f.no_continuation(SESSION, "emp-david");
+    f.answer(
+        &naming("previous_session", SESSION),
+        &format!(
+            r#"{{"total":2,"data":[
+              {{"id":"{THEIRS}","kind":"work-session","status":"open","metadata":{{"actor":"emp-david","opened_by":"agent-codex","previous_session":"{SESSION}","last_active_at":"2026-11-27T22:00:00Z","prompt_count":90}}}},
+              {{"id":"{MINE}","kind":"work-session","status":"open","metadata":{{"opened_by":"emp-david","previous_session":"{SESSION}","last_active_at":"2026-11-27T21:00:00Z","prompt_count":41}}}}
+            ]}}"#
+        ),
+    );
+    f.answer(
+        &naming("predecessor", SESSION),
+        &format!(
+            r#"{{"total":1,"data":[{{"id":"{OLDER}","kind":"work-session","status":"open","metadata":{{"opened_by":"emp-david","predecessor":"{SESSION}","last_active_at":"2026-11-27T20:00:00Z","prompt_count":3}}}}]}}"#
+        ),
+    );
+    let payload = r#"{"session_id":"s-1","cwd":"/work/boss","hook_event_name":"UserPromptSubmit","prompt":"hi"}"#;
+    let (code, out, err) = f.run("prompt-submit.sh", payload, true);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out,
+        format!("{WINDOW_LINE}\n"),
+        "stdout is the window line only"
+    );
+    assert!(
+        err.contains(SESSION) && err.contains(MINE) && err.contains("adopted"),
+        "the journal names both packets and the adoption: {err}"
+    );
+
+    let calls = f.calls("boss-calls");
+    let argvs: Vec<&[String]> = calls.iter().map(|(a, _)| a.as_slice()).collect();
+    assert!(
+        !argvs
+            .iter()
+            .any(|a| a.len() > 1 && a[..2] == ["job", "file"]),
+        "a continuation already open is not filed again: {argvs:?}"
+    );
+    assert_eq!(argvs.len(), 3, "point, beat, window: {argvs:?}");
+    assert_eq!(
+        &argvs[0][..3],
+        ["job", "patch", SESSION],
+        "the old packet points on"
+    );
+    let pointer: serde_json::Value = serde_json::from_str(&calls[0].1).expect("JSON");
+    assert_eq!(pointer, serde_json::json!({ "successor": MINE }));
+    assert_eq!(
+        &argvs[1][..3],
+        ["job", "patch", MINE],
+        "the beat lands on the newest continuation this filer opened, never one another filer opened under this actor's name"
+    );
+    let beat: serde_json::Value = serde_json::from_str(&calls[1].1).expect("JSON");
+    assert_eq!(
+        beat["prompt_count"], 42,
+        "the adopted continuation keeps the 41 prompts it holds and counts this one"
+    );
+    assert_eq!(argvs[2], ["session", "window", MINE]);
+    assert_eq!(
+        std::fs::read_to_string(s.join("packet")).unwrap().trim(),
+        MINE,
+        "the session remembers the continuation it adopted"
+    );
+}
+
+/// AN ALIAS IS THE SAME FILER ONLY BY THE REGISTRY'S SAY (review
+/// b138eb0e, finding 1). One agent signs under its registry id and its
+/// login — `GET /api/jobs/assignments?for=me` expands one to the other
+/// the same way (me.rs) — so a continuation a session opened through
+/// the website, stamped with the login, is that agent's. The hook reads
+/// the agents registry whole and counts as the filer exactly the ids
+/// the row holding the ended packet's `opened_by` ties together.
+#[test]
+fn a_continuation_opened_under_the_filers_registered_alias_is_adopted() {
+    const MINE: &str = "c8918260-0000-4000-8000-0000000000cc";
+    let f = Fixture::new("adopt-alias");
+    f.stub_boss(false);
+    let s = f.state.join("s-1");
+    std::fs::create_dir_all(&s).unwrap();
+    std::fs::write(s.join("packet"), format!("{SESSION}\n")).unwrap();
+    f.answer(
+        SESSION,
+        &format!(
+            r#"{{"id":"{SESSION}","kind":"work-session","status":"closed","metadata":{{"opened_by":"agent-claude-b"}},"steps":[{{"id":"st-active","spec_slug":"active","status":"completed"}}]}}"#
+        ),
+    );
+    f.no_continuation(SESSION, "agent-claude-b");
+    f.answer(
+        "agents",
+        r#"{"total":2,"data":[{"id":"agent-codex","aliases":["codex@algedonic.dev"]},{"id":"agent-claude-b","aliases":["claude-b@algedonic.dev"]}]}"#,
+    );
+    f.answer(
+        &naming("previous_work_session", SESSION),
+        &format!(
+            r#"{{"total":1,"data":[{{"id":"{MINE}","status":"open","metadata":{{"opened_by":"claude-b@algedonic.dev","previous_work_session":"{SESSION}"}}}}]}}"#
+        ),
+    );
+    let payload = r#"{"session_id":"s-1","cwd":"/work/boss","hook_event_name":"UserPromptSubmit","prompt":"hi"}"#;
+    let (code, _, err) = f.run("prompt-submit.sh", payload, true);
+    assert_eq!(code, 0, "{err}");
+    let calls = f.calls("boss-calls");
+    assert!(
+        !calls
+            .iter()
+            .any(|(a, _)| a.len() > 1 && a[..2] == ["job", "file"]),
+        "{calls:?}"
+    );
+    assert_eq!(&calls[1].0[..3], ["job", "patch", MINE], "{calls:?}");
+    let beat: serde_json::Value = serde_json::from_str(&calls[1].1).expect("JSON");
+    assert_eq!(
+        beat["prompt_count"], 1,
+        "a continuation holding no count starts at this prompt"
+    );
+}
+
+/// A LOOKUP THAT CANNOT SAY "NONE" FILES NOTHING (review b138eb0e,
+/// finding 2; builder rule 21.2). Only a CONFIRMED absence — every read
+/// whole, the control read seeing the ended packet's own filer, and an
+/// owner on every row — may file a successor: anything less could be
+/// the continuation unread, and a fresh successor beside it is the
+/// defect this car repairs. The car under review filed on each of these;
+/// the first is its own `a_short_read_…` fixture, whose short page HELD
+/// the continuation. Each case adopts nothing, files nothing, and beats
+/// the packet the session remembers, as a heartbeat did before a
+/// successor existed — the next prompt asks again.
+#[test]
+fn a_lookup_that_cannot_confirm_absence_files_no_successor() {
+    const MINE: &str = "c8918260-665a-4aa6-814f-99bd07db9d57";
+    let mine = |key: &str, opened_by: &str| {
+        format!(
+            r#"{{"id":"{MINE}","status":"open","metadata":{{"actor":"emp-david",{opened_by}"{key}":"{SESSION}"}}}}"#
+        )
+    };
+    let ended_by = |md: &str| {
+        format!(
+            r#"{{"id":"{SESSION}","kind":"work-session","status":"closed","metadata":{md},"steps":[{{"id":"st-active","spec_slug":"active","status":"completed"}}]}}"#
+        )
+    };
+    type Case = (&'static str, Box<dyn Fn(&Fixture)>);
+    let cases: Vec<Case> = vec![
+        (
+            "a short page holding the continuation",
+            Box::new(move |f| {
+                f.answer(
+                    &naming("previous_session", SESSION),
+                    &format!(
+                        r#"{{"total":2,"data":[{}]}}"#,
+                        mine("previous_session", r#""opened_by":"emp-david","#)
+                    ),
+                )
+            }),
+        ),
+        (
+            "a link read that failed",
+            Box::new(|f| f.answer(&format!("{}.fails", naming("predecessor", SESSION)), "x")),
+        ),
+        (
+            "a link read that is not a list",
+            Box::new(|f| {
+                f.answer(
+                    &naming("previous_work_session", SESSION),
+                    r#"{"error":"x"}"#,
+                )
+            }),
+        ),
+        (
+            "a link read whose rows ignore the filter",
+            Box::new(|f| {
+                f.answer(
+                    &naming("predecessor", SESSION),
+                    r#"{"total":1,"data":[{"id":"0d0d0d0d-0000-4000-8000-000000000000","status":"open","metadata":{"opened_by":"emp-david"}}]}"#,
+                )
+            }),
+        ),
+        (
+            "an agents registry that could not be read",
+            Box::new(|f| f.answer("agents.fails", "x")),
+        ),
+        (
+            "an agents registry read short",
+            Box::new(|f| f.answer("agents", r#"{"total":5,"data":[]}"#)),
+        ),
+        (
+            "a control read that sees none of the filer's sessions",
+            Box::new(|f| f.answer(&filed_by("emp-david"), r#"{"total":0,"data":[]}"#)),
+        ),
+        (
+            "an ended packet whose filer is not on record",
+            Box::new(move |f| {
+                f.answer(SESSION, &ended_by(r#"{"actor":"emp-david"}"#));
+                f.answer(
+                    &naming("previous_session", SESSION),
+                    &format!(r#"{{"total":1,"data":[{}]}}"#, mine("previous_session", "")),
+                )
+            }),
+        ),
+        (
+            "a continuation whose filer is not on record",
+            Box::new(move |f| {
+                f.answer(
+                    &naming("previous_session", SESSION),
+                    &format!(r#"{{"total":1,"data":[{}]}}"#, mine("previous_session", "")),
+                )
+            }),
+        ),
+    ];
+    for (i, (case, plant)) in cases.iter().enumerate() {
+        let f = Fixture::new(&format!("adopt-undetermined-{i}"));
+        f.stub_boss(false);
+        let s = f.state.join("s-1");
+        std::fs::create_dir_all(&s).unwrap();
+        std::fs::write(s.join("packet"), format!("{SESSION}\n")).unwrap();
+        f.answer(SESSION, &ended_by(r#"{"opened_by":"emp-david"}"#));
+        f.no_continuation(SESSION, "emp-david");
+        std::fs::write(
+            f.root.join("filed-id"),
+            "9c0d1e2f-0000-4000-8000-00000000beef",
+        )
+        .unwrap();
+        plant(&f);
+        let payload = r#"{"session_id":"s-1","cwd":"/work/boss","hook_event_name":"UserPromptSubmit","prompt":"hi"}"#;
+        let (code, _, err) = f.run("prompt-submit.sh", payload, true);
+        assert_eq!(code, 0, "{case}: {err}");
+        let calls = f.calls("boss-calls");
+        let argvs: Vec<&[String]> = calls.iter().map(|(a, _)| a.as_slice()).collect();
+        assert_eq!(
+            argvs.len(),
+            2,
+            "{case}: a beat and a window, nothing filed or adopted: {argvs:?}\n{err}"
+        );
+        assert_eq!(&argvs[0][..3], ["job", "patch", SESSION], "{case}");
+        assert_eq!(
+            std::fs::read_to_string(s.join("packet")).unwrap().trim(),
+            SESSION,
+            "{case}: the session still remembers the packet it had"
+        );
+        assert!(
+            err.contains("nothing filed"),
+            "{case}: the journal says why nothing was filed: {err}"
+        );
+    }
+}
+
+/// The stub `mv` the failing-persistence legs run behind: it acts on one
+/// destination's last segment, the way `mv-plan` says, and says it did
+/// (`mv-fired`), so a leg whose fault never fired cannot read as a pass.
+/// Deterministic for any uid, where a mode bit is not: root ignores it.
+fn stub_mv(f: &Fixture) {
+    write_exec(
+        &f.bin.join("mv"),
+        &format!(
+            "#!/usr/bin/env bash\n\
+             plan=$(cat '{root}/mv-plan' 2>/dev/null)\n\
+             for last; do :; done\n\
+             case \"$plan:${{last##*/}}\" in\n\
+               'fails packet:packet') : > '{root}/mv-fired'; exit 1 ;;\n\
+               'dies before packet:packet') : > '{root}/mv-fired'; kill -9 $PPID; exit 1 ;;\n\
+               'dies after packet:packet') /bin/mv \"$@\"; : > '{root}/mv-fired'; kill -9 $PPID; exit 1 ;;\n\
+               'holds the count:prompts')\n\
+                  for line; do case \"$line\" in */prompts.*) break ;; esac; done\n\
+                  if grep -q ' 42$' \"$line\" && mkdir '{root}/mv-hold/taken' 2>/dev/null; then\n\
+                    i=0; while [ ! -e '{root}/mv-hold/release' ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done\n\
+                  fi ;;\n\
+               'fails the beat:prompts')\n\
+                  if [ -e '{root}/mv-once' ]; then : > '{root}/mv-fired'; exit 1; fi\n\
+                  : > '{root}/mv-once' ;;\n\
+             esac\n\
+             exec /bin/mv \"$@\"\n",
+            root = f.root.display()
+        ),
+    );
+}
+
+/// THE TARGET AND ITS COUNT CHANGE AS ONE (review dfb11dd6, 2026-11-28).
+/// Adoption wrote the packet it remembers, then the count, and ignored
+/// the second write's failure: over a readable, unwritable counter at 7
+/// it pointed the session at a continuation holding 41 and sent it 8,
+/// and nothing later could see the half-made change, because the
+/// remembered packet was already the new one. A hook that exits between
+/// the two writes leaves the same state. Each leg plants one way that
+/// transition does not finish, beside the writable control, and holds
+/// the two halves of the rule: no beat ever lowers the continuation's
+/// count, and once the fault is gone the next prompt is on the
+/// continuation with every prompt it was told about counted.
+#[test]
+fn a_continuation_is_adopted_with_its_count_or_not_at_all() {
+    use std::os::unix::fs::PermissionsExt;
+    const MINE: &str = "c8918260-665a-4aa6-814f-99bd07db9d57";
+    struct Leg {
+        name: &'static str,
+        break_it: fn(&Fixture, &Path),
+        mend_it: fn(&Fixture, &Path),
+        /// The fault is a stub `mv` that must have acted.
+        fires: bool,
+        /// What the faulted prompt beats: the packet and the count sent,
+        /// or no beat at all because the hook died.
+        beats: Option<(&'static str, Option<u64>)>,
+        /// The count the next prompt, the fault gone, sends to MINE.
+        then: u64,
+    }
+    fn plan(f: &Fixture, what: &str) {
+        std::fs::write(f.root.join("mv-plan"), what).unwrap();
+    }
+    fn unplan(f: &Fixture, _: &Path) {
+        std::fs::remove_file(f.root.join("mv-plan")).unwrap();
+    }
+    let legs = [
+        Leg {
+            name: "writable control",
+            break_it: |_, _| {},
+            mend_it: |_, _| {},
+            fires: false,
+            beats: Some((MINE, Some(42))),
+            then: 43,
+        },
+        Leg {
+            name: "a readable, unwritable counter (the review's fixture)",
+            break_it: |_, s| {
+                std::fs::set_permissions(s.join("prompts"), std::fs::Permissions::from_mode(0o444))
+                    .unwrap()
+            },
+            mend_it: |_, _| {},
+            fires: false,
+            beats: Some((MINE, Some(42))),
+            then: 43,
+        },
+        Leg {
+            name: "a counter that cannot be saved",
+            break_it: |_, s| {
+                std::fs::remove_file(s.join("prompts")).unwrap();
+                std::fs::create_dir(s.join("prompts")).unwrap();
+            },
+            mend_it: |_, s| std::fs::remove_dir(s.join("prompts")).unwrap(),
+            fires: false,
+            beats: Some((SESSION, None)),
+            then: 42,
+        },
+        Leg {
+            name: "a packet that cannot be saved",
+            break_it: |f, _| plan(f, "fails packet"),
+            mend_it: unplan,
+            fires: true,
+            beats: Some((SESSION, Some(8))),
+            then: 42,
+        },
+        Leg {
+            name: "an exit between the two writes",
+            break_it: |f, _| plan(f, "dies before packet"),
+            mend_it: unplan,
+            fires: true,
+            beats: None,
+            then: 42,
+        },
+        Leg {
+            name: "an exit after both writes, before the beat",
+            break_it: |f, _| plan(f, "dies after packet"),
+            mend_it: unplan,
+            fires: true,
+            beats: None,
+            then: 42,
+        },
+        Leg {
+            name: "an adoption saved whose beat could not be",
+            break_it: |f, _| plan(f, "fails the beat"),
+            mend_it: unplan,
+            fires: true,
+            beats: Some((MINE, None)),
+            then: 42,
+        },
+    ];
+    for (i, leg) in legs.iter().enumerate() {
+        let name = leg.name;
+        let f = Fixture::new(&format!("adopt-count-{i}"));
+        f.stub_boss(false);
+        stub_mv(&f);
+        let s = f.state.join("s-1");
+        std::fs::create_dir_all(&s).unwrap();
+        std::fs::write(s.join("packet"), format!("{SESSION}\n")).unwrap();
+        std::fs::write(s.join("prompts"), "7\n").unwrap();
+        f.answer(
+            SESSION,
+            &format!(
+                r#"{{"id":"{SESSION}","kind":"work-session","status":"closed","metadata":{{"opened_by":"emp-david","prompt_count":7}},"steps":[{{"id":"st-active","spec_slug":"active","status":"completed"}}]}}"#
+            ),
+        );
+        f.answer(
+            MINE,
+            &format!(
+                r#"{{"id":"{MINE}","kind":"work-session","status":"open","metadata":{{"opened_by":"emp-david","prompt_count":41}},"steps":[{{"id":"st-active","spec_slug":"active","status":"ready"}}]}}"#
+            ),
+        );
+        f.no_continuation(SESSION, "emp-david");
+        f.answer(
+            &naming("previous_session", SESSION),
+            &format!(
+                r#"{{"total":1,"data":[{{"id":"{MINE}","status":"open","metadata":{{"opened_by":"emp-david","previous_session":"{SESSION}","prompt_count":41}}}}]}}"#
+            ),
+        );
+        // Every beat so far: the packet, and the count it carried.
+        let beats = || -> Vec<(String, Option<u64>)> {
+            f.calls("boss-calls")
+                .iter()
+                .filter(|(a, _)| a.len() > 2 && a[..2] == ["job", "patch"])
+                .map(|(a, body)| {
+                    let v: serde_json::Value = serde_json::from_str(body).expect("JSON");
+                    (a[2].clone(), v)
+                })
+                .filter(|(_, v)| v["last_active_at"].is_string())
+                .map(|(packet, v)| (packet, v["prompt_count"].as_u64()))
+                .collect()
+        };
+        let payload = r#"{"session_id":"s-1","cwd":"/work/boss","hook_event_name":"UserPromptSubmit","prompt":"hi"}"#;
+        (leg.break_it)(&f, &s);
+        let (code, _, err) = f.run("prompt-submit.sh", payload, true);
+        assert_eq!(
+            f.root.join("mv-fired").exists(),
+            leg.fires,
+            "{name}: the planted fault fired: {err}"
+        );
+        let first = beats();
+        match leg.beats {
+            Some((packet, count)) => {
+                assert_eq!(code, 0, "{name}: {err}");
+                assert_eq!(
+                    first,
+                    [(packet.to_string(), count)],
+                    "{name}: the faulted prompt's beat: {err}"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(s.join("packet")).unwrap().trim(),
+                    packet,
+                    "{name}: the beat goes to the packet the session remembers"
+                );
+                if count.is_none() {
+                    assert!(
+                        err.contains("could not be saved"),
+                        "{name}: the journal says what was not saved: {err}"
+                    );
+                }
+            }
+            None => assert!(
+                code != 0 && first.is_empty(),
+                "{name}: the hook died before its beat: {code} {first:?}"
+            ),
+        }
+        (leg.mend_it)(&f, &s);
+        let (code, _, err) = f.run("prompt-submit.sh", payload, true);
+        assert_eq!(code, 0, "{name}: {err}");
+        assert_eq!(
+            beats()[first.len()..],
+            [(MINE.to_string(), Some(leg.then))],
+            "{name}: the next prompt is on the continuation, its count kept: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(s.join("packet")).unwrap().trim(),
+            MINE,
+            "{name}"
+        );
+    }
+}
+
+/// The same rule for a successor the hook files (review dfb11dd6): the
+/// filing is on the record before it can be remembered, so a filing the
+/// session could not remember is named in the journal, beaten without a
+/// count — the saved one is another packet's — and ADOPTED by the next
+/// prompt, never filed twice.
+#[test]
+fn a_successor_that_could_not_be_remembered_is_adopted_by_the_next_prompt() {
+    const SUCCESSOR: &str = "9c0d1e2f-0000-4000-8000-00000000beef";
+    let f = Fixture::new("successor-unremembered");
+    f.stub_boss(false);
+    let s = f.state.join("s-1");
+    std::fs::create_dir_all(s.join("prompts")).unwrap();
+    std::fs::write(s.join("packet"), format!("{SESSION}\n")).unwrap();
+    f.answer(
+        SESSION,
+        &format!(
+            r#"{{"id":"{SESSION}","kind":"work-session","status":"closed","metadata":{{"opened_by":"emp-david","prompt_count":253}},"steps":[{{"id":"st-active","spec_slug":"active","status":"completed"}}]}}"#
+        ),
+    );
+    f.no_continuation(SESSION, "emp-david");
+    std::fs::write(f.root.join("filed-id"), SUCCESSOR).unwrap();
+    let payload = r#"{"session_id":"s-1","cwd":"/work/boss","hook_event_name":"UserPromptSubmit","prompt":"hi"}"#;
+    let (code, _, err) = f.run("prompt-submit.sh", payload, true);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains(&format!("{SUCCESSOR} is filed and not remembered")),
+        "the journal names what it left: {err}"
+    );
+    let calls = f.calls("boss-calls");
+    assert_eq!(calls.len(), 4, "file, point, beat, window: {calls:?}");
+    assert_eq!(&calls[2].0[..3], ["job", "patch", SUCCESSOR]);
+    let beat: serde_json::Value = serde_json::from_str(&calls[2].1).expect("JSON");
+    assert!(
+        beat["last_active_at"].is_string() && beat.get("prompt_count").is_none(),
+        "no count is sent that was not saved for this packet: {beat}"
+    );
+
+    f.answer(
+        &naming("predecessor", SESSION),
+        &format!(
+            r#"{{"total":1,"data":[{{"id":"{SUCCESSOR}","status":"open","metadata":{{"opened_by":"emp-david","predecessor":"{SESSION}","prompt_count":0}}}}]}}"#
+        ),
+    );
+    std::fs::remove_dir(s.join("prompts")).unwrap();
+    let (code, _, err) = f.run("prompt-submit.sh", payload, true);
+    assert_eq!(code, 0, "{err}");
+    let calls = f.calls("boss-calls");
+    assert_eq!(calls.len(), 7, "point, beat, window — no filing: {calls:?}");
+    assert_eq!(&calls[5].0[..3], ["job", "patch", SUCCESSOR]);
+    let beat: serde_json::Value = serde_json::from_str(&calls[5].1).expect("JSON");
+    assert_eq!(beat["prompt_count"], 1);
+    assert_eq!(
+        std::fs::read_to_string(s.join("packet")).unwrap().trim(),
+        SUCCESSOR
+    );
+}
+
+/// ONE SESSION'S COUNT IS COUNTED UNDER ITS LOCK (review 1099f09f,
+/// 2026-11-29). A prompt that waited five seconds and did not get its
+/// session's lock went on to read, raise and save the same counter the
+/// holder was saving, so two prompts both sent 42 and both retained 42,
+/// on a packet already open and on the first beat after an adoption
+/// alike; and both wrote the one payload file, so the late prompt's
+/// could be what the holder's patch read. Each leg stops the holder at
+/// one point inside the counted beat, with the real lock held, and runs
+/// a second prompt to its timeout beside it: that prompt beats the
+/// instant alone and saves nothing, the holder's beat carries the count
+/// it saved, and the third prompt goes on from it. The control runs the
+/// same three in turn, every one counted.
+#[test]
+fn a_prompt_without_its_sessions_lock_beats_and_counts_nothing() {
+    const MINE: &str = "c8918260-665a-4aa6-814f-99bd07db9d57";
+    const PAYLOAD: &str = r#"{"session_id":"s-1","cwd":"/work/boss","hook_event_name":"UserPromptSubmit","prompt":"hi"}"#;
+    struct Leg {
+        name: &'static str,
+        /// The packet the session remembers when the first prompt lands:
+        /// SESSION is ended and MINE continues it.
+        from: &'static str,
+        saved: &'static str,
+        /// Where the first prompt stops, or nowhere.
+        hold: Option<&'static str>,
+    }
+    let legs = [
+        Leg {
+            name: "in turn, an open packet (the control)",
+            from: MINE,
+            saved: "41",
+            hold: None,
+        },
+        Leg {
+            name: "in turn, an adoption (the control)",
+            from: SESSION,
+            saved: "7",
+            hold: None,
+        },
+        Leg {
+            name: "the holder in its counter save, an open packet",
+            from: MINE,
+            saved: "41",
+            hold: Some("mv-hold"),
+        },
+        Leg {
+            name: "the holder in its counter save, an adoption",
+            from: SESSION,
+            saved: "7",
+            hold: Some("mv-hold"),
+        },
+        Leg {
+            name: "the holder before its payload is read",
+            from: MINE,
+            saved: "41",
+            hold: Some("patch-hold"),
+        },
+    ];
+    let run_leg = |i: usize, leg: &Leg| {
+        let name = leg.name;
+        let f = Fixture::new(&format!("lockless-{i}"));
+        f.stub_boss(false);
+        stub_mv(&f);
+        std::fs::write(f.root.join("mv-plan"), "holds the count").unwrap();
+        let s = f.state.join("s-1");
+        std::fs::create_dir_all(&s).unwrap();
+        std::fs::write(s.join("packet"), format!("{}\n", leg.from)).unwrap();
+        std::fs::write(s.join("prompts"), format!("{} {}\n", leg.from, leg.saved)).unwrap();
+        f.answer(
+            SESSION,
+            &format!(
+                r#"{{"id":"{SESSION}","kind":"work-session","status":"closed","metadata":{{"opened_by":"emp-david","prompt_count":7}},"steps":[{{"id":"st-active","spec_slug":"active","status":"completed"}}]}}"#
+            ),
+        );
+        f.answer(
+            MINE,
+            &format!(
+                r#"{{"id":"{MINE}","kind":"work-session","status":"open","metadata":{{"opened_by":"emp-david","prompt_count":41}},"steps":[{{"id":"st-active","spec_slug":"active","status":"ready"}}]}}"#
+            ),
+        );
+        f.no_continuation(SESSION, "emp-david");
+        f.answer(
+            &naming("previous_session", SESSION),
+            &format!(
+                r#"{{"total":1,"data":[{{"id":"{MINE}","status":"open","metadata":{{"opened_by":"emp-david","previous_session":"{SESSION}","prompt_count":41}}}}]}}"#
+            ),
+        );
+        // Every beat so far, uncounted ones first.
+        let beats = || -> Vec<(Option<u64>, String)> {
+            let mut all: Vec<_> = f
+                .calls("boss-calls")
+                .iter()
+                .filter(|(a, body)| {
+                    a.len() > 2 && a[..2] == ["job", "patch"] && body.contains("last_active_at")
+                })
+                .map(|(a, body)| {
+                    let v: serde_json::Value = serde_json::from_str(body).expect("JSON");
+                    (v["prompt_count"].as_u64(), a[2].clone())
+                })
+                .collect();
+            all.sort();
+            all
+        };
+        let saved = || std::fs::read_to_string(s.join("prompts")).unwrap();
+        let prompt = || f.run("prompt-submit.sh", PAYLOAD, true);
+        let mine = |n: Option<u64>| (n, MINE.to_string());
+
+        let Some(hold) = leg.hold else {
+            for n in [42, 43, 44] {
+                let (code, _, err) = prompt();
+                assert_eq!(code, 0, "{name}: {err}");
+                assert_eq!(saved(), format!("{MINE} {n}\n"), "{name}");
+            }
+            assert_eq!(beats(), [42, 43, 44].map(|n| mine(Some(n))), "{name}");
+            return;
+        };
+        let hold = f.root.join(hold);
+        boss_testing::create_dir(&hold);
+        let (first, second, during) = std::thread::scope(|t| {
+            let holder = t.spawn(prompt);
+            let mut waited = 0;
+            while !hold.join("taken").is_dir() && waited < 200 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                waited += 1;
+            }
+            let held = hold.join("taken").is_dir();
+            let before = saved();
+            let second = prompt();
+            let after = saved();
+            std::fs::write(hold.join("release"), "").unwrap();
+            let first = holder.join().expect("the holder");
+            (first, second, (held, before, after))
+        });
+        let (held, before, after) = during;
+        assert!(held, "{name}: the planted hold was reached: {}", first.2);
+        assert_eq!(
+            (first.0, second.0),
+            (0, 0),
+            "{name}: {} {}",
+            first.2,
+            second.2
+        );
+        assert_eq!(
+            before, after,
+            "{name}: the prompt without the lock saved no count"
+        );
+        assert!(
+            second.2.contains("past 5 s") && second.2.contains("counts nothing"),
+            "{name}: the journal says the prompt is not counted: {}",
+            second.2
+        );
+        assert_eq!(
+            beats(),
+            [mine(None), mine(Some(42))],
+            "{name}: the instant alone beside the holder's count: {} {}",
+            first.2,
+            second.2
+        );
+        assert_eq!(saved(), format!("{MINE} 42\n"), "{name}");
+        let (code, _, err) = prompt();
+        assert_eq!(code, 0, "{name}: {err}");
+        assert_eq!(
+            beats(),
+            [mine(None), mine(Some(42)), mine(Some(43))],
+            "{name}: the next prompt counts on from the holder's: {err}"
+        );
+        let left: Vec<_> = walkdir(&s)
+            .into_iter()
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("heartbeat"))
+            })
+            .collect();
+        assert!(left.is_empty(), "{name}: a payload was left: {left:?}");
+    };
+    std::thread::scope(|t| {
+        for (i, leg) in legs.iter().enumerate() {
+            let run_leg = &run_leg;
+            t.spawn(move || run_leg(i, leg));
+        }
+    });
+}
+
+/// The same prompt beats what the session remembers when its wait ENDS:
+/// the holder it waited for may have adopted a continuation meanwhile,
+/// and a packet read before the wait is the ended one. The stub `flock`
+/// is that holder — it moves the session, and never gives the lock up.
+#[test]
+fn a_prompt_that_lost_the_wait_beats_the_packet_remembered_then() {
+    const MINE: &str = "c8918260-665a-4aa6-814f-99bd07db9d57";
+    let f = Fixture::new("lockless-moved");
+    f.stub_boss(false);
+    let s = f.state.join("s-1");
+    std::fs::create_dir_all(&s).unwrap();
+    std::fs::write(s.join("packet"), format!("{SESSION}\n")).unwrap();
+    std::fs::write(s.join("prompts"), format!("{SESSION} 7\n")).unwrap();
+    write_exec(
+        &f.bin.join("flock"),
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' {MINE} > '{0}/packet'\nprintf '%s\\n' '{MINE} 42' > '{0}/prompts'\nexit 1\n",
+            s.display()
+        ),
+    );
+    let payload = r#"{"session_id":"s-1","cwd":"/work/boss","hook_event_name":"UserPromptSubmit","prompt":"hi"}"#;
+    let (code, _, err) = f.run("prompt-submit.sh", payload, true);
+    assert_eq!(code, 0, "{err}");
+    let calls = f.calls("boss-calls");
+    assert_eq!(calls.len(), 2, "a beat and a window read: {calls:?}");
+    assert_eq!(&calls[0].0[..3], ["job", "patch", MINE], "{err}");
+    let beat: serde_json::Value = serde_json::from_str(&calls[0].1).expect("JSON");
+    assert!(
+        beat["last_active_at"].is_string() && beat.get("prompt_count").is_none(),
+        "{beat}"
+    );
+    assert_eq!(calls[1].0, ["session", "window", MINE]);
+    assert_eq!(
+        std::fs::read_to_string(s.join("prompts")).unwrap(),
+        format!("{MINE} 42\n"),
+        "the holder's count stands"
+    );
+    assert!(f.calls("api-calls").is_empty(), "nothing is judged: {err}");
+}
+
 fn walkdir(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(rd) = std::fs::read_dir(dir) {
@@ -654,6 +1756,82 @@ fn agent_start_hands_the_door_this_sessions_definitions() {
             .join("definitions")
             .display()
             .to_string()
+    );
+}
+
+/// THE DENY IS ON THE HOOK'S OWN STDOUT BEFORE THE VERB DOES ANYTHING
+/// ELSE (design 11b9d856, review cbe998fe of car 97fac683). A dispatch
+/// refused after its claim writes its deny and only then ends its run
+/// and releases its step. The hook used to take the verb's stdout into
+/// `answer=$(…)` and print it after the verb had exited, so the verb's
+/// flush reached a shell buffer, not the harness — an interrupted hook
+/// could leave the release done and no deny delivered. The verb now
+/// writes onto the hook's own stdout, and the hook says so with
+/// `BOSS_HOOK_ANSWER_IS_HOOK_STDOUT=1`; without that word the verb
+/// releases nothing. Pinned through the real script: the stub writes a
+/// deny, then reads the hook's stdout file at the moment a release
+/// would follow, and the deny must already be in it.
+#[test]
+fn agent_start_hands_the_verb_its_own_stdout_so_a_deny_lands_before_any_release() {
+    let f = Fixture::new("agent-start-deny-order");
+    let seen = f.root.join("at-release");
+    let env_seen = f.root.join("direct-env");
+    let outer = f.root.join("hook-stdout");
+    let deny = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"refused after its claim"}}"#;
+    write_exec(
+        &f.bin.join("boss"),
+        &format!(
+            "#!/usr/bin/env bash\n\
+             cat > /dev/null\n\
+             printf '%s' \"${{BOSS_HOOK_ANSWER_IS_HOOK_STDOUT:-}}\" > \"{env_seen}\"\n\
+             printf '%s' '{deny}'\n\
+             cat \"{outer}\" > \"{seen}\"\n\
+             exit 0\n",
+            env_seen = env_seen.display(),
+            outer = outer.display(),
+            seen = seen.display(),
+        ),
+    );
+    std::fs::create_dir_all(f.state.join("s-1")).unwrap();
+    std::fs::write(f.state.join("s-1").join("packet"), format!("{SESSION}\n")).unwrap();
+    let mut child = Command::new(repo_root().join(HOOKS).join("agent-start.sh"))
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", f.bin.display()))
+        .env("HOME", &f.root)
+        .env("BOSS_HOOK_STATE", &f.state)
+        .env("BOSS_ACTOR", "emp-david")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(
+            std::fs::File::create(&outer).expect("the hook's stdout file"),
+        ))
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run agent-start.sh");
+    feed_stdin(
+        &mut child,
+        agent_payload("PreToolUse", "Build it.\\nPacket: da925366", "").as_bytes(),
+    );
+    let out = child.wait_with_output().expect("wait");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&env_seen).expect("the stub ran"),
+        "1",
+        "the hook declares that the verb's stdout is its own"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&seen).expect("the stub read the hook's stdout"),
+        deny,
+        "the deny is on the hook's stdout before the verb's next act"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&outer).expect("the hook's stdout"),
+        deny,
+        "the answer reaches the harness once, and nothing else does"
     );
 }
 

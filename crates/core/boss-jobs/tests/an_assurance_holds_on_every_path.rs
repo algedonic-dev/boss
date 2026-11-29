@@ -298,7 +298,7 @@ async fn a_skip_cannot_walk_past_the_requirement_either() {
 
 use boss_core::job::{PRESENCE_STAMP_COMPLETES_FOR_HOURS, SignOffStamp};
 use boss_core::presence::PresenceTicket;
-use boss_jobs::http::PresenceKey;
+use boss_jobs::http::FixtureGatewayVerifier;
 use chrono::{DateTime, Duration, Utc};
 
 const STAMPED_JOB: &str = "00000000-0000-0000-0000-00000000c002";
@@ -403,7 +403,7 @@ async fn seed_stamped(steps: Vec<Step>) -> (Router, Arc<InMemoryJobs>) {
             .build(),
     );
     let state = JobsApiState {
-        presence_key: Some(Arc::new(PresenceKey::fixed(GATEWAY_KEY.to_vec()))),
+        gateway_verifier: Some(Arc::new(FixtureGatewayVerifier::new(GATEWAY_KEY.to_vec()))),
         roster: Some(Arc::new(Roster)),
         ..JobsApiState::minimal(
             jobs.clone(),

@@ -48,7 +48,10 @@
 //! SUPERSEDED is a different fact and a different terminal: the car's
 //! own work never landed, another car replaced it. That is `abandoned`,
 //! with the successor named — and the successor must exist, be live or
-//! landed, and name the same item.
+//! landed, and name the same item. Only `--other-item-why` admits one
+//! naming ANOTHER item, recorded with who judged it; the car then names
+//! that item, and the twin's own item is annotated with where its work
+//! went, never closed by this verb (backlog a7d03f4a).
 //!
 //! The writes themselves are `boss_jobs::car_retire::retire_writes`,
 //! pinned against the real router in
@@ -62,6 +65,13 @@ use anyhow::{Context, Result, anyhow, bail};
 use boss_jobs::car;
 use boss_jobs::car_retire::{self, Retirement};
 use serde_json::Value;
+
+/// The car's head as this verb PROVED it carried, by the machine alone —
+/// on the job, beside the marker. The conductor's retirement sweep
+/// releases the branch at exactly this head and no other
+/// (`train::retired_release`, backlog 652ae864); a retirement that
+/// writes none keeps its branch.
+pub(crate) const RETIRED_HEAD: &str = "retired_head";
 
 /// One commit, as the judgement reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -296,6 +306,28 @@ pub(crate) fn verdict(
     Ok(())
 }
 
+/// PURE: did the MACHINE prove every commit carried, with no judgement
+/// of the operator's in it? Identical by patch, or in main's own tree —
+/// yes. A replay or a net diff, even accepted, is a judgement: the work
+/// is on main in the operator's reading, and the branch is the only copy
+/// of the car's own version of the files that differ, so its head is not
+/// recorded and the branch is kept (backlog 652ae864).
+pub(crate) fn machine_proven(judged: &[Carried]) -> bool {
+    !judged.is_empty()
+        && judged
+            .iter()
+            .all(|c| matches!(c, Carried::Identical { .. } | Carried::InMainTree { .. }))
+}
+
+/// PURE: the retirement's marker, carrying the head the machine proved
+/// when it proved one.
+pub(crate) fn with_retired_head(mut marker: Value, head: Option<&str>) -> Value {
+    if let (Some(m), Some(h)) = (marker.as_object_mut(), head) {
+        m.insert(RETIRED_HEAD.to_string(), Value::String(h.to_string()));
+    }
+    marker
+}
+
 /// PURE: one commit's match, as the evidence and the terminal print it.
 /// `replay_by` and `net_by` are who accepted each judgement, kept apart
 /// so one acceptance never reads as the other.
@@ -448,10 +480,99 @@ pub(crate) fn select_successor(cars: &[Value], given: &str) -> Result<Value> {
         .ok_or_else(|| anyhow!("no car is `{given}` — neither a live or landed branch nor an id"))
 }
 
-/// PURE: the evidence that `successor` replaces `twin`, or the refusal.
+/// `--other-item-why`: the operator's recorded judgement that a successor
+/// under a DIFFERENT item replaces the car, and who made it (backlog
+/// a7d03f4a). The `--accept-replay` shape: the machine proves what it can
+/// (another car, live or landed, naming an item) and the rest is a
+/// judgement that goes on the record as one.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OtherItem<'a> {
+    pub why: &'a str,
+    pub actor: &'a str,
+}
+
+/// The link a cross-item supersession leaves, on the car and on the
+/// twin's own item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CrossItem {
+    pub twin_item: String,
+    pub successor_item: String,
+    pub why: String,
+}
+
+/// The car's metadata key naming the item its successor answers.
+pub(crate) const SUPERSEDED_BY_ITEM: &str = "superseded_by_item";
+/// The car's metadata key carrying the recorded why.
+pub(crate) const SUPERSEDE_WHY: &str = "supersede_why";
+/// The twin item's metadata key naming the successor car.
+pub(crate) const SUPERSEDED_BY_CAR: &str = "superseded_by_car";
+
+impl CrossItem {
+    /// PURE: merged into the car's retirement marker, so the closed car
+    /// says which item its work went to and why.
+    pub(crate) fn car_marker(&self) -> Value {
+        serde_json::json!({
+            (SUPERSEDED_BY_ITEM): self.successor_item,
+            (SUPERSEDE_WHY): self.why,
+        })
+    }
+
+    /// PURE: the twin's backlog item and the merge-door body that tells
+    /// its reader where its work went. It does NOT close the item — that
+    /// is the item's own triage, on the evidence this leaves.
+    pub(crate) fn item_annotation(&self, successor_car: &str) -> (String, Value) {
+        (
+            self.twin_item.clone(),
+            serde_json::json!({
+                (SUPERSEDED_BY_ITEM): self.successor_item,
+                (SUPERSEDED_BY_CAR): successor_car,
+            }),
+        )
+    }
+}
+
+/// The recorded relationship [`judge_successor`] validated: the evidence
+/// sentence, and the cross-item link when the successor answers another item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Succession {
+    pub evidence: String,
+    pub cross: Option<CrossItem>,
+}
+
+/// PURE: validate the successor's recorded state and item relationship.
+/// This does not compare source or prove that every behavior in `twin`
+/// shipped; the caller's specific evidence must justify replacement.
 /// The successor must be another car, live or landed (not itself spent),
-/// naming the same item under either item key.
-pub(crate) fn judge_successor(twin: &Value, successor: &Value) -> Result<String, String> {
+/// naming the same item under either item key — or, ONLY with
+/// `other_item` (a non-blank why), naming a different one. Every other
+/// check holds either way.
+///
+/// WHY THE OPT-IN (backlog a7d03f4a). A later item can supersede the same
+/// defect with a different implementation, so cross-item succession needs
+/// an explicit reason. Shared files alone do not prove equivalent behavior
+/// (backlog 1dee1804). As of 2026-11-24, b007e3e3's retirement record says
+/// 8e841219 superseded its heartbeat defect, not that it carried b007e3e3's
+/// distinct `previous_work_session` pickup and closed-display helpers.
+/// That pickup is carried by 1dee1804's own car, not by 8e841219: the
+/// prompt hook adopts an ended session's open continuation (lib.sh
+/// `adopt_successor`, 2026-11-27); the closed-display helper is not. The
+/// default stays a refusal — an unrelated car must not retire this one —
+/// and the refusal names the door.
+pub(crate) fn judge_successor(
+    twin: &Value,
+    successor: &Value,
+    other_item: Option<OtherItem<'_>>,
+) -> Result<Succession, String> {
+    let other_item = match other_item {
+        Some(o) if o.why.trim().is_empty() => {
+            return Err(
+                "--other-item-why is empty — a successor under another item is admitted on \
+                 a recorded why, and a blank one records nothing"
+                    .into(),
+            );
+        }
+        o => o,
+    };
     if twin.get("id") == successor.get("id") {
         return Err("a car cannot supersede itself".into());
     }
@@ -477,22 +598,56 @@ pub(crate) fn judge_successor(twin: &Value, successor: &Value) -> Result<String,
             short_id(successor)
         ));
     };
-    if mine != theirs {
-        return Err(format!(
-            "car {} answers item {} but car {} answers {} — a successor names the same item",
-            short_id(twin),
-            &mine[..8.min(mine.len())],
+    let state = if landed { "landed" } else { "live" };
+    let s8 = |s: &str| s[..8.min(s.len())].to_string();
+    match (mine == theirs, other_item) {
+        (true, None) => Ok(Succession {
+            evidence: format!(
+                "replaced by car {} ({}, {state}), which names the same item {} as its {key}",
+                short_id(successor),
+                md(successor, "branch").unwrap_or("?"),
+                s8(mine)
+            ),
+            cross: None,
+        }),
+        (true, Some(_)) => Err(format!(
+            "car {} names the same item {} as car {} — --other-item-why would record a \
+             cross-item link that is not one; drop it",
             short_id(successor),
-            &theirs[..8.min(theirs.len())]
-        ));
+            s8(mine),
+            short_id(twin)
+        )),
+        (false, None) => Err(format!(
+            "car {} answers item {} but car {} answers {} — a successor names the same item. \
+             If its work reached main under the other item by design, say why with \
+             --other-item-why '<text>' (or --other-item-why-file <PATH>): it is recorded \
+             as your judgement",
+            short_id(twin),
+            s8(mine),
+            short_id(successor),
+            s8(theirs)
+        )),
+        (false, Some(o)) => {
+            let why = o.why.trim();
+            Ok(Succession {
+                evidence: format!(
+                    "replaced by car {} ({}, {state}) under ANOTHER item: this car answers \
+                     item {} and the successor answers {} as its {key}. Judged the same work \
+                     by {}: {why}",
+                    short_id(successor),
+                    md(successor, "branch").unwrap_or("?"),
+                    s8(mine),
+                    s8(theirs),
+                    o.actor
+                ),
+                cross: Some(CrossItem {
+                    twin_item: mine.to_string(),
+                    successor_item: theirs.to_string(),
+                    why: why.to_string(),
+                }),
+            })
+        }
     }
-    Ok(format!(
-        "replaced by car {} ({}, {}), which names the same item {} as its {key}",
-        short_id(successor),
-        md(successor, "branch").unwrap_or("?"),
-        if landed { "landed" } else { "live" },
-        &mine[..8.min(mine.len())]
-    ))
 }
 
 // ----------------------------------------------------------------------
@@ -720,7 +875,8 @@ fn twin_head(repo: &Path, twin: &Value, branch: &str) -> Result<String> {
 }
 
 /// Judge a `--carried-by` retirement: the carrier resolved and proved
-/// landed, every commit of the car matched. Returns the evidence.
+/// landed, every commit of the car matched. Returns the evidence, and
+/// the head when the machine proved it alone (`machine_proven`).
 fn prove_carried(
     repo: &Path,
     cars: &[Value],
@@ -730,7 +886,7 @@ fn prove_carried(
     accept_replay: bool,
     accept_net_diff: bool,
     actor: &str,
-) -> Result<String> {
+) -> Result<(String, Option<String>)> {
     let main = forge_main(repo)?;
     let sha = git(
         repo,
@@ -792,9 +948,10 @@ fn prove_carried(
     let mine = read_commits(repo, &head, &main).map_err(|e| anyhow!(e))?;
     if mine.is_empty() {
         println!("  every commit of {head} is already an ancestor of main");
-        return Ok(format!(
+        let evidence = format!(
             "its head {head} is an ancestor of the forge's main {main}; carrier named: {carrier}"
-        ));
+        );
+        return Ok((evidence, Some(head)));
     }
     // The whole tree is read only when a commit matches nothing per
     // commit: an identical or replayed car proves itself as it always did.
@@ -826,11 +983,15 @@ fn prove_carried(
     }
     verdict(&judged, accept_replay, accept_net_diff)
         .map_err(|e| anyhow!("boss car retire: REFUSED — {e}"))?;
-    Ok(evidence(
-        &carrier,
-        &judged,
-        accept_replay.then_some(actor),
-        accept_net_diff.then_some(actor),
+    let proven = machine_proven(&judged).then_some(head);
+    Ok((
+        evidence(
+            &carrier,
+            &judged,
+            accept_replay.then_some(actor),
+            accept_net_diff.then_some(actor),
+        ),
+        proven,
     ))
 }
 
@@ -839,6 +1000,7 @@ pub(crate) async fn retire(
     given: &str,
     carried_by: Option<&str>,
     superseded_by: Option<&str>,
+    other_item_why: Option<&str>,
     accept_replay: bool,
     accept_net_diff: bool,
     dry_run: bool,
@@ -860,9 +1022,13 @@ pub(crate) async fn retire(
     let cars = crate::sor_client::all_cars(&http).await?;
     println!("boss car retire: car {} ({branch})", &id[..8]);
 
+    // A superseded car's own work never landed, so it never records a
+    // head: only a machine-proven carry releases a branch (652ae864).
+    let mut retired_head = None;
+    let mut cross: Option<(CrossItem, String)> = None;
     let retirement = match (carried_by, superseded_by) {
         (Some(by), None) => {
-            let proof = prove_carried(
+            let (proof, proven) = prove_carried(
                 Path::new("."),
                 &cars,
                 &twin,
@@ -872,6 +1038,7 @@ pub(crate) async fn retire(
                 accept_net_diff,
                 &actor,
             )?;
+            retired_head = proven;
             Retirement::CarriedBy {
                 by: by.to_string(),
                 evidence: proof,
@@ -879,20 +1046,31 @@ pub(crate) async fn retire(
         }
         (None, Some(by)) => {
             let successor = select_successor(&cars, by)?;
-            let proof = judge_successor(&twin, &successor)
+            let other = other_item_why.map(|why| OtherItem { why, actor: &actor });
+            let proof = judge_successor(&twin, &successor, other)
                 .map_err(|e| anyhow!("boss car retire: REFUSED — {e}"))?;
+            let successor_id = successor
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or(by)
+                .to_string();
+            cross = proof.cross.map(|c| (c, successor_id.clone()));
             Retirement::SupersededBy {
-                by: successor
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or(by)
-                    .to_string(),
-                evidence: proof,
+                by: successor_id,
+                evidence: proof.evidence,
             }
         }
         _ => bail!("name exactly one of --carried-by or --superseded-by"),
     };
     println!("  evidence: {}", evidence_of(&retirement));
+    match &retired_head {
+        Some(h) => println!(
+            "  branch: the machine proved {} carried, so the conductor releases {branch} at \
+             exactly that head once no open packet names it",
+            &h[..8.min(h.len())]
+        ),
+        None => println!("  branch: {branch} is kept — no machine-proven head to release it at"),
+    }
 
     // A car pinned to a version without the terminal is MOVED first —
     // through the conversion door, which previews, refuses an unsafe
@@ -915,23 +1093,61 @@ pub(crate) async fn retire(
         }
         current = read(&http, &id).await?;
     }
-    let writes = car_retire::retire_writes(&current, &retirement)
+    let mut writes = car_retire::retire_writes(&current, &retirement)
         .map_err(|e| anyhow!("boss car retire: REFUSED — {e}"))?;
+    writes.marker = with_retired_head(writes.marker, retired_head.as_deref());
+    // A cross-item successor rides the same marker write: the closed car
+    // names the item its work went to, and the why (a7d03f4a).
+    if let (Some((c, _)), Some(m)) = (&cross, writes.marker.as_object_mut())
+        && let Some(link) = c.car_marker().as_object()
+    {
+        m.extend(link.clone());
+    }
+    let annotation = cross.as_ref().map(|(c, car)| c.item_annotation(car));
     if dry_run {
         println!(
             "boss car retire: DRY — would record the evidence on `{slug}`, {}set {}, and \
-             complete `{slug}`",
+             complete `{slug}`{}",
             if writes.held_review.is_some() {
                 "release the hold, "
             } else {
                 ""
             },
-            writes.marker
+            writes.marker,
+            annotation
+                .as_ref()
+                .map(|(item, body)| format!("; then merge {body} onto item {item}"))
+                .unwrap_or_default()
         );
         return Ok(());
     }
     apply(&http, &id, &current, &writes, slug, "boss car retire").await?;
-    notes(&current, &retirement);
+    if let Some((item, body)) = annotation {
+        // AFTER the close, and a failure says what already landed: the
+        // car is closed and confirmed; only the item's pointer is owed.
+        crate::sor_client::api(
+            &http,
+            reqwest::Method::PATCH,
+            &format!("/api/jobs/{item}/metadata"),
+            Some(body.clone()),
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "car {} IS closed through `{slug}` (read back above), but annotating its \
+                 item {} with {body} was not written — merge it through PATCH \
+                 /api/jobs/{item}/metadata",
+                &id[..8],
+                &item[..8.min(item.len())]
+            )
+        })?;
+        println!(
+            "  item {} annotated with {body} — it is not closed by this; its own triage \
+             closes it",
+            &item[..8.min(item.len())]
+        );
+    }
+    notes(&current, &retirement, cross.is_some());
     Ok(())
 }
 
@@ -1183,9 +1399,14 @@ pub(crate) async fn apply_via(
 }
 
 /// What a retirement does NOT do, said rather than left to be found.
-fn notes(c: &Value, r: &Retirement) {
+fn notes(c: &Value, r: &Retirement, cross_item: bool) {
     if let Some(item) = md(c, car::BACKLOG_ITEM) {
         match r {
+            Retirement::SupersededBy { .. } if cross_item => println!(
+                "  note: item {} does NOT ride on — the successor answers another item. \
+                 It stays open, annotated, for its own triage to close.",
+                &item[..8.min(item.len())]
+            ),
             Retirement::CarriedBy { .. } => println!(
                 "  note: this car named item {} as its closing edge. The arrival rule fires on \
                  `merged` only, so the item is NOT closed by this — it closes with its \
@@ -1252,6 +1473,45 @@ pub(crate) mod tests {
         assert!(matches!(&judged[0], Carried::Identical { carrier, .. } if carrier == "91e5d92e"));
         assert!(matches!(&judged[1], Carried::Replayed { carrier, .. } if carrier == "2213c8f7"));
         assert!(matches!(&judged[2], Carried::Missing(c) if c.sha == "deadbeef"));
+    }
+
+    /// Backlog 652ae864: a retirement releases its branch only on a
+    /// proof the machine made alone — every commit identical by patch or
+    /// in main's own tree. A replay or a net diff the operator ACCEPTED
+    /// is a judgement that the work landed, and the branch holds the
+    /// car's own version of the files that differ, so it is kept.
+    #[test]
+    fn only_a_machine_proof_records_the_head_the_conductor_may_release() {
+        let t = commit("aaaa0001", Some("p1"), DAVID, "Fix the thing");
+        let identical = Carried::Identical {
+            twin: t.clone(),
+            carrier: "bbbb0001".into(),
+        };
+        let in_tree = Carried::InMainTree {
+            twin: t.clone(),
+            tree: "tree0001".into(),
+        };
+        let replayed = Carried::Replayed {
+            twin: t.clone(),
+            carrier: "bbbb0002".into(),
+            differing: vec!["a.rs".into()],
+        };
+        let net = Carried::NetDiffers {
+            twin: t.clone(),
+            files: vec!["a.rs".into()],
+        };
+        assert!(machine_proven(&[identical.clone(), in_tree.clone()]));
+        assert!(!machine_proven(&[identical.clone(), replayed]));
+        assert!(!machine_proven(&[in_tree, net]));
+        assert!(!machine_proven(&[Carried::Missing(t)]));
+        assert!(!machine_proven(&[]), "no commits proves nothing");
+
+        let marker = json!({"landed_twin": "true", "carried_by": "fix/c"});
+        assert_eq!(
+            with_retired_head(marker.clone(), Some("cafe0001")),
+            json!({"landed_twin": "true", "carried_by": "fix/c", "retired_head": "cafe0001"})
+        );
+        assert_eq!(with_retired_head(marker.clone(), None), marker);
     }
 
     /// A different author, or the same author at a different second, is
@@ -1400,26 +1660,153 @@ pub(crate) mod tests {
         let item = ("partial_item", "c3105b2a-001d-4ae4-a172-5b7f8aba2598");
         let g = open_car("6c7c75f7-old", "feat/it-phone-strip-map", Some(item));
         let g2 = open_car("d4439bcf-new", "feat/it-phone-strip-map-2", Some(item));
-        let ev = judge_successor(&g, &g2).unwrap();
+        let s = judge_successor(&g, &g2, None).unwrap();
+        let ev = &s.evidence;
         assert!(ev.contains("d4439bcf"), "{ev}");
         assert!(ev.contains("c3105b2a"), "{ev}");
         assert!(ev.contains("live"), "{ev}");
+        assert_eq!(s.cross, None, "the same item is no cross-item link");
 
-        assert!(judge_successor(&g, &g).is_err(), "not itself");
+        assert!(judge_successor(&g, &g, None).is_err(), "not itself");
         let other = open_car(
             "e0000000-x",
             "feat/x",
             Some(("backlog_item", "99999999-0000")),
         );
-        let e = judge_successor(&g, &other).unwrap_err();
+        let e = judge_successor(&g, &other, None).unwrap_err();
         assert!(e.contains("same item"), "{e}");
         let none = open_car("f0000000-y", "feat/y", None);
-        assert!(judge_successor(&g, &none).is_err());
+        assert!(judge_successor(&g, &none, None).is_err());
         let mut spent = g2.clone();
         spent["status"] = json!("closed");
         spent["metadata"]["outcome"] = json!("abandoned");
-        let e = judge_successor(&g, &spent).unwrap_err();
+        let e = judge_successor(&g, &spent, None).unwrap_err();
         assert!(e.contains("spent car"), "{e}");
+    }
+
+    /// CAR 541c8c8d's SHAPE (backlog a7d03f4a): its work reached main
+    /// through car 1494f674 under a LATER item, re-scoped by design. The
+    /// same-item rule refuses it — rightly, by default — and the refusal
+    /// names the one door that admits it, a recorded why.
+    #[test]
+    fn a_successor_under_another_item_is_refused_without_a_why_and_names_the_flag() {
+        let twin = open_car(
+            "541c8c8d-twin",
+            "feat/claims-by-station",
+            Some(("backlog_item", "baac0b65-0000-0000-0000-000000000000")),
+        );
+        let succ = open_car(
+            "1494f674-succ",
+            "feat/station-tree-claims",
+            Some(("backlog_item", "5662d4b6-0000-0000-0000-000000000000")),
+        );
+        let e = judge_successor(&twin, &succ, None).unwrap_err();
+        assert!(e.contains("baac0b65") && e.contains("5662d4b6"), "{e}");
+        assert!(
+            e.contains("--other-item-why"),
+            "the refusal names the door: {e}"
+        );
+    }
+
+    #[test]
+    fn a_successor_under_another_item_is_accepted_with_a_why_and_both_items_on_the_record() {
+        let twin = open_car(
+            "541c8c8d-twin",
+            "feat/claims-by-station",
+            Some(("backlog_item", "baac0b65-0000-0000-0000-000000000000")),
+        );
+        let mut succ = open_car(
+            "1494f674-succ",
+            "feat/station-tree-claims",
+            Some(("backlog_item", "5662d4b6-0000-0000-0000-000000000000")),
+        );
+        succ["status"] = json!("closed");
+        succ["metadata"]["outcome"] = json!("merged");
+        let why = "review a8ec6caa: main delivers the claim behaviour through 1494f674";
+        let s = judge_successor(
+            &twin,
+            &succ,
+            Some(OtherItem {
+                why,
+                actor: "agent-claude",
+            }),
+        )
+        .unwrap();
+        let ev = &s.evidence;
+        for want in [
+            "1494f674",
+            "baac0b65",
+            "5662d4b6",
+            "landed",
+            why,
+            "agent-claude",
+        ] {
+            assert!(ev.contains(want), "evidence names {want}: {ev}");
+        }
+        let cross = s.cross.clone().expect("a cross-item link");
+        assert_eq!(cross.twin_item, "baac0b65-0000-0000-0000-000000000000");
+        assert_eq!(cross.successor_item, "5662d4b6-0000-0000-0000-000000000000");
+
+        // The car records the link; the twin's ITEM is annotated, not closed.
+        let m = cross.car_marker();
+        assert_eq!(m["superseded_by_item"], json!(cross.successor_item));
+        assert_eq!(m["supersede_why"], json!(why));
+        let (item, body) = cross.item_annotation("1494f674-succ");
+        assert_eq!(item, "baac0b65-0000-0000-0000-000000000000");
+        assert_eq!(
+            body,
+            json!({
+                "superseded_by_item": "5662d4b6-0000-0000-0000-000000000000",
+                "superseded_by_car": "1494f674-succ",
+            })
+        );
+        assert!(
+            body.get("status").is_none(),
+            "this verb does not close the item"
+        );
+    }
+
+    #[test]
+    fn a_why_admits_no_spent_successor_no_itself_and_no_itemless_car() {
+        let twin = open_car(
+            "541c8c8d-twin",
+            "feat/a",
+            Some(("backlog_item", "baac0b65-0000")),
+        );
+        let ok = || {
+            Some(OtherItem {
+                why: "re-scoped by design",
+                actor: "op",
+            })
+        };
+        let mut spent = open_car(
+            "1494f674-succ",
+            "feat/b",
+            Some(("backlog_item", "5662d4b6")),
+        );
+        spent["status"] = json!("closed");
+        spent["metadata"]["outcome"] = json!("abandoned");
+        let e = judge_successor(&twin, &spent, ok()).unwrap_err();
+        assert!(e.contains("spent car"), "{e}");
+        assert!(judge_successor(&twin, &twin, ok()).is_err(), "not itself");
+        let none = open_car("f0000000-y", "feat/y", None);
+        let e = judge_successor(&twin, &none, ok()).unwrap_err();
+        assert!(e.contains("do not both name an item"), "{e}");
+        // A blank why is no why.
+        let other = open_car("e0000000-x", "feat/x", Some(("backlog_item", "99999999")));
+        let blank = Some(OtherItem {
+            why: "  ",
+            actor: "op",
+        });
+        assert!(judge_successor(&twin, &other, blank).is_err());
+        // A why on a SAME-item successor records a link that is not one.
+        let same = open_car(
+            "d0000000-z",
+            "feat/z",
+            Some(("backlog_item", "baac0b65-0000")),
+        );
+        let e = judge_successor(&twin, &same, ok()).unwrap_err();
+        assert!(e.contains("same item"), "{e}");
     }
 
     /// A REAL REPOSITORY, the measured shape: a twin branch of two

@@ -1,6 +1,6 @@
 //! `jobs.changes_return_the_build` — a reviewer's CHANGES verdict on a
-//! held car returns its item's `build` step to the item's station, where
-//! a builder pulls it as that car's repair (backlog c2b21676, part 2 of
+//! car returns its item's `build` step to the item's station as a repair
+//! candidate (backlog c2b21676, part 2 of
 //! eb86a174 "the factory routes stranded work itself").
 //!
 //! WHY. A CHANGES verdict woke only `jobs.release_on_review`, whose door
@@ -21,14 +21,16 @@
 //! it. The builder is NAMED in the note, for the reader.
 //!
 //! THE REPAIR DOOR'S FACTS, read before anything is written
-//! ([`owed_item`]): the car is open and held at its review step
-//! (`jobs_release_on_review::held_review`), the verdict is from the run
+//! ([`owed_item`]): the car is open and its review has not been released,
+//! the verdict is from the run
 //! that step was dispatched to and not the car's builder run, it read the
-//! head the hold stands at, and the car answers an item as
-//! `backlog_item` or, for one piece of it, `partial_item` — the two
-//! links `boss dispatch`'s repair door follows (backlog 390f9e55). This
-//! handler only routes: the door judges again when the
-//! step is pulled, and refuses a repair no longer owed.
+//! head a review binding stands at when one exists, and the car answers an item as
+//! `backlog_item` or `partial_item`, the links the repair door follows.
+//! Head selection and the released-review guard are shared with
+//! that door. An unbound candidate records `requires_forge_head_check`:
+//! this handler has observed no forge head and grants no repair authority.
+//! At claim the door judges it at the head the car's green vouches for,
+//! else at the forge read twice, and refuses a stale candidate.
 //!
 //! THE WRITES ([`plan`]). An ACTIVE build whose run edge names no open
 //! run is RELEASED (`jobs_reclaim_abandoned_step::release_put`), judged
@@ -50,7 +52,7 @@ use super::common::{
     Judged, dispatcher_reader_header, sim_origin_value, write_json, write_json_expecting,
 };
 use super::jobs_reclaim_abandoned_step::release_put;
-use super::jobs_release_on_review::{held_review, refuses_for_good};
+use super::jobs_release_on_review::refuses_for_good;
 use async_trait::async_trait;
 use boss_dispatcher::rules::expr::Value as ArgValue;
 use boss_dispatcher::rules::handler::{Handler, HandlerError, InvocationContext};
@@ -86,31 +88,7 @@ pub(crate) fn short(id: &str) -> &str {
     &id[..8.min(id.len())]
 }
 
-/// The CHANGES a reviewer's agent-run records, as its own write carries it.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Changes {
-    pub run: String,
-    pub car: String,
-    pub head: String,
-}
-
-/// PURE: the CHANGES `run` records on a car, or `None` for any other
-/// packet, verdict, or a review naming no car or no head.
-pub(crate) fn changes_of(run: &Json) -> Option<Changes> {
-    let key = car_release::REVIEW_KEY;
-    let field = |name: &str| text(run, &format!("/metadata/{key}/{name}"));
-    let (id, car, head) = (text(run, "/id"), field("car"), field("reviewed_sha"));
-    (text(run, "/kind") == "agent-run"
-        && field("verdict") == "changes"
-        && !id.is_empty()
-        && !car.is_empty()
-        && !head.is_empty())
-    .then(|| Changes {
-        run: id.to_string(),
-        car: car.to_string(),
-        head: head.to_string(),
-    })
-}
+pub(crate) use boss_jobs::changes_alarm_retirement::{Changes, changes_of};
 
 /// PURE: the item whose build is owed the repair of `car` on `changes`,
 /// by the facts the repair door stands on (module doc); `Err` names the
@@ -121,9 +99,14 @@ pub(crate) fn owed_item(car: &Json, changes: &Changes) -> Result<String, String>
     if status != "open" {
         return Err(format!("car {id} is {status:?}, not open"));
     }
-    if held_review(car).is_none() {
+    // The door's first fact (`changes_review` in the CLI's dispatch asks
+    // it): the review step is still open, so the car stands at the dock.
+    // A CHANGES landing after boarding was routed here and then refused
+    // at the door (review d109ceeb N1).
+    car_release::holdable(car)?;
+    if boss_jobs::car::released_review(car).is_some() {
         return Err(format!(
-            "car {id}'s review step holds nothing, and a review repair is owed only on a held car"
+            "car {id}'s review was released, so no review repair is owed"
         ));
     }
     let run = changes.run.as_str();
@@ -140,8 +123,9 @@ pub(crate) fn owed_item(car: &Json, changes: &Changes) -> Result<String, String>
     if car_release::builder_run(car) == Some(run) {
         return Err(format!("run {} built car {id}", short(run)));
     }
-    let held_at = car_release::hold_sha(car).unwrap_or_default();
-    if held_at != changes.head {
+    if let boss_jobs::car::RepairHead::Held(held_at) = boss_jobs::car::repair_head(car)
+        && held_at != changes.head
+    {
         return Err(format!(
             "the verdict read {}, and car {id}'s hold stands at {} — the repair is in and owes a \
              review",
@@ -249,6 +233,7 @@ pub(crate) fn note_body(
         "car": text(car, "/id"),
         "branch": text(car, "/metadata/branch"),
         "head": changes.head,
+        "requires_forge_head_check": matches!(boss_jobs::car::repair_head(car), boss_jobs::car::RepairHead::NeedsForge),
         "builder_run": builder_run,
         "built_by": built_by,
         "released": released,
@@ -256,8 +241,10 @@ pub(crate) fn note_body(
         "rule": rule,
         "why": format!(
             "review run {} asked for changes on car {} at {}, so this build is back at its \
-             station: `boss dispatch {item}` admits it as that car's REPAIR on its own branch, \
-             and its brief carries the review's findings verbatim (built by {})",
+             station as a repair candidate: `boss dispatch {item}` rechecks the review binding, \
+             else the head the car's green vouches for, else the current forge head, before \
+             admitting its REPAIR on its own branch; \
+             the brief carries the review's findings verbatim (built by {})",
             short(&changes.run),
             short(text(car, "/id")),
             short(&changes.head),
@@ -535,6 +522,8 @@ mod tests {
         closed["status"] = json!("closed");
         let mut unheld = held_car();
         unheld["steps"][0]["metadata"]["hold"] = Json::Null;
+        assert_eq!(owed_item(&unheld, &changes()), Ok(ITEM.to_string()));
+        unheld["steps"][0]["metadata"]["release"] = json!({});
         let mut moved = held_car();
         moved["steps"][0]["metadata"]["hold_sha"] = json!(H2);
         // A PARTIAL CAR IS OWED ITS ITEM'S REPAIR TOO (backlog 390f9e55):
@@ -548,9 +537,16 @@ mod tests {
         let mut no_item = held_car();
         no_item["metadata"]["backlog_item"] = Json::Null;
         no_item["metadata"]["no_item_reason"] = json!("a chore");
+        // A CHANGES landing after the car boarded: its review step is no
+        // longer open, so the door (`car_release::holdable`) refuses the
+        // repair, and routing it here only sent a builder to that refusal
+        // (review d109ceeb N1).
+        let mut boarded = held_car();
+        boarded["steps"][0]["status"] = json!("completed");
         for (car, says) in [
+            (boarded, "review is completed"),
             (closed, "not open"),
-            (unheld, "holds nothing"),
+            (unheld, "was released"),
             (moved, "the repair is in"),
             (no_item, "names no `backlog_item` or `partial_item`"),
         ] {
@@ -571,6 +567,21 @@ mod tests {
                 .unwrap_err()
                 .contains("built car")
         );
+    }
+
+    #[test]
+    fn an_unbound_changes_review_returns_a_candidate_to_the_station() {
+        let mut car = held_car();
+        car["steps"][0]["metadata"]["hold"] = Json::Null;
+        car["steps"][0]["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("hold_sha");
+        assert_eq!(owed_item(&car, &changes()), Ok(ITEM.to_string()));
+        let note = note_body(&car, ITEM, &changes(), None, None, "test");
+        assert_eq!(note[NOTE_KEY]["requires_forge_head_check"], true);
+        let bound = note_body(&held_car(), ITEM, &changes(), None, None, "test");
+        assert_eq!(bound[NOTE_KEY]["requires_forge_head_check"], false);
     }
 
     #[test]

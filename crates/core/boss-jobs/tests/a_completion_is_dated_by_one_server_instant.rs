@@ -34,6 +34,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use boss_clock_client::{ClockClient, ClockNow};
+use boss_core::actor::ActorId;
 use boss_core::job::{Job, JobId, JobStatus, Priority, Step, StepId, StepStatus, Subject};
 use boss_core::port::EventBus;
 use boss_core::publisher::DomainPublisher;
@@ -218,8 +219,8 @@ fn refused(body: &serde_json::Value) -> Vec<String> {
 }
 
 /// The day and the instant are one read: `completed_on` is
-/// `completed_at`'s date, both from the clock port, and the packet's
-/// `closed_on` inherits that same day.
+/// `completed_at`'s date, both from the clock port, and the catch-all
+/// close uses the same instant.
 #[tokio::test]
 async fn a_completing_put_dates_the_step_from_one_clock_read() {
     let (app, jobs) = seed(&[open_step(OPEN, 0)]).await;
@@ -229,6 +230,7 @@ async fn a_completing_put_dates_the_step_from_one_clock_read() {
 
     let done = stored(&jobs, OPEN).await;
     let at = done.completed_at.expect("the flip stamps completed_at");
+    assert_eq!(done.completed_by, Some(ActorId::Human("emp-david".into())));
     assert_eq!(
         at.year(),
         2031,
@@ -251,6 +253,9 @@ async fn a_completing_put_dates_the_step_from_one_clock_read() {
         job.closed_on, done.completed_on,
         "closed_on inherits the completion's day"
     );
+    let closed_at = job.metadata["closed_at"].as_str().expect("close instant");
+    let closed_at = DateTime::parse_from_rfc3339(closed_at).unwrap();
+    assert_eq!(closed_at, at, "closed_at inherits the completion's instant");
 }
 
 /// A step born completed is a completion, dated the same way — not from
@@ -274,6 +279,7 @@ async fn a_step_born_completed_is_dated_from_one_clock_read() {
 
     let born = stored(&jobs, LATER).await;
     let at = born.completed_at.expect("a step born completed is stamped");
+    assert_eq!(born.completed_by, Some(ActorId::Human("emp-david".into())));
     assert_eq!(at.year(), 2031, "from the clock port, not the wall: {at}");
     assert_eq!(
         born.completed_on,

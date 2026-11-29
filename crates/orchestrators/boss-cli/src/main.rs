@@ -4,9 +4,11 @@ use tracing_subscriber::EnvFilter;
 
 mod attach;
 mod automations;
+mod block;
 mod brief;
 mod browser_observation;
 mod built_from;
+mod bundle;
 mod bundle_lineage;
 mod cadence;
 mod car;
@@ -16,6 +18,8 @@ mod census;
 mod channels;
 mod classify;
 mod cli_inputs;
+mod company_outcomes;
+mod convert_cohort;
 mod core_changes;
 mod correct;
 mod credential;
@@ -30,6 +34,7 @@ mod dispatch_hook;
 mod dispatch_launch;
 #[cfg(test)]
 mod dispatch_report_orders;
+mod dispatch_session;
 mod dispatch_started;
 mod dispatch_worker;
 mod disprove;
@@ -41,8 +46,10 @@ mod door_env;
 mod envelope;
 mod estate;
 mod events;
+mod evidence_store;
 mod experiment;
 mod factory;
+mod file_early;
 mod file_lock;
 mod freshness;
 mod gate;
@@ -50,12 +57,14 @@ mod gate_hold;
 mod gate_retire;
 mod gemini_execution;
 mod git_auth;
+mod handoff;
 mod harness;
 mod host_readiness;
 mod identity;
 mod inspect;
 mod item_source;
 mod job;
+mod job_aged_triage;
 mod kept_probe;
 mod launch;
 mod launch_binding;
@@ -67,9 +76,11 @@ mod machine_http;
 mod memory_index;
 mod merged;
 mod mutating_verb;
+mod near_duplicate;
 mod ops;
 mod ops_request;
 mod orient;
+mod owed_review;
 mod own_temp;
 mod owner;
 mod park;
@@ -376,9 +387,10 @@ enum Commands {
         /// Poll the gate-run packet until it reports a verdict.
         #[arg(long)]
         wait: bool,
-        /// Accept packet-owned queue intent without keeping this process
-        /// alive. --wait observes only. Staged control before the
-        /// published gate_queue_owner setting cuts ordinary calls over.
+        /// Record the submission as explicitly selected. Every gate is a
+        /// durable submission the resident supervisor launches since the
+        /// legacy queued waiter was retired (7d9fdff2), so this changes
+        /// only the recorded selection; --wait observes only.
         #[arg(long)]
         submit: bool,
         /// Show what would happen without filing or creating anything.
@@ -477,7 +489,10 @@ enum Commands {
         /// --park-partial-item / --park-design), never as the item
         /// answer, and is refused beside --park-no-item, which names no
         /// item for these to ride beside. Each listed item CLOSES when
-        /// the car lands, as the car's own item does.
+        /// the car lands, as the car's own item does. A car carries at
+        /// most boss_jobs::car::BUNDLE_MAX_ITEMS items (6), its own
+        /// included, and a marked item shares a car only with items
+        /// marked in the same trust area (backlog c6e4d75e).
         ///
         /// Measured 2026-09-23 (a994f533): 5994de6d and cab50f4c were
         /// dispatched to builders after their fixes had landed on cars
@@ -793,9 +808,16 @@ enum Commands {
         /// frees the recorded worker when the run reports.
         #[arg(long, requires = "started")]
         local_root: Option<std::path::PathBuf>,
-        /// Print one original a bounded START lists (design e72dc7c9):
+        /// With --started and --local-root: JSON with summary, excludes
+        /// and item (exactly one of backlog_item, partial_item, no_item).
+        /// At most 65536 bytes. Without it an existing car is still
+        /// adopted but no new early car is admitted; normal gate filing remains.
+        #[arg(long, requires_all = ["started", "local_root"])]
+        car_file: Option<std::path::PathBuf>,
+        /// Print one original a run records (design e72dc7c9):
         /// a manifest number, `snapshot` (the packet GET as answered) or
-        /// `legacy` (the complete unbounded brief). `<PACKET>` is the RUN.
+        /// `legacy` (the complete unbounded brief), or `selection` (the
+        /// complete native selection receipt). `<PACKET>` is the RUN.
         /// Verified against the run's manifest and the immutable file
         /// before a byte is printed; the account goes to stderr.
         #[arg(long, conflicts_with_all=["started","report","from_hook","next","step","model","budget","effort","force"])]
@@ -1337,6 +1359,10 @@ enum Commands {
     #[command(flatten)]
     Automations(automations::Cmd),
     #[command(flatten)]
+    Block(block::Cmd),
+    #[command(flatten)]
+    Bundle(bundle::Cmd),
+    #[command(flatten)]
     Classify(classify::Cmd),
     #[command(flatten)]
     Correct(correct::Cmd),
@@ -1350,6 +1376,8 @@ enum Commands {
     Factory(factory::Cmd),
     #[command(flatten)]
     GateHold(gate_hold::Cmd),
+    #[command(flatten)]
+    Handoff(handoff::Cmd),
     #[command(flatten)]
     Ledger(ledger::Cmd),
     #[command(flatten)]
@@ -1500,7 +1528,8 @@ enum CarAction {
     ///
     /// `--superseded-by`: another car replaced it, for the same item,
     /// and its own work never landed. Closes through `abandoned`,
-    /// naming the successor.
+    /// naming the successor. A successor under ANOTHER item is refused
+    /// unless --other-item-why records why it is the same work.
     ///
     /// Either way the hold comes off and the car is read back closed.
     /// WHY (backlog 87f1c86a): four landed twins sat held at the dock on
@@ -1520,6 +1549,23 @@ enum CarAction {
         /// naming the same item.
         #[arg(long)]
         superseded_by: Option<String>,
+        /// With --superseded-by: admit a successor that answers a
+        /// DIFFERENT item, on this recorded why (name the review or
+        /// design that judged it the same work). Recorded in the
+        /// evidence with who accepted it; the car gets
+        /// `superseded_by_item` + `supersede_why`, and this car's item
+        /// is annotated, not closed (backlog a7d03f4a). SINGLE-quote it,
+        /// or use --other-item-why-file.
+        #[arg(
+            long,
+            requires = "superseded_by",
+            conflicts_with = "other_item_why_file"
+        )]
+        other_item_why: Option<String>,
+        /// With --superseded-by: the why, read from this file — no shell
+        /// in the path (backlog 2376b89e).
+        #[arg(long, requires = "superseded_by")]
+        other_item_why_file: Option<std::path::PathBuf>,
         /// Accept commits carried as a REPLAY (same authored commit, a
         /// different patch — a conflict resolved on the way). Recorded
         /// in the evidence with who accepted it.
@@ -1559,6 +1605,12 @@ enum CarAction {
     /// refused naming the paths. Opens NO successor: the named car, which
     /// must answer the same item, gains `supersedes`; the car closes
     /// through `unlanded` naming the revert and the successor.
+    ///
+    /// THIRD READING, `--removed-by <car|sha>`: main still carries the
+    /// merge, and a LATER landed change deleted the car's code (backlog
+    /// 0029b5a6: sixteen cars whose probes answer "<file> is not on
+    /// main"). Closes through `superseded`, naming the removing commit
+    /// and its car; opens and links nothing.
     Unland {
         /// The car: its branch, or 8+ characters of its id.
         car: String,
@@ -1575,6 +1627,18 @@ enum CarAction {
         /// landed, answering the same item. Requires --reverted-by.
         #[arg(long, requires = "reverted_by")]
         superseded_by: Option<String>,
+        /// THIRD READING (backlog 0029b5a6): main still CARRIES the merge
+        /// but a LATER landed change removed the car's code — the
+        /// removing car (closed merged; its `merge_ref` is read) or the
+        /// removing commit's sha. Reads, itself, that the removal is on
+        /// main and descends from the merge, and that it DELETED (a move is
+        /// not a deletion) more of the car's own paths than still stand; a
+        /// path main lacks that it did not delete, a tie, or a car whose
+        /// code mostly stands is refused (re-record its probe). Closes
+        /// the car through `superseded`, NOT `disproved` (its claim was
+        /// never measured false) and NOT `unlanded` (nothing rides again).
+        #[arg(long, conflicts_with_all = ["reverted_by", "superseded_by"])]
+        removed_by: Option<String>,
         /// Read and print, write nothing.
         #[arg(long)]
         dry_run: bool,
@@ -1955,8 +2019,41 @@ enum SessionAction {
     },
 }
 
+/// `boss job file`'s answer to the near-duplicate check (backlog
+/// eaa23544; the rules are in `near_duplicate`).
+#[derive(clap::Args)]
+struct NotDuplicateArgs {
+    /// A backlog-item in review-finding, discovery-while-working,
+    /// pipeline-failure or telemetry/monitoring with an --area is
+    /// REFUSED when an open item of that area already reads like its
+    /// title, naming that item. Name each such item here (full id or 8+
+    /// characters), with --why, to file anyway; both are recorded as
+    /// `metadata.not_duplicate_of`.
+    #[arg(long, value_name = "ID")]
+    not_duplicate_of: Vec<String>,
+    /// How this filing differs from each --not-duplicate-of item.
+    #[arg(long = "why", value_name = "TEXT", conflicts_with = "why_file")]
+    why_text: Option<String>,
+    /// The --why text, read from this file (no shell in the path).
+    #[arg(long)]
+    why_file: Option<std::path::PathBuf>,
+}
+
 #[derive(Subcommand)]
 enum JobAction {
+    /// Read and qualify the full main gate for an already measured publish
+    /// source. Prints JSON and exits unsuccessfully on a known failure
+    /// or unavailable evidence.
+    ReadPublishSourceGate {
+        /// Full SHA of the measured source.
+        source_sha: String,
+        /// Full SHA of a different source with a known full main gate.
+        #[arg(long, requires = "control_gate")]
+        control_sha: Option<String>,
+        /// ID of the gate that the same-door control must find.
+        #[arg(long, requires = "control_sha")]
+        control_gate: Option<uuid::Uuid>,
+    },
     /// One packet in a stable shape: kind and protocol version, every
     /// step by slug/kind/status/holder/authority with the ready one
     /// marked, the gate receipt if it carries one, and what metadata
@@ -1999,6 +2096,19 @@ enum JobAction {
         /// its value (e.g. `--has estate_finding`). One key per run.
         #[arg(long, value_name = "KEY")]
         has: Vec<String>,
+    },
+    /// Read a batch of oldest aged-triage candidates in one area as JSON.
+    /// This read leaves every job and claim as it found it.
+    AgedTriage {
+        /// Exact recorded backlog area.
+        #[arg(long)]
+        area: String,
+        /// Maximum number of candidates in this batch.
+        #[arg(long, default_value_t = 40)]
+        batch: usize,
+        /// Skip packets swept more recently than this many days ago.
+        #[arg(long, default_value_t = 30)]
+        skip_days: u16,
     },
     /// Create a packet with the whole envelope defaulted — no more
     /// one-422-per-missing-field guessing. Confirms by reading the
@@ -2043,6 +2153,9 @@ enum JobAction {
         source: Option<String>,
         /// The area it touches, recorded as `metadata.area` — a
         /// lowercase grouping key (e.g. jobs, estate, infra/forge).
+        /// Registered agents filing backlog items in review-finding,
+        /// discovery-while-working, pipeline-failure, or
+        /// telemetry/monitoring must name an area.
         #[arg(long)]
         area: Option<String>,
         /// The class of defect this item is, recorded as
@@ -2051,15 +2164,31 @@ enum JobAction {
         /// backlog-item already names the class, the filing is APPENDED
         /// to that item's follow_up_log instead of filed (backlog
         /// f4b0ad41, rule 2). REQUIRED of a backlog-item in the
-        /// review-finding and discovery-while-working lanes; list the
-        /// open classes with `boss job list --kind backlog-item --has
+        /// review-finding and discovery-while-working lanes, and of a
+        /// registered agent in pipeline-failure or telemetry/monitoring.
+        /// List open classes with `boss job list --kind backlog-item --has
         /// defect_class`.
         #[arg(long, value_name = "CLASS")]
         defect_class: Option<String>,
+        /// Boxed: three more fields here pushed this variant past
+        /// clippy's large_enum_variant bound.
+        #[command(flatten)]
+        not_duplicate: Box<NotDuplicateArgs>,
     },
     /// Merge keys into a packet's metadata (null removes a key), then
     /// read it back and FAIL unless every key actually took — a 204
     /// here can be a silent no-op, and has been twice.
+    ///
+    /// A value over 64 KiB is kept whole in the file store, attached to
+    /// the packet and read back, and the packet carries its verified
+    /// {"$evidence": …} reference instead, so a single value over 64 KiB
+    /// no longer counts against the packet's event budget (backlog
+    /// 4f8783fb); values of 64 KiB or less stay inline and still do. If
+    /// it cannot be stored and read back, nothing is patched, and the
+    /// refusal names every original already stored. Bytes the store
+    /// already holds for another packet cannot be attached to this one
+    /// too (one attachment per stored object), so they stay inline, and
+    /// the verb says so by key.
     Patch {
         /// Full uuid, 8+ characters of the id, or the car's branch.
         job: String,
@@ -2084,9 +2213,21 @@ enum JobAction {
     /// under, and the move is recorded on the packet (`repins`) and in
     /// the log (`jobs.job.repinned`). Prints the plan first; refused
     /// unless you may publish a protocol version. Never automatic.
+    ///
+    /// `--cohort <kind>@<versions>` judges every OPEN packet of that
+    /// kind pinned to those versions with the same per-packet verdict,
+    /// moves only the clean ones through the same per-packet move, and
+    /// prints the counts and every refused packet with its reasons
+    /// (backlog 56b81861).
     Convert {
         /// Full uuid, 8+ characters of the id, or the car's branch.
-        job: String,
+        #[arg(required_unless_present = "cohort", conflicts_with = "cohort")]
+        job: Option<String>,
+        /// A cohort in place of one packet: `<kind>@<versions>`, e.g.
+        /// `backlog-item@v16-v18` or `backlog-item@16,17` — every open
+        /// packet of the kind pinned to one of those versions.
+        #[arg(long, value_name = "KIND@VERSIONS")]
+        cohort: Option<String>,
         /// Target version, `3` or `v3` (default: the active version).
         #[arg(long, value_name = "VERSION")]
         to: Option<String>,
@@ -2094,6 +2235,10 @@ enum JobAction {
         /// can be run across a cohort before anyone moves a packet.
         #[arg(long)]
         dry_run: bool,
+        /// With --cohort: move at most N clean packets this run; the
+        /// rest stay, and the same command run again resumes.
+        #[arg(long, value_name = "N", requires = "cohort")]
+        limit: Option<usize>,
     },
     /// Move a packet's priority, with a reason, on the record (backlog
     /// eb26059d): one narrow write (`PUT /api/jobs/{id}/priority`) that
@@ -2106,6 +2251,22 @@ enum JobAction {
         /// emergency | urgent | standard | scheduled
         priority: String,
         /// Why it moves — recorded beside who moved it. Single-quote it.
+        #[arg(long, required_unless_present = "why_file")]
+        why: Option<String>,
+        /// The reason, read from this file — no shell between the bytes
+        /// and the record (2376b89e). Exclusive with --why.
+        #[arg(long, conflicts_with = "why")]
+        why_file: Option<std::path::PathBuf>,
+    },
+    /// File the packet of an unguarded clock rule before its scheduled firing.
+    /// Uses the active dispatcher rule and records `opened_early` with the
+    /// rule, version and reason. Guarded rules, event rules and arguments
+    /// computed per firing are refused.
+    Early {
+        /// The unguarded clock rule's name.
+        rule: String,
+        /// Why it cannot wait for the clock — recorded on the packet.
+        /// Single-quote it.
         #[arg(long, required_unless_present = "why_file")]
         why: Option<String>,
         /// The reason, read from this file — no shell between the bytes
@@ -2324,14 +2485,23 @@ async fn main() -> Result<()> {
                 car: given,
                 carried_by,
                 superseded_by,
+                other_item_why,
+                other_item_why_file,
                 accept_replay,
                 accept_net_diff,
                 dry_run,
             } => {
+                let other_item_why = crate::prose::opt_text_or_file(
+                    "--other-item-why",
+                    "--other-item-why-file",
+                    other_item_why,
+                    other_item_why_file.as_deref(),
+                )?;
                 car_retire::retire(
                     &given,
                     carried_by.as_deref(),
                     superseded_by.as_deref(),
+                    other_item_why.as_deref(),
                     accept_replay,
                     accept_net_diff,
                     dry_run,
@@ -2343,6 +2513,7 @@ async fn main() -> Result<()> {
                 merge_ref,
                 reverted_by,
                 superseded_by,
+                removed_by,
                 dry_run,
             } => {
                 car_unland::unland(
@@ -2350,6 +2521,7 @@ async fn main() -> Result<()> {
                     &merge_ref,
                     reverted_by.as_deref(),
                     superseded_by.as_deref(),
+                    removed_by.as_deref(),
                     dry_run,
                     chrono::Utc::now(),
                 )
@@ -2390,6 +2562,14 @@ async fn main() -> Result<()> {
             PoolAction::Request { name, file } => pool::request(&name, &file).await,
         },
         Commands::Job { action } => match action {
+            JobAction::ReadPublishSourceGate {
+                source_sha,
+                control_sha,
+                control_gate,
+            } => {
+                job::read_publish_source_gate(&source_sha, control_sha.as_deref().zip(control_gate))
+                    .await
+            }
             JobAction::Get { job, json } => job::get(&job, json).await,
             JobAction::Station { station, json } => job::station(&station, json).await,
             JobAction::List {
@@ -2399,6 +2579,11 @@ async fn main() -> Result<()> {
                 wheres,
                 has,
             } => job::list(kind, status, limit, wheres, has).await,
+            JobAction::AgedTriage {
+                area,
+                batch,
+                skip_days,
+            } => job_aged_triage::run(&area, batch, skip_days).await,
             JobAction::File {
                 kind,
                 title,
@@ -2410,12 +2595,24 @@ async fn main() -> Result<()> {
                 source,
                 area,
                 defect_class,
+                not_duplicate,
             } => {
+                let NotDuplicateArgs {
+                    not_duplicate_of,
+                    why_text,
+                    why_file,
+                } = *not_duplicate;
                 let title = crate::prose::text_or_file(
                     "--title",
                     "--title-file",
                     title,
                     title_file.as_deref(),
+                )?;
+                let why = crate::prose::opt_text_or_file(
+                    "--why",
+                    "--why-file",
+                    why_text,
+                    why_file.as_deref(),
                 )?;
                 job::file(
                     &kind,
@@ -2428,16 +2625,39 @@ async fn main() -> Result<()> {
                         source,
                         area,
                         defect_class,
+                        not_duplicate: crate::near_duplicate::Waiver {
+                            ids: not_duplicate_of,
+                            why,
+                        },
                     },
                 )
                 .await
             }
             JobAction::Patch { job, patch } => job::patch(&job, &patch).await,
             JobAction::BackfillSource { apply } => source_backfill::run(apply).await,
-            JobAction::Convert { job, to, dry_run } => {
-                job::convert(&job, to.as_deref(), dry_run).await
-            }
+            JobAction::Convert {
+                job,
+                cohort,
+                to,
+                dry_run,
+                limit,
+            } => match (job, cohort) {
+                (_, Some(cohort)) => {
+                    convert_cohort::run(&cohort, to.as_deref(), dry_run, limit).await
+                }
+                (Some(job), None) => job::convert(&job, to.as_deref(), dry_run).await,
+                (None, None) => anyhow::bail!("give a packet, or --cohort <kind>@<versions>"),
+            },
             JobAction::Outcome { job, dry_run } => job::outcome(&job, dry_run).await,
+            JobAction::Early {
+                rule,
+                why,
+                why_file,
+            } => {
+                let why =
+                    crate::prose::text_or_file("--why", "--why-file", why, why_file.as_deref())?;
+                file_early::run(&rule, &why).await
+            }
             JobAction::Priority {
                 job,
                 priority,
@@ -2516,11 +2736,13 @@ async fn main() -> Result<()> {
             started: true,
             packet,
             local_root,
+            car_file,
             ..
         } => {
             dispatch_started::started(
                 packet.expect("clap requires an exact run"),
                 local_root,
+                car_file,
                 chrono::Utc::now(),
             )
             .await
@@ -3012,6 +3234,8 @@ async fn main() -> Result<()> {
         // `Commands` says why (84f9fbc0).
         Commands::Attach(cmd) => attach::dispatch(cmd).await,
         Commands::Automations(cmd) => automations::dispatch(cmd, chrono::Utc::now()).await,
+        Commands::Block(cmd) => block::dispatch(cmd, chrono::Utc::now()).await,
+        Commands::Bundle(cmd) => bundle::dispatch(cmd, chrono::Utc::now()).await,
         Commands::Classify(cmd) => classify::dispatch(cmd).await,
         Commands::Correct(cmd) => correct::dispatch(cmd).await,
         Commands::Credential(cmd) => credential::dispatch(cmd).await,
@@ -3019,6 +3243,7 @@ async fn main() -> Result<()> {
         Commands::Experiment(cmd) => experiment::dispatch(cmd, chrono::Utc::now).await,
         Commands::Factory(cmd) => factory::dispatch(cmd).await,
         Commands::GateHold(cmd) => gate_hold::dispatch(cmd, chrono::Utc::now()).await,
+        Commands::Handoff(cmd) => handoff::dispatch(cmd).await,
         Commands::Ledger(cmd) => ledger::dispatch(cmd).await,
         Commands::Merged(cmd) => merged::dispatch(cmd),
         Commands::Receipt(cmd) => receipt::dispatch(cmd).await,
@@ -3072,6 +3297,25 @@ async fn cmd_emit(kind: String, payload: String) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn read_publish_source_gate_requires_both_control_locators() {
+        use clap::Parser;
+
+        let mut args = vec![
+            "boss",
+            "job",
+            "read-publish-source-gate",
+            "1111111111111111111111111111111111111111",
+        ];
+        assert!(super::Cli::try_parse_from(&args).is_ok());
+        args.extend(["--control-sha", "2222222222222222222222222222222222222222"]);
+        assert!(super::Cli::try_parse_from(&args).is_err());
+        args.extend(["--control-gate", "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"]);
+        assert!(super::Cli::try_parse_from(&args).is_ok());
+        args.drain(4..6);
+        assert!(super::Cli::try_parse_from(&args).is_err());
+    }
+
     #[test]
     fn a_robot_can_explicitly_pull_the_company_root() {
         use clap::Parser;
@@ -3236,6 +3480,55 @@ mod tests {
     fn the_published_cli_can_state_its_dev_routing_contract_before_activation() {
         use clap::Parser;
         assert!(super::Cli::try_parse_from(["boss", "dev-control-contract"]).is_ok());
+    }
+
+    /// THE PRINTED REPAIR IS A COMMAND THE PARSER TAKES (backlog
+    /// 5314fb42; review 7fb6193c on car ba6ee9e3). The ALREADY ON MAIN
+    /// refusal printed `boss car unland` without the `--merge-ref` the
+    /// verb requires, and a substring test repeated the incomplete
+    /// spelling. So this reads the line the refusal actually renders,
+    /// fills only the operator's two placeholders, and hands it to the
+    /// real clap tree — with a control that the same fill of a command
+    /// missing `--merge-ref` is refused, so a parser that took anything
+    /// cannot pass it.
+    #[test]
+    fn the_landed_refusals_unland_repair_parses_as_printed() {
+        use clap::Parser;
+        let item = "5314fb42-497d-4f8f-b258-41c96fd56548";
+        let landed = serde_json::json!({
+            "id": "526974b0-0000-0000-0000-000000000000",
+            "status": "open",
+            "metadata": { "backlog_item": item,
+                          "branch": "fix/postgres-runs-on-the-data-node",
+                          "merged": "true", "merge_ref": "d6c3a70378e8" },
+        });
+        let why =
+            super::dispatch::landed_work_refusal(item, std::slice::from_ref(&landed), "`build`")
+                .expect("refused");
+        let line = why
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("boss car unland"))
+            .unwrap_or_else(|| panic!("no unland repair in: {why}"));
+        let fill = |l: &str| {
+            l.replace("<revert car|sha>", "f325cf542")
+                .replace("<car>", "6c272983")
+        };
+        let filled = fill(line);
+        assert!(
+            !filled.contains('<'),
+            "a placeholder the operator cannot fill from the refusal: {filled}"
+        );
+        assert!(filled.contains("--merge-ref d6c3a70378e8"), "{filled}");
+        let argv: Vec<&str> = filled.split_whitespace().collect();
+        if let Err(e) = super::Cli::try_parse_from(&argv) {
+            panic!("the printed repair does not parse: {filled}\n{e}");
+        }
+        // Control: the parser refuses the spelling the review caught.
+        let bare =
+            fill("boss car unland 526974b0 --reverted-by <revert car|sha> --superseded-by <car>");
+        let bare: Vec<&str> = bare.split_whitespace().collect();
+        assert!(super::Cli::try_parse_from(&bare).is_err());
     }
     use super::*;
     use clap::CommandFactory;
@@ -3755,6 +4048,23 @@ mod tests {
 
     #[test]
     fn bounded_original_reads_and_worker_binding_keep_their_distinct_flags() {
+        assert!(
+            Cli::try_parse_from([
+                "boss",
+                "dispatch",
+                "own-run",
+                "--started",
+                "--local-root",
+                "/workspace/source",
+                "--car-file",
+                "intent.json"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["boss", "dispatch", "own-run", "--car-file", "intent.json"])
+                .is_err()
+        );
         assert!(
             Cli::try_parse_from([
                 "boss",

@@ -15,7 +15,7 @@
   //
   // No new endpoint — this posts to /api/jobs like any other Job.
   import { session } from './session/session.svelte';
-  import { saveStep } from './step-doors';
+  import { describeWriteFailure, saveStep } from './step-doors';
 
   let open = $state(false);
 
@@ -40,8 +40,9 @@
   let expectation = $state('');
   let message = $state('');
   let sending = $state(false);
-  let sent = $state(false);
+  let filedRoute = $state<string | null>(null);
   let error = $state<string | null>(null);
+  let triageError = $state<string | null>(null);
   let box: HTMLTextAreaElement | null = $state(null);
 
   /// The surface being commented on. Read at submit time rather than
@@ -84,21 +85,24 @@
 
   function toggle(): void {
     open = !open;
-    if (open) {
-      sent = false;
+    if (open && !sending) {
+      filedRoute = null;
       error = null;
+      triageError = null;
       // Focus after the panel exists.
       queueMicrotask(() => box?.focus());
     }
   }
 
   async function submit(): Promise<void> {
-    if (!ready() || sending) return;
+    if (!ready() || sending || filedRoute !== null) return;
     const body = composed();
     sending = true;
     error = null;
+    triageError = null;
     const route = currentRoute();
     const who = session.value.kind === 'ready' ? session.value.user.id : 'anonymous';
+    const triageDisposition = isAdmin && autoTriage ? disposition : null;
     try {
       const r = await fetch('/api/jobs', {
         method: 'POST',
@@ -116,6 +120,12 @@
             message: body,
             route,
             submitted_by: who,
+            // The lane, stamped at the door that knows it (backlog
+            // 4fd2fa99). The server reads a lane only off this key
+            // (`boss_jobs::channels::lane_of`), never off the kind, so
+            // 17 of the 19 feedback packets in the 2026-09-26 window
+            // read as unclassified on the receiving board.
+            input_channel: 'user-feedback',
             // The structured halves are kept alongside the composed
             // message, not instead of it. `message` stays the one
             // field every reader already knows; these let a future
@@ -127,14 +137,20 @@
         }),
       });
       if (!r.ok) throw new Error(`HTTP ${r.status}: ${await r.text()}`);
-      const created = (await r.json()) as { id?: string };
-      if (isAdmin && autoTriage && created.id) {
-        // Best-effort. A failed triage must not report the FEEDBACK as
-        // failed — it is filed either way, and the board is where it
-        // would have been routed anyway.
-        await triage(created.id).catch(() => {});
+      if (triageDisposition !== null) {
+        // The POST has already filed the Job. Keep that receipt if reading
+        // it back or writing its triage fails (backlog 36132827).
+        try {
+          const created = (await r.json()) as { id?: string } | null;
+          if (typeof created?.id !== 'string' || !created.id) {
+            throw new Error('The filing response did not include the Job ID.');
+          }
+          await triage(created.id, triageDisposition);
+        } catch (e) {
+          triageError = e instanceof Error ? e.message : String(e);
+        }
       }
-      sent = true;
+      filedRoute = route;
       message = '';
       reality = '';
       expectation = '';
@@ -155,15 +171,19 @@
   /// touches only that key, so `authority_role` — what keeps a gated step
   /// gated — stays as it stands. It used to be kept by re-sending the
   /// whole read metadata on the PUT, which replaces metadata wholesale.
-  async function triage(jobId: string): Promise<void> {
+  async function triage(jobId: string, disposition: 'reproduce' | 'design'): Promise<void> {
     const jr = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
-    if (!jr.ok) return;
+    if (!jr.ok) {
+      throw new Error(describeWriteFailure(jr.status, await jr.text().catch(() => '')));
+    }
     const job = (await jr.json()) as {
       steps?: Array<{ id: string; title: string; status: string }>;
     };
     const step = job.steps?.find((s) => s.title === 'Triage feedback');
-    if (!step || step.status === 'completed' || step.status === 'skipped') return;
-    await saveStep(jobId, step.id, { status: 'completed', metadata: { disposition } });
+    if (!step) throw new Error('The feedback Job did not expose a triage step.');
+    if (step.status === 'completed' || step.status === 'skipped') return;
+    const result = await saveStep(jobId, step.id, { status: 'completed', metadata: { disposition } });
+    if (result.kind === 'failed') throw new Error(result.error);
   }
 
   function onKey(e: KeyboardEvent): void {
@@ -189,11 +209,13 @@
   {#if open}
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <div class="fb-panel" role="dialog" aria-label="Send feedback" onkeydown={onKey}>
-      {#if sent}
+      {#if filedRoute !== null}
         <p class="fb-done">
-          Thanks — that opened a feedback Job for <code>{currentRoute()}</code>. It is
-          queued for triage like any other work.
+          Thanks — that opened a feedback Job for <code>{filedRoute}</code>.
         </p>
+        {#if triageError}
+          <p class="fb-err" role="alert">Automatic triage could not be confirmed. {triageError}</p>
+        {/if}
         <button class="fb-send" type="button" onclick={() => (open = false)}>Close</button>
       {:else}
         <div class="fb-kind" role="radiogroup" aria-label="Kind of feedback">

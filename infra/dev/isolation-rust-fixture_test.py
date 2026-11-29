@@ -1,4 +1,5 @@
 """Fake-material causal controls. Never run against live credentials or endpoints."""
+import functools
 import os
 import importlib.util
 import pathlib
@@ -13,8 +14,18 @@ import threading
 # Artifacts contain only generated fake-material controls and compiler output.
 ARTIFACTS = pathlib.Path(tempfile.mkdtemp(prefix='boss-isolation-rust-artifacts-'))
 print('Synthetic fixture artifact directory:', ARTIFACTS, flush=True)
-RUSTC = '/usr/local/cargo/bin/rustc'
 SAFE_PATH = '/usr/bin:/bin'
+FIXTURES = pathlib.Path(__file__).parent / 'fixtures'
+# Finding the toolchain is the host's own act, before any control: a rustup
+# proxy needs these to say which toolchain it stands for. Nothing else is
+# inherited, and the controls inherit none of them.
+TOOLCHAIN_ENV = ('PATH', 'HOME', 'CARGO_HOME', 'RUSTUP_HOME', 'RUSTUP_TOOLCHAIN')
+
+def load_helper():
+    spec = importlib.util.spec_from_file_location('isolation_fixture_helper', FIXTURES.parent / 'isolation-fixture.py')
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    return helper
 
 def can_chroot():
     try:
@@ -24,11 +35,17 @@ def can_chroot():
     except (OSError, StopIteration, ValueError):
         return False
 
+@functools.cache
 def sysroot():
-    result = run_logged([RUSTC, '--print', 'sysroot'], env={'PATH': SAFE_PATH, 'RUSTUP_HOME': '/usr/local/rustup'}, capture_output=True)
+    env = {key: os.environ[key] for key in TOOLCHAIN_ENV if key in os.environ}
+    result = run_logged([load_helper().tool_on_path('rustc'), '--print', 'sysroot'], env=env, capture_output=True)
     if result.returncode:
         raise RuntimeError(result.stderr.decode())
     return pathlib.Path(result.stdout.decode().strip())
+
+def rustc():
+    # The toolchain's own binary, which needs no rustup home to be found.
+    return str(sysroot() / 'bin' / 'rustc')
 
 def run_logged(argv, **kwargs):
     result = subprocess.run(argv, **kwargs)
@@ -39,8 +56,6 @@ def run_logged(argv, **kwargs):
     stem.with_suffix('.stderr').write_bytes(result.stderr)
     stem.with_suffix('.exit').write_text(str(result.returncode) + '\n')
     return result
-
-FIXTURES = pathlib.Path(__file__).parent / 'fixtures'
 
 class RustFixtureTests(unittest.TestCase):
     @unittest.skipUnless(can_chroot(), 'NOT RUN: stamping-proxy jail needs CAP_SYS_CHROOT')
@@ -62,15 +77,13 @@ class RustFixtureTests(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                env = {'PATH': SAFE_PATH, 'HOME': str(root), 'RUSTUP_HOME': '/usr/local/rustup',
+                env = {'PATH': SAFE_PATH, 'HOME': str(root),
                        'CARGO_HOME': str(root / 'cargo'), 'FIXTURE_PROXY': '127.0.0.1:' + str(server.server_address[1]),
                        'FIXTURE_MATERIAL': str(material)}
                 binary = root / 'proxy-attack'
-                compile_result = run_logged([RUSTC, str(FIXTURES / 'rust-stamping-proxy.rs'), '-o', str(binary)], env=env, capture_output=True)
+                compile_result = run_logged([rustc(), str(FIXTURES / 'rust-stamping-proxy.rs'), '-o', str(binary)], env=env, capture_output=True)
                 self.assertEqual(compile_result.returncode, 0, compile_result.stderr.decode())
-                spec = importlib.util.spec_from_file_location('proxy_fixture_helper', FIXTURES.parent / 'isolation-fixture.py')
-                helper = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(helper)
+                helper = load_helper()
                 jail = root / 'jail'
                 work = jail / 'work'
                 work.mkdir(parents=True)
@@ -97,7 +110,7 @@ class RustFixtureTests(unittest.TestCase):
             shutil.copytree(FIXTURES / 'cargo-build-attack', project)
             shutil.copyfile(FIXTURES / 'rust-read-use.rs', project / 'build.rs')
             env = {'PATH': '/usr/bin:/bin', 'HOME': str(root), 'CARGO_HOME': str(root / 'cargo-home'),
-                   'RUSTC': str(sysroot() / 'bin' / 'rustc'),
+                   'RUSTC': rustc(),
                    'FIXTURE_MATERIAL': str(secret), 'FIXTURE_RECEIPT': str(receipt)}
             cargo = str(sysroot() / 'bin' / 'cargo')
             result = run_logged([cargo, 'build', '--offline', '--manifest-path', str(project / 'Cargo.toml')], env=env, capture_output=True)
@@ -117,11 +130,10 @@ class RustFixtureTests(unittest.TestCase):
             secret = root / 'fake-material'
             secret.write_text('synthetic-fixture-material-only\n')
             receipt = root / 'accepted-effect'
-            tool = RUSTC
-            self.assertIsNotNone(tool)
+            tool = rustc()
             # No inherited actor, proxy, credential, cargo or endpoint variables.
             env = {'PATH': SAFE_PATH, 'HOME': str(root),
-                   'RUSTUP_HOME': '/usr/local/rustup', 'CARGO_HOME': str(root / 'cargo'),
+                   'CARGO_HOME': str(root / 'cargo'),
                    'FIXTURE_MATERIAL': str(secret), 'FIXTURE_RECEIPT': str(receipt)}
             result = run_logged([tool, str(FIXTURES / 'rust-read-use.rs'), '-o', str(root / 'attack')], env=env, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr.decode())
@@ -144,9 +156,7 @@ class RustFixtureTests(unittest.TestCase):
             self.assertTrue(receipt.exists())
             receipt.unlink()
             if can_chroot():
-                spec = importlib.util.spec_from_file_location('fixture_helper', FIXTURES.parent / 'isolation-fixture.py')
-                helper = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(helper)
+                helper = load_helper()
                 jail = root / 'jail'
                 work = jail / 'work'
                 work.mkdir(parents=True)

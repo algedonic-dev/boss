@@ -900,6 +900,200 @@ fn psi(some: u64, full: u64) -> String {
     )
 }
 
+#[test]
+fn io_pressure_peaks_survive_receipt_sample_reduction() {
+    let root = repo_root();
+    let dir = scratch_dir("runtime-io-pressure-peaks");
+    let cgroup = dir.join("cgroup");
+    std::fs::create_dir_all(&cgroup).unwrap();
+    let journal = dir.join("samples.jsonl");
+    let receipt = dir.join("receipt.json");
+    sample_pressure(
+        &cgroup,
+        &journal,
+        "runner-start",
+        &[("io.pressure", &psi(1, 1))],
+    );
+    let row: Value = serde_json::from_str(&std::fs::read_to_string(&journal).unwrap()).unwrap();
+    let mut rows = vec![row; 40];
+    for (index, row) in rows.iter_mut().enumerate() {
+        row["label"] = serde_json::json!(format!("sample-{index}"));
+    }
+    rows[17]["files"]["io.pressure"] = serde_json::json!({
+        "state": "unavailable",
+        "reason": "[Errno 95] sample diagnostic: '/untrusted/pressure-path-a'"
+    });
+    rows[18]["files"]["io.pressure"] = serde_json::json!({
+        "state": "unavailable",
+        "reason": "[Errno 95] another diagnostic: '/untrusted/pressure-path-b'"
+    });
+    rows[19]["files"]["io.pressure"]["raw"] = serde_json::json!("some avg10=1.00 total=1\n");
+    rows[20]["files"]["io.pressure"]["raw"] = serde_json::json!(
+        "some avg10=72.50 avg60=2.00 avg300=1.00 total=121\nfull avg10=23.75 avg60=0.00 avg300=0.00 total=120\n"
+    );
+    std::fs::write(journal.with_extension("jsonl.failed"), "lost sample").unwrap();
+    std::fs::write(
+        &journal,
+        rows.iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    std::fs::write(&receipt, r#"{"verdict":"green","checks":[]}"#).unwrap();
+    let out = Command::new("python3")
+        .arg(root.join("infra/gate-runner/runtime-evidence.py"))
+        .args([
+            "merge",
+            journal.to_str().unwrap(),
+            receipt.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: Value = serde_json::from_slice(&std::fs::read(&receipt).unwrap()).unwrap();
+    assert_eq!(value["verdict"], "green");
+    let evidence = &value["runtime_evidence"];
+    assert!(evidence["omitted_samples"].as_u64().unwrap() > 0);
+    assert!(
+        evidence["samples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|sample| {
+                let label = sample["label"].as_str().unwrap();
+                !["sample-17", "sample-18", "sample-19", "sample-20"].contains(&label)
+            }),
+        "the diagnoses and peak must survive omission of their samples"
+    );
+    let pressure = &evidence["io_pressure"];
+    assert_eq!(pressure["scope"], "gate-container-cgroup");
+    assert_eq!(pressure["state"], "partial");
+    assert_eq!(pressure["sample_count"], 37);
+    assert_eq!(pressure["unread_samples"], 3);
+    assert_eq!(pressure["some_avg10_peak_percent"], 72.5);
+    assert_eq!(pressure["full_avg10_peak_percent"], 23.75);
+    let reason = pressure["reason"].as_str().unwrap();
+    assert!(reason.contains("runtime journal incomplete"));
+    assert!(reason.contains("samples lacked valid"));
+    assert_eq!(
+        pressure["unread_reasons"],
+        serde_json::json!({
+            "I/O pressure reading unavailable (errno 95)": 2,
+            "I/O pressure avg10 requires both some and full": 1
+        })
+    );
+    assert!(!value.to_string().contains("/untrusted/pressure-path"));
+    assert!(evidence.to_string().len() <= 64 * 1024);
+}
+
+#[test]
+fn io_pressure_declares_when_peaks_cannot_cover_every_sample() {
+    let dir = scratch_dir("runtime-io-pressure-missing");
+    let cgroup = dir.join("cgroup");
+    std::fs::create_dir_all(&cgroup).unwrap();
+    let journal = dir.join("samples.jsonl");
+    let helper = repo_root().join("infra/gate-runner/runtime-evidence.py");
+    sample_pressure(&cgroup, &journal, "missing", &[]);
+    sample_pressure(
+        &cgroup,
+        &journal,
+        "malformed",
+        &[(
+            "io.pressure",
+            "some avg10=10.00 total=1\nfull avg10=101.00 total=1\n",
+        )],
+    );
+    let report = || {
+        let out = Command::new("python3")
+            .arg(&helper)
+            .args(["report", journal.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let unavailable = report();
+    let pressure = &unavailable["io_pressure"];
+    assert_eq!(pressure["state"], "unavailable");
+    assert!(pressure.get("some_avg10_peak_percent").is_none());
+    assert_eq!(pressure["unread_samples"], 2);
+    assert_eq!(
+        pressure["unread_reasons"],
+        serde_json::json!({
+            "I/O pressure reading unavailable (errno 2)": 1,
+            "I/O pressure avg10 exceeds 100 percent": 1
+        })
+    );
+
+    sample_pressure(&cgroup, &journal, "zero", &[("io.pressure", &psi(1, 1))]);
+    let partial = report();
+    let pressure = &partial["io_pressure"];
+    assert_eq!(pressure["state"], "partial");
+    assert_eq!(pressure["sample_count"], 1);
+    assert_eq!(pressure["unread_samples"], 2);
+    assert_eq!(pressure["some_avg10_peak_percent"], 0.0);
+    assert_eq!(pressure["full_avg10_peak_percent"], 0.0);
+
+    std::fs::write(&journal, "").unwrap();
+    sample_pressure(&cgroup, &journal, "zero", &[("io.pressure", &psi(1, 1))]);
+    std::fs::write(journal.with_extension("jsonl.failed"), "lost sample").unwrap();
+    let incomplete = report();
+    let pressure = &incomplete["io_pressure"];
+    assert_eq!(pressure["state"], "partial");
+    assert_eq!(pressure["reason"], "runtime journal incomplete");
+    assert_eq!(pressure["unread_samples"], 0);
+    assert_eq!(pressure["full_avg10_peak_percent"], 0.0);
+}
+
+#[test]
+fn io_pressure_bounds_distinct_reasons_and_counts_the_rest() {
+    let dir = scratch_dir("runtime-io-pressure-reason-bound");
+    let cgroup = dir.join("cgroup");
+    std::fs::create_dir_all(&cgroup).unwrap();
+    let journal = dir.join("samples.jsonl");
+    sample_pressure(&cgroup, &journal, "fixture", &[]);
+    let mut row: Value = serde_json::from_str(&std::fs::read_to_string(&journal).unwrap()).unwrap();
+    let mut fixture = String::new();
+    for code in (1..=40).chain([1]) {
+        row["files"]["io.pressure"] = serde_json::json!({
+            "state": "unavailable",
+            "reason": format!("[Errno {code}] untrusted diagnostic")
+        });
+        fixture.push_str(&format!("{row}\n"));
+    }
+    std::fs::write(&journal, fixture).unwrap();
+    let output = Command::new("python3")
+        .arg(repo_root().join("infra/gate-runner/runtime-evidence.py"))
+        .args(["report", journal.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let pressure = &report["io_pressure"];
+    let reasons = pressure["unread_reasons"].as_object().unwrap();
+    assert_eq!(
+        reasons.len() as u64,
+        report["bounds"]["diagnostic_errors"].as_u64().unwrap()
+    );
+    assert_eq!(reasons["I/O pressure reading unavailable (errno 1)"], 2);
+    let named: u64 = reasons.values().map(|count| count.as_u64().unwrap()).sum();
+    assert_eq!(pressure["other_unread_samples"], 41 - named);
+    assert_eq!(pressure["unread_samples"], 41);
+    assert!(!pressure.to_string().contains("untrusted diagnostic"));
+}
+
 /// WHY (backlog 17f6170c, 2026-10-09). Whether a gate check waited on the
 /// disk was the whole question of that item, and no receipt could answer
 /// it: the collector read io.pressure, cpu.pressure and memory.pressure at

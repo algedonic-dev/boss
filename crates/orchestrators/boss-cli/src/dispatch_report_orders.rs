@@ -68,6 +68,7 @@ pub(crate) mod tests {
             blended_input_share_ppm: Some(875_000),
             cache_read_usd_micros_per_mtok: Some(500_000),
             cache_write_usd_micros_per_mtok: Some(6_250_000),
+            cache_write_one_hour: None,
         }]
     }
 

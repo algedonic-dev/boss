@@ -39,6 +39,15 @@
 #           a reviewed car turns one on, because a pull seat claims work
 #           unattended (factory_loop_sh.rs holds them off).
 #
+# The coordinator is a role, not a CLI (5c58d393). Its row's CLI, actor
+# and twin are one reviewed selection; dev-session verifies that actor
+# and refuses another seat or interactive twin on the same registered
+# identity, including aliases. A '-' twin does not waive that exclusion.
+# Changing this data prepares source: it neither switches a live seat
+# nor removes an off file, authenticates an account or activates a held
+# launcher. Keep operator authorization and runtime switch/cycle proof
+# separate from adapter tests. No live selection changes in this car.
+#
 # The FIRST row is the loop's default: `factory-loop.sh` with no seat is
 # codex-factory, dev-session option 6's command exactly as agent-pane.sh
 # proves it (`boss factory restart`).

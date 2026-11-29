@@ -41,6 +41,12 @@ axum = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
 futures = { workspace = true }
+# Both HTTP adapters ride boss-core's machine-token client: the
+# Financial accounts reader on the jobs API's sensor door (design
+# 02894662) and the reopening approvals reader on jobs and people
+# (backlog e536e91a). One definition: each car added this line, and the
+# merge carried both, which cargo refuses (review f56f4f9e B2).
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 clap = { workspace = true }
 toml = { workspace = true }
 sqlx = { version = "0.8", default-features = false, features = ["macros", "runtime-tokio", "postgres", "chrono", "json", "rust_decimal", "uuid"], optional = true }

@@ -1,0 +1,9 @@
+# ddf0773e: four unregistered report facts from two sensor ids.
+# sensor_actor_header signs every registry-defined sensor at this role;
+# the family avoids copying tenant sensor names into the platform roster.
+[[automation]]
+id = "automation:sensor"
+role = "platform-admin"
+description = "The sensor poll handler's writes, signed once per sensor by sensor_actor_header at its existing role."
+signs_for = "automation:sensor:"
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"

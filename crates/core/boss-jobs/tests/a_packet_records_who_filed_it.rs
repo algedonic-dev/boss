@@ -19,8 +19,7 @@
 //!   2. Filed by a rule (the dispatcher signs `rule:<name>`), it reads back
 //!      the rule, spelled as the log spells it.
 //!   3. A body naming a different filer is refused, and nothing lands.
-//!   4. A body naming the signer (the shape `boss job file` sends) is
-//!      admitted.
+//!   4. Admission still accepts a request body explicitly naming its signer.
 //!   5. Neither the job PUT nor the metadata PATCH can move it afterwards.
 
 use std::sync::Arc;
@@ -272,7 +271,7 @@ async fn a_body_naming_another_filer_is_refused_and_nothing_lands() {
 
 #[tokio::test]
 async fn a_body_naming_its_own_signer_is_admitted() {
-    // `boss job file` sends the filer it signs as (item_source.rs).
+    // This explicit body exercises admission compatibility.
     let (app, _) = app();
     let job = file(
         &app,

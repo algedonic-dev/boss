@@ -30,6 +30,9 @@ pub struct SessionWire {
     pub territory_account_ids: Vec<String>,
     #[serde(rename = "dr", default, skip_serializing_if = "Vec::is_empty")]
     pub direct_report_ids: Vec<String>,
+    /// The registered native client; absent on legacy/browser sessions.
+    #[serde(rename = "c", default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
 }
 fn user_tier() -> String {
     "user".into()
@@ -116,6 +119,15 @@ pub fn unique_cookie<'a>(
 mod tests {
     use super::*;
     #[test]
+    fn a_native_client_marker_round_trips_without_changing_legacy_sessions() {
+        let native = serde_json::json!({"u":"fixture","e":900,"t":"user","c":"fixture-client"});
+        let wire: SessionWire = serde_json::from_value(native).unwrap();
+        assert_eq!(serde_json::to_value(&wire).unwrap()["c"], "fixture-client");
+        let legacy: SessionWire =
+            serde_json::from_value(serde_json::json!({"u":"fixture","e":900,"t":"user"})).unwrap();
+        assert!(serde_json::to_value(legacy).unwrap().get("c").is_none());
+    }
+    #[test]
     fn a_bare_named_session_never_selects_another_cookie() {
         for headers in [
             vec!["boss_session; boss_session=valid"],
@@ -129,5 +141,29 @@ mod tests {
             unique_cookie(["unrelated; boss_session=valid"]),
             Ok(Some("valid"))
         );
+    }
+
+    #[tokio::test]
+    async fn a_loopback_verifier_refusal_is_not_a_verified_session() {
+        use crate::gateway_verifier::{GatewayVerifier, HttpGatewayVerifier, VerifyError};
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().route(
+            crate::gateway_verifier::VERIFY_PATH,
+            axum::routing::post(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+        );
+        let verifier = HttpGatewayVerifier::for_test_port(port).unwrap();
+        let (result, ()) = tokio::join!(verifier.session("fixture", 0), async {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                })
+                .await
+                .unwrap();
+        });
+        assert_eq!(result.unwrap_err(), VerifyError::Unavailable);
     }
 }

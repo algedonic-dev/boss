@@ -83,17 +83,52 @@ pub(super) async fn unlock_handler(
     State(state): State<Arc<LedgerApiState>>,
     CurrentUser(user): CurrentUser,
     Path(id): Path<Uuid>,
+    axum::Extension(approvals): axum::Extension<Arc<dyn crate::reopening::ReopenApprovals>>,
+    body: Result<Json<crate::reopening::ReopenRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     if let Err(refused) =
         authorize_period_write(&state, &user, controls::UPDATE_LEDGER_PERIOD).await
     {
         return refused;
     }
+    let Ok(Json(request)) = body else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "reopening requires an approval job and step, reason and exact lock",
+        )
+            .into_response();
+    };
+    if let Err(error) = request.validate() {
+        return (StatusCode::BAD_REQUEST, error.to_string()).into_response();
+    }
+    let evidence = match approvals
+        .read(request.approval_job, request.approval_step)
+        .await
+    {
+        Ok(evidence) => evidence,
+        Err(error) => return approval_error(error),
+    };
+    let now = boss_clock_client::now_from(&state.clock).await;
+    let reviewed = match request.reviewed(id, &evidence, now) {
+        Ok(reviewed) => reviewed,
+        Err(error) => return approval_error(error),
+    };
     let stamp = super::event_stamp(&state, &user).await;
-    match crate::periods::unlock_period(&state.pool, id, &stamp, &user.id).await {
+    match crate::periods::unlock_period(&state.pool, id, &reviewed, &stamp, &user.id).await {
         Ok(()) => Json(serde_json::json!({"status": "open"})).into_response(),
+        Err(crate::LedgerError::InvalidPayload { reason, .. }) => {
+            (StatusCode::CONFLICT, reason).into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
+}
+
+fn approval_error(error: crate::reopening::ApprovalError) -> Response {
+    let status = match &error {
+        crate::reopening::ApprovalError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+        crate::reopening::ApprovalError::Refused(_) => StatusCode::FORBIDDEN,
+    };
+    (status, error.to_string()).into_response()
 }
 
 // --- yearly period creation -----------------------------------------------

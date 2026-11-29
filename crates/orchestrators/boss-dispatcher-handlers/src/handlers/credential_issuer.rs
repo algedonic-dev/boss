@@ -2907,34 +2907,18 @@ mod forgejo_tests {
 
     #[test]
     fn optional_broker_boot_is_quiet_but_configured_failures_are_errors() {
-        use std::io::Write;
-        #[derive(Clone)]
-        struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
-        impl Write for Capture {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
+        // Through the one capture that holds in a many-test binary
+        // (backlog 8a2b216a gap 3); INFO is the fmt subscriber's own
+        // default this test kept before.
         for configured in [false, true] {
-            let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let writer = Capture(bytes.clone());
-            let subscriber = tracing_subscriber::fmt()
-                .with_ansi(false)
-                .without_time()
-                .with_writer(move || writer.clone())
-                .finish();
-            let fallback = tracing::subscriber::with_default(subscriber, || {
-                Unconfigured::at_boot_if_configured(
-                    "no in-cluster k8s credential".into(),
-                    configured,
-                )
-            });
+            let (fallback, output) =
+                boss_testing::log_capture::capture(tracing::Level::INFO, || {
+                    Unconfigured::at_boot_if_configured(
+                        "no in-cluster k8s credential".into(),
+                        configured,
+                    )
+                });
             assert_eq!(fallback.0, "no in-cluster k8s credential");
-            let output = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
             assert_eq!(output.contains("ERROR"), configured, "{output}");
             assert_eq!(
                 output.contains("every rotation it serves will dead-letter"),

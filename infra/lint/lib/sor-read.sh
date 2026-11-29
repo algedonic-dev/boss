@@ -90,8 +90,13 @@ LINT_SOR_READER=$(sor_reader_header automation:gate-runner)
 # and the lint answers from that, sending nothing. A read of ANOTHER URL,
 # or a 200 whose body cannot be read, answers 000 — never a request in its
 # place, which would be the tokenless read the hand-over exists to remove.
-# Empty or unset, the lint reads for itself as it always did. Every
-# stamping script that runs such a lint hands it in on that same command
+# With all three empty or unset, the lint reads for itself as it always
+# did. An EMPTY URL beside a code or a body is a hand-over half made — a
+# launcher's URL variable that expanded to nothing — and answers 000,
+# sending nothing (backlog 37ac46f4, review f11aa430 N1): read as
+# "nothing handed in", it sent the tokenless request this exists to
+# remove. Every stamping script that runs such a lint hands all three in
+# on that same command
 # (every_shell_identity_sender_presents_the_machine_token.rs).
 lint_sor_handed() { # WHO URL BODY_FILE — prints the HTTP code
     local who=$1 url=$2 body=$3 code=${BOSS_LINT_SOR_HANDED_CODE:-000}
@@ -161,6 +166,11 @@ lint_sor_read() {
     local who=$1 service=$2 url=$3 body=$4 url_var=${5:-} code
     if [ -n "${BOSS_LINT_SOR_HANDED_URL:-}" ]; then
         lint_sor_handed "$who" "$url" "$body"
+        return 0
+    fi
+    if [ -n "${BOSS_LINT_SOR_HANDED_CODE:-}${BOSS_LINT_SOR_HANDED_BODY:-}" ]; then
+        echo "$who: this run's launcher handed in a read (BOSS_LINT_SOR_HANDED_CODE='${BOSS_LINT_SOR_HANDED_CODE:-}', BOSS_LINT_SOR_HANDED_BODY='${BOSS_LINT_SOR_HANDED_BODY:-}') but named no URL — read as no answer, and no request is sent in its place, because the launcher holds the machine token and a lint does not" >&2
+        printf '000'
         return 0
     fi
     local window=${BOSS_SOR_WAIT_SECONDS:-$LINT_SOR_WAIT_SECONDS}

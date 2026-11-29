@@ -325,7 +325,15 @@ impl StepRegistry {
         };
         let mut errors = Vec::new();
         for field in fields {
-            if field.required && !obj.contains_key(&field.name) {
+            // The sibling-enum exception (design 5415496a Q1) is judged
+            // on the candidate metadata, here, before any status or
+            // outbox write — so a completion that does not name a
+            // declared value is refused exactly as before.
+            let excepted = field
+                .optional_when
+                .as_ref()
+                .is_some_and(|w| w.holds(metadata));
+            if field.required && !excepted && !obj.contains_key(&field.name) {
                 errors.push(ValidationError {
                     field: field.name.clone(),
                     message: format!("required field '{}' is missing", field.name),
@@ -950,8 +958,34 @@ mod tests {
         // active Workflow and no in-flight step used either (car 8). 46
         // since `credential-delivery` (design 1c90d183: an off-host
         // credential's host records delivery before the broker revokes).
+        // 47 with ledger-period-write: period mutations run on reviewed
+        // packet steps instead of direct buttons on the Finance page.
         let reg = StepRegistry::v1();
-        assert_eq!(reg.all().len(), 46);
+        assert_eq!(reg.all().len(), 47);
+    }
+
+    #[test]
+    fn a_period_write_is_work_and_never_an_automatic_receipt() {
+        let registry = StepRegistry::v1();
+        let write = registry.get("ledger-period-write").unwrap();
+        let plugins = crate::seed_loader::load_step_plugins(
+            boss_testing::repo_root().join("infra/platform/step-plugins/ledger-period-write.toml"),
+        )
+        .unwrap();
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(
+            plugins[0].kind, write.kind,
+            "the alphabet and published surface must name the same kind"
+        );
+        assert!(
+            !write.decision_shaped,
+            "the preceding approval owns the decision"
+        );
+        assert!(
+            !write.is_marker(),
+            "readiness alone must not finish a financial write"
+        );
+        assert!(!write.completes_itself_when_ready());
     }
 
     /// The reason `credential-delivery` is shaped the way it is (design
@@ -1287,6 +1321,107 @@ mod tests {
         assert!(complete_design_review("backlog-item", &meta).is_ok());
     }
 
+    /// The draft-design shape of design 5415496a Q1: `design_id` is
+    /// required, except when the sibling `disposition` names `stale` or
+    /// `decline`. `with` builds the version that declares the exception;
+    /// `without` the older version that does not.
+    fn draft_fields(with_exception: bool) -> Vec<boss_core::job::StepField> {
+        vec![
+            boss_core::job::StepField {
+                required: true,
+                optional_when: with_exception.then(|| boss_core::job::OptionalWhen {
+                    field: "disposition".into(),
+                    values: vec!["stale".into(), "decline".into()],
+                }),
+                ..boss_core::job::StepField::new("design_id", "string")
+            },
+            boss_core::job::StepField::new("disposition", "duplicate|filed|recorded|stale|decline"),
+        ]
+    }
+
+    /// A DECLARED sibling value lifts the requirement, and only it.
+    #[test]
+    fn a_declared_sibling_value_lifts_the_requirement() {
+        let fields = draft_fields(true);
+        for value in ["stale", "decline"] {
+            let meta = serde_json::json!({ "disposition": value });
+            assert!(
+                StepRegistry::validate_authored_fields(&fields, &meta).is_ok(),
+                "{value}: a declared exception completes with no design_id"
+            );
+        }
+        // A design_id beside a declared value is still fine: the
+        // exception makes the field optional, not forbidden.
+        let meta = serde_json::json!({ "disposition": "stale", "design_id": "d" });
+        assert!(StepRegistry::validate_authored_fields(&fields, &meta).is_ok());
+    }
+
+    /// Every other shape still owes the field: an absent sibling (what
+    /// an ordinary draft writes), each undeclared member of the enum, a
+    /// value outside the enum, and a non-string.
+    #[test]
+    fn every_undeclared_sibling_value_keeps_the_requirement() {
+        let fields = draft_fields(true);
+        for meta in [
+            serde_json::json!({}),
+            serde_json::json!({ "disposition": "filed" }),
+            serde_json::json!({ "disposition": "recorded" }),
+            serde_json::json!({ "disposition": "duplicate" }),
+            serde_json::json!({ "disposition": "Stale" }),
+            serde_json::json!({ "disposition": ["stale"] }),
+        ] {
+            let err = StepRegistry::validate_authored_fields(&fields, &meta).unwrap_err();
+            assert!(
+                err.iter()
+                    .any(|e| e.field == "design_id" && e.message.contains("missing")),
+                "{meta}: design_id stays required: {err:?}"
+            );
+        }
+    }
+
+    /// AN OLDER VERSION KEEPS WHAT IT WAS ADMITTED UNDER. Its row carries
+    /// no exception, so `stale` without a design_id is refused there —
+    /// the exception is the declaring version's, never retroactive.
+    #[test]
+    fn a_version_without_the_exception_still_requires_the_field() {
+        let fields = draft_fields(false);
+        for value in ["stale", "decline"] {
+            let meta = serde_json::json!({ "disposition": value });
+            let err = StepRegistry::validate_authored_fields(&fields, &meta).unwrap_err();
+            assert!(
+                err.iter().any(|e| e.field == "design_id"),
+                "{value}: no exception declared, so design_id is required: {err:?}"
+            );
+        }
+    }
+
+    /// The exception rides the row as data and survives the round trip
+    /// the registry stores it through; a misspelt key is refused rather
+    /// than read as no exception.
+    #[test]
+    fn the_exception_round_trips_and_refuses_a_misspelt_key() {
+        let fields = draft_fields(true);
+        let back: boss_core::job::StepField =
+            serde_json::from_value(serde_json::to_value(&fields[0]).unwrap()).unwrap();
+        assert_eq!(back, fields[0]);
+        let older: boss_core::job::StepField = serde_json::from_value(
+            serde_json::json!({"name": "design_id", "field_type": "string", "required": true}),
+        )
+        .unwrap();
+        assert_eq!(
+            older.optional_when, None,
+            "an older row reads as no exception"
+        );
+        let misspelt = serde_json::from_value::<boss_core::job::StepField>(serde_json::json!({
+            "name": "design_id", "field_type": "string", "required": true,
+            "optional_when": { "field": "disposition", "value": ["stale"] },
+        }));
+        assert!(
+            misspelt.is_err(),
+            "`value` for `values` is refused, not ignored"
+        );
+    }
+
     /// Same contract on a step-authored field: the message carries the
     /// field, the value, and the set, and a non-string says what it got.
     #[test]
@@ -1366,8 +1501,8 @@ mod tests {
         let v = all_v1_types();
         assert_eq!(
             v.len(),
-            46,
-            "step_types.toml should have 46 [[step_type]] blocks"
+            47,
+            "step_types.toml should have 47 [[step_type]] blocks"
         );
     }
 

@@ -1,0 +1,32 @@
+-- 20261123004054-the-claims-history-cuts-are-dropped.sql — the claims
+-- console's retained-cuts table, dropped with the historical read it was
+-- the time basis of (backlog 4bec011d, second car).
+--
+-- THE DECISION. `jobs_claim_history_cuts` held one (seq, at) row per
+-- folded fact and per batch head, so `GET /api/claims?as_of=N` could
+-- answer the claims as they stood at sequence N, and GET /api/claims/cuts
+-- could list the answerable N for the review screen's scrubber. The
+-- scrubber's last web reader went in 7381cde96 (2026-11-08); the first car
+-- of this item retired the cuts route and refused `as_of` by name (train
+-- #1882, 2026-11-21). This car deletes the historical read itself, so
+-- nothing reads the table: the head read takes its time from
+-- `jobs_claim_history_head`, and retention now dates its group watermark
+-- (`pruned_through`) from the newest pruned row of
+-- `jobs_claim_history_facts`, which carries the same recorded time.
+--
+-- NO HISTORY IS LOST. Every row was derived from audit_log by the claims
+-- projection, which a rebuild reproduces; no immutable fact lived here.
+--
+-- THE LOCK. DROP takes ACCESS EXCLUSIVE on this table alone (it has no
+-- foreign keys either way), inside migrate.sh's per-file transaction under
+-- its 5 s lock_timeout, on boss-init's boot path. boss deploys with a
+-- Recreate rollout (infra/cluster/manifests/boss.yaml), so the jobs API —
+-- the claims projection's only writer and reader — is stopped before
+-- boss-init runs; a lock that could not be had would roll the file back
+-- and fail the boot loudly, never half-drop.
+--
+-- The CREATE files (20261101162800, and the index in 20261102143505) stay:
+-- migrations are append-only history (migrations-append-only.sh), and a
+-- fresh database applies them and then this drop, which takes the index
+-- with its table.
+DROP TABLE IF EXISTS jobs_claim_history_cuts;

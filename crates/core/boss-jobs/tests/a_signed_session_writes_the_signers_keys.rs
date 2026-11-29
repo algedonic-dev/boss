@@ -6,7 +6,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use boss_core::job::{Job, Priority, Step, StepField, Subject};
-use boss_jobs::http::{JobsApiState, PresenceKey, router};
+use boss_jobs::http::{FixtureGatewayVerifier, JobsApiState, router};
 use boss_jobs::{InMemoryJobs, JobsRepository};
 use boss_policy_client::{Action, FakePolicyClient, Resource, Scope};
 use boss_testing::RecordingEventBus;
@@ -90,7 +90,7 @@ async fn memory_with_policy(
         policy,
         Arc::new(boss_clock_client::WallClockClient),
     );
-    state.presence_key = Some(Arc::new(PresenceKey::fixed(KEY.to_vec())));
+    state.gateway_verifier = Some(Arc::new(FixtureGatewayVerifier::new(KEY.to_vec())));
     (router(state), jobs, step)
 }
 
@@ -557,7 +557,7 @@ async fn the_real_merge_door_accepts_a_signed_session_for_a_required_signer() {
         policy,
         Arc::new(boss_clock_client::WallClockClient),
     );
-    state.presence_key = Some(Arc::new(PresenceKey::fixed(KEY.to_vec())));
+    state.gateway_verifier = Some(Arc::new(FixtureGatewayVerifier::new(KEY.to_vec())));
     let app = router(state);
     let response = app
         .oneshot(
@@ -633,7 +633,7 @@ async fn signer_expiry_during_the_actual_outbox_write_rolls_back_every_effect() 
         policy,
         Arc::new(boss_clock_client::WallClockClient),
     );
-    state.presence_key = Some(Arc::new(PresenceKey::fixed(KEY.to_vec())));
+    state.gateway_verifier = Some(Arc::new(FixtureGatewayVerifier::new(KEY.to_vec())));
     let app = router(state);
     let mut blocker = db.pool.begin().await.unwrap();
     sqlx::query("LOCK TABLE event_outbox IN ACCESS EXCLUSIVE MODE")

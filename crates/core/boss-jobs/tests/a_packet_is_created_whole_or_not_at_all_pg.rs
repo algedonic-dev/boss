@@ -352,3 +352,359 @@ async fn the_admission_that_loses_the_race_writes_nothing_and_says_so() {
         "the packet is the winner's alone: no step and no event of the loser's"
     );
 }
+
+/// The raw-port shape measured in 7d1f0662: no translation or HTTP
+/// handler runs between admission and replay. The complete row and graph
+/// must mean the same thing on both sides of the actual outbox/audit path.
+async fn assert_raw_admission_replays(opened_at: Option<chrono::DateTime<chrono::Utc>>) {
+    let db = TestDb::new().await;
+    let repo = PgJobs::new(db.pool.clone());
+    let mut j = job("00000000-0000-0000-0000-00000000a100");
+    j.opened_at = opened_at;
+    let steps = steps_of(&j, 2);
+    let stamp = stamp().with_timestamp("2026-11-22T12:00:00Z".parse().unwrap());
+    let (job_events, step_events) = events_for(&stamp, &j, &steps);
+    assert_eq!(
+        repo.create_job_with_steps_at(&j, &steps, stamp.timestamp, &job_events, &step_events)
+            .await
+            .unwrap(),
+        Admission::Admitted
+    );
+    let before = repo.get_job(&j.id).await.unwrap().unwrap();
+    let before_steps = repo.list_steps(&j.id).await.unwrap();
+    assert_eq!(counts(&db.pool, &j.id).await, (1, 2, 3));
+    let bus: std::sync::Arc<dyn boss_core::port::EventBus> = boss_testing::RecordingEventBus::new();
+    let drained = boss_events::outbox::drain_outbox_once(&db.pool, &bus, 1000)
+        .await
+        .unwrap();
+    assert_eq!(drained.delivered, 3);
+    for _ in 0..2 {
+        boss_jobs::rebuild::rebuild_jobs_and_steps(&db.pool)
+            .await
+            .unwrap();
+        let after = repo.get_job(&j.id).await.unwrap().unwrap();
+        println!(
+            "raw admission opened_at: supplied={opened_at:?}, committed={:?}, replayed={:?}",
+            before.opened_at, after.opened_at
+        );
+        assert_eq!(
+            after, before,
+            "raw admission and audit replay must be identical"
+        );
+        assert_eq!(repo.list_steps(&j.id).await.unwrap(), before_steps);
+    }
+}
+
+#[tokio::test]
+async fn a_raw_admission_without_an_instant_does_not_change_under_replay() {
+    assert_raw_admission_replays(None).await;
+}
+
+#[tokio::test]
+async fn a_raw_admission_keeps_its_explicit_instant_through_replay() {
+    assert_raw_admission_replays(Some("2026-11-22T11:59:55Z".parse().unwrap())).await;
+}
+
+#[tokio::test]
+async fn a_legacy_unknown_instant_is_not_invented_by_a_duplicate_admission() {
+    let db = TestDb::new().await;
+    let repo = PgJobs::new(db.pool.clone());
+    let j = job("00000000-0000-0000-0000-00000000a101");
+    // A pre-column row without a create fact is genuinely unknown. Plant
+    // that historical shape directly; a new-admission rule must not rewrite it.
+    sqlx::query("INSERT INTO jobs (id, kind, subject_kind, subject_id, title, owner_id, status, priority, opened_on) VALUES ($1,$2,'custom','/ux/jobs',$3,$4,'open','standard',$5)")
+        .bind(*j.id.inner().as_uuid()).bind(&j.kind).bind(&j.title).bind(&j.owner_id).bind(j.opened_on)
+        .execute(&db.pool).await.unwrap();
+    let before = repo.get_job(&j.id).await.unwrap().unwrap();
+    assert_eq!(before.opened_at, None);
+    let steps = steps_of(&j, 2);
+    let stamp = stamp();
+    let (job_events, step_events) = events_for(&stamp, &j, &steps);
+    assert_eq!(
+        repo.create_job_with_steps_at(&j, &steps, stamp.timestamp, &job_events, &step_events)
+            .await
+            .unwrap(),
+        Admission::AlreadyAdmitted
+    );
+    assert_eq!(repo.get_job(&j.id).await.unwrap().unwrap(), before);
+    assert_eq!(counts(&db.pool, &j.id).await, (1, 0, 0));
+}
+
+async fn birth_normalization_contract(repo: &dyn JobsRepository) -> usize {
+    let now = "2026-11-22T12:00:00Z"
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .unwrap();
+    let explicit = now - chrono::Duration::seconds(5);
+    let mut failures = Vec::new();
+    for (label, row_at, fact_value, uppercase) in [
+        ("null", None, Some(serde_json::Value::Null), false),
+        ("absent", None, None, false),
+        ("explicit row", Some(explicit), None, false),
+        (
+            "matching",
+            Some(explicit),
+            Some(serde_json::json!("2026-11-22T11:59:55+00:00")),
+            false,
+        ),
+        (
+            "matching admission",
+            None,
+            Some(serde_json::json!("2026-11-22T12:00:00+00:00")),
+            false,
+        ),
+        (
+            "alternate identity",
+            Some(explicit),
+            Some(serde_json::json!(explicit)),
+            true,
+        ),
+    ] {
+        let mut j = job("00000000-0000-0000-0000-00000000a200");
+        j.id = if uppercase {
+            JobId::from_uuid(Uuid::from_u128(0xabcdef00_1234_4234_8234_abcdef000006))
+        } else {
+            JobId::new()
+        };
+        j.opened_at = row_at;
+        let original_job = serde_json::to_value(&j).unwrap();
+        let steps = steps_of(&j, 2);
+        let stamp = stamp().with_timestamp(now);
+        let (mut job_events, step_events) = events_for(&stamp, &j, &steps);
+        let missing = fact_value.as_ref().is_none_or(serde_json::Value::is_null);
+        let payload = job_events[0].payload.as_object_mut().unwrap();
+        if uppercase {
+            let alternate = j.id.to_string().to_uppercase();
+            assert_ne!(alternate, j.id.to_string());
+            payload.insert("id".into(), serde_json::json!(alternate));
+        }
+        match fact_value {
+            Some(value) => {
+                payload.insert("opened_at".into(), value);
+            }
+            None => {
+                payload.remove("opened_at");
+            }
+        }
+        payload.insert(
+            "normalization_control".into(),
+            serde_json::json!({"kept":true}),
+        );
+        let original_events = serde_json::to_value(&job_events).unwrap();
+        let mut expected_birth = job_events[0].clone();
+        if missing {
+            expected_birth.payload["opened_at"] = serde_json::json!(row_at.unwrap_or(now));
+        }
+        let marker = stamp.event(
+            boss_jobs::events::JOB_UPDATED,
+            serde_json::to_value(&j).unwrap(),
+        );
+        job_events.push(marker.clone());
+        assert_eq!(
+            repo.create_job_with_steps_at(&j, &steps, now, &job_events, &step_events)
+                .await
+                .unwrap(),
+            Admission::Admitted
+        );
+        let row = repo.get_job(&j.id).await.unwrap().unwrap();
+        if row.opened_at != Some(row_at.unwrap_or(now)) {
+            failures.push(format!("{label}: committed {:?}", row.opened_at));
+        }
+        assert_eq!(
+            row.opened_on, j.opened_on,
+            "the business date is not the admission clock"
+        );
+        let birth = repo
+            .recorded_event(expected_birth.id)
+            .await
+            .unwrap()
+            .unwrap();
+        if serde_json::to_value(&birth).unwrap() != serde_json::to_value(&expected_birth).unwrap() {
+            failures.push(format!(
+                "{label}: birth fact was not normalized with its row"
+            ));
+        }
+        for event in step_events.iter().chain(std::iter::once(&marker)) {
+            let recorded = repo.recorded_event(event.id).await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::to_value(recorded).unwrap(),
+                serde_json::to_value(event).unwrap()
+            );
+        }
+        assert_eq!(serde_json::to_value(&j).unwrap(), original_job);
+        assert_eq!(
+            serde_json::to_value(&job_events[..1]).unwrap(),
+            original_events
+        );
+        // An existing id decides for the whole graph, including a legacy
+        // request whose new birth input is malformed. It records nothing.
+        let mut retry = j.clone();
+        retry.opened_at = None;
+        let malformed = stamp.event(JOB_CREATED, serde_json::Value::Null);
+        assert_eq!(
+            repo.create_job_with_steps_at(
+                &retry,
+                &steps,
+                now + chrono::Duration::hours(1),
+                std::slice::from_ref(&malformed),
+                &step_events
+            )
+            .await
+            .unwrap(),
+            Admission::AlreadyAdmitted
+        );
+        assert!(repo.recorded_event(malformed.id).await.unwrap().is_none());
+        assert_eq!(repo.get_job(&j.id).await.unwrap().unwrap(), row);
+        assert_eq!(
+            serde_json::to_value(repo.recorded_event(birth.id).await.unwrap().unwrap()).unwrap(),
+            serde_json::to_value(&birth).unwrap()
+        );
+    }
+    assert!(failures.is_empty(), "new birth normalization: {failures:?}");
+    6 * 4
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BirthProblem {
+    Contradictory,
+    Foreign,
+    Invalid,
+    Incomplete,
+    Divergent,
+    Missing,
+    Repeated,
+}
+
+async fn birth_refusal_contract(repo: &dyn JobsRepository) -> usize {
+    let now = "2026-11-22T12:00:00Z"
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .unwrap();
+    let mut failures = Vec::new();
+    for problem in [
+        BirthProblem::Contradictory,
+        BirthProblem::Foreign,
+        BirthProblem::Invalid,
+        BirthProblem::Incomplete,
+        BirthProblem::Divergent,
+        BirthProblem::Missing,
+        BirthProblem::Repeated,
+    ] {
+        let mut j = job("00000000-0000-0000-0000-00000000a201");
+        j.id = JobId::new();
+        j.opened_at = Some(now);
+        let steps = steps_of(&j, 2);
+        let stamp = stamp().with_timestamp(now);
+        let (mut events, step_events) = events_for(&stamp, &j, &steps);
+        match problem {
+            BirthProblem::Contradictory => {
+                events[0].payload["opened_at"] =
+                    serde_json::json!(now - chrono::Duration::seconds(1))
+            }
+            BirthProblem::Foreign => events[0].payload["id"] = serde_json::json!(JobId::new()),
+            BirthProblem::Invalid => {
+                events[0].payload["opened_at"] = serde_json::json!("not an instant")
+            }
+            BirthProblem::Missing => events.clear(),
+            BirthProblem::Incomplete => events[0].payload = serde_json::json!({"id": j.id}),
+            BirthProblem::Divergent => {
+                events[0].payload["title"] = serde_json::json!("another birth")
+            }
+            BirthProblem::Repeated => {
+                events.push(stamp.event(JOB_CREATED, serde_json::to_value(&j).unwrap()))
+            }
+        }
+        match repo
+            .create_job_with_steps_at(&j, &steps, now, &events, &step_events)
+            .await
+        {
+            Err(JobsError::Storage(message)) if message.contains("admission birth") => {
+                assert!(repo.get_job(&j.id).await.unwrap().is_none());
+                assert!(repo.list_steps(&j.id).await.unwrap().is_empty());
+                for event in events.iter().chain(&step_events) {
+                    assert!(repo.recorded_event(event.id).await.unwrap().is_none());
+                }
+            }
+            outcome => failures.push(format!("{problem:?}: {outcome:?}")),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "invalid new birth facts were not refused before writes: {failures:?}"
+    );
+    0
+}
+
+async fn bare_admission_contract(repo: &dyn JobsRepository) -> usize {
+    let j = job("00000000-0000-0000-0000-00000000a202");
+    assert_eq!(
+        repo.create_job_with_steps_at(&j, &[], stamp().timestamp, &[], &[])
+            .await
+            .unwrap(),
+        Admission::Admitted
+    );
+    let before = repo.get_job(&j.id).await.unwrap().unwrap();
+    assert_eq!(
+        before.opened_at, None,
+        "the documented bare zero-event fixture contract is unchanged"
+    );
+    let mut retry = j.clone();
+    retry.opened_at = Some(stamp().timestamp);
+    assert_eq!(
+        repo.create_job_with_steps_at(&retry, &[], stamp().timestamp, &[], &[])
+            .await
+            .unwrap(),
+        Admission::AlreadyAdmitted
+    );
+    assert_eq!(repo.get_job(&j.id).await.unwrap().unwrap(), before);
+    0
+}
+
+macro_rules! admission_contract_on_both_adapters {
+    ($memory:ident, $postgres:ident, $contract:ident) => {
+        #[tokio::test]
+        async fn $memory() {
+            let repo = boss_jobs::InMemoryJobs::new();
+            let expected = $contract(&repo).await;
+            assert_eq!(repo.recorded_events().len(), expected);
+        }
+        #[tokio::test]
+        async fn $postgres() {
+            let db = TestDb::new().await;
+            let repo = PgJobs::new(db.pool.clone());
+            let expected = $contract(&repo).await;
+            let recorded: i64 = sqlx::query_scalar("SELECT count(*) FROM event_outbox")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+            assert_eq!(recorded, expected as i64);
+        }
+    };
+}
+
+admission_contract_on_both_adapters!(
+    a_memory_birth_normalizes_only_its_opening_instant,
+    a_postgres_birth_normalizes_only_its_opening_instant,
+    birth_normalization_contract
+);
+admission_contract_on_both_adapters!(
+    a_memory_birth_refuses_inconsistent_facts_before_writes,
+    a_postgres_birth_refuses_inconsistent_facts_before_writes,
+    birth_refusal_contract
+);
+admission_contract_on_both_adapters!(
+    a_memory_bare_fixture_keeps_its_unknown_instant,
+    a_postgres_bare_fixture_keeps_its_unknown_instant,
+    bare_admission_contract
+);
+
+#[tokio::test]
+async fn a_bad_birth_is_refused_before_any_postgres_insert() {
+    let db = TestDb::new().await;
+    // Statement triggers fire even when INSERT...SELECT would insert zero
+    // rows: this distinguishes pre-write refusal from a later rollback.
+    sqlx::raw_sql("CREATE FUNCTION birth_write_tripwire() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture first write reached'; END $$; CREATE TRIGGER birth_jobs BEFORE INSERT ON jobs FOR EACH STATEMENT EXECUTE FUNCTION birth_write_tripwire(); CREATE TRIGGER birth_subjects BEFORE INSERT ON subjects FOR EACH STATEMENT EXECUTE FUNCTION birth_write_tripwire(); CREATE TRIGGER birth_steps BEFORE INSERT ON steps FOR EACH STATEMENT EXECUTE FUNCTION birth_write_tripwire(); CREATE TRIGGER birth_outbox BEFORE INSERT ON event_outbox FOR EACH STATEMENT EXECUTE FUNCTION birth_write_tripwire();")
+        .execute(&db.pool).await.unwrap();
+    assert_eq!(
+        birth_refusal_contract(&PgJobs::new(db.pool.clone())).await,
+        0
+    );
+}

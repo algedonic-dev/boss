@@ -129,11 +129,25 @@ pub async fn publish_subject(
     stamp: &EventStamp,
 ) -> Result<SubjectPublishOutcome, String> {
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    let out = publish_subject_in_tx(&mut tx, kind, id, label, mode, stamp).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// Stage a subject label change and its replay fact in the caller's transaction.
+pub async fn publish_subject_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    kind: &str,
+    id: &str,
+    label: Option<&str>,
+    mode: PublishMode,
+    stamp: &EventStamp,
+) -> Result<SubjectPublishOutcome, String> {
     let held: Option<(Option<String>,)> =
         sqlx::query_as("SELECT label FROM subjects WHERE kind = $1 AND id = $2 FOR UPDATE")
             .bind(kind)
             .bind(id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await
             .map_err(|e| e.to_string())?;
     let mut out = SubjectPublishOutcome {
@@ -146,10 +160,10 @@ pub async fn publish_subject(
                 .bind(kind)
                 .bind(id)
                 .bind(label)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await
                 .map_err(|e| e.to_string())?;
-            boss_events::outbox::record_event_in_tx(&mut tx, &minted_event(stamp, kind, id, label))
+            boss_events::outbox::record_event_in_tx(tx, &minted_event(stamp, kind, id, label))
                 .await?;
             out.inserted = 1;
         }
@@ -162,11 +176,11 @@ pub async fn publish_subject(
                     .bind(kind)
                     .bind(id)
                     .bind(new_label)
-                    .execute(&mut *tx)
+                    .execute(&mut **tx)
                     .await
                     .map_err(|e| e.to_string())?;
                 boss_events::outbox::record_event_in_tx(
-                    &mut tx,
+                    tx,
                     &relabelled_event(stamp, kind, id, current.as_deref(), new_label),
                 )
                 .await?;
@@ -182,7 +196,6 @@ pub async fn publish_subject(
             }
         }
     }
-    tx.commit().await.map_err(|e| e.to_string())?;
     Ok(out)
 }
 

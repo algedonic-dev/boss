@@ -72,6 +72,15 @@
 #     else about the site is substituted: BOSS_SITE_DIR and the
 #     optional boss-site mount are the same for every instance, and an
 #     instance without a site simply has an empty mount;
+#   * the BOOTSTRAP IDENTITY — BOSS_BOOTSTRAP_ADMIN_EMAIL (and
+#     BOSS_DEFAULT_USER_EMAIL beside it), the address
+#     boss-operator-baseline-seed makes the instance's platform-admin:
+#     the instance's own `bootstrap_admin` (backlog abf0ce29,
+#     2026-11-29; until then every instance inherited the source's, so
+#     the public instance was declared to hold the operator's own
+#     address on a roster its anonymous guests read). A namespace no
+#     row declares, in the positional form, renders it EMPTY, which
+#     boss-init refuses to start on;
 #   * and the LoadBalancer IP pins (io.cilium/lb-ipam-ips,
 #     metallb.universe.tf/loadBalancerIPs, spec.loadBalancerIP) are
 #     COMMENTED OUT — only one Service on the LAN can hold an address,
@@ -105,6 +114,13 @@
 #     hostname or another instance's site (one name, two routes), or
 #     that is declared on an image-sourced instance — the converge
 #     stages a site from a tenant CHECKOUT, so a site needs tenant_repo;
+#   * a missing `bootstrap_admin`, or one that is not an address; on an
+#     instance other than the source, one at the source address's domain
+#     or under it; and, after rendering one, any line of any file
+#     (comments included) that carries an address at that domain — what
+#     catches the next variable that spells a company mailbox. These
+#     refusals name a file and a line, never an address: a refusal that
+#     prints one has copied it into the converge journal;
 #   * a `shares_with` that names no instance in the file, or the
 #     instance itself — the converge copies shared Secrets from the
 #     namespace this resolves to, and an unknown source must not read
@@ -312,6 +328,53 @@ site_of() {
     done
     printf '%s\n' "$v"
 }
+# The variables that name an instance's operator: the lines the
+# bootstrap identity is substituted on.
+IDENTITY='BOSS_(BOOTSTRAP_ADMIN|DEFAULT_USER)_EMAIL'
+# bootstrap_of <section> — the instance's `bootstrap_admin`, refused by
+# name when it is missing, not an address, or (on an instance other than
+# the source) a company address: one at the source's own domain or a
+# subdomain of it. Prints nothing when neither the manifests nor the
+# source name an operator, where there is nothing to declare. No refusal here
+# prints the address.
+bootstrap_of() {
+    local s="$1" v domain company where
+    where="${INSTANCES#"$TREE"/}: instance [$s]"
+    [ "$NAMES_OPERATOR" = yes ] || return 0
+    v=$(param "$s" bootstrap_admin)
+    [ -n "$v" ] || refuse "$where must declare bootstrap_admin = \"<address>\" (BOSS_BOOTSTRAP_ADMIN_EMAIL — whom does this instance's roster hold as platform-admin?)"
+    [[ "$v" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]] \
+        || refuse "$where: bootstrap_admin is not an address"
+    if [ "$s" != "$SRC" ]; then
+        domain="${v##*@}"; company="${SRC_ADMIN##*@}"
+        case ".${domain,,}" in
+            *".${company,,}") refuse "$where: bootstrap_admin is a company address — [$SRC]'s own domain. Another instance's operator is a synthetic address on a reserved domain (abf0ce29)" ;;
+        esac
+    fi
+    printf '%s\n' "$v"
+}
+# admin_of_ns <namespace> — the same, by namespace: the declared row's
+# value, or nothing for a namespace no row declares.
+admin_of_ns() {
+    local s
+    for s in $(sections); do
+        [ "$(param "$s" namespace)" = "$1" ] || continue
+        bootstrap_of "$s"
+        return
+    done
+}
+# no_company_address <namespace> <dir> — the render of an instance other
+# than the source, read back: no line of it may carry an address at the
+# source's domain. Names the file and line, never the address.
+no_company_address() {
+    local ns="$1" dir="$2" found rc=0
+    [ "$ns" != "$SRC_NS" ] && [ -n "$SRC_ADMIN" ] || return 0
+    found=$(cd "$dir" && grep -niE -- "@$(re_escape "${SRC_ADMIN##*@}")([^A-Za-z0-9-]|\$)" ./*) || rc=$?
+    # 1 is grep's "no line matched"; anything past it read nothing.
+    [ "$rc" -le 1 ] || refuse "the $ns render could not be read back for a company address; nothing rendered"
+    [ -z "$found" ] || refuse "the $ns render carries a company address; nothing rendered" \
+        "$(sed -E 's|^\./([^:]+:[0-9]+):.*|\1|' <<< "$found")"
+}
 # shares_with_ns <section> — the namespace of the instance <section>
 # declares `shares_with`, empty when it declares none. The converge
 # copies the instance's shared Secrets (forgejo-registry, resend —
@@ -356,6 +419,21 @@ load_source() {
         || refuse "source sim \`$SRC_SIM\` is not the BOSS_SIM_ENABLED value in the instance manifests — ${INSTANCES#"$TREE"/} [$SRC] has drifted from the files"
     grep -qF -- "BOSS_GUEST_ACCESS, value: \"$(guest_value "$SRC_GUEST")\"" "${files[@]}" \
         || refuse "source guest \`$SRC_GUEST\` is not the BOSS_GUEST_ACCESS value (\"$(guest_value "$SRC_GUEST")\") in the instance manifests — ${INSTANCES#"$TREE"/} [$SRC] has drifted from the files"
+    # The bootstrap identity: EVERY line that names an operator must
+    # carry the source's declared address in the one spelling the
+    # substitution reads, or another instance's render would leave that
+    # line as it was. A tree whose manifests name none declares none.
+    SRC_ADMIN=$(param "$SRC" bootstrap_admin); NAMES_OPERATOR=no
+    if [ -n "$SRC_ADMIN" ] || grep -qE -- "^[^#]*$IDENTITY" "${files[@]}"; then
+        NAMES_OPERATOR=yes
+        SRC_ADMIN=$(bootstrap_of "$SRC") || exit $?
+        grep -qE -- "$IDENTITY, value: $(re_escape "$SRC_ADMIN")\}" "${files[@]}" \
+            || refuse "the source's bootstrap_admin is on no instance manifest — ${INSTANCES#"$TREE"/} [$SRC] has drifted from the files"
+        drifted=$(grep -nE -- "^[^#]*$IDENTITY" "${files[@]}" /dev/null \
+            | grep -vE -- "$IDENTITY, value: $(re_escape "$SRC_ADMIN")\}" \
+            | sed -E 's|^([^:]+:[0-9]+):.*|\1|') || true
+        [ -z "$drifted" ] || refuse "the source's bootstrap_admin is not what these lines carry — ${INSTANCES#"$TREE"/} [$SRC] has drifted from the files" "${drifted//"$DIR"\//}"
+    fi
     grep -qF -- "$SRC_HOST" "${files[@]}" \
         || refuse "source hostname \`$SRC_HOST\` appears in no instance manifest — ${INSTANCES#"$TREE"/} [$SRC] has drifted from the files (BOSS_PUBLIC_URL is what it must be)"
     # The site line. A source WITH a site: the files must carry it. A
@@ -438,10 +516,14 @@ render_file() { # <src file> <ns> <tenant> <sim> <hostname> <guest> <site>
     local f="$1" ns="$2" tenant="$3" sim="$4" host="$5" guest="$6" site="$7"
     local ns_re tenant_re host_re
     ns_re=$(re_escape "$SRC_NS"); tenant_re=$(re_escape "$SRC_TENANT"); host_re=$(re_escape "$SRC_HOST")
-    local pins=()
+    local pins=() admin
     if [ "$ns" != "$SRC_NS" ]; then
+        admin=$(admin_of_ns "$ns") || exit $?
         pins=(
             -e "s~^([[:space:]]*)((io\.cilium/lb-ipam-ips|metallb\.universe\.tf/loadBalancerIPs|loadBalancerIP): .*)\$~\1# \2  (not pinned outside the source instance: the LB pool assigns)~"
+        )
+        [ -z "$SRC_ADMIN" ] || pins+=(
+            -e "s~($IDENTITY, value: )$(re_escape "$SRC_ADMIN")\}~\1${admin:-\"\"}}~"
         )
     fi
     # `${pins[@]+"${pins[@]}"}`: an empty array is unbound under set -u
@@ -461,7 +543,15 @@ render_file() { # <src file> <ns> <tenant> <sim> <hostname> <guest> <site>
 # --- one instance, into a directory or a stream ---------------------------
 render_instance() { # <ns> <tenant> <sim> <hostname> <guest> <site or ""> <out-dir or "-">
     local ns="$1" tenant="$2" sim="$3" host="$4" guest="$5" site="$6" out="$7" f first=1
+    local stage="$TMP/stage/$1"
     check_namespace "$ns"; check_tenant "$tenant"; check_sim "$sim"; check_hostname "$host"; check_guest "$guest"; check_site "$site"
+    # Rendered whole and read back BEFORE anything is emitted: a refusal
+    # after the first file would read as a partial render.
+    mkdir -p "$stage"
+    while read -r f; do
+        render_file "$DIR/$f" "$ns" "$tenant" "$sim" "$host" "$guest" "$site" > "$stage/$f"
+    done < <(in_set instance)
+    no_company_address "$ns" "$stage"
     if [ "$out" != - ]; then
         mkdir -p "$out"
     fi
@@ -469,9 +559,9 @@ render_instance() { # <ns> <tenant> <sim> <hostname> <guest> <site or ""> <out-d
         if [ "$out" = - ]; then
             [ "$first" = 1 ] || printf -- '---\n'
             first=0
-            render_file "$DIR/$f" "$ns" "$tenant" "$sim" "$host" "$guest" "$site"
+            cat "$stage/$f"
         else
-            render_file "$DIR/$f" "$ns" "$tenant" "$sim" "$host" "$guest" "$site" > "$out/$f"
+            cp "$stage/$f" "$out/$f"
         fi
     done < <(in_set instance)
     # The pipeline set rides with the source instance, as written.
@@ -518,7 +608,7 @@ case "${1:-}" in
         # first reads this file, and a refusal after the first instance's
         # directory exists would read as a partial render.
         for s in $(sections); do
-            shares_with_ns "$s" > /dev/null; tenant_of "$s" > /dev/null; guest_of "$s" > /dev/null; site_of "$s" > /dev/null
+            shares_with_ns "$s" > /dev/null; tenant_of "$s" > /dev/null; guest_of "$s" > /dev/null; site_of "$s" > /dev/null; bootstrap_of "$s" > /dev/null
             stack_placement "$DIR/boss.yaml" "$(param "$s" namespace)" > /dev/null
         done
         seen_ns=""
@@ -528,8 +618,13 @@ case "${1:-}" in
                 || refuse "${INSTANCES#"$TREE"/}: instance [$s] must declare namespace, a tenant source, sim, hostname and guest"
             case "$seen_ns" in *"|$ns|"*) refuse "${INSTANCES#"$TREE"/}: two instances share namespace \`$ns\`" ;; esac
             seen_ns="$seen_ns|$ns|"
-            render_instance "$ns" "$tenant" "$sim" "$host" "$guest" "$site" "$2/$ns"
+            render_instance "$ns" "$tenant" "$sim" "$host" "$guest" "$site" "$TMP/all/$ns"
         done
+        # Every instance rendered and read back, or none is written: the
+        # source renders first, and a later instance's refusal must not
+        # leave it standing alone.
+        mkdir -p "$2"
+        cp -R "$TMP/all/." "$2/"
         ;;
     --*|'')
         usage

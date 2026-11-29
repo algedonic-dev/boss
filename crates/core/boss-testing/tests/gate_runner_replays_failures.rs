@@ -163,6 +163,117 @@ fn python3_missing() -> bool {
         .unwrap_or(true)
 }
 
+/// Execute only the annotation reader lifted from gate.sh, not a gate.
+/// The runner is a single-file ConfigMap, so its Python recognizer and
+/// this shell reader cannot share a runtime include. The same recorded
+/// fixture pins their agreement instead (e47beb3e).
+fn annotation_first_useful_line(log: &str) -> String {
+    let source = std::fs::read_to_string(repo_root().join("infra/gate.sh")).unwrap();
+    let marker = source
+        .lines()
+        .find(|line| line.starts_with("GATE_FAIL_MARKER="))
+        .expect("gate marker assignment");
+    let start = source.find("gh_first_useful_line() {").unwrap();
+    let end = start + source[start..].find("\n}\n").unwrap() + 3;
+    let script = format!(
+        "{marker}\n{}\ngh_first_useful_line \"$1\" \"$2\"\n",
+        &source[start..end]
+    );
+    let dir = boss_testing::scratch_dir("gate-machine-diagnostic");
+    boss_testing::write_exec(&dir.join("reader.sh"), &script);
+    std::fs::write(dir.join("out"), log).unwrap();
+    std::fs::write(dir.join("err"), "").unwrap();
+    let output = Command::new("bash")
+        .arg(dir.join("reader.sh"))
+        .arg(dir.join("out"))
+        .arg(dir.join("err"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let _ = std::fs::remove_dir_all(dir);
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn machine_svelte_diagnostics_reach_both_gate_readers() {
+    if python3_missing() {
+        eprintln!("skipping: python3 not available");
+        return;
+    }
+    // Exact native check block from dd305699 at c00ccda4; the complete
+    // original log is retained on e47beb3e, not replaced by this fixture.
+    let log = include_str!("fixtures/svelte-machine-dd305699.txt");
+    let marker = "1795425023932 ERROR \"src/me/myday-read.test.ts\" 144:32";
+    let got = run_extractor(
+        &red_receipt("{\"name\":\"svelte-check\",\"result\":\"fail\"}"),
+        log,
+    );
+    let annotation = annotation_first_useful_line(log);
+    let fails = got.fails_joined();
+    let excerpt = got.excerpt_of("svelte-check");
+    assert!(got.ok, "extractor failed: {}", got.stdout);
+    assert!(
+        annotation.starts_with(marker) && fails.contains(marker) && excerpt.contains(marker),
+        "both real readers must name the first machine error, not the wrapper: \
+         annotation={annotation}\nfails={fails}\nexcerpt={excerpt}"
+    );
+    assert!(annotation.contains("No overload matches this call"));
+    assert!(
+        !fails.contains("WARNING"),
+        "warnings are not error facts: {fails}"
+    );
+    assert!(
+        got.replay.contains(marker),
+        "full replay keeps the diagnostic"
+    );
+    assert!(
+        got.replay.contains("1795425023924 WARNING"),
+        "full replay keeps warnings"
+    );
+    assert!(
+        excerpt.contains("omitted"),
+        "the bounded excerpt states its reduction"
+    );
+}
+
+#[test]
+fn machine_error_support_keeps_plain_errors_fallback_and_silence() {
+    if python3_missing() {
+        eprintln!("skipping: python3 not available");
+        return;
+    }
+    for (body, expected) in [
+        (
+            "warning: unused variable\nerror[E0308]: mismatched types\n --> src/lib.rs:7:2\n",
+            "error[E0308]: mismatched types",
+        ),
+        (
+            "1795425023924 WARNING \"src/warn.svelte\" 1:2 \"mentions ERROR without failing\"\nERROR: a real plain error\n",
+            "ERROR: a real plain error",
+        ),
+        (
+            "ordinary output without a diagnostic marker\n",
+            "ordinary output without a diagnostic marker",
+        ),
+        ("", ""),
+    ] {
+        assert_eq!(annotation_first_useful_line(body), expected);
+        let log = format!("::group::gate: synthetic\n{body}::endgroup::\n");
+        let got = run_extractor(
+            &red_receipt("{\"name\":\"synthetic\",\"result\":\"fail\"}"),
+            &log,
+        );
+        assert!(got.ok, "{}", got.stdout);
+        let fails = got.fails_joined();
+        if body.is_empty() {
+            assert!(fails.contains("produced no output"), "{fails}");
+        } else {
+            assert!(fails.contains(expected), "{fails}");
+        }
+        assert!(!fails.contains("| 1795425023924 WARNING"), "{fails}");
+    }
+}
+
 const LOG: &str = "\
 ::group::gate: fmt
 formatting is fine
@@ -559,6 +670,66 @@ fn it_caps_the_named_tests_and_says_how_many_it_left_out() {
         fails.iter().all(|e| e.len() <= 600),
         "no single entry may be unbounded either:\n{joined}"
     );
+}
+
+#[test]
+fn the_global_cap_counts_only_omitted_entry_shapes() {
+    if python3_missing() {
+        eprintln!("skipping: python3 not available");
+        return;
+    }
+    let mut checks = Vec::new();
+    let mut log = String::new();
+    // The first 39 entries stay visible when the global marker occupies slot 40.
+    for i in 0..13 {
+        checks.push(format!(r#"{{"name":"suite-{i}","result":"fail"}}"#));
+        log.push_str(&format!("::group::gate: suite-{i}\n"));
+        for j in 0..3 {
+            log.push_str(&format!("test suite_{i}::case_{j} ... FAILED\n"));
+        }
+        log.push_str("::endgroup::\n");
+    }
+    checks.push(r#"{"name":"test","result":"fail"}"#.into());
+    log.push_str("::group::gate: test\ntest suite::without_panic ... FAILED\n");
+    let receipt = red_receipt(&checks.join(","));
+    let at_cap = run_extractor(&receipt, &format!("{log}::endgroup::\n"));
+    assert!(at_cap.ok, "extractor failed: {}", at_cap.stdout);
+    let at_cap = at_cap.fails().expect("fails is present");
+    assert_eq!(at_cap.len(), 40);
+    assert!(at_cap[39].starts_with("test: suite::without_panic - FAILED"));
+
+    for (name, message) in [
+        ("comparison", "assertion `left == right` failed"),
+        (
+            "polling",
+            "deadline exhausted while waiting for the test service",
+        ),
+        ("fixture", "fixture accounting failed"),
+    ] {
+        log.push_str(&format!(
+            "test suite::{name} ... FAILED\n---- suite::{name} stdout ----\n\
+             thread 'suite::{name}' panicked at tests/suite.rs:11:5:\n{message}\n"
+        ));
+    }
+    log.push_str("::endgroup::\n");
+    let overflow = run_extractor(&receipt, &log);
+    assert!(overflow.ok, "extractor failed: {}", overflow.stdout);
+    let overflow = overflow.fails().expect("fails is present");
+    assert_eq!(overflow.len(), 40);
+    assert_eq!(&overflow[..39], &at_cap[..39]);
+    let marker = &overflow[39];
+    assert!(marker.starts_with(
+        "+ 4 more entries omitted - this receipt caps `fails` at 40 so it stays readable; \
+         the Job log replay has the rest"
+    ));
+    assert!(
+        marker.ends_with(
+            "(omitted entry shapes assertion-prefix=1, deadline-prefix=1, unpanicked-rollup=1, unknown=1)"
+        ),
+        "marker did not account for each omitted entry: {marker}"
+    );
+    assert!(marker.len() <= 400);
+    assert!(!marker.contains(':'), "marker must stay unprefixed");
 }
 
 /// Not every check is cargo-shaped. A lint, `svelte-check`, a shell

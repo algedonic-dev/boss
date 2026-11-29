@@ -533,6 +533,7 @@ pub(crate) fn stall_escalation_message(escalation: &StallEscalation, line: &str)
 //   landed           — satisfied; the car boards (no refusal at all)
 //   abandoned        — a human must break the edge; it will never clear
 //   no such Job      — a human must fix the reference
+//   could not be read — held; nobody does anything; the next pass asks
 //
 // Collapsing those into "dependency not met" would build the quiet hold
 // this feature exists to remove (CLAUDE.md §Diagnosis: quiet is a loan
@@ -541,14 +542,16 @@ pub(crate) fn stall_escalation_message(escalation: &StallEscalation, line: &str)
 // AND IT MUST NEVER FREEZE A LANDING. A fallible read inside the board
 // loop that refused everything it could not evaluate would stop every
 // train, and the gate does not run the conductor, so the gate would not
-// catch it. Every way the read can fail therefore DEGRADES TOWARD
-// BOARDING, loudly: `Unreadable` is a journal line and the car rides.
-// The edge's job is to stop a known collision, not to become a new way
-// for the pipeline to stop.
+// catch it. So the read is INFALLIBLE BY SIGNATURE, and every way it can
+// fail is `Unreadable`, which holds THAT car alone (backlog c303aa90,
+// design 87c7a624 D1): it is left behind with the read's cause, and
+// every other car boards. Until 2026-11 it boarded the car anyway, which
+// made a declared prerequisite hold only while the system of record
+// answered — no evidence is not a pass.
 //
 // THE JUDGEMENT ITSELF LIVES IN CORE since backlog 4142d821 (design
-// cf820810 Q7): `boss_jobs::car::boards_after_outcome`, with the four
-// situations' words and the fail-open. The dock region asks the same
+// cf820810 Q7): `boss_jobs::car::boards_after_outcome`, with the
+// situations' words. The dock region asks the same
 // question of the same edge, and it said "a train is due" while this
 // conductor refused the car every window, because until then only this
 // file could answer. What stays here is the conductor's half: the READ
@@ -557,13 +560,14 @@ pub(crate) fn stall_escalation_message(escalation: &StallEscalation, line: &str)
 // ---------------------------------------------------------------------------
 
 pub(crate) use boss_jobs::car::{
-    EDGE_HOLD, EDGE_HOLD_NEEDS_HUMAN, EDGE_HOLD_WAITING, EdgeHold, EdgeOutcome, Predecessor,
-    boards_after_outcome, declared_predecessor,
+    EDGE_HOLD, EDGE_HOLD_NEEDS_HUMAN, EDGE_HOLD_UNREAD, EDGE_HOLD_WAITING, EdgeHold, EdgeOutcome,
+    Predecessor, boards_after_outcome, declared_predecessor,
 };
 
 /// PURE: is this jobs-API error the ANSWER "there is no such Job",
 /// rather than "I could not ask"? The difference decides whether a car
-/// is held for a person to fix or boarded anyway, so it is worth a named
+/// is held for a person to fix or held until the next pass asks again
+/// (backlog c303aa90), so it is worth a named
 /// function and a test instead of an inline `.contains` at the call site.
 ///
 /// THE PAIR THIS PINS (CLAUDE.md §9a). The status lives in
@@ -595,7 +599,12 @@ pub(crate) fn empty_dock_refusal(left_behind: &[Value]) -> NoDeparture {
             .map(str::to_string)
             .collect()
     };
-    let waiting = named(EDGE_HOLD_WAITING);
+    // A car held on a predecessor nobody could read clears itself too: the
+    // next pass asks again (backlog c303aa90). Not an idle window.
+    let waiting: Vec<String> = named(EDGE_HOLD_WAITING)
+        .into_iter()
+        .chain(named(EDGE_HOLD_UNREAD))
+        .collect();
     // A car GARAGED on a red dock re-gate needs a person too: the dock no
     // longer re-gates it at this head, and a dock of nothing else moves no
     // main to re-gate it on (backlog 2fccbfd6; review of car 5eb1967e, M2).
@@ -626,6 +635,7 @@ mod no_departure_tests {
         lock_acquired_line, lock_contended_line, lock_wait_budget, lock_waiting_line,
         no_departure_line,
     };
+    use crate::train::REFRESH_LOCK_WAIT;
     use std::time::Duration;
 
     /// THE FLOOD, in one assertion. Ten hours on 2026-09-10 (4860aff8):
@@ -707,9 +717,8 @@ mod no_departure_tests {
         assert_eq!(lock_wait_budget(&Phase::Run), CONDUCTOR_LOCK_WAIT);
         assert_eq!(
             lock_wait_budget(&Phase::Board),
-            Duration::ZERO,
-            "a board must not queue behind a long reconcile — its firing records \
-             boarded-nothing and the next tick re-fires"
+            REFRESH_LOCK_WAIT,
+            "a board waits a bounded turn, then records HELD if the holder does not finish"
         );
         assert_eq!(lock_wait_budget(&Phase::Preflight), Duration::ZERO);
         assert!(
@@ -760,8 +769,8 @@ mod no_departure_tests {
 
 // ---------------------------------------------------------------------------
 // The declared ordering edge — the conductor's half: the read and the
-// window's line. The four refusals' words and the fail-open are judged in
-// core now, and pinned there (`boss_jobs::car::boards_after_tests`).
+// window's line. The refusals' words are judged in core now, and pinned
+// there (`boss_jobs::car::boards_after_tests`).
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -775,7 +784,8 @@ mod boards_after_tests {
     const PRED: &str = "bbbbbbbb-1111-2222-3333-444444444444";
 
     /// "NO SUCH JOB" AND "I COULD NOT ASK" MUST NOT BE CONFUSED: the
-    /// first holds a car for a person to fix, the second boards it. The
+    /// first holds a car for a person to fix, the second until the next
+    /// pass. The
     /// message below is built the way `api_once` builds it, which is what
     /// keeps this classification honest while `api` still flattens its
     /// `Failure` into an `anyhow::Error` (see `is_no_such_job`).
@@ -812,6 +822,28 @@ mod boards_after_tests {
             empty_dock_refusal(&[other]),
             NoDeparture::NothingParked,
             "a left-behind for some other reason is not an edge hold"
+        );
+    }
+
+    /// A DOCK HELD ON AN UNREAD EDGE IS NOT AN IDLE WINDOW EITHER (backlog
+    /// c303aa90): since an unread predecessor holds its car, a window
+    /// whose only car was held that way must name it, not say "nothing
+    /// parked". It clears itself on a later pass, so it asks for nobody.
+    #[test]
+    fn an_empty_dock_held_on_an_unread_edge_names_the_car_and_asks_for_nobody() {
+        let unread = json!({"car_id_short": "dddddddd", EDGE_HOLD: "unread"});
+        let refusal = empty_dock_refusal(&[unread]);
+        assert_eq!(
+            refusal,
+            NoDeparture::HeldOnEdges {
+                cars: "dddddddd".into(),
+                needs_human: String::new()
+            }
+        );
+        let line = no_departure_line(&refusal);
+        assert!(
+            line.contains("dddddddd") && line.contains("NOTHING NEEDS DOING"),
+            "{line}"
         );
     }
 

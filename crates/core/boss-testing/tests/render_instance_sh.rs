@@ -821,3 +821,287 @@ fn the_renderer_refuses_a_source_value_the_files_do_not_carry() {
         "the refusal names the value and the parameter: {err}"
     );
 }
+
+// ---- the bootstrap identity (backlog abf0ce29) ------------------------------
+//
+// boss-operator-baseline-seed makes BOSS_BOOTSTRAP_ADMIN_EMAIL the
+// instance's platform-admin, and the playground's anonymous guests read
+// the roster by decision (design 2830b6b7). Until 2026-11-29 the value
+// was one literal in boss.yaml that every render copied, so the public
+// instance's roster was declared to hold the operator's own address. No
+// assertion below prints an address: a test that names one has copied
+// it into the gate log.
+
+const BOOTSTRAP: &str = "bootstrap_admin";
+/// The variables an instance manifest names its operator by.
+const IDENTITY_VARS: [&str; 2] = ["BOSS_BOOTSTRAP_ADMIN_EMAIL", "BOSS_DEFAULT_USER_EMAIL"];
+
+fn domain_of(address: &str) -> &str {
+    address.split_once('@').expect("an address has a domain").1
+}
+
+/// Every non-comment line of `text` naming one of the identity variables.
+fn identity_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#') && IDENTITY_VARS.iter().any(|v| l.contains(v)))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The tree's instance list with `section`'s bootstrap line replaced by
+/// `line` ("" removes it), written back.
+fn with_bootstrap(tree: &Path, section: &str, line: &str) {
+    let toml = std::fs::read_to_string(tree.join(INSTANCES)).unwrap();
+    let header = format!("[{section}]\n");
+    let (head, body) = toml.split_once(&header).unwrap();
+    let old = body
+        .lines()
+        .find(|l| l.starts_with(BOOTSTRAP))
+        .unwrap_or_else(|| panic!("[{section}] declares {BOOTSTRAP}"))
+        .to_string();
+    let body = body.replacen(&old, line, 1);
+    write_file(&tree.join(INSTANCES), &format!("{head}{header}{body}"));
+}
+
+/// Render everything and expect a refusal that rendered NOTHING and
+/// printed neither instance's address. Returns stderr.
+fn refused_whole(tree: &Path) -> String {
+    let declared: Vec<String> = instances_of(&repo_root())
+        .values()
+        .filter_map(|i| i.get(BOOTSTRAP).cloned())
+        .collect();
+    let out = tree.join("out");
+    let (rc, _, err) = run(tree, &["--all", out.to_str().unwrap()]);
+    assert_eq!(rc, REFUSED, "the render must be refused");
+    assert!(
+        !out.exists(),
+        "a refusal renders nothing, not even the source"
+    );
+    assert!(
+        declared.iter().all(|a| !err.contains(a.as_str())),
+        "a refusal prints no address"
+    );
+    err
+}
+
+#[test]
+fn each_instance_declares_its_own_bootstrap_identity() {
+    let inst = instances_of(&repo_root());
+    let prod = inst["prod"]
+        .get(BOOTSTRAP)
+        .expect("prod declares bootstrap_admin");
+    let play = inst["playground"]
+        .get(BOOTSTRAP)
+        .expect("the playground declares bootstrap_admin");
+    assert_eq!(
+        domain_of(play),
+        "boss.example",
+        "the playground's identity is synthetic, on the reserved domain emp-audit already uses"
+    );
+    assert!(
+        domain_of(play) != domain_of(prod),
+        "the two instances do not share an identity domain"
+    );
+
+    let out = scratch_dir("render-instance-bootstrap").join("out");
+    let (rc, _, err) = run(&repo_root(), &["--all", out.to_str().unwrap()]);
+    assert_eq!(rc, 0, "--all: {err}");
+    // boss-init's credential, the boss container's roster row, and the
+    // default-user line: the same three lines in both renders, each
+    // carrying its own instance's value and nothing else.
+    for (ns, address) in [("boss", prod), ("boss-playground", play)] {
+        let text = std::fs::read_to_string(out.join(ns).join("boss.yaml")).unwrap();
+        let lines = identity_lines(&text);
+        let want: Vec<String> = [
+            "BOSS_BOOTSTRAP_ADMIN_EMAIL",
+            "BOSS_DEFAULT_USER_EMAIL",
+            "BOSS_BOOTSTRAP_ADMIN_EMAIL",
+        ]
+        .iter()
+        .map(|v| format!("- {{name: {v}, value: {address}}}"))
+        .collect();
+        assert!(
+            lines == want,
+            "{ns}: the three identity lines carry the instance's own declared address"
+        );
+    }
+    // No file of the playground render carries a company address, in a
+    // value or in a comment.
+    let company = format!("@{}", domain_of(prod));
+    for name in yaml_names(&out.join("boss-playground")) {
+        let text = std::fs::read_to_string(out.join("boss-playground").join(&name)).unwrap();
+        for (n, line) in text.lines().enumerate() {
+            assert!(
+                !line.contains(&company),
+                "{name}:{}: the playground render carries a company address",
+                n + 1
+            );
+        }
+    }
+    // A roster that declared the address would make the baseline inject
+    // nothing, and the instance would have no platform-admin (Q7).
+    let roster = std::fs::read_to_string(
+        repo_root()
+            .join(&inst["playground"]["tenant_dir"])
+            .join("seeds/employees.json"),
+    )
+    .unwrap();
+    assert!(
+        !roster
+            .to_ascii_lowercase()
+            .contains(&play.to_ascii_lowercase()),
+        "the playground tenant's own roster does not hold the bootstrap address"
+    );
+}
+
+#[test]
+fn the_renderer_refuses_an_instance_without_a_bootstrap_identity() {
+    // Silence must not read as "the source's": that inheritance is the
+    // defect.
+    for section in ["playground", "prod"] {
+        let tree = fixture(&format!("no-bootstrap-{section}"));
+        with_bootstrap(&tree, section, "");
+        let err = refused_whole(&tree);
+        assert!(
+            err.contains(&format!("[{section}]")) && err.contains(BOOTSTRAP),
+            "the refusal names the instance and the key: {err}"
+        );
+    }
+}
+
+#[test]
+fn the_renderer_refuses_another_instance_a_company_address() {
+    let company = domain_of(&instances_of(&repo_root())["prod"][BOOTSTRAP]).to_string();
+    for (case, domain) in [
+        ("exact", company.clone()),
+        ("case", company.to_ascii_uppercase()),
+        ("subdomain", format!("playground.{company}")),
+    ] {
+        let tree = fixture(&format!("company-{case}"));
+        with_bootstrap(
+            &tree,
+            "playground",
+            &format!("{BOOTSTRAP} = \"someone@{domain}\""),
+        );
+        let err = refused_whole(&tree);
+        assert!(
+            err.contains("[playground]") && err.contains("company address"),
+            "{case}: the refusal names the instance and the reason: {err}"
+        );
+        assert!(!err.contains("someone@"), "{case}: and no address: {err}");
+    }
+    // Not an address at all.
+    for bad in ["someone", "a b@boss.example", "a@b@boss.example", "a@host"] {
+        let tree = fixture("bootstrap-shape");
+        with_bootstrap(&tree, "playground", &format!("{BOOTSTRAP} = \"{bad}\""));
+        let err = refused_whole(&tree);
+        assert!(
+            err.contains("[playground]") && err.contains(BOOTSTRAP),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn the_renderer_refuses_a_company_address_anywhere_in_another_instances_render() {
+    // A later variable, or a comment, that spells a company mailbox in a
+    // file every instance renders. The substitution knows two variables;
+    // this is what catches the third.
+    let company = domain_of(&instances_of(&repo_root())["prod"][BOOTSTRAP]).to_string();
+    for (case, line) in [
+        (
+            "variable",
+            format!("            - {{name: X, value: someone@{company}}}"),
+        ),
+        ("comment", format!("# ask Someone@{company}.")),
+    ] {
+        let tree = fixture(&format!("company-in-{case}"));
+        let file = tree.join(MANIFESTS).join("boss-files-gc.yaml");
+        let text = std::fs::read_to_string(&file).unwrap();
+        write_file(&file, &format!("{line}\n{text}"));
+        let err = refused_whole(&tree);
+        assert!(
+            err.contains("boss-files-gc.yaml:1") && err.contains("company address"),
+            "{case}: the refusal names the file and line: {err}"
+        );
+        assert!(
+            !err.to_ascii_lowercase().contains("someone@"),
+            "{case}: {err}"
+        );
+        // The stream form emits nothing before it refuses.
+        let (rc, stream, err) = run(
+            &tree,
+            &[
+                "boss-playground",
+                "examples/brewery",
+                "true",
+                "playground.example",
+                "audit",
+            ],
+        );
+        assert_eq!(rc, REFUSED, "{case}: the stream form refuses too: {err}");
+        assert!(stream.is_empty(), "{case}: and streams nothing");
+    }
+}
+
+#[test]
+fn the_renderer_refuses_a_source_bootstrap_identity_the_files_do_not_carry() {
+    // Drifted from the files, the playground's substitution would match
+    // nothing and leave the operator's address where it was.
+    let tree = fixture("bootstrap-drift");
+    let prod = instances_of(&tree)["prod"][BOOTSTRAP].clone();
+    with_bootstrap(
+        &tree,
+        "prod",
+        &format!("{BOOTSTRAP} = \"other@{}\"", domain_of(&prod)),
+    );
+    let err = refused_whole(&tree);
+    assert!(
+        err.contains("[prod]") && err.contains("drifted"),
+        "the refusal names the source and the drift: {err}"
+    );
+    // ONE of the lines spelled so the substitution would miss it.
+    for (case, spelled) in [
+        ("quoted", format!("value: \"{prod}\"}}")),
+        ("other", format!("value: x{prod}}}")),
+    ] {
+        let tree = fixture(&format!("bootstrap-{case}"));
+        let file = tree.join(MANIFESTS).join("boss.yaml");
+        let text = std::fs::read_to_string(&file).unwrap();
+        let edited = text.replacen(&format!("value: {prod}}}"), &spelled, 1);
+        assert!(edited != text, "{case}: the fixture perturbs one line");
+        write_file(&file, &edited);
+        let err = refused_whole(&tree);
+        assert!(err.contains("drifted"), "{case}: {err}");
+    }
+}
+
+#[test]
+fn a_render_of_no_declared_instance_names_nobody() {
+    // The positional form takes any `boss-<name>`. A namespace no row
+    // declares gets an EMPTY identity, which boss-init refuses by name
+    // (`BOSS_BOOTSTRAP_ADMIN_EMAIL must be set`), never the source's.
+    let args = ["tenant", "true", "other.example", "false"];
+    let (rc, stream, err) = run(&repo_root(), &[&["boss-other"][..], &args[..]].concat());
+    assert_eq!(rc, 0, "{err}");
+    let lines = identity_lines(&stream);
+    assert_eq!(lines.len(), 3, "the three lines are all there");
+    assert!(
+        lines.iter().all(|l| l.ends_with("value: \"\"}")),
+        "an undeclared namespace names nobody"
+    );
+    // A declared one gets its own row's, in this form too.
+    let play = instances_of(&repo_root())["playground"][BOOTSTRAP].clone();
+    let (rc, stream, err) = run(
+        &repo_root(),
+        &[&["boss-playground"][..], &args[..]].concat(),
+    );
+    assert_eq!(rc, 0, "{err}");
+    assert!(
+        identity_lines(&stream)
+            .iter()
+            .all(|l| l.ends_with(&format!("value: {play}}}"))),
+        "the playground's own address"
+    );
+}

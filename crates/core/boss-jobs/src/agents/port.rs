@@ -13,7 +13,10 @@ use boss_core::event::Event;
 use boss_core::publish::PublishMode;
 use boss_core::publisher::EventStamp;
 
-use super::automations::{AUTOMATION_DECLARED, AutomationActor, AutomationsSeedOutcome};
+use super::automations::{
+    AUTOMATION_DECLARED, AUTOMATION_PLACED, AUTOMATION_TIER_RECORDED, AUTOMATION_TIER_REVOKED,
+    AutomationActor, AutomationsSeedOutcome, RecordedTier, TierRecord, TierRevoke,
+};
 use super::types::{AgentInput, AgentRow, AgentsBatchOutcome, FieldChange, SeatOutcome};
 
 /// The fact a tenant's declaration leaves: one per agent row the
@@ -193,6 +196,63 @@ pub trait AgentsRegistry: Send + Sync {
         stamp: &EventStamp,
     ) -> Result<AutomationsSeedOutcome, AgentsError>;
 
+    /// REVOKE the tier automation row `id` records, writing
+    /// `access_tier` and NO other column, in one transaction holding the
+    /// row: the tier is read under the lock, the write is conditional on
+    /// it, and one [`AUTOMATION_TIER_REVOKED`] built from `stamp` and
+    /// `why` is staged on the outbox beside it (backlog fdc9901d, design
+    /// 308ccde1). A row with no tier is [`TierRevoke::NoTier`] and an
+    /// absent one [`TierRevoke::NotHeld`]; neither writes or records.
+    ///
+    /// A RECORD is [`Self::record_automation_tier`]'s, and needs the
+    /// owner's passkey; this narrows and needs none (design 308ccde1 Q1).
+    /// The pin `only_the_seed_and_the_tier_door_write_an_automation_tier`
+    /// holds the tree to those two writers and the seed's insert.
+    ///
+    /// A registry with no tier door (the tests' hand-rolled doubles)
+    /// answers `Err`: it never answers a revoke it did not write.
+    async fn revoke_automation_tier(
+        &self,
+        id: &str,
+        why: &str,
+        stamp: &EventStamp,
+    ) -> Result<TierRevoke, AgentsError> {
+        let _ = (why, stamp);
+        Err(AgentsError::Storage(format!(
+            "this agents registry has no tier door; {id}'s tier was not revoked"
+        )))
+    }
+
+    /// RECORD tier `new` on automation row `id`, approved by packet
+    /// `approval` (design 308ccde1 Q1, backlog fdc9901d). In ONE
+    /// transaction holding the row: the tier is read under the lock, the
+    /// approval packet's `approve` step is read under a lock of its own
+    /// and judged against the row, the old tier and `new`
+    /// ([`super::tier_approval::judge`], with `approvers` the employees
+    /// who may sign), the approval is SPENT by inserting its id into
+    /// `automation_tier_approvals` (its key makes a second spend a
+    /// conflict), `access_tier` alone is written conditional on the tier
+    /// read, and one [`AUTOMATION_TIER_RECORDED`] is staged on the outbox.
+    /// Every other answer writes and states nothing.
+    ///
+    /// A registry with no tier door — the in-memory adapter included,
+    /// which holds no packets to judge — answers `Err`: it never answers
+    /// a record it did not write.
+    async fn record_automation_tier(
+        &self,
+        id: &str,
+        new: RecordedTier,
+        approval: uuid::Uuid,
+        approvers: &[String],
+        why: &str,
+        stamp: &EventStamp,
+    ) -> Result<TierRecord, AgentsError> {
+        let _ = (new, approval, approvers, why, stamp);
+        Err(AgentsError::Storage(format!(
+            "this agents registry has no tier record door; {id}'s tier was not recorded"
+        )))
+    }
+
     /// Stage the login door's count — one
     /// [`super::door::UNRESOLVED_LOGIN`] event, built by the door — on
     /// the transactional outbox, in a transaction of its own. The count
@@ -236,4 +296,75 @@ pub fn automation_declared_event(
         );
     }
     Ok(stamp.event(AUTOMATION_DECLARED, payload))
+}
+
+/// Build the `automation.placed` event for one held row the seed moved
+/// to its bundle row's station: where it stands now, where it stood
+/// `from`, and `placed_by`, the stamp's actor — one builder for both
+/// adapters (backlog 096a4354).
+pub fn automation_placed_event(
+    stamp: &EventStamp,
+    id: &str,
+    from: Option<&str>,
+    station: &str,
+) -> Event {
+    stamp.event(
+        AUTOMATION_PLACED,
+        serde_json::json!({
+            "id": id,
+            "station": station,
+            "from": from,
+            "placed_by": stamp.actor().to_string(),
+        }),
+    )
+}
+
+/// Build the `automation.tier.recorded` event for one row the tier door
+/// recorded on: the id, `old` (null — a record lands only on a row with
+/// no tier), `new`, the `actor` (the stamp's), the `why`, the `approval`
+/// packet the owner's passkey signed and who it names as `approved_by`
+/// (backlog fdc9901d, design 308ccde1 Q1).
+pub fn automation_tier_recorded_event(
+    stamp: &EventStamp,
+    id: &str,
+    new: RecordedTier,
+    approval: uuid::Uuid,
+    approved_by: &str,
+    why: &str,
+) -> Event {
+    stamp.event(
+        AUTOMATION_TIER_RECORDED,
+        serde_json::json!({
+            "id": id,
+            "old": serde_json::Value::Null,
+            "new": new.as_str(),
+            "actor": stamp.actor().to_string(),
+            "why": why,
+            "approval": approval.to_string(),
+            "approved_by": approved_by,
+        }),
+    )
+}
+
+/// Build the `automation.tier.revoked` event for one row the tier door
+/// revoked: the id, the `old` tier, `new` (null), the `actor` — the
+/// stamp's, so it is the same value `_actor` carries — and the `why` the
+/// caller gave (backlog fdc9901d, design 308ccde1). One builder for both
+/// adapters.
+pub fn automation_tier_revoked_event(
+    stamp: &EventStamp,
+    id: &str,
+    old: RecordedTier,
+    why: &str,
+) -> Event {
+    stamp.event(
+        AUTOMATION_TIER_REVOKED,
+        serde_json::json!({
+            "id": id,
+            "old": old.as_str(),
+            "new": serde_json::Value::Null,
+            "actor": stamp.actor().to_string(),
+            "why": why,
+        }),
+    )
 }

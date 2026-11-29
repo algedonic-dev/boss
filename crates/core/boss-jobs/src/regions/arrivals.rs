@@ -296,6 +296,33 @@ mod tests {
         assert!(a.why.contains("train #469"), "{}", a.why);
     }
 
+    /// A SUPERSEDED car is not a car landed (backlog 0029b5a6, review
+    /// B3): it keeps `merged`, and closing sixteen of them in one hour
+    /// would have added sixteen arrivals that never happened. A car
+    /// closed merged in the same window is counted — the control.
+    #[test]
+    fn a_car_whose_code_a_later_car_removed_is_not_a_car_landed() {
+        let status = empty_status();
+        let car = |branch: &str, md: Value| {
+            let mut md = md;
+            md["branch"] = json!(branch);
+            md["closed_at"] = json!("2026-09-19T09:00:00Z");
+            md["merged"] = json!("true");
+            (job("ship-a-change", branch, JobStatus::Closed, md), vec![])
+        };
+        let cars = vec![
+            car("fix/landed", json!({ "outcome": "merged" })),
+            car(
+                "fix/removed-later",
+                json!({ "outcome": "superseded", "superseded": "true" }),
+            ),
+        ];
+        let out = regions(&inputs(&status, &[], &[], &cars, &[], Some(&[]), Some(&[])));
+        let landed = &by_name(&out, "arrivals").kpi[1];
+        assert_eq!(landed.value, Some(1.0), "{}", landed.text);
+        assert!(landed.text.starts_with("1 car landed"), "{}", landed.text);
+    }
+
     /// A cancelled train troubles the arrivals only while a car it
     /// carried is still waiting on the repair (a106309c, measured
     /// 2026-09-19: train #461 cancelled 21:50Z, its two cars landed on

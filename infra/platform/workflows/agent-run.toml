@@ -218,11 +218,19 @@ fields = [
 # places the host: a listed profile holds its model slot alone. A run
 # naming no profile, or any other, still bills the 2.5 — the reviewer
 # included, because a source review binds a worker for its candidate
-# checks (reviewer-rules.md, `--local-root`). Held true at the door: `boss
-# dispatch <run> --started --local-root` refuses a run whose profile its
-# PINNED bill lists here, before the claim and the worker door
-# (dispatch_started.rs; review 71005282 B2), so a waived claim never has
-# an uncounted worker under it. And in the rules, by dev-build_test.py
+# checks (reviewer-rules.md, `--local-root`). Held true by two guards,
+# because the claim and the worker door each read the profile at their
+# own moment (backlog e9f84298, review N1 of car 221885da): the jobs API
+# holds a packet's `profile` to its first value, so the metadata PATCH
+# refuses a change or a null (409) and the job PUT keeps the stored one
+# (boss_jobs::resources::profile_write_refused); and `boss dispatch <run>
+# --started --local-root` refuses a run whose profile its PINNED bill
+# lists here, before the claim (review 71005282 B2), and refuses a
+# worker under any building claim that names no host where this bill,
+# by the claim door's own rule, places one — reading the CLAIM, not the
+# profile, and handing the claim back (dispatch_started.rs). So a waived
+# claim never has an uncounted worker under it. And in the rules, by
+# dev-build_test.py
 # `test_a_profile_the_bill_waives_never_binds_a_worker`: each listed
 # profile is a step-lane one whose rules never name `--local-root`.
 resources = { model = "from-run", vcpu = "2.5", workerless_profiles = ["analyst"] }

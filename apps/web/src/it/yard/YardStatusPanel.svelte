@@ -28,6 +28,8 @@
     etaDetail,
     etaReading,
     fetchYardStatus,
+    heldCarOwed,
+    heldCarOwedSummary,
     journeyText,
     phaseLabel,
     redsCell,
@@ -229,10 +231,12 @@
       <p class="ys-quiet">none held</p>
     {:else}
       {@const ready = releasableHeld(s.held_cars)}
+      {@const owedSummary = heldCarOwedSummary(s.held_cars)}
       <p class="ys-quiet">
         Parked, gated green, and held out — released on a review that says release at the
         head the hold was placed at.
       </p>
+      {#if owedSummary}<p class="ys-quiet">{owedSummary}</p>{/if}
       <!-- RELEASE EVERY REVIEWED CAR: the rows the server says it would
            release, listed, then one confirmation. Each line carries the
            hold's reason and the reviewer's SAFE line, and a reviewer's
@@ -270,11 +274,13 @@
         <tbody>
           {#each s.held_cars as h (h.id)}
             {@const d = h.release ?? null}
+            {@const owed = heldCarOwed(h)}
             {@const answer = released[h.id]}
             <tr>
               <td class="ys-mono">{h.branch ?? '—'}</td>
               <td>{h.reason}</td>
               <td class="ys-review">
+                {#if owed}<div>{owed}</div>{/if}
                 {#if d === null}
                   <span class="ys-dim">no release decision stated</span>
                 {:else}

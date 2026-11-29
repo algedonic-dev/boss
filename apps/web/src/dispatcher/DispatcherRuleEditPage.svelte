@@ -33,6 +33,7 @@
     type RuleStatus,
     type RuleSpec,
     type RuleTrigger,
+    type ValidateResult,
   } from './ruleAuthoring';
   import { describeTrigger } from './cascadeToGraph';
   import { ruleProvenance } from './ruleProvenance';
@@ -94,7 +95,7 @@
   // --- Action / validation feedback ------------------------------------
   let action = $state<string | null>(null);
   let actionError = $state<string | null>(null);
-  let validateState = $state<{ ok: boolean; error: string | null } | null>(null);
+  let validateState = $state<ValidateResult | null>(null);
 
   // --- The read-only summary (backlog 0034d5ef) -------------------------
   // What the rules list knows about a rule, on the page where Retire is
@@ -466,8 +467,10 @@
         {action === 'retire' ? 'Retiring…' : 'Retire'}
       </button>
       {#if validateState}
-        {#if validateState.ok}
+        {#if validateState.ok && validateState.handler_names_checked}
           <span style="color:var(--ok); font-size:13px">✓ Valid</span>
+        {:else if validateState.ok}
+          <span style="color:var(--static); font-size:13px">Syntax valid. Handler names were not checked.</span>
         {:else}
           <span style="color:var(--err); font-size:13px">✗ {validateState.error}</span>
         {/if}
@@ -599,17 +602,27 @@
 
       <!-- do steps -->
       <Section title="Do steps" wide>
+        {@const handlerNames = rulesRead.kind === 'ready' ? rulesRead.data.handlerNames : null}
         <p class="empty" style="padding:0 0 8px; text-align:left">
           Each step runs a handler with concrete args (string expressions
           evaluated against the event). Steps run in order.
         </p>
         <div style="display:grid; gap:16px; max-width:900px">
+          {#if handlerNames}
+            <datalist id="rule-handlers">
+              {#each handlerNames as handler (handler)}
+                <option value={handler}></option>
+              {/each}
+            </datalist>
+          {/if}
           {#each doRows as row, i (i)}
             <div style="border:1px solid var(--hairline); border-radius:6px; padding:12px">
               <div style="display:flex; gap:8px; align-items:center; margin-bottom:8px">
                 <span style="font-size:12px; color:var(--static); width:48px">#{i + 1}</span>
                 <input
                   bind:value={row.handler}
+                  aria-label="Handler"
+                  list={handlerNames ? 'rule-handlers' : undefined}
                   placeholder="handler-name"
                   class="mono"
                   style="padding:6px; font-size:13px; flex:1"

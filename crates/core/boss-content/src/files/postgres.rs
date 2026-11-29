@@ -15,7 +15,10 @@ use uuid::Uuid;
 
 use crate::files::error::FileError;
 use crate::files::port::FileRepository;
-use crate::files::types::{FileRef, FileRefDraft, ResourceKind, ResourceRef};
+use crate::files::types::{
+    FilePin, FileRef, FileRefDraft, PinOutcome, ResourceKind, ResourceRef, detached_pin_refusal,
+    pinned_refusal,
+};
 
 pub struct PgFileRepository {
     pool: PgPool,
@@ -71,7 +74,21 @@ fn row_to_file_ref(row: &sqlx::postgres::PgRow) -> Result<FileRef, FileError> {
         uploaded_by: row.get("uploaded_by"),
         uploaded_at: row.get("uploaded_at"),
         deleted_at: row.get("deleted_at"),
+        pin: row
+            .get::<Option<serde_json::Value>, _>("pin")
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| FileError::Repository(format!("unreadable pin in row: {e}")))?,
     })
+}
+
+/// Every column `row_to_file_ref` reads, spelled once for each SELECT
+/// and RETURNING.
+const COLUMNS: &str = "id, target_kind, target_id, bucket, object_key, \
+     sha256, size_bytes, mime, filename, uploaded_by, uploaded_at, deleted_at, pin";
+
+fn pin_json(pin: &FilePin) -> Result<serde_json::Value, FileError> {
+    serde_json::to_value(pin).map_err(|e| FileError::Repository(format!("pin: {e}")))
 }
 
 #[async_trait]
@@ -120,29 +137,22 @@ impl FileRepository for PgFileRepository {
     }
 
     async fn get(&self, id: Uuid) -> Result<Option<FileRef>, FileError> {
-        let row = sqlx::query(
-            "SELECT id, target_kind, target_id, bucket, object_key,
-                    sha256, size_bytes, mime, filename,
-                    uploaded_by, uploaded_at, deleted_at
-             FROM file_refs WHERE id = $1",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(store)?;
+        let row = sqlx::query(&format!("SELECT {COLUMNS} FROM file_refs WHERE id = $1"))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(store)?;
         row.as_ref().map(row_to_file_ref).transpose()
     }
 
     async fn list_for(&self, target: &ResourceRef) -> Result<Vec<FileRef>, FileError> {
-        let rows = sqlx::query(
-            "SELECT id, target_kind, target_id, bucket, object_key,
-                    sha256, size_bytes, mime, filename,
-                    uploaded_by, uploaded_at, deleted_at
+        let rows = sqlx::query(&format!(
+            "SELECT {COLUMNS}
              FROM file_refs
              WHERE target_kind = $1 AND target_id = $2
                AND deleted_at IS NULL
-             ORDER BY uploaded_at DESC, id",
-        )
+             ORDER BY uploaded_at DESC, id"
+        ))
         .bind(target.kind.as_str())
         .bind(&target.id)
         .fetch_all(&self.pool)
@@ -152,14 +162,12 @@ impl FileRepository for PgFileRepository {
     }
 
     async fn list_for_sha256(&self, sha256: &str) -> Result<Vec<FileRef>, FileError> {
-        let rows = sqlx::query(
-            "SELECT id, target_kind, target_id, bucket, object_key,
-                    sha256, size_bytes, mime, filename,
-                    uploaded_by, uploaded_at, deleted_at
+        let rows = sqlx::query(&format!(
+            "SELECT {COLUMNS}
              FROM file_refs
              WHERE sha256 = $1
-             ORDER BY uploaded_at DESC, id",
-        )
+             ORDER BY uploaded_at DESC, id"
+        ))
         .bind(sha256)
         .fetch_all(&self.pool)
         .await
@@ -179,11 +187,14 @@ impl FileRepository for PgFileRepository {
         // timestamp on a re-delete ("first timestamp wins") AND
         // doubles as the event gate: RETURNING yields the row only
         // when THIS call flipped it, so a repeat soft-delete records
-        // no duplicate detached event.
+        // no duplicate detached event. The pin IS NULL guard keeps
+        // evidence live (design 6ab85352 car 3): the row lock makes a
+        // concurrent pin and detach serialise, and the loser re-reads
+        // the row below.
         let flipped: Option<(String, String)> = sqlx::query_as(
             "UPDATE file_refs
              SET deleted_at = $2
-             WHERE id = $1 AND deleted_at IS NULL
+             WHERE id = $1 AND deleted_at IS NULL AND pin IS NULL
              RETURNING target_kind, target_id",
         )
         .bind(id)
@@ -211,18 +222,79 @@ impl FileRepository for PgFileRepository {
                 tx.commit().await.map_err(store)?;
             }
             None => {
-                // Missing row vs already-deleted no-op.
-                let exists: Option<(Uuid,)> =
-                    sqlx::query_as("SELECT id FROM file_refs WHERE id = $1")
-                        .bind(id)
-                        .fetch_optional(&self.pool)
-                        .await
-                        .map_err(store)?;
-                if exists.is_none() {
+                // Missing row, a pinned live row, or an already-deleted
+                // no-op.
+                let Some(row) = self.get(id).await? else {
                     return Err(FileError::NotFound(id.to_string()));
+                };
+                if let (None, Some(pin)) = (row.deleted_at, &row.pin) {
+                    return Err(FileError::Conflict(pinned_refusal(id, pin)));
                 }
             }
         }
         Ok(())
+    }
+
+    async fn pin(
+        &self,
+        id: Uuid,
+        pin: FilePin,
+        stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<PinOutcome, FileError> {
+        pin.validate()?;
+        let mut tx = self.pool.begin().await.map_err(store)?;
+        // Guarded like the detach: only a live, unpinned row is pinned,
+        // and RETURNING is the event gate, so a retried or second pin
+        // records nothing and the first pin stands.
+        let pinned = sqlx::query(&format!(
+            "UPDATE file_refs
+             SET pin = $2
+             WHERE id = $1 AND deleted_at IS NULL AND pin IS NULL
+             RETURNING {COLUMNS}"
+        ))
+        .bind(id)
+        .bind(pin_json(&pin)?)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(store)?;
+        match pinned {
+            Some(row) => {
+                let row = row_to_file_ref(&row)?;
+                let event = stamp.event(
+                    crate::events::FILE_PINNED,
+                    serde_json::json!({
+                        "file_id": id,
+                        "sha256": row.sha256,
+                        "packet": pin.packet,
+                        "key": pin.key,
+                        "pinned_by": pin.pinned_by,
+                        "pinned_at": pin.pinned_at,
+                    }),
+                );
+                boss_events::outbox::record_event_in_tx(&mut tx, &event)
+                    .await
+                    .map_err(FileError::Storage)?;
+                tx.commit().await.map_err(store)?;
+                Ok(PinOutcome::Pinned(row))
+            }
+            None => {
+                drop(tx);
+                let Some(row) = self.get(id).await? else {
+                    return Err(FileError::NotFound(id.to_string()));
+                };
+                if row.deleted_at.is_some() {
+                    return Err(FileError::Conflict(detached_pin_refusal(id)));
+                }
+                if row.pin.is_none() {
+                    // The guarded UPDATE matched nothing, yet the row
+                    // reads live and unpinned: say so rather than
+                    // answer a pin that does not exist.
+                    return Err(FileError::Repository(format!(
+                        "file {id}: pin matched no row but the row reads live and unpinned"
+                    )));
+                }
+                Ok(PinOutcome::AlreadyPinned(row))
+            }
+        }
     }
 }

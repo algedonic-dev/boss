@@ -2,6 +2,7 @@
 infra/dev/dev-build.py
 infra/consist-worker/declaration.py
 infra/dev/dev-lifecycle.py
+infra/dev/receipt-archive.py
 infra/dev/control-artifact.py
 infra/dev/control-images.json
 infra/estate/estate.toml
@@ -17,6 +18,7 @@ infra/dev/sor-read-url
 infra/dev/sor-read-ports.env
 infra/dev/machine-token-dir
 infra/dev/kubeconfig
+infra/platform/trust-areas.toml
 infra/forge/probe-bin/sor-routes.sh
 infra/forge/isolation-receiver.py
 infra/forge/sor-ports.env

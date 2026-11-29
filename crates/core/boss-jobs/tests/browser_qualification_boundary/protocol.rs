@@ -194,7 +194,7 @@ impl Fixture {
             Arc::new(boss_clock_client::WallClockClient),
         );
         state.kind_registry = Some(registry.clone());
-        state.presence_key = Some(Arc::new(boss_jobs::http::PresenceKey::fixed(
+        state.gateway_verifier = Some(Arc::new(boss_jobs::http::FixtureGatewayVerifier::new(
             SESSION_KEY.to_vec(),
         )));
         let http = boss_core::machine_token::Client::unstamped(

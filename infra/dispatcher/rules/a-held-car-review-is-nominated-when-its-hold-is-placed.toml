@@ -1,0 +1,37 @@
+# A held car's review is nominated by rule when its hold is placed
+# (backlog 95f660c1, slice 2 of design 3f6b579f). THE HOLD TWIN of
+# `a-car-review-is-nominated-by-rule-when-it-opens`.
+#
+# A gate's `--hold` reaches its car as a metadata merge onto the
+# `review` step (`jobs.auto_park`'s `hold_write`), after the car is
+# filed, and that merge binds `hold_sha` beside `hold`. The step was
+# often ready already, so no ready flip announces that a review is now
+# owed; this rule answers on the write itself. `hold_sha` is always a
+# string when present (as `release-a-held-car-when-its-review-hold-is-placed`
+# reads it); `hold` is not, and the handler reads it through
+# `stranded::marked`.
+#
+# Every later write of the same step fires it again. A step someone
+# holds is left off the payload without a read, and a step this handler
+# nominated once is never nominated by it again, so its own write and a
+# stranded-review return both end here.
+[[rule]]
+name = "a-held-car-review-is-nominated-when-its-hold-is-placed"
+why = """
+A CROSS-REGISTRY REACTOR: the same judgement as its step.ready twin, at
+the write that makes a review owed. A hold is a metadata merge onto a
+review that is often ready already, and no Workflow consequence fires
+on a merge or can read the agents registry against the car's builders.
+Measured 2026-11-24 to 2026-11-25 (design 3f6b579f): held cars went 14 to
+24 while reviews moved only on hand orders. It nominates only a ready
+review nobody holds on an open held car, only to a row the review doors
+admit that did not build it, through the conditional nomination door,
+writes no automatic_assignment key, and files one telemetry alarm for a
+car no row may review.
+"""
+version = 1
+on_event = "jobs.step.updated"
+when = 'spec_slug = "review" AND metadata.hold_sha > ""'
+[[rule.do]]
+handler = "jobs.nominate_car_reviewer"
+args = { station = "\"algedonic\"" }

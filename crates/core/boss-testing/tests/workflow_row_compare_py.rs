@@ -37,7 +37,7 @@
 //! image has it, and a skipped target is invisible in a receipt (the
 //! item's own `from_review_a1a87eef_20261007` note, B).
 
-use boss_core::job::{Assurance, FilledBy, StepField};
+use boss_core::job::{Assurance, FilledBy, OptionalWhen, StepField};
 use boss_jobs::agent_spec::{AgentSpec, Effort};
 use boss_jobs::audience::Audience;
 use boss_jobs::executor_attestation::ExecutorProvenanceRequirement;
@@ -138,6 +138,12 @@ fn a_row_with_every_key_stated() -> WorkflowSpec {
         item_value_max_bytes: Some(1024),
         item_one_of: vec!["html".into(), "file_ref".into()],
         writer: Some("signer".into()),
+        // The sibling-enum exception (design 5415496a Q1): a live row that
+        // lost it would require the field again with no drift reported.
+        optional_when: Some(OptionalWhen {
+            field: "verdict".into(),
+            values: vec!["withdrawn".into()],
+        }),
         ..StepField::new("decision", "array")
     };
     let step = StepSpec {

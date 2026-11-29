@@ -5,6 +5,7 @@ import importlib.util
 import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location('purge', Path(__file__).with_name('instance-snapshot-purge.py'))
 purge = importlib.util.module_from_spec(SPEC)
@@ -154,6 +155,87 @@ print(json.dumps({'apiVersion':api,'kind':kind+'List','metadata': {
             native = purge.Native(['fixture-kubectl'], Path(directory)); native.call = page
             self.assertEqual(len(native.listing('snapshots.longhorn.io', 'Snapshot', 'longhorn-system')), 400)
             self.assertLessEqual(len(calls), 32)
+
+    def test_late_capped_snapshot_page_discards_rows_cursor_and_version(self):
+        import tempfile
+        from urllib.parse import parse_qs, urlsplit
+
+        def page(item, version, cursor=''):
+            body = {'kind': 'SnapshotList', 'apiVersion': 'longhorn.io/v1beta2',
+                    'metadata': {'resourceVersion': version, 'continue': cursor},
+                    'items': [obj('Snapshot', item)]}
+            return 0, json.dumps(body).encode(), b'', True
+
+        replies = [
+            page('old-snapshot', 'old', 'old-cursor'),
+            (0, b'x' * purge.bounded.SCALAR_BYTES, b'', False),
+            page('kept', 'fresh', 'fresh-cursor'),
+            page('kept-next', 'fresh'),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            native = purge.Native(['fixture-kubectl'], Path(directory))
+            with patch.object(purge.bounded, 'native_command', side_effect=replies) as command:
+                rows = native.listing('snapshots.longhorn.io', 'Snapshot', 'longhorn-system')
+            queries = [parse_qs(urlsplit(call.args[0][3]).query) for call in command.call_args_list]
+            self.assertEqual(queries, [
+                {'limit': ['32']}, {'limit': ['32'], 'continue': ['old-cursor']},
+                {'limit': ['16']}, {'limit': ['16'], 'continue': ['fresh-cursor']},
+            ])
+            self.assertEqual([item['metadata']['name'] for item in rows], ['kept', 'kept-next'])
+            self.assertEqual(native.index, len(replies))
+            self.assertEqual(native.total, sum(len(out) + len(err) for _, out, err, _ in replies))
+
+    def test_capped_snapshot_single_object_refuses_at_limit_one(self):
+        import tempfile
+        from urllib.parse import parse_qs, urlsplit
+
+        capped_bytes = b'x' * purge.bounded.SCALAR_BYTES
+        with tempfile.TemporaryDirectory() as directory:
+            native = purge.Native(['fixture-kubectl'], Path(directory))
+            with patch.object(purge.bounded, 'native_command',
+                              return_value=(0, capped_bytes, b'', False)) as command:
+                with self.assertRaisesRegex(ValueError, 'one native list object exceeds'):
+                    native.listing('snapshots.longhorn.io', 'Snapshot', 'longhorn-system')
+            limits = [parse_qs(urlsplit(call.args[0][3]).query)['limit'][0]
+                      for call in command.call_args_list]
+            self.assertEqual(limits, ['32', '16', '8', '4', '2', '1'])
+            self.assertEqual(native.index, len(limits))
+            self.assertEqual(native.total, len(limits) * len(capped_bytes))
+
+    def test_incomplete_snapshot_response_below_the_cap_does_not_restart(self):
+        import tempfile
+
+        short_bytes = b'x' * (purge.bounded.SCALAR_BYTES - 1)
+        with tempfile.TemporaryDirectory() as directory:
+            native = purge.Native(['fixture-kubectl'], Path(directory))
+            with patch.object(purge.bounded, 'native_command',
+                              return_value=(0, short_bytes, b'', False)) as command:
+                with self.assertRaisesRegex(ValueError, 'native command failed or incomplete') as refused:
+                    native.listing('snapshots.longhorn.io', 'Snapshot', 'longhorn-system')
+            self.assertNotIsInstance(refused.exception, purge.NativeResponseTooLarge)
+            command.assert_called_once()
+            self.assertEqual(native.total, len(short_bytes))
+
+    def test_snapshot_listing_stops_at_the_exact_attempt_bound(self):
+        import tempfile
+
+        for last_page_is_complete in (True, False):
+            with self.subTest(last_page_is_complete=last_page_is_complete), tempfile.TemporaryDirectory() as directory:
+                native = purge.Native(['fixture-kubectl'], Path(directory))
+                pages = [
+                    {'kind': 'SnapshotList', 'apiVersion': 'longhorn.io/v1beta2',
+                     'metadata': {'resourceVersion': '1',
+                                  'continue': '' if last_page_is_complete and number == 64 else str(number)},
+                     'items': []}
+                    for number in range(1, 66)
+                ]
+                with patch.object(native, 'call', side_effect=pages) as command:
+                    if last_page_is_complete:
+                        self.assertEqual(native.listing('snapshots.longhorn.io', 'Snapshot', 'longhorn-system'), [])
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'native list page bound reached'):
+                            native.listing('snapshots.longhorn.io', 'Snapshot', 'longhorn-system')
+                self.assertEqual(command.call_count, 64)
 
     def test_post_action_uid_swap_and_malformed_health_are_unproven(self):
         b = fixture(); approved = purge.digest(purge.render(b, 'boss', 'db'))

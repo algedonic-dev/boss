@@ -156,11 +156,29 @@ pub(crate) fn record(
 pub(crate) const RECEIPT_AFTER_CHECKOUT: &str = "for a builder, after checking out the car's \
      branch (builder rule 1, or the REPAIR section's tracking branch)";
 
+/// A requested cwd can be changed by the Codex login shell (9b07bf5d).
+pub(crate) fn receipt_cwd_guidance(worker_root: &str) -> &'static str {
+    if worker_root.is_empty() {
+        ""
+    } else {
+        "\nFor Codex exec_command, set workdir to your linked worktree and login: false. \
+         Verify pwd -P matches that worktree and .git is a regular file before running \
+         the receipt with the same tool options.\n"
+    }
+}
+
+/// Shared by bounded and legacy START; item answers are never inferred.
+pub(crate) const EARLY_CAR_GUIDANCE: &str = "\nFor an early builder car, add --car-file <file> to \
+    --started: bounded JSON {\"summary\":\"scope\",\"excludes\":\"boundary\",\"item\":{\"partial_item\":\"FULL packet UUID\"}}. \
+    Choose exactly one item key: partial_item leaves the parent open, backlog_item closes it, \
+    no_item states a reason. Without the file, an existing car is still adopted but no new \
+    early car is filed; normal gate filing remains. The gate must confirm the explicit answer.\n";
+
 /// The worker-receipt sentence for a bounded run: what `--started` will
 /// state, and — as plainly — what it will not.
 pub(crate) fn receipt_line(run_id: &str, worker_root: &str) -> String {
-    format!(
-        "\nWorker receipt: this START runs the {contract} contract. After reading this ENTIRE \
+    let mut line = format!(
+        "{cwd_guidance}\nWorker receipt: this START runs the {contract} contract. After reading this ENTIRE \
          START, and every MANDATORY original THE ORIGINALS lists below in full (`boss dispatch \
          {run_id} --original <n>` verifies each against the run's manifest and prints it) — \
          and, {RECEIPT_AFTER_CHECKOUT} — run \
@@ -173,8 +191,11 @@ pub(crate) fn receipt_line(run_id: &str, worker_root: &str) -> String {
          nor delivery. A coordinator claim, host or session cannot substitute; if the command \
          refuses because the step is assigned to another actor or to nobody, report that \
          blocker to the coordinator and claim nothing.\n",
-        contract = ei::CONTRACT
-    )
+        contract = ei::CONTRACT,
+        cwd_guidance = receipt_cwd_guidance(worker_root),
+    );
+    line.push_str(EARLY_CAR_GUIDANCE);
+    line
 }
 
 fn entry_line(run_id: &str, e: &Value) -> String {
@@ -343,6 +364,7 @@ pub(crate) enum Which {
     Entry(u64),
     Snapshot,
     Legacy,
+    Selection,
 }
 
 impl Which {
@@ -350,6 +372,7 @@ impl Which {
         match text.trim() {
             "snapshot" => Ok(Which::Snapshot),
             "legacy" => Ok(Which::Legacy),
+            "selection" => Ok(Which::Selection),
             n => n
                 .parse::<u64>()
                 .ok()
@@ -357,7 +380,7 @@ impl Which {
                 .map(Which::Entry)
                 .with_context(|| {
                     format!(
-                        "--original takes a manifest number, `snapshot` or `legacy` — not {n:?}"
+                        "--original takes a manifest number, `snapshot`, `legacy` or `selection` — not {n:?}"
                     )
                 }),
         }
@@ -390,6 +413,46 @@ pub(crate) async fn original_at(
     if run.get("kind").and_then(Value::as_str) != Some("agent-run") {
         bail!("{run_id} is not an agent-run");
     }
+    if matches!(which, Which::Selection) {
+        let original = run
+            .pointer("/metadata/selected_by/next/receipt_json")
+            .context("run records no native selection original")?;
+        let text = crate::dispatch_brief::read_at(http, content, actor, original).await?;
+        let receipt = boss_jobs::station_claim::SelectionReceipt::from_json(text.clone())?;
+        let packet = run
+            .pointer("/metadata/packet")
+            .and_then(Value::as_str)
+            .context("run lacks its source packet identity")?;
+        uuid::Uuid::parse_str(packet).context("run source packet identity is malformed")?;
+        let claim = run
+            .pointer("/metadata/claim_receipt")
+            .filter(|v| v.is_object())
+            .context("run lacks its complete source claim")?;
+        let step_id = claim
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .context("run source claim lacks its step identity")?;
+        let request = receipt["request_id"]
+            .as_str()
+            .context("selection original lacks its request identity")?;
+        uuid::Uuid::parse_str(request)
+            .context("selection original request identity is malformed")?;
+        if receipt["selected"]["job_id"] != packet
+            || &receipt["claimed_step"] != claim
+            || receipt["selected"]["step_id"] != step_id
+            || claim["job_id"] != packet
+            || claim["status"] != "active"
+            || claim["assignee_id"]
+                .as_str()
+                .is_none_or(|id| id.trim().is_empty())
+        {
+            bail!(
+                "selection original disagrees with the run's immutable source packet or claim; not printed"
+            );
+        }
+        return Ok((text, "complete native selection original: reference verified and source packet and claim agree".into()));
+    }
     let Some(record) = run.get("metadata").and_then(|m| m.get(RUN_KEY)) else {
         bail!(
             "run {run_id} was admitted under the legacy whole-START contract: its START is its \
@@ -402,6 +465,7 @@ pub(crate) async fn original_at(
     let snapshot_ref = &record["snapshot"];
     let read_snapshot = crate::dispatch_brief::read_at(http, content, actor, snapshot_ref);
     match which {
+        Which::Selection => bail!("selection original was not resolved before the START manifest"),
         Which::Snapshot => {
             let text = read_snapshot.await?;
             Ok((text, whole_account("snapshot", snapshot_ref)))
@@ -494,6 +558,17 @@ pub(crate) mod tests {
         let line = receipt_line("own-run", "");
         assert!(line.contains("boss dispatch own-run --started`"));
         assert!(!line.contains("--local-root"));
+        assert!(!line.contains("login: false"));
+    }
+
+    #[test]
+    fn worktree_receipt_checks_the_effective_cwd_before_start() {
+        let line = receipt_line("own-run", " --local-root \"$PWD\"");
+        let started = line.find("--started --local-root").unwrap();
+        for instruction in ["login: false", "pwd -P", "linked worktree"] {
+            assert!(line[..started].contains(instruction), "{line}");
+        }
+        assert!(include_str!("dispatch.rs").contains("receipt_cwd_guidance(worker_root)"));
     }
 
     /// Backlog f1661ab6, e35404e4 (47f42c1a): "after reading this ENTIRE
@@ -523,9 +598,146 @@ pub(crate) mod tests {
         assert_eq!(Which::parse("3").unwrap(), Which::Entry(3));
         assert_eq!(Which::parse("snapshot").unwrap(), Which::Snapshot);
         assert_eq!(Which::parse("legacy").unwrap(), Which::Legacy);
+        assert_eq!(Which::parse("selection").unwrap(), Which::Selection);
         for bad in ["0", "-1", "all", "https://other.invalid/x"] {
             assert!(Which::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_selection_reader_verifies_whole_bytes_and_the_admitted_source_claim() {
+        use std::sync::{Arc, Mutex};
+        let packet = "39d0b528-ff69-4cb8-ba82-408b641da66c";
+        let claim = json!({"id":"fixture-step","job_id":packet,"status":"active","assignee_id":"agent-test"});
+        let text = serde_json::to_string_pretty(&json!({"version":1,"actor":"agent-test",
+            "request_id":uuid::Uuid::new_v4(),"selected":{"job_id":packet,"step_id":"fixture-step"},"claimed_step":claim})).unwrap();
+        let http = crate::sor_client::machine_client().unwrap();
+        let content = crate::attach::tests::store().await;
+        let store = crate::evidence_store::FileStore::new(
+            &http,
+            &content,
+            crate::identity::Signature::As("agent-test".into()),
+            packet,
+        );
+        let reference = boss_core::evidence::externalise_json(&store, &json!(text))
+            .await
+            .unwrap()
+            .to_value();
+        let run = Arc::new(Mutex::new(json!({"kind":"agent-run","metadata":{
+            "packet":packet,"claim_receipt":claim,"selected_by":{"next":{"receipt_json":reference}}
+        }})));
+        let copy = run.clone();
+        let app = axum::Router::new().route(
+            "/api/jobs/fixture-run",
+            axum::routing::get(move || {
+                let copy = copy.clone();
+                async move { axum::Json(copy.lock().unwrap().clone()) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let selector = Which::parse("selection").unwrap();
+        let (read, _) = original_at(
+            &http,
+            &base,
+            &content,
+            "agent-test",
+            "fixture-run",
+            &selector,
+        )
+        .await
+        .unwrap();
+        assert_eq!(read.as_bytes(), text.as_bytes());
+        // Legacy inline receipts use precisely the same binding checks.
+        run.lock().unwrap()["metadata"]["selected_by"]["next"]["receipt_json"] = json!(text);
+        assert_eq!(
+            original_at(
+                &http,
+                &base,
+                &content,
+                "agent-test",
+                "fixture-run",
+                &selector
+            )
+            .await
+            .unwrap()
+            .0,
+            text
+        );
+        run.lock().unwrap()["metadata"]["claim_receipt"]["assignee_id"] = json!("other-actor");
+        assert!(
+            original_at(
+                &http,
+                &base,
+                &content,
+                "agent-test",
+                "fixture-run",
+                &selector
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("source packet or claim")
+        );
+        run.lock().unwrap()["metadata"]["claim_receipt"] = claim;
+        let admitted_claim = run.lock().unwrap()["metadata"]["claim_receipt"].clone();
+        run.lock().unwrap()["metadata"]["claim_receipt"] = json!({});
+        run.lock().unwrap()["metadata"]["selected_by"]["next"]["receipt_json"] =
+            json!(json!({"selected":{"job_id":packet},"claimed_step":{}}).to_string());
+        assert!(
+            original_at(
+                &http,
+                &base,
+                &content,
+                "agent-test",
+                "fixture-run",
+                &selector
+            )
+            .await
+            .is_err(),
+            "two absent claim identities are not an admitted source binding"
+        );
+        run.lock().unwrap()["metadata"]["claim_receipt"] = admitted_claim;
+        run.lock().unwrap()["metadata"]["selected_by"]["next"]["receipt_json"] = reference.clone();
+        run.lock().unwrap()["metadata"]["selected_by"]["next"]["receipt_json"]["$evidence"]["sha256"] =
+            json!("0".repeat(64));
+        assert!(
+            original_at(
+                &http,
+                &base,
+                &content,
+                "agent-test",
+                "fixture-run",
+                &selector
+            )
+            .await
+            .is_err()
+        );
+        run.lock().unwrap()["metadata"]["selected_by"]["next"]["receipt_json"] = reference.clone();
+        let file = reference["$evidence"]["file_id"].as_str().unwrap();
+        assert!(
+            http.delete(format!("{content}/api/files/{file}"))
+                .header("x-boss-user", crate::identity::header("agent-test"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        assert!(
+            original_at(
+                &http,
+                &base,
+                &content,
+                "agent-test",
+                "fixture-run",
+                &selector
+            )
+            .await
+            .is_err(),
+            "missing retained bytes must fail closed; no permanent pin is claimed"
+        );
     }
 
     #[tokio::test]

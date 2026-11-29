@@ -2,7 +2,7 @@
 //!
 //! Mirrors the Postgres semantics that matter: the insert collapses on
 //! a duplicate `run_id` and returns the run already held, pricing runs
-//! off the same [`price_run`] the Pg adapter calls, resolving the model
+//! off the same [`price_and_capture`] the Pg adapter calls, resolving the model
 //! through the same [`resolve_model`] (with the `agents` table's two
 //! relevant column groups, `default_model` and the caps, mirrored as a
 //! map), admitting through the same [`admit`] over the same
@@ -26,7 +26,9 @@ use super::port::{
     resolve_model, validate, validate_profile, validate_window,
 };
 use super::profile::{RunProfile, WorkProfile};
-use super::types::{AgentRun, NewAgentRun, RateCardRow, RunFilter, measure_load, price_run};
+use super::types::{
+    AgentRun, NewAgentRun, RateCardRow, RunFilter, measure_load, price_and_capture,
+};
 
 pub struct InMemoryAgentRuns {
     card: Vec<RateCardRow>,
@@ -133,11 +135,11 @@ impl AgentRunLog for InMemoryAgentRuns {
             ActorId::RegisteredAgent(id) => self.agents.get(id),
             _ => None,
         };
-        let run = NewAgentRun {
+        let mut run = NewAgentRun {
             model: Some(resolve_model(run, agent.map(|a| a.default_model.as_str()))?),
             ..run.clone()
         };
-        let priced = price_run(&self.card, &run);
+        let priced = price_and_capture(&self.card, &mut run);
 
         // Judge the budget and RECORD the judgement — a reading, never a
         // refusal (backlog e6b2066f): the run has already happened.

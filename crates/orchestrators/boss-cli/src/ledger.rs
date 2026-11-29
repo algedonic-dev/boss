@@ -1,5 +1,5 @@
-//! `boss ledger` — list the ledger's periods, lock or unlock a month,
-//! through boss-ledger-api's signed doors (backlog 05cd6572, 52dc6ffb).
+//! `boss ledger` — list the ledger's periods or lock a month, through
+//! boss-ledger-api's signed doors (backlog 05cd6572, 52dc6ffb).
 //!
 //! WHY. Until this car every `boss ledger` verb opened Postgres itself,
 //! with `--postgres-url` defaulting to the demo credentials on 127.0.0.1.
@@ -25,10 +25,18 @@
 //! refused rather than resolved into a URL that would read another stack.
 //!
 //! WHO IT SIGNS AS. `BOSS_ACTOR`, like every write verb: the period's
-//! `locked_by` and the `ledger.period.locked|unlocked` event name the
+//! `locked_by` and the `ledger.period.locked` event name the
 //! actor running the command, and an unnamed write is refused before its
 //! socket. There is no `--locked-by`: the door would refuse any name but
 //! the signer's, so the flag could only ever say the same thing or fail.
+//!
+//! NO UNLOCK. Reopening a locked month is a reviewed packet (design
+//! c2820008 car 2, backlog e536e91a): the unlock door refuses any body
+//! that does not name the approving packet and step, a reason and the
+//! exact lock, and checks the founder's decision on that packet itself.
+//! `boss ledger unlock` sent `{}`, so it could only ever be refused (gate
+//! c510aaf2 measured the 400); a reopening starts from its packet, whose
+//! `ledger-period-write` step sends the reviewed body.
 //!
 //! WHAT WENT ELSEWHERE. `boss ledger rebuild` repeated, line for line,
 //! the `ledger-journal` step of `boss-rebuild-all` (the same
@@ -46,7 +54,9 @@ use crate::steps::Wire;
 
 #[derive(clap::Subcommand)]
 pub enum Cmd {
-    /// Ledger periods — list them, lock or unlock a month — through boss-ledger-api's signed doors.
+    /// Ledger periods — list them or lock a month — through boss-ledger-api's signed doors.
+    ///
+    /// Reopening a locked month is a reviewed packet, not a verb.
     ///
     /// Rebuilding the GL projection is `boss-rebuild-all --database-url
     /// <URL> --only ledger-journal`, not a `boss` verb.
@@ -67,18 +77,10 @@ pub enum Action {
     /// Lock a monthly period by its starting date (YYYY-MM-DD).
     ///
     /// Pins the active posting-rule version and writes a checksum;
-    /// further writes to the period are refused until it is unlocked.
-    /// The lock is credited to `BOSS_ACTOR` — the signed caller, never a
-    /// name the command is given.
+    /// further writes to the period are refused until a reviewed
+    /// reopening packet clears the lock. The lock is credited to
+    /// `BOSS_ACTOR` — the signed caller, never a name the command is given.
     Lock {
-        /// The month's starts_on date, e.g. 2026-03-01.
-        starts_on: String,
-    },
-    /// Unlock a monthly period by its starting date (YYYY-MM-DD).
-    ///
-    /// Clears the lock and returns the period to `open`, credited to
-    /// `BOSS_ACTOR`.
-    Unlock {
         /// The month's starts_on date, e.g. 2026-03-01.
         starts_on: String,
     },
@@ -96,7 +98,6 @@ pub async fn dispatch(cmd: Cmd) -> Result<()> {
     let out = match action {
         Action::Periods { json } => periods(&wire, json).await?,
         Action::Lock { starts_on } => lock(&wire, &starts_on).await?,
-        Action::Unlock { starts_on } => unlock(&wire, &starts_on).await?,
     };
     println!("{out}");
     Ok(())
@@ -202,23 +203,6 @@ pub(crate) async fn lock(wire: &Wire, starts_on: &str) -> Result<String> {
     ))
 }
 
-/// Unlock the month through the door, then read the period back.
-pub(crate) async fn unlock(wire: &Wire, starts_on: &str) -> Result<String> {
-    let period = month(wire, starts_on).await?;
-    let path = format!("/api/ledger/periods/{}/unlock", period.id);
-    wire.call(reqwest::Method::POST, &path, Some(json!({})))
-        .await?
-        .with_context(|| format!("POST {path} answered with no body"))?;
-    let now = month(wire, starts_on).await?;
-    if now.status != "open" {
-        bail!(
-            "POST {path} answered open, but the period reads back `{}`",
-            now.status
-        );
-    }
-    Ok(format!("unlocked period {} — status open", now.starts_on))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,11 +285,11 @@ mod tests {
         assert!(err.to_string().contains("names no host"), "{err:#}");
     }
 
-    /// Lock and unlock go through the door, signed as the actor running
-    /// the verb: the row's `locked_by` and the staged event name that
-    /// actor — never `operator`, never `automation:operator-cli`.
+    /// Lock goes through the door, signed as the actor running the
+    /// verb: the row's `locked_by` and the staged event name that actor
+    /// — never `operator`, never `automation:operator-cli`.
     #[tokio::test(flavor = "multi_thread")]
-    async fn lock_and_unlock_are_credited_to_the_signed_actor() {
+    async fn a_lock_is_credited_to_the_signed_actor() {
         let db = TestDb::new().await;
         let base = serve(&db).await;
         let id = a_month(&db, "2098-03-01", "2098-03-31").await;
@@ -324,12 +308,30 @@ mod tests {
         let actor = staged_actor(&db, "ledger.period.locked").await;
         assert!(actor.contains("claude@algedonic.dev"), "{actor}");
         assert!(!actor.contains("operator-cli"), "{actor}");
+    }
 
-        let line = unlock(&wire, "2098-03-01").await.unwrap();
-        assert_eq!(line, "unlocked period 2098-03-01 — status open");
-        assert_eq!(row(&db, id).await.0, "open");
-        let actor = staged_actor(&db, "ledger.period.unlocked").await;
-        assert!(actor.contains("claude@algedonic.dev"), "{actor}");
+    /// Reopening a locked month is a reviewed packet (design c2820008
+    /// car 2, backlog e536e91a): the ledger's unlock door refuses any
+    /// body without an approval job and step, a reason and the exact
+    /// lock, so a bare `boss ledger unlock` could only ever be refused
+    /// (gate c510aaf2 measured that 400). It is not a verb; `lock` is.
+    #[test]
+    fn no_verb_reopens_a_locked_month() {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct Boss {
+            #[command(subcommand)]
+            _cmd: Cmd,
+        }
+        assert!(Boss::try_parse_from(["boss", "ledger", "lock", "2098-03-01"]).is_ok());
+        match Boss::try_parse_from(["boss", "ledger", "unlock", "2098-03-01"]) {
+            Ok(_) => panic!("`boss ledger unlock` parses: a bare reopening door is still a verb"),
+            Err(err) => assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::InvalidSubcommand,
+                "{err}"
+            ),
+        }
     }
 
     /// An unnamed write is refused before its socket, naming the fix,

@@ -2,7 +2,7 @@
 # talos-get.sh — READ-ONLY: one Talos resource of one cluster node, as
 # the Talos API states it. The ops verb `talos-get`.
 #
-#   talos-get.sh <node> machinestatus|disks|volumestatus [<id>]
+#   talos-get.sh <node> machinestatus|disks|volumestatus|systemdisk [<id>]
 #
 # WHY IT EXISTS (backlog f0aaa72f; design 8457c07b §4). The morning after
 # w-1's second NVMe is fitted is read, not assumed: `machinestatus` says
@@ -13,7 +13,15 @@
 # Until this verb every one of those was `talosctl get` typed by hand
 # with the admin talosconfig.
 #
-# THE BOUND. The resource is one of three literal words, checked here and
+# `systemdisk` (backlog 25d682bd, design ae40927c, 2026-10-31) is the
+# disk Talos installed to and an upgrade acts on, stated as a disk id and
+# a device path. Before it was readable that fact was inferable only
+# from EPHEMERAL's parentLocation in `volumestatus`; read beside `disks
+# <its id>` it names the system disk's model, which is what an upgrade
+# compares with the node's declared install model before it touches
+# anything. It carries no key, so no door needs machineconfig for it.
+#
+# THE BOUND. The resource is one of four literal words, checked here and
 # fixed by the verb file's one_of, never a free talosctl argument — in
 # particular never `machineconfig`, whose bytes carry the cluster's CA
 # keys and join tokens, and never `secrets`. The node is one DNS label
@@ -32,7 +40,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=infra/forge/cluster-node-lib.sh
 . "$HERE/cluster-node-lib.sh"
 
-RESOURCES="machinestatus disks volumestatus"
+RESOURCES="machinestatus disks volumestatus systemdisk"
 [ $# -ge 2 ] && [ $# -le 3 ] || node_refuse "usage: talos-get.sh <node> <$(echo "$RESOURCES" | tr ' ' '|')> [<id>]"
 NODE="$1"
 RESOURCE="$2"

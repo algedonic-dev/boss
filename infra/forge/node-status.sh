@@ -99,27 +99,18 @@ else
 fi
 
 echo
-# The healthy test is Longhorn's own for a replica a budget protects.
+# The healthy test is Longhorn's own for a replica a budget protects,
+# read once in cluster-node-lib.sh's node_longhorn_volumes.
 nlast="unread"
-# shellcheck disable=SC2086
-if ! $K get replicas.longhorn.io -n "$LH" -o json --request-timeout=30s > "$WORK/replicas.json" 2> "$WORK/replicas.err"; then
+if ! node_longhorn_volumes "$NODE"; then
     echo "== longhorn volumes whose only healthy replica is on $NODE (unread) =="
-    unread "replicas.longhorn.io: $(tr '\n' ' ' < "$WORK/replicas.err")"
-# shellcheck disable=SC2086
-elif ! $K get volumes.longhorn.io -n "$LH" -o json --request-timeout=30s > "$WORK/volumes.json" 2> "$WORK/volumes.err"; then
+    unread "$NODE_ERR"
+elif ! jq -r '.[] | select(.last) | "volume \(.name) (\(if .pvc != "" then "pvc \(.pvc), " else "" end)\(.state))"' \
+        "$WORK/lhvols.json" > "$WORK/last" 2> "$WORK/last.err"; then
+    # A list that would not render is unread, never a count of 0 (review
+    # ec60b710 N3).
     echo "== longhorn volumes whose only healthy replica is on $NODE (unread) =="
-    unread "volumes.longhorn.io: $(tr '\n' ' ' < "$WORK/volumes.err")"
-elif ! jq -r --arg n "$NODE" --slurpfile vols "$WORK/volumes.json" '
-        [.items[] | select((.spec.healthyAt // "") != "" and (.spec.failedAt // "") == "")] as $h
-        | [$h[] | select(.spec.nodeID == $n) | .spec.volumeName] | unique[] as $v
-        | select([$h[] | select(.spec.volumeName == $v and .spec.nodeID != $n)] | length == 0)
-        | ([$vols[0].items[]? | select(.metadata.name == $v)] | .[0]) as $vo
-        | ($vo.status.kubernetesStatus // {}) as $ks
-        | (if ($ks.pvcName // "") != "" then "pvc \($ks.namespace)/\($ks.pvcName), " else "" end) as $pvc
-        | "volume \($v) (\($pvc)\($vo.status.state // "state unread"))"' \
-        "$WORK/replicas.json" > "$WORK/last" 2> "$WORK/last.err"; then
-    echo "== longhorn volumes whose only healthy replica is on $NODE (unread) =="
-    unread "replicas.longhorn.io would not parse: $(tr '\n' ' ' < "$WORK/last.err")"
+    unread "the Longhorn volume list would not render: $(tr '\n' ' ' < "$WORK/last.err")"
 else
     nlast="$(grep -c '^volume ' "$WORK/last")"
     echo "== longhorn volumes whose only healthy replica is on $NODE ($nlast) =="

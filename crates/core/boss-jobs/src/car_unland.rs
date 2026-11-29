@@ -380,25 +380,39 @@ fn kind(c: &Value) -> &str {
 /// a revert still in flight has reverted nothing, and git's reading of
 /// that commit is what says whether it reverted THIS merge.
 pub fn revert_car_merge(revert: &Value) -> Result<&str, String> {
-    let id = short(revert);
-    if kind(revert) != "ship-a-change" {
+    landed_car_merge(revert, "revert", "reverted")
+}
+
+/// PURE: the merge a REMOVING CAR landed as — the commit `--removed-by
+/// <car>` names (backlog 0029b5a6). The same reading as a revert car's:
+/// a removal still in flight has removed nothing.
+pub fn removal_car_merge(removal: &Value) -> Result<&str, String> {
+    landed_car_merge(removal, "removal", "removed")
+}
+
+/// The merge a car NAMED AS THE CAUSE landed as — only a ship-a-change
+/// car closed with outcome `merged`. `what` names its role in the
+/// refusals ("revert", "removal"), `did` what it would have done.
+fn landed_car_merge<'a>(c: &'a Value, what: &str, did: &str) -> Result<&'a str, String> {
+    let id = short(c);
+    if kind(c) != "ship-a-change" {
         return Err(format!(
-            "{id} is a {} packet, not a car — name the revert's car or its merge sha",
-            kind(revert)
+            "{id} is a {} packet, not a car — name the {what}'s car or its merge sha",
+            kind(c)
         ));
     }
-    if revert.get("status").and_then(Value::as_str) != Some("closed")
-        || md(revert, "outcome") != Some("merged")
+    if c.get("status").and_then(Value::as_str) != Some("closed")
+        || md(c, "outcome") != Some("merged")
     {
         return Err(format!(
-            "revert car {id} is not closed merged (status {}, outcome {}) — a revert that has \
-             not landed has reverted nothing",
-            revert.get("status").and_then(Value::as_str).unwrap_or("?"),
-            md(revert, "outcome").unwrap_or("none recorded")
+            "{what} car {id} is not closed merged (status {}, outcome {}) — a {what} that has \
+             not landed has {did} nothing",
+            c.get("status").and_then(Value::as_str).unwrap_or("?"),
+            md(c, "outcome").unwrap_or("none recorded")
         ));
     }
-    md(revert, MERGE_REF).ok_or_else(|| {
-        format!("revert car {id} records no `merge_ref`, so nothing says which commit it landed as")
+    md(c, MERGE_REF).ok_or_else(|| {
+        format!("{what} car {id} records no `merge_ref`, so nothing says which commit it landed as")
     })
 }
 

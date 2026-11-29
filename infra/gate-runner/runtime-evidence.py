@@ -2,6 +2,7 @@
 """Bounded passive gate observations; absent evidence is never a zero."""
 import datetime
 import base64
+import errno
 import hashlib
 import json
 import os
@@ -256,6 +257,84 @@ def known_lifetime(row):
     lifetime = row["lifetime"]
     return (lifetime is not None and lifetime[2]["state"] == "measured"
             and bool(lifetime[2]["raw"].strip()))
+
+
+def io_pressure_avg10(source):
+    if source["state"] == "unavailable":
+        # Journal text can contain filenames. Only a known errno from the
+        # OSError prefix can become part of the receipt's summary.
+        match = re.match(r"\[Errno ([0-9]{1,3})\](?: |$)", source["reason"])
+        if match and (code := int(match[1])) in errno.errorcode:
+            raise ValueError(f"I/O pressure reading unavailable (errno {code})")
+        raise ValueError("I/O pressure reading unavailable")
+    if source["state"] == "truncated":
+        raise ValueError("I/O pressure reading truncated")
+    averages = {}
+    for line in source["raw"].splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        category, *metrics = fields
+        values = [value.removeprefix("avg10=") for value in metrics if value.startswith("avg10=")]
+        if (category not in ("some", "full") or category in averages or len(values) != 1
+                or not re.fullmatch(r"[0-9]{1,3}\.[0-9]{2}", values[0])):
+            raise ValueError("malformed I/O pressure avg10 reading")
+        value = float(values[0])
+        if value > 100:
+            raise ValueError("I/O pressure avg10 exceeds 100 percent")
+        averages[category] = value
+    if len(averages) != 2:
+        raise ValueError("I/O pressure avg10 requires both some and full")
+    return averages
+
+
+def io_pressure_report(rows, incomplete):
+    # cgroup v2 PSI measures all I/O stalls within this cgroup. The separate
+    # io.stat workspace device mapping cannot assign that pressure to a disk.
+    # These are maxima of the observed averages, including check boundaries
+    # dropped below, so they can miss peaks between samples.
+    evidence = {"state": "unavailable", "scope": "gate-container-cgroup",
+                "method": "maximum sampled cgroup v2 io.pressure avg10 percentage"}
+    if not rows:
+        evidence["reason"] = "no runtime samples"
+        return evidence
+    first = rows[0]
+    if any(not known_lifetime(row) or row["lifetime"] != first["lifetime"]
+           or row["identity"] != first["identity"] for row in rows):
+        evidence["reason"] = "unknown or changed cgroup lifetime or identity"
+        return evidence
+    peaks = {"some": 0.0, "full": 0.0}
+    unread_reasons = {}
+    other_unread_samples = 0
+    for row in rows:
+        try:
+            reading_ = io_pressure_avg10(row["files"]["io.pressure"])
+        except ValueError as error:
+            reason = str(error)
+            if reason in unread_reasons or len(unread_reasons) < ERRORS:
+                unread_reasons[reason] = unread_reasons.get(reason, 0) + 1
+            else:
+                other_unread_samples += 1
+            continue
+        for category, value in reading_.items():
+            peaks[category] = max(peaks[category], value)
+    unread_samples = sum(unread_reasons.values()) + other_unread_samples
+    if unread_samples:
+        evidence.update(unread_samples=unread_samples, unread_reasons=unread_reasons)
+    if other_unread_samples:
+        evidence["other_unread_samples"] = other_unread_samples
+    reasons = ["runtime journal incomplete"] if incomplete else []
+    if unread_samples == len(rows):
+        reasons.append("no sample held valid some and full I/O pressure averages")
+    else:
+        evidence.update(state="partial" if incomplete or unread_samples else "measured",
+                        sample_count=len(rows) - unread_samples, unread_samples=unread_samples,
+                        some_avg10_peak_percent=peaks["some"], full_avg10_peak_percent=peaks["full"])
+        if unread_samples:
+            reasons.append("one or more samples lacked valid some and full I/O pressure averages")
+    if reasons:
+        evidence["reason"] = "; ".join(reasons)
+    return evidence
 
 
 def interval(before, after):
@@ -628,9 +707,9 @@ def oom_kills(row):
 def memory_report(rows):
     """The gate container's memory over EVERY sample, before any is dropped.
 
-    Its own cgroup only: the postgres sidecar's, where the data volume's
-    pages are charged, is not visible from this container - the data volume
-    reading above is that number.
+    The sidecar's cgroup is not visible from the gate container. The pgdata
+    summary records data-volume usage, which only accounts for some of the
+    sidecar's memory.
     """
     peaks = [value for value in (integer(row["files"]["memory.peak"]) for row in rows) if value is not None]
     if not peaks:
@@ -693,6 +772,7 @@ def report(path):
               # reductions below, which keep neither.
               "pgdata": pgdata_report(path), "memory": memory_report(rows),
               "io": io_report(rows, bool(errors)),
+              "io_pressure": io_pressure_report(rows, bool(errors)),
               "browser": {"state": "unavailable", "reason": "no observed browser runtime record"},
               "browser_policy": {"state": "unavailable", "reason": "no resolved browser configuration"}}
     # The runner copies raw bytes independently of verdict before cleanup;

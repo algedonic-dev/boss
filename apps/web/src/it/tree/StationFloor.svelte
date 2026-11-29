@@ -280,7 +280,7 @@
   .route.hot { stroke: var(--floor-move); stroke-width: 4; }
   .ah { fill: var(--static); }
   .ah.hot { fill: var(--floor-move); }
-  .rlabel { position: absolute; transform: translate(-50%, -150%); padding: 1px 6px; border-radius: 4px; background: var(--floor-ground); font-size: 11px; color: var(--static); font-weight: 600; white-space: nowrap; }
+  .rlabel { position: absolute; transform: translate(-50%, -150%); padding: 1px 6px; border-radius: var(--radius); background: var(--floor-ground); font-size: 11px; color: var(--static); font-weight: 600; white-space: nowrap; }
 
   .machine, .station, .record, .peer { position: absolute; box-sizing: border-box; border-radius: 12px; }
   .machine { background: var(--floor-machine); color: var(--on-floor-machine); border-radius: 10px; padding: 10px; display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
@@ -301,7 +301,7 @@
   .still-for[data-still-past='true'] { color: var(--floor-still-ink); }
   .unread-why { margin: 4px 10px; font-size: 11px; color: var(--troubled-ink); }
   .slot { position: absolute; width: 104px; height: 24px; box-sizing: border-box; border: 1px dashed var(--floor-rule); border-radius: 6px; }
-  .pile { position: absolute; left: 8px; right: 8px; display: flex; gap: 1px; border-radius: 4px; overflow: hidden; }
+  .pile { position: absolute; left: 8px; right: 8px; display: flex; gap: 1px; border-radius: var(--radius); overflow: hidden; }
   .a1 { background: var(--floor-age-1); }
   .a2 { background: var(--floor-age-2); }
   .a3 { background: var(--floor-age-3); }

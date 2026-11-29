@@ -31,8 +31,12 @@ describe('financeModules', () => {
 });
 
 describe('financeTabs', () => {
-  test('a tenant running neither keeps only the ledger statements', () => {
+  test('a tenant running neither keeps the Financial accounts tab and the ledger statements', () => {
+    // The Financial accounts tab reads boss-ledger (GET
+    // /api/ledger/financial-accounts, design 02894662), which every
+    // tenant runs, so no module takes it away.
     expect(ids({ commerce: false, warehouse: false })).toEqual([
+      'accounts',
       'income-statement',
       'balance-sheet',
       'cash-flow',
@@ -79,6 +83,19 @@ describe('tabShown', () => {
   test('an absent tab — a deep link or the default Overview — opens the first tab the tenant runs', () => {
     expect(tabShown('overview', none)).toBe('income-statement');
     expect(tabShown('invoices', none)).toBe('income-statement');
+    expect(tabShown('approvals', { commerce: true, warehouse: false })).toBe('overview');
+  });
+
+  test('Financial accounts opens as asked on any tenant, and is never where an absent tab lands', () => {
+    // /finance?tab=accounts is the tab's address (design 02894662), so
+    // it opens whatever modules the tenant runs. It is first in the tab
+    // order, but a bare /finance does not open on it: the fallback is the
+    // first tab the tenant runs after it, which for a tenant running
+    // neither module stays the income statement (car df0ec606 merged
+    // onto 801b6a7a's sections).
+    expect(tabShown('accounts', none)).toBe('accounts');
+    expect(tabShown('accounts', { commerce: true, warehouse: true })).toBe('accounts');
+    expect(tabShown('overview', none)).toBe('income-statement');
     expect(tabShown('approvals', { commerce: true, warehouse: false })).toBe('overview');
   });
 });

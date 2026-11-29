@@ -17,7 +17,11 @@
 //! end is the one moment something KNOWS the target is finished with.
 //! It frees the target only once the run is GREEN — `building` closed
 //! `gated`, which the landing rule writes on the gate's green (a parked
-//! car was green first, so this covers it). A run that is not green
+//! car was green first, so this covers it), or, for a run `handed` to
+//! its gate since agent-run v14 (backlog 87d1ae40), `verdict` closed
+//! `gated`, where the same rule writes it. Until backlog 25dee494 this
+//! read `building` alone, so every handed run's report kept its target
+//! as "not green" (run 3397e170, ~6.8G a target). A run that is not green
 //! keeps its target: a red gate's rescue rebuilds in that worktree, and
 //! a warm target is the difference between seconds and a cold build.
 //! The report says so, and says the gate's waiter frees it at the green
@@ -44,7 +48,9 @@
 //!
 //! WHICH DIR. The gate stamps the worktree it was launched from (`git
 //! rev-parse --show-toplevel`) beside the run's edge, and the landing
-//! rule carries it onto `building` as `gate_run.worktree` — the one
+//! rule carries it onto `building` as `gate_run.worktree` (onto
+//! `verdict` for a handed run, whose `building` carries the hand-off's
+//! copy; two that disagree free nothing) — the one
 //! record of where a run was built; the run packet's own `worktree` key
 //! used to be the DISPATCHER's cwd, and `boss dispatch` no longer
 //! writes it. A green from before that stamp still holds the branch
@@ -171,19 +177,42 @@ pub(crate) fn roots_from_env() -> (PathBuf, PathBuf) {
     (path(ROOT_ENV, DEFAULT_ROOT), path(SEED_ENV, DEFAULT_SEED))
 }
 
-/// The worktree the run's gate stamped at launch, carried onto
-/// `building` by the landing rule as `gate_run.worktree`.
-pub(crate) fn stamped_worktree(run: &Value) -> Option<PathBuf> {
+/// The gate's stamp `key` under `gate_run` on the run's step `slug`,
+/// when it names one.
+fn gate_stamp(run: &Value, slug: &str, key: &str) -> Option<String> {
     crate::envelope::steps(run)
         .into_iter()
-        .find(|s| {
-            s.get("spec_slug").and_then(Value::as_str) == Some(crate::dispatch::BUILDING_SLUG)
-        })?
-        .pointer("/metadata/gate_run/worktree")
+        .find(|s| s.get("spec_slug").and_then(Value::as_str) == Some(slug))?
+        .pointer(&format!("/metadata/gate_run/{key}"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|w| !w.is_empty())
-        .map(PathBuf::from)
+        .map(str::to_string)
+}
+
+/// Why a green that names two different `key`s frees nothing.
+fn two_stamps(key: &str, verdict: &str, building: &str) -> String {
+    format!(
+        "its green names two {key}s — {verdict} on `verdict` and {building} on `building` — \
+         so neither is known to be the run's, and nothing is freed"
+    )
+}
+
+/// The worktree the run's gate stamped at launch, as `gate_run.worktree`
+/// — on `building` for a run whose green closed it (the landing rule's),
+/// and for a run HANDED to its gate on `verdict` (the landing rule's)
+/// and on `building` (the hand-off's, backlog 87d1ae40). Either alone
+/// names the tree; two that disagree name none, and are an `Err`
+/// (backlog 25dee494).
+pub(crate) fn stamped_worktree(run: &Value) -> Result<Option<PathBuf>, String> {
+    let key = "worktree";
+    match (
+        gate_stamp(run, boss_jobs::gate_handoff::VERDICT_SLUG, key),
+        gate_stamp(run, crate::dispatch::BUILDING_SLUG, key),
+    ) {
+        (Some(v), Some(b)) if v != b => Err(two_stamps(key, &v, &b)),
+        (v, b) => Ok(v.or(b).map(PathBuf::from)),
+    }
 }
 
 /// A BUILDER worktree's target (`agent-*`, the predicate wt-cargo
@@ -264,14 +293,14 @@ pub(crate) fn worktree_on(porcelain: &str, branch: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Did the run's gate go green? `building` completed with `result =
-/// gated` — what the green's landing rule writes.
+/// Did the run's gate go green? Its ending is `gated` — what the green's
+/// landing rule writes on `building`, or, for a run `handed` to its gate
+/// (agent-run v14, backlog 87d1ae40), on `verdict`. Read through
+/// [`crate::dispatch::building_result`], the one reader of a run's
+/// ending, because this one read `building` alone and so kept every
+/// handed run's target as "not green" (run 3397e170; backlog 25dee494).
 pub(crate) fn is_green(run: &Value) -> bool {
-    crate::envelope::steps(run).into_iter().any(|s| {
-        s.get("spec_slug").and_then(Value::as_str) == Some(crate::dispatch::BUILDING_SLUG)
-            && s.get("status").and_then(Value::as_str) == Some("completed")
-            && s.pointer("/metadata/result").and_then(Value::as_str) == Some("gated")
-    })
+    crate::dispatch::building_result(run) == Some("gated")
 }
 
 /// What the report will do with the run's target.
@@ -340,16 +369,29 @@ pub(crate) fn plan(run: &Value, porcelain: Option<&str>, root: &Path) -> Plan {
     }
     if !is_green(run) {
         return Plan::Keep(
-            "the run is not green (`building` has not closed `gated`), so its target stays \
-             for the rescue — a red gate rebuilds in that worktree; the gate's waiter frees it \
-             when it sees the green, and no second --report is owed"
+            "the run is not green (neither `building` nor, for a run handed to its gate, \
+             `verdict` has closed `gated`), so its target stays for the rescue — a red gate \
+             rebuilds in that worktree; the gate's waiter frees it when it sees the green, and \
+             no second --report is owed"
                 .into(),
         );
     }
-    let branch = crate::dispatch::run_branch(run);
+    // A handed run's green names its branch on `verdict` too; one that
+    // disagrees with the run's own is not known to be this run's.
+    let branch = match (
+        gate_stamp(run, boss_jobs::gate_handoff::VERDICT_SLUG, "branch"),
+        crate::dispatch::run_branch(run),
+    ) {
+        (Some(v), Some(b)) if v != b => return Plan::Keep(two_stamps("branch", &v, &b)),
+        (v, b) => b.or(v),
+    };
+    let stamped = match stamped_worktree(run) {
+        Ok(stamped) => stamped,
+        Err(why) => return Plan::Keep(why),
+    };
     // The gate's own stamp first (a3355e14); the worktree list only for
     // a green from before the stamp existed.
-    let worktree = match (stamped_worktree(run), branch.as_deref()) {
+    let worktree = match (stamped, branch.as_deref()) {
         (Some(stamped), _) => stamped,
         (None, None) => {
             return Plan::Keep(
@@ -956,6 +998,145 @@ mod tests {
             panic!("the operator's checkout is never a run's");
         };
         assert!(why.contains("agent-"), "{why}");
+    }
+
+    /// The builder tree a handed run's stamps name. Only its basename
+    /// decides the target; no file is ever made under it.
+    const HANDED_TREE: &str = "/work/wt/agent-3397e170";
+
+    /// A run HANDED to its gate (agent-run v14+, backlog 87d1ae40), in
+    /// the shape run 3397e170 left on the record (backlog 25dee494):
+    /// `building` closed `handed` with the hand-off's stamp, and
+    /// `verdict` in the state given with the landing rule's stamp.
+    fn handed_run(verdict_status: &str, verdict_result: Option<&str>) -> Value {
+        let wt = HANDED_TREE;
+        let mut verdict = json!({ "gate_run": {
+            "branch": "fix/x", "car": "fcae0464", "worktree": wt,
+            "by_rule": "agent-run-lands-on-gate-green" } });
+        if let Some(r) = verdict_result {
+            verdict["result"] = json!(r);
+        }
+        json!({
+            "id": "3397e170-fc0e-412c-8f09-09661959250d",
+            "steps": [
+                { "spec_slug": "building", "status": "completed",
+                  "metadata": { "result": "handed", "gate_run": {
+                      "branch": "fix/x", "car": "fcae0464", "sha": "889b3d30",
+                      "worktree": wt, "by": "boss gate hand-off" } } },
+                { "spec_slug": "verdict", "status": verdict_status, "metadata": verdict },
+            ],
+        })
+    }
+
+    /// THE GREEN OF A HANDED RUN IS ON `verdict` (backlog 25dee494).
+    /// Measured on run 3397e170: `building` closed `handed`, `verdict`
+    /// closed `gated` on the landing rule's green, and its report kept
+    /// the target as "not green". Its green is the verdict's `gated`;
+    /// a verdict still waiting, red, aged out or closed with no result
+    /// is not green, and neither is `handed` alone.
+    #[test]
+    fn a_handed_run_is_green_only_on_a_gated_verdict() {
+        assert!(is_green(&handed_run("completed", Some("gated"))));
+        for (status, result) in [
+            ("pending", None),
+            ("ready", Some("gated")),
+            ("completed", Some("refused")),
+            ("completed", Some("died")),
+            ("completed", None),
+        ] {
+            assert!(
+                !is_green(&handed_run(status, result)),
+                "verdict {status}/{result:?}"
+            );
+        }
+        // Handed, with no verdict step on the record at all.
+        let mut bare = handed_run("completed", Some("gated"));
+        bare["steps"].as_array_mut().unwrap().truncate(1);
+        assert!(!is_green(&bare));
+    }
+
+    /// The plan frees a handed run's target on its gated verdict — the
+    /// stamped builder worktree's, no worktree list needed — and the
+    /// report really removes it.
+    #[test]
+    fn a_handed_runs_gated_verdict_frees_its_builder_target() {
+        let root = boss_testing::scratch_dir("scratch-target-handed");
+        let seed = root.join("target");
+        filled(&seed);
+        let target = root.join("target-agent-3397e170");
+        filled(&target);
+        let run = handed_run("completed", Some("gated"));
+        assert_eq!(
+            plan(&run, None, &root),
+            Plan::Free {
+                branch: "fix/x".into(),
+                worktree: PathBuf::from(HANDED_TREE),
+                target: target.clone(),
+                because: "its gate green on fix/x".into(),
+            }
+        );
+        let scratch = Scratch {
+            root: root.clone(),
+            seed: seed.clone(),
+            porcelain: None,
+        };
+        let (line, rec) = settle(&run, &scratch, "2026-11-25T12:00:00Z".parse().unwrap());
+        assert!(!target.exists(), "freed: {line}");
+        assert!(seed.join("CACHEDIR.TAG").exists(), "the seed stands");
+        let rec = rec.expect("recorded");
+        assert!(
+            rec["freed_bytes"].as_u64().unwrap_or(0) >= 64 * 1024,
+            "{rec}"
+        );
+
+        // The same run awaiting its verdict keeps it for the rescue.
+        filled(&target);
+        let (line, _) = settle(
+            &handed_run("pending", None),
+            &scratch,
+            "2026-11-25T12:00:00Z".parse().unwrap(),
+        );
+        assert!(target.exists(), "kept: {line}");
+        assert!(
+            line.contains("verdict"),
+            "names the step it waits on: {line}"
+        );
+    }
+
+    /// The stamp may be on `verdict` alone — the landing rule writes the
+    /// gate's own stamp there; the hand-off's on `building` is not the
+    /// only record — and two stamps that disagree name no one tree, so
+    /// nothing is freed and the record says why.
+    #[test]
+    fn a_handed_runs_stamp_is_read_off_its_verdict_and_two_that_disagree_keep() {
+        let root = Path::new("/scratch");
+        let mut verdict_only = handed_run("completed", Some("gated"));
+        verdict_only["steps"][0]["metadata"] = json!({ "result": "handed" });
+        assert_eq!(
+            plan(&verdict_only, None, root),
+            Plan::Free {
+                branch: "fix/x".into(),
+                worktree: PathBuf::from(HANDED_TREE),
+                target: PathBuf::from("/scratch/target-agent-3397e170"),
+                because: "its gate green on fix/x".into(),
+            }
+        );
+
+        let mut moved = handed_run("completed", Some("gated"));
+        moved["steps"][1]["metadata"]["gate_run"]["worktree"] =
+            json!("/work/wt/agent-someone-else");
+        let Plan::Keep(why) = plan(&moved, None, root) else {
+            panic!("two worktrees on one green keep the target");
+        };
+        assert!(why.contains("agent-someone-else"), "{why}");
+        assert!(why.contains("agent-3397e170"), "{why}");
+
+        let mut other_branch = handed_run("completed", Some("gated"));
+        other_branch["steps"][1]["metadata"]["gate_run"]["branch"] = json!("fix/y");
+        let Plan::Keep(why) = plan(&other_branch, None, root) else {
+            panic!("two branches on one green keep the target");
+        };
+        assert!(why.contains("fix/y"), "{why}");
     }
 
     /// A target the gate already freed on its green is the record; a

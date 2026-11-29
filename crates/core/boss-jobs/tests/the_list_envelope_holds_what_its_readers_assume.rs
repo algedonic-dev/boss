@@ -107,8 +107,8 @@ const READERS: &[(&str, &str, &str)] = &[
     ),
     (
         "infra/cluster/dev-scratch-reclaim.sh",
-        "jq '.total // empty'",
-        "a missing `total` falls back to the row count, so a truncated page reads as whole",
+        "page_is_whole() {",
+        "`data` an array and `total` a nonnegative integer; a short page or malformed count is refused",
     ),
     (
         "infra/forge/sweep-archive-branches.sh",

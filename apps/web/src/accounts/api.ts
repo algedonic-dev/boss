@@ -19,7 +19,7 @@ import type {
 import { href } from '../router';
 import { entityHref } from '@boss/web-kit/ui/entity-href';
 import { formatMoney } from '@boss/web-kit/ui/money';
-import { fetchPaged, type Paged, type PagedResult } from '../data/paginated';
+import { fetchPaged, jobsWindowUrl, type Paged, type PagedResult } from '../data/paginated';
 import {
   AccountSchema,
   AccountTeamMemberListSchema,
@@ -64,7 +64,7 @@ function unwrap<T>(url: string, result: ParseResult<T>): T | null {
 
 const DEVICE_CAP = 500;
 const INVOICE_CAP = 500;
-const JOB_CAP = 500;
+const JOB_WINDOW = 500;
 const SHIPMENT_CAP = 200;
 
 // The asset service returns typed custody, not an account_id alias.
@@ -84,7 +84,7 @@ export async function loadAccountBundle(
 
   const devicesUrl = `/api/assets?account_id=${q(accountId)}&limit=${DEVICE_CAP}`;
   const invoicesUrl = `/api/commerce/invoices?account_id=${q(accountId)}&limit=${INVOICE_CAP}`;
-  const jobsUrl = `/api/jobs?subject_id=${q(accountId)}&limit=${JOB_CAP}`;
+  const jobsUrl = jobsWindowUrl(`/api/jobs?subject_id=${q(accountId)}`, JOB_WINDOW);
   const shipmentsUrl = `/api/shipping/shipments?account_id=${q(accountId)}&limit=${SHIPMENT_CAP}`;
   const nextActionsUrl = `/api/people/accounts/${q(accountId)}/next-actions`;
   const teamUrl = `/api/people/accounts/${q(accountId)}/account-team`;
@@ -152,7 +152,7 @@ export async function loadTimeline(
       `/api/commerce/invoices?account_id=${q(accountId)}&limit=${INVOICE_CAP}`,
     ),
     fetchPaged<Job>(
-      `/api/jobs?subject_id=${q(accountId)}&limit=${JOB_CAP}`,
+      jobsWindowUrl(`/api/jobs?subject_id=${q(accountId)}`, JOB_WINDOW),
     ),
     fetchPaged<Shipment>(
       `/api/shipping/shipments?account_id=${q(accountId)}&limit=${SHIPMENT_CAP}`,

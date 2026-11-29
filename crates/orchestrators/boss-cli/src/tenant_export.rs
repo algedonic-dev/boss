@@ -736,8 +736,14 @@ pub fn render(snap: &Snapshot, dir: &Path) -> Result<Vec<Rendered>> {
         .collect();
     file(&mut out, "seeds/business_calendars.json", calendars, None)?;
 
+    // A RETIRED credential is not declared into the seed, the classes'
+    // and locations' rule (backlog eb88a82a): written back, it would hand
+    // a fresh instance a credential the record says nothing reads as a
+    // live row. A row with no `retired_at` key (a server from before the
+    // column) is live, as it was.
     let credentials = sorted_by(&snap.credentials, |c| str_of(c, "id").to_string())
         .iter()
+        .filter(|c| c.get("retired_at").is_none_or(Value::is_null))
         .map(|c| {
             let mut row = pick(
                 c,
@@ -1453,6 +1459,34 @@ mod tests {
         let raw = boss_dispatcher::rules::registry::parse_raw_file(&dir.join("seeds/rules.toml"))
             .unwrap();
         assert_eq!(raw.rules.len(), 2, "check accepts both");
+    }
+
+    /// Backlog eb88a82a: a credential the registry holds RETIRED is not
+    /// written into the seed, as a retired class or location is not —
+    /// the export of the live instance would otherwise hand a fresh one
+    /// the retired personal token as a live declaration. A row from a
+    /// server that answers no `retired_at` at all is live, as before.
+    #[test]
+    fn a_retired_credential_is_not_exported_into_the_seed() {
+        let dir = scratch_dir("boss-cli-tenant-export-retired-credential");
+        let mut snap = snapshot();
+        let mut retired = snap.credentials[0].clone();
+        retired["id"] = json!("dauld-github-token");
+        retired["retired_at"] = json!("2026-09-30T00:00:00Z");
+        let mut live = snap.credentials[0].clone();
+        live["id"] = json!("a-live-token");
+        live["retired_at"] = Value::Null;
+        snap.credentials.extend([retired, live]);
+        export_into(&snap, &dir).unwrap();
+        let text = std::fs::read_to_string(dir.join("seeds/credentials.toml")).unwrap();
+        assert!(!text.contains("dauld-github-token"), "{text}");
+        let ids: Vec<String> =
+            boss_jobs::credentials::load_credentials_toml(&dir.join("seeds/credentials.toml"))
+                .unwrap()
+                .into_iter()
+                .map(|c| c.id)
+                .collect();
+        assert_eq!(ids, ["a-live-token", "stripe-restricted-read"]);
     }
 
     /// No rows and a file that declares none: left alone, named as

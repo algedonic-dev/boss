@@ -53,7 +53,6 @@
   import ResourcesPage from './it/tree/resources/ResourcesPage.svelte';
   import { DEFAULT_DEPTH } from './it/tree/station-tree';
   import EstatePage from './it/estate/EstatePage.svelte';
-  import ItTabs from './it/ItTabs.svelte';
   import DesignReviewPage from './it/design/DesignReviewPage.svelte';
   import InboxPage from './inbox/InboxPage.svelte';
   import MyCalendarPage from './calendar/MyCalendarPage.svelte';
@@ -71,6 +70,7 @@
   import AgentsPage from './it/agents/AgentsPage.svelte';
   import CredentialsPage from './it/credentials/CredentialsPage.svelte';
   import LoginPage from './auth/LoginPage.svelte';
+  import NativeHandoffPage from './auth/NativeHandoffPage.svelte';
   import AuthAdminPage from './auth/AuthAdminPage.svelte';
   import ModuleDisabled from './shell/ModuleDisabled.svelte';
   import { moduleEnabled } from '@boss/web-kit/session/manifest.svelte';
@@ -268,6 +268,8 @@
 
 {#if route.kind === 'login'}
   <LoginPage />
+{:else if route.kind === 'nativeHandoff'}
+  <NativeHandoffPage />
 {:else if route.kind === 'stepFocus'}
   <!-- Outside AppShell on purpose: a full-page step surface has no
        sidebar. The chrome bar stays — you can still switch apps —
@@ -323,8 +325,6 @@
     {:else if route.kind === 'search'}
       <SearchResultsPage q={route.q} />
     {:else if route.kind === 'systemCodebase'}
-      <!-- No ItTabs: the Codebase is its own sidebar row since feedback
-           9827c699 (David, 2026-09-14), not a tab on Design. -->
       <CodebaseTrendPage />
     {:else if route.kind === 'authAdmin'}
       <AuthAdminPage />
@@ -361,12 +361,10 @@
     {:else if route.kind === 'workflowDetail'}
       <WorkflowDetailPage kindSlug={route.kindSlug} />
     {:else if route.kind === 'systemStepPlugins'}
-      <ItTabs group="registry" active="system-step-plugins" />
       <StepPluginsPage />
     {:else if route.kind === 'systemStepPluginDetail'}
       <StepPluginDetailPage pluginSlug={route.pluginSlug} />
     {:else if route.kind === 'systemDesign'}
-      <ItTabs group="design" active="system-design" />
       <DesignReviewPage />
     {:else if route.kind === 'systemYard'}
       {#if flights.on === null}
@@ -389,24 +387,18 @@
     {:else if route.kind === 'systemEstate'}
       <EstatePage />
     {:else if route.kind === 'dispatcherRules'}
-      <ItTabs group="registry" active="system-dispatcher" />
       <DispatcherCascadePage />
     {:else if route.kind === 'dispatcherRulesList'}
-      <ItTabs group="registry" active="system-dispatcher-rules" />
       <DispatcherRulesPage />
     {:else if route.kind === 'dispatcherRuleEdit'}
       <DispatcherRuleEditPage ruleName={route.ruleName} />
     {:else if route.kind === 'systemSubjects'}
-      <ItTabs group="registry" active="system-subjects" />
       <SubjectsClassesPage />
     {:else if route.kind === 'systemRegistryDrift'}
-      <ItTabs group="registry" active="system-registry-drift" />
       <ProtocolDriftPage />
     {:else if route.kind === 'systemAgents'}
-      <ItTabs group="registry" active="system-agents" />
       <AgentsPage />
     {:else if route.kind === 'systemCredentials'}
-      <ItTabs group="registry" active="system-credentials" />
       <CredentialsPage />
     {:else if route.kind === 'inbox'}
       <InboxPage />
@@ -417,13 +409,10 @@
     {:else if route.kind === 'manualSection'}
       <ManualPage slug={route.slug} />
     {:else if route.kind === 'workflows'}
-      <ItTabs group="registry" active="workflows" />
       <WorkflowsPage />
     {:else if route.kind === 'systemMonitoringPerf'}
-      <ItTabs group="operate" active="system-performance" />
       <PerfPage />
     {:else if route.kind === 'systemMonitoringEvents'}
-      <ItTabs group="operate" active="system-monitoring" />
       <EventsPage />
     {:else if route.kind === 'po'}
       <PoPage poId={route.poId} />

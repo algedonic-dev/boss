@@ -496,13 +496,31 @@ fn packet(opened_at: &str) -> StubJob {
     }
 }
 
+impl StubJob {
+    /// What the scope step's `credential` says, in place of the Subject.
+    fn restates(&mut self, credential: &str) {
+        let scope = self.steps.get_mut("scope").unwrap();
+        scope
+            .metadata
+            .insert("credential".into(), json!(credential));
+    }
+}
+
 fn job_json(id: &str, job: &StubJob) -> JsonValue {
     let steps: Vec<JsonValue> = job
         .steps
         .iter()
         .map(|(slug, s)| {
+            // The scope step restates the Subject, as the protocol stamps
+            // it, unless the test says what it says instead.
+            let mut metadata = s.metadata.clone();
+            if slug == "scope" {
+                metadata
+                    .entry("credential")
+                    .or_insert_with(|| json!(job.about));
+            }
             json!({"id": format!("step-{slug}"), "spec_slug": slug, "status": s.status,
-                   "metadata": s.metadata})
+                   "metadata": metadata})
         })
         .collect();
     let metadata = if job.abandoned {
@@ -746,9 +764,10 @@ async fn fire(h: &CredentialRotateSelfIssued, ctx: &InvocationContext, a: &[(Str
 
 const COMPETING: &str = "competing-next-value-from-another-packet";
 const RESTAGED: &str = "a-value-the-gates-were-never-asked-about";
-/// The sentence `defer` ends every note with. A stop no later firing can
-/// get past must not carry it (review 34313729, F1).
+/// The promise a defer makes only once no refusal remains unresolved.
 const RESUMES: &str = "no hand is needed";
+/// The hand act a stuck refusal names before the abandoned outcome step.
+const ABANDON_KEY: &str = "metadata abandoned = \"true\"";
 
 type Rotation = (
     Jobs,
@@ -832,10 +851,13 @@ fn assert_refused(
     names: &str,
     mine: &str,
 ) {
-    let error = result
-        .as_ref()
-        .expect_err("the firing must fail")
-        .to_string();
+    let error = match result {
+        Err(HandlerError::Permanent(error)) => error,
+        Err(HandlerError::Downstream(error)) if error.contains(&format!("{JOB}: permanent: ")) => {
+            error
+        }
+        _ => panic!("expected a permanent refusal, got {result:?}"),
+    };
     let refused = j
         .meta(JOB, "verify", "verify_refused")
         .expect("verify_refused is recorded");
@@ -847,6 +869,9 @@ fn assert_refused(
     assert!(refused.contains(names), "{refused}");
     assert!(refused.contains("a hand is needed"), "{refused}");
     assert!(refused.contains("abandoned terminal"), "{refused}");
+    // The key how_closed reads, which completing the step alone never
+    // sets (review 05b75a16, F2).
+    assert!(refused.contains(ABANDON_KEY), "{refused}");
     assert!(!refused.contains(RESUMES), "{refused}");
     assert!(!refused.contains(ADVANCE_RULE), "{refused}");
     if let Some(deferred) = j.meta(JOB, "verify", "verify_deferred") {
@@ -899,6 +924,17 @@ async fn promotion_refuses_when_only_the_mirror_was_superseded() {
     assert_eq!(s.get(PRIMARY, "next").as_deref(), Some(mine.as_str()));
     assert_nothing_was_promoted(&j, &s, &left);
     assert_refused(&j, &first, &[MIRROR], OTHER, &mine);
+    let refused = j.meta(JOB, "verify", "verify_refused").unwrap();
+    g.with("policy", |gate| gate.slots[1] = None);
+    tick(&h).await.expect("the gate wait acknowledges");
+    assert_nothing_was_promoted(&j, &s, &left);
+    assert_eq!(
+        j.meta(JOB, "verify", "verify_refused").as_deref(),
+        Some(refused.as_str())
+    );
+    let deferred = j.meta(JOB, "verify", "verify_deferred").unwrap();
+    assert!(deferred.contains("see verify_refused"), "{deferred}");
+    assert!(!deferred.contains(RESUMES), "{deferred}");
     g.refresh(&s);
     let later = tick(&h).await;
     assert_nothing_was_promoted(&j, &s, &left);
@@ -1027,13 +1063,27 @@ async fn promotion_writes_at_the_version_it_judged() {
 /// refused (review 34313729, F5).
 #[tokio::test]
 async fn promotion_refuses_over_an_undrained_previous_before_any_copy_is_written() {
-    let (j, s, _g, h) = staged().await;
-    s.seed(PRIMARY, "previous", "an-old-value-not-yet-drained");
-    s.bump(PRIMARY, SECRET);
-    let left = snapshot(&s);
-    let first = tick(&h).await;
-    assert!(first.unwrap_err().to_string().contains("previous holds"));
-    assert_nothing_was_promoted(&j, &s, &left);
+    const OLD: &str = "an-old-value-not-yet-drained";
+    for copy in [PRIMARY, MIRROR] {
+        let (j, s, _g, h) = staged().await;
+        let mine = s.get(PRIMARY, "next").unwrap();
+        s.seed(copy, "previous", OLD);
+        s.bump(copy, SECRET);
+        let left = snapshot(&s);
+        let first = h.invoke(&args(&[]), &scope_ctx(JOB)).await;
+        assert!(
+            matches!(first, Err(HandlerError::Permanent(_))),
+            "{first:?}"
+        );
+        assert_nothing_was_promoted(&j, &s, &left);
+        assert_refused(&j, &first, &[copy], "previous holds a value", &mine);
+        let refused = j.meta(JOB, "verify", "verify_refused").unwrap();
+        assert!(
+            refused.contains("then completing its abandoned outcome step"),
+            "{refused}"
+        );
+        assert!(!j.everything_written().contains(OLD));
+    }
 }
 
 /// The same refusal when the replacement landed BETWEEN firings: verify
@@ -2625,6 +2675,119 @@ async fn a_roll_forward_waits_for_every_gate_to_accept_the_value() {
     assert!(why.contains("matched none"), "{why}");
 }
 
+/// The issue step's two notes, as one firing left them: the refusal is
+/// cleared, and the deferral says no hand is needed and does not send its
+/// reader to `issue_refused`.
+fn assert_issue_refusal_cleared(j: &Jobs, wait: &str) {
+    let refused = j.meta(JOB, "issue", "issue_refused").unwrap();
+    assert!(refused.starts_with("cleared: "), "{wait}: {refused}");
+    let deferred = j.meta(JOB, "issue", "issue_deferred").unwrap();
+    assert!(deferred.contains(wait), "{deferred}");
+    assert!(deferred.contains(RESUMES), "{wait}: {deferred}");
+    assert!(
+        !deferred.contains("see issue_refused"),
+        "{wait}: {deferred}"
+    );
+}
+
+/// F1 (review 05b75a16): a hand does what `issue_refused` asks — it
+/// closes the half-promoting packet on its abandoned terminal — and the
+/// next firings judge how that packet closed again, then wait: first for
+/// the gates to accept the value, then, once it is rolled forward, for the
+/// old value to drain. Both waits come AFTER the judgement that answered
+/// the refusal, so each clears it; keeping it would tell the step's
+/// reader, for the whole drain window, that a rotation which is
+/// progressing still needs the hand that has already acted.
+#[tokio::test]
+async fn an_answered_issue_refusal_is_cleared_by_the_waits_that_follow_it() {
+    let by = "2710c8fc-0000-4000-8000-00000000abcd";
+    let mut closed = abandoned_packet();
+    closed.abandoned = false;
+    let j = jobs(&[(by, closed), (JOB, packet("2026-09-30T01:00:00Z"))]).await;
+    let s = Arc::new(FakeSecrets::default());
+    let (old, new) = half_promoted(&s, by);
+    let g = FakeGates::new(&ROSTER, &[]); // not refreshed: no gate accepts the value yet
+    let h = handler(&j, &s, &g);
+    let refused = h.invoke(&args(&[]), &scope_ctx(JOB)).await;
+    assert!(
+        matches!(refused, Err(HandlerError::Permanent(_))),
+        "{refused:?}"
+    );
+    let why = j.meta(JOB, "issue", "issue_refused").unwrap();
+    assert!(
+        why.contains("did not close on its abandoned terminal"),
+        "{why}"
+    );
+
+    j.packets.lock().unwrap().get_mut(by).unwrap().abandoned = true;
+    fire(&h, &scope_ctx(JOB), &args(&[])).await;
+    assert_eq!(s.get(PRIMARY, "current").as_deref(), Some(old));
+    assert_issue_refusal_cleared(&j, "waits to be finished");
+
+    g.refresh(&s);
+    fire(&h, &scope_ctx(JOB), &args(&[])).await;
+    assert_eq!(s.get(PRIMARY, "current").as_deref(), Some(new));
+    assert!(j.meta(JOB, "issue", "issue_rolled_forward").is_some());
+    assert_issue_refusal_cleared(&j, "previous still holds");
+    assert!(!j.phases().iter().any(|p| p.ends_with("/minted")));
+}
+
+/// F1 (review 05b75a16), the other refusal and the wait that keeps it.
+/// The copies disagree and issue refuses. A rotation of the credential
+/// that is in flight goes first, and that wait is taken BEFORE the copies
+/// are judged again, so the refusal still stands and the deferral points
+/// at it. Once the hand has made the copies agree, the next firing judges
+/// them and waits on a previous that has not drained, which clears it.
+#[tokio::test]
+async fn copies_made_to_agree_clear_the_issue_refusal_and_an_earlier_wait_keeps_it() {
+    let j = jobs(&[(JOB, packet("2026-09-30T01:00:00Z"))]).await;
+    let s = Arc::new(FakeSecrets::default());
+    let one = "value-one-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    s.seed(PRIMARY, "current", one);
+    s.seed(PRIMARY, "current.minted-for", OTHER);
+    s.seed(
+        MIRROR,
+        "current",
+        "value-two-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    );
+    s.seed(MIRROR, "current.minted-for", "some-abandoned-packet");
+    let g = FakeGates::new(&ROSTER, &[]);
+    let h = handler(&j, &s, &g);
+    let refused = h.invoke(&args(&[]), &scope_ctx(JOB)).await;
+    assert!(
+        matches!(refused, Err(HandlerError::Permanent(_))),
+        "{refused:?}"
+    );
+    let why = j.meta(JOB, "issue", "issue_refused").unwrap();
+    assert!(why.contains("disagree"), "{why}");
+
+    let mut in_flight = packet("2026-09-29T00:00:00Z");
+    for slug in ["issue", "install"] {
+        in_flight.steps.get_mut(slug).unwrap().status = "completed".into();
+    }
+    j.packets.lock().unwrap().insert(OTHER.into(), in_flight);
+    fire(&h, &scope_ctx(JOB), &args(&[])).await;
+    assert_eq!(
+        j.meta(JOB, "issue", "issue_refused").as_deref(),
+        Some(why.as_str())
+    );
+    let deferred = j.meta(JOB, "issue", "issue_deferred").unwrap();
+    assert!(deferred.contains("see issue_refused"), "{deferred}");
+    assert!(!deferred.contains(RESUMES), "{deferred}");
+
+    j.packets.lock().unwrap().get_mut(OTHER).unwrap().status = "closed".into();
+    s.seed(MIRROR, "current", one);
+    s.seed(MIRROR, "current.minted-for", OTHER);
+    s.seed(
+        PRIMARY,
+        "previous",
+        "an-old-value-not-yet-drained-xxxxxxxxxxxxxx",
+    );
+    fire(&h, &scope_ctx(JOB), &args(&[])).await;
+    assert_eq!(s.get(PRIMARY, "next"), None, "nothing staged");
+    assert_issue_refusal_cleared(&j, "previous still holds");
+}
+
 /// F3 and F4 (review 363facd0): each clause of the roll-forward's
 /// predicate that must refuse, refuses — on the step and Permanent,
 /// never an endless retry — and nothing is written.
@@ -2637,7 +2800,7 @@ async fn a_roll_forward_refuses_every_state_the_data_does_not_settle() {
     // (review 1718e070, G2): the copies' own refusal says "the copies
     // disagree"; how_closed's name the packet's state.
     const COPIES: &str = "the copies disagree";
-    let cases: [(&str, Break, &str, &str); 11] = [
+    let cases: [(&str, Break, &str, &str); 13] = [
         (
             "the primary's previous holds a value",
             |s| {
@@ -2742,6 +2905,20 @@ async fn a_roll_forward_refuses_every_state_the_data_does_not_settle() {
             "other-credential",
             "is not a rotation of",
         ),
+        // fb38a691: opened on this credential, or only naming it, and the
+        // two do not agree. Either vouches for nothing.
+        (
+            "the packet's scope step names another credential",
+            |_| {},
+            "edited-scope",
+            "is not a rotation of",
+        ),
+        (
+            "another Subject's packet only names this credential",
+            |_| {},
+            "only-named",
+            "is not a rotation of",
+        ),
         (
             "the packet is not a rotation at all",
             |_| {},
@@ -2758,6 +2935,11 @@ async fn a_roll_forward_refuses_every_state_the_data_does_not_settle() {
             }
             "closed-by-hand" => closed.abandoned = false,
             "other-credential" => closed.about = "boss-dev-forge-token".into(),
+            "edited-scope" => closed.restates("boss-dev-forge-token"),
+            "only-named" => {
+                closed.about = "boss-dev-forge-token".into();
+                closed.restates(CREDENTIAL);
+            }
             "other-kind" => closed.kind = "backlog-item".into(),
             _ => {}
         }
@@ -2805,6 +2987,81 @@ async fn a_roll_forward_refuses_every_state_the_data_does_not_settle() {
             "{why}: nothing recorded as live"
         );
     }
+}
+
+/// Backlog fb38a691. The packet's Subject is the credential: a scope step
+/// edited to name another one, or another Subject's scope step naming this
+/// token, stages nothing — through the scope firing or the clock's.
+#[tokio::test]
+async fn a_packet_steered_off_its_subject_stages_nothing_from_either_door() {
+    use crate::handlers::credential_subject::stub::{ELSEWHERE, steerings};
+    for (subject, restated) in steerings(CREDENTIAL) {
+        let restated = restated.as_str().unwrap().to_string();
+        let mut steered = packet("2026-09-30T01:00:00Z");
+        steered.about = subject.clone();
+        steered.restates(&restated);
+        // The firing's own fields, with the record clean.
+        let mut event = scope_ctx(JOB);
+        event.event_payload["subject_id"] = json!(subject);
+        event.event_payload["metadata"]["credential"] = json!(restated);
+        let clean = packet("2026-09-30T01:00:00Z");
+        for (p, ctx, extra) in [
+            (clean, event, &[][..]),
+            (steered.clone(), scope_ctx(JOB), &[][..]),
+            (steered, tick_ctx(), &[("phase", "advance")][..]),
+        ] {
+            let j = jobs(&[(JOB, p)]).await;
+            let s = Arc::new(FakeSecrets::default());
+            s.seed(
+                PRIMARY,
+                "current",
+                "the-value-every-caller-sends-today-xxxxxxxxx",
+            );
+            s.seed(
+                MIRROR,
+                "current",
+                "the-value-every-caller-sends-today-xxxxxxxxx",
+            );
+            let g = FakeGates::new(&ROSTER, &[]);
+            g.refresh(&s);
+            let r = handler(&j, &s, &g).invoke(&args(extra), &ctx).await;
+            let why = format!("{subject} restated {restated}, {}", ctx.triggering_topic);
+            // Only the clock may pass one by, and only one that is not its
+            // credential's: it has no packet of its own to refuse.
+            if ctx.triggering_topic == "clock.tick" && subject == ELSEWHERE {
+                assert!(r.is_ok(), "{why}: {r:?}");
+            } else {
+                assert!(
+                    r.as_ref()
+                        .is_err_and(|e| e.to_string().contains("rotation packet")),
+                    "{why}: {r:?}"
+                );
+            }
+            assert_eq!(s.get(PRIMARY, "next"), None, "{why}");
+            assert!(j.phases().is_empty(), "{why}");
+            assert_eq!(j.everything_written(), "", "{why}");
+        }
+    }
+}
+
+/// A packet that only NAMES this credential never acts on it, so it does
+/// not hold a rotation opened on it either: until fb38a691 an edited scope
+/// step could stop a rotation as well as steer one.
+#[tokio::test]
+async fn a_packet_that_only_names_the_credential_does_not_hold_its_rotation() {
+    let mut named = packet("2026-09-01T00:00:00Z");
+    named.about = "synthetic-other-token".into();
+    named.restates(CREDENTIAL);
+    for slug in ["issue", "install"] {
+        named.steps.get_mut(slug).unwrap().status = "completed".into();
+    }
+    let j = jobs(&[(JOB, packet("2026-09-30T01:00:00Z")), (OTHER, named)]).await;
+    let s = Arc::new(FakeSecrets::default());
+    let g = FakeGates::new(&ROSTER, &[]);
+    g.refresh(&s);
+    fire(&handler(&j, &s, &g), &scope_ctx(JOB), &args(&[])).await;
+    assert_eq!(j.status(JOB, "install"), "completed");
+    assert!(s.get(PRIMARY, "next").is_some());
 }
 
 /// N2: a concurrent firing of the same packet stages its value first.

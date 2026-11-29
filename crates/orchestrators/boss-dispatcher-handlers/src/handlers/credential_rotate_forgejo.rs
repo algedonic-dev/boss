@@ -147,6 +147,7 @@ use super::common::{StepEvent, dispatcher_reader_header};
 use super::credential_issuer::{
     ForgeTokenIssuer, SecretStore, TokenInfo, forge_username, registry_image,
 };
+use super::credential_subject::{judge_event, judge_packet};
 
 // ---------------------------------------------------------------------------
 // Pure planning — the decision under test
@@ -665,11 +666,13 @@ impl CredentialRotateForgejo {
         self.jobs_base.trim_end_matches('/')
     }
 
-    /// The packet's steps keyed by spec slug, and its own metadata. One
-    /// read serves every completion below.
+    /// The packet's steps keyed by spec slug, and its own metadata, of a
+    /// packet that is this credential's ([`judge_packet`]). One read
+    /// serves every completion below.
     async fn fetch_packet(
         &self,
         job_id: &str,
+        credential_id: &str,
     ) -> Result<
         (
             std::collections::HashMap<String, StepView>,
@@ -696,6 +699,7 @@ impl CredentialRotateForgejo {
             .json()
             .await
             .map_err(|e| HandlerError::Downstream(format!("{url}: {e}")))?;
+        judge_packet(&body, credential_id)?;
         let mut out = std::collections::HashMap::new();
         for s in body
             .get("steps")
@@ -874,6 +878,19 @@ impl Handler for CredentialRotateForgejo {
             )));
         }
 
+        // The registry id the rotation events annotate: the packet's
+        // Subject, which the rule's own `when` matched. Judged BEFORE any
+        // read of a Secret or the ledger. Until backlog fb38a691 the scope
+        // step's `credential` was read first, so an edit to that field
+        // recorded one credential's mint and revoke as another's.
+        let credential_id = ev.subject_id;
+        if credential_id.is_empty() {
+            return Err(HandlerError::Permanent(
+                "rotation packet names no credential: the event carries no subject_id".into(),
+            ));
+        }
+        judge_event(&ev, credential_id)?;
+
         let token_name = rotation_token_name(secret_name, ev.job_id);
 
         // One read serves the event-emission guards here AND the step
@@ -881,7 +898,7 @@ impl Handler for CredentialRotateForgejo {
         // recording ledger both share: a phase whose step is recorded
         // had its event recorded first (events land before steps), so
         // a completed step means "already on the log — do not re-emit".
-        let (steps, job_meta) = self.fetch_packet(ev.job_id).await?;
+        let (steps, job_meta) = self.fetch_packet(ev.job_id, credential_id).await?;
         let step_done = |slug: &str| steps.get(slug).is_some_and(|s| s.status == "completed");
 
         // The scope step's fields: off the event when the scope step
@@ -896,21 +913,6 @@ impl Handler for CredentialRotateForgejo {
         // OR ID, or its LAST EIGHT — never its value.
         let old_token = meta_str(scope_meta, "old_token");
         let old_last8 = meta_str(scope_meta, "old_token_last_eight");
-
-        // The registry id the rotation events annotate — the scope
-        // step's `credential` field (required at its completion), with
-        // the packet Subject as the fallback (the rule's own `when`
-        // matches on it). Resolved BEFORE any side effect: a rotation
-        // that cannot name its credential cannot record what it did,
-        // and that is an authoring fault, not a retryable one.
-        let credential_id = meta_str(scope_meta, "credential").unwrap_or(ev.subject_id);
-        if credential_id.is_empty() {
-            return Err(HandlerError::Permanent(
-                "rotation packet names no credential: neither scope metadata \
-                 `credential` nor subject_id is set"
-                    .into(),
-            ));
-        }
 
         // The host's delivery evidence: the last eight it installed,
         // read off its own file (identifier, never the value).
@@ -1397,6 +1399,7 @@ impl Handler for CredentialRotateForgejo {
 mod tests {
     use super::*;
     use crate::handlers::credential_issuer::MintedToken;
+    use crate::handlers::credential_subject::stub::{About, steerings};
     use std::collections::HashMap;
     use std::sync::Mutex;
 
@@ -1627,6 +1630,7 @@ mod tests {
         job_meta: Arc<Mutex<serde_json::Map<String, JsonValue>>>,
         steps: Arc<Mutex<Vec<(String, String, JsonValue)>>>,
         fail_once: Arc<Mutex<Vec<String>>>,
+        about: About,
     }
 
     impl StubApi {
@@ -1658,6 +1662,12 @@ mod tests {
                 row.2[k] = v.clone();
             }
         }
+        fn about_the_registry_token(&self) {
+            self.about.set(
+                "forge-registry-push-token",
+                json!("forge-registry-push-token"),
+            );
+        }
         fn fail_once(&self, key: &str) {
             self.fail_once.lock().unwrap().push(key.to_string());
         }
@@ -1674,6 +1684,9 @@ mod tests {
         }
     }
 
+    /// The packet is about the credential its protocol rows are for: one
+    /// with a `delivered` step is the forge host's, else the dev pod's. A
+    /// test of another credential, or of a steered packet, sets `about`.
     async fn stub_api(step_rows: Vec<(&'static str, &'static str, JsonValue)>) -> StubApi {
         use axum::extract::Path;
         use axum::http::StatusCode;
@@ -1693,6 +1706,17 @@ mod tests {
         ));
         let slug_of = |sid: &str| sid.trim_start_matches("step-").to_string();
 
+        let off_host = steps
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(s, _, _)| s == "delivered");
+        let about = About::of(if off_host {
+            "forge-host-checkout-token"
+        } else {
+            "boss-dev-forge-token"
+        });
+        let about_get = about.clone();
         let (st, jm) = (steps.clone(), job_meta.clone());
         let (cap, st_put, fail_put) = (captured.clone(), steps.clone(), fail_once.clone());
         let (merge_cap, st_merge) = (captured.clone(), steps.clone());
@@ -1702,7 +1726,7 @@ mod tests {
             .route(
                 "/api/jobs/{id}",
                 get(move |Path(id): Path<String>| {
-                    let (st, jm) = (st.clone(), jm.clone());
+                    let (st, jm, about) = (st.clone(), jm.clone(), about_get.clone());
                     async move {
                         let steps: Vec<JsonValue> = st
                             .lock()
@@ -1718,7 +1742,7 @@ mod tests {
                             })
                             .collect();
                         let metadata = JsonValue::Object(jm.lock().unwrap().clone());
-                        Json(json!({ "id": id, "metadata": metadata, "steps": steps }))
+                        Json(about.stamp(json!({ "id": id, "metadata": metadata, "steps": steps })))
                     }
                 }),
             )
@@ -1820,6 +1844,7 @@ mod tests {
             job_meta,
             steps,
             fail_once,
+            about,
         }
     }
 
@@ -2188,7 +2213,7 @@ mod tests {
         let (jobs_url, _c, rotations) = stub_jobs_api(PENDING_PHASES).await;
         let h = CredentialRotateForgejo::new(jobs_url, issuer.clone(), secrets);
         let mut ctx = scope_done_ctx(None);
-        // Neither the scope step's `credential` field nor a Subject.
+        // No Subject, and no restatement of one.
         ctx.event_payload["metadata"]
             .as_object_mut()
             .unwrap()
@@ -2204,6 +2229,76 @@ mod tests {
             "the refusal comes BEFORE any side effect"
         );
         assert!(rotations.lock().unwrap().is_empty());
+    }
+
+    /// Backlog fb38a691. This handler read the scope step's `credential`
+    /// BEFORE the Subject, so an edited field recorded one credential's
+    /// mint and revoke as another's. The Subject is the credential now:
+    /// steered either way, by the firing's fields or by the record's, it
+    /// mints nothing, writes no Secret, revokes nothing and records
+    /// nothing.
+    #[tokio::test]
+    async fn a_packet_steered_off_its_subject_mints_nothing_and_revokes_nothing() {
+        // This handler's rules hand it no credential id: the rule's `when`
+        // is the declaration, so the Subject that fired it is the
+        // credential and everything else must agree with it.
+        let this = "boss-dev-forge-token";
+        for (subject, restated) in steerings(this) {
+            for on_the_packet in [false, true] {
+                let issuer =
+                    FakeIssuer::with_tokens(vec![tok(7, "the-old-write-token", "deadbeef")]);
+                let secrets = Arc::new(FakeSecrets::default());
+                let api = stub_api(
+                    PENDING_PHASES
+                        .iter()
+                        .map(|(s, st)| (*s, *st, json!({})))
+                        .collect(),
+                )
+                .await;
+                let mut ctx = scope_done_ctx(Some("the-old-write-token"));
+                if on_the_packet {
+                    api.about.set(&subject, restated.clone());
+                } else {
+                    ctx.event_payload["subject_id"] = json!(subject);
+                    ctx.event_payload["metadata"]["credential"] = restated.clone();
+                }
+                let h =
+                    CredentialRotateForgejo::new(api.url.clone(), issuer.clone(), secrets.clone());
+                let r = h.invoke(&rotation_args(), &ctx).await;
+                let why = format!("{subject} restated {restated}, on_the_packet {on_the_packet}");
+                assert!(
+                    r.as_ref().is_err_and(HandlerError::is_permanent),
+                    "{why}: {r:?}"
+                );
+                assert!(issuer.minted.lock().unwrap().is_empty(), "{why}");
+                assert!(still_listed(&issuer, "the-old-write-token"), "{why}");
+                assert!(secrets.get("boss-dev", this, "token").is_none(), "{why}");
+                assert!(api.rotations.lock().unwrap().is_empty(), "{why}");
+                assert!(api.captured.lock().unwrap().is_empty(), "{why}");
+            }
+        }
+    }
+
+    /// The delivery firing revokes, and reads what it revokes off the
+    /// packet's scope step: steered there, it revokes nothing.
+    #[tokio::test]
+    async fn a_delivery_on_a_packet_steered_off_its_subject_revokes_nothing() {
+        for (subject, restated) in steerings("forge-host-checkout-token") {
+            let issuer = leaked_ledger();
+            let secrets = Arc::new(FakeSecrets::default());
+            let api = stub_api(off_host_phases()).await;
+            let h = scoped_and_delivered(&issuer, &secrets, &api).await;
+            let recorded = api.rotations.lock().unwrap().len();
+            api.about.set(&subject, restated.clone());
+            let r = h.invoke(&off_host_args(), &delivery_ctx(&api)).await;
+            assert!(
+                r.as_ref().is_err_and(HandlerError::is_permanent),
+                "{subject} restated {restated}: {r:?}"
+            );
+            assert!(still_listed(&issuer, "push-20260818"));
+            assert_eq!(api.rotations.lock().unwrap().len(), recorded);
+            assert_eq!(api.status("revoke"), "pending");
+        }
     }
 
     // ----- the old token named by its last eight (design 1c90d183, D3) -----
@@ -2554,7 +2649,7 @@ mod tests {
         ] {
             let issuer = leaked_ledger();
             let secrets = Arc::new(FakeSecrets::default());
-            let (jobs_url, _c, rotations) = stub_jobs_api(PENDING_PHASES).await;
+            let (jobs_url, _c, rotations) = stub_jobs_api(OFF_HOST_PHASES).await;
             let h = CredentialRotateForgejo::new(jobs_url, issuer.clone(), secrets.clone());
             let err = h
                 .invoke(
@@ -3482,6 +3577,7 @@ mod tests {
                 .collect(),
         )
         .await;
+        api.about_the_registry_token();
         let h = CredentialRotateForgejo::registry(api.url.clone(), issuer.clone(), secrets.clone());
         assert_eq!(h.name(), "credential.rotate.forgejo-registry");
         h.invoke(
@@ -3583,7 +3679,15 @@ mod tests {
         let issuer = FakeIssuer::with_tokens(vec![tok(7, "image-push-20260812", "0ldpush1")]);
         *issuer.registry_refuses.lock().unwrap() = true;
         let secrets = Arc::new(FakeSecrets::default());
-        let (jobs_url, captured, rotations) = stub_jobs_api(OFF_HOST_PHASES).await;
+        let api = stub_api(
+            OFF_HOST_PHASES
+                .iter()
+                .map(|(slug, status)| (*slug, *status, json!({ "kept": "yes" })))
+                .collect(),
+        )
+        .await;
+        api.about_the_registry_token();
+        let (jobs_url, captured, rotations) = (api.url, api.captured, api.rotations);
         let h = CredentialRotateForgejo::registry(jobs_url, issuer.clone(), secrets);
         let err = h
             .invoke(

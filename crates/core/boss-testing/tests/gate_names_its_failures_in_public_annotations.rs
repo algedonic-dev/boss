@@ -108,7 +108,7 @@ impl Tree {
             &t.dir.join("df"),
             "#!/usr/bin/env bash\n\
              echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'\n\
-             echo '/dev/fake 1 1 943718400 1% /'\n",
+             for path in \"$@\"; do echo '/dev/fake 1 1 943718400 1% /'; done\n",
         );
         t
     }
@@ -130,10 +130,14 @@ impl Tree {
     /// says — removed, not merely unset to empty, when `None`: the
     /// mirror runs this very test under GITHUB_ACTIONS=true.
     fn quick(&self, actions: Option<&str>, df: &Path) -> Output {
+        self.gate(actions, df, &["--quick"])
+    }
+
+    fn gate(&self, actions: Option<&str>, df: &Path, args: &[&str]) -> Output {
         let path = std::env::var("PATH").unwrap_or_default();
         let mut cmd = Command::new("bash");
         cmd.arg(self.tree.join("infra/gate.sh"))
-            .arg("--quick")
+            .args(args)
             .current_dir(&self.tree)
             .env("PATH", format!("{}:{path}", self.dir.join("bin").display()))
             .env("BOSS_GATE_DF_CMD", df)
@@ -145,6 +149,7 @@ impl Tree {
                 self.dir.join("receipt.json").to_str().expect("utf8"),
             )
             .env("GIT_CEILING_DIRECTORIES", "")
+            .env_remove("BOSS_GATE_ANNOTATION_OWNER")
             .env_remove("BOSS_ESTATE")
             // Nor BOSS_TRUNK=none (backlog 2d28df78): these cases are about
             // the gate's own annotations, not a declaration's.
@@ -153,7 +158,7 @@ impl Tree {
             Some(v) => cmd.env("GITHUB_ACTIONS", v),
             None => cmd.env_remove("GITHUB_ACTIONS"),
         };
-        cmd.output().expect("run gate.sh --quick")
+        cmd.output().expect("run gate.sh")
     }
 }
 
@@ -243,6 +248,98 @@ fn without_github_actions_the_gate_prints_no_annotation() {
     }
 }
 
+#[test]
+fn nested_gates_keep_their_results_without_publishing_annotations() {
+    let outer = Tree::new("outer");
+    let inner = Tree::new("inner");
+    let startup_df = inner.dir.join("df-startup-low");
+    boss_testing::write_exec(
+        &startup_df,
+        "#!/usr/bin/env bash\necho 'Filesystem 1024-blocks Used Available Capacity Mounted on'\necho '/dev/fake 1 1 1048576 99% /'\n",
+    );
+    boss_testing::write_file(
+        &outer.tree.join("infra/lint/fixture-nested-gates.sh"),
+        &format!(
+            r#"#!/usr/bin/env bash
+cd "{tree}" || exit 4
+BOSS_GATE_RECEIPT="{receipt}" bash infra/gate.sh --lints infra/lint/fail-1-error-line.sh
+[ "$?" -eq 1 ] || exit 5
+BOSS_GATE_DF_CMD="{startup_df}" bash infra/gate.sh --quick
+[ "$?" -eq 2 ] || exit 6
+echo 'outer fixture saw both inner outcomes'
+exit 7
+"#,
+            tree = inner.tree.display(),
+            receipt = inner.dir.join("receipt.json").display(),
+            startup_df = startup_df.display(),
+        ),
+    );
+    outer.vcs(&["add", "infra/lint/fixture-nested-gates.sh"]);
+    outer.vcs(&[
+        "-c",
+        "user.email=annotations@test",
+        "-c",
+        "user.name=annotations",
+        "commit",
+        "-qm",
+        "add the nested fixture",
+    ]);
+    for gate in [&outer, &inner] {
+        gate.vcs(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    }
+
+    let mut verdicts = Vec::new();
+    for actions in [Some("true"), None] {
+        let out = outer.gate(
+            actions,
+            &outer.dir.join("df"),
+            &["--lints", "infra/lint/fixture-nested-gates.sh"],
+        );
+        let log = both(&out);
+        assert_eq!(out.status.code(), Some(1), "{log}");
+        assert!(
+            log.contains("GATE FAIL: fixture-nested-gates (exit 7,"),
+            "{log}"
+        );
+        assert!(
+            log.contains("1GB free, need 12GB. Refusing to start."),
+            "{log}"
+        );
+        assert!(
+            log.contains("outer fixture saw both inner outcomes"),
+            "{log}"
+        );
+
+        let public = annotations(&out);
+        if actions.is_some() {
+            assert_eq!(public.len(), 1, "{public:#?}");
+            assert!(
+                public[0].starts_with("::error title=GATE FAIL%3A fixture-nested-gates::"),
+                "only the outer gate names its failing lint publicly: {public:#?}"
+            );
+        } else {
+            assert!(public.is_empty(), "{public:#?}");
+        }
+
+        verdicts.push([&outer, &inner].map(|gate| {
+            let json: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(gate.dir.join("receipt.json")).expect("gate receipt"),
+            )
+            .expect("JSON receipt");
+            assert_eq!(json["verdict"], "failed", "{json}");
+            let checks = json["checks"]
+                .as_array()
+                .expect("checks")
+                .iter()
+                .map(|check| (check["name"].clone(), check["result"].clone()))
+                .collect::<Vec<_>>();
+            assert!(checks.iter().any(|(_, result)| result == "fail"), "{json}");
+            (json["verdict"].clone(), checks)
+        }));
+    }
+    assert_eq!(verdicts[0], verdicts[1]);
+}
+
 /// A refusal is not a failed check, and reads as neither a GATE FAIL
 /// nor silence: the disk floor trips before the first lint (calls 1 and
 /// 2 of `df` see plenty — startup and `fmt` — and call 3 does not), and
@@ -317,7 +414,7 @@ fn read_back(t: &Tree, gate_annotations: &[serde_json::Value]) -> serde_json::Va
     let jobs = root.join("jobs.json");
     boss_testing::write_file(
         &jobs,
-        &serde_json::json!({"data": [{
+        &serde_json::json!({"total": 1, "data": [{
         "id": "00000000-0000-0000-0000-0000000000aa", "title": "publish", "status": "open",
         "metadata": {},
         "steps": [

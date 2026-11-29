@@ -1,0 +1,44 @@
+# A car's review that opens is nominated by rule to an eligible agent
+# that did not build it; a car no agent may review raises ONE alarm
+# naming its builders and what would satisfy it (backlog 95f660c1,
+# slice 2 of design 3f6b579f, decided by David 2026-11-25).
+#
+# THE CASE. Held cars went 14 to 17 on the evening of 2026-11-24 and 17
+# to 24 overnight to 2026-11-25, and reviews moved only when an order
+# listed cars by hand. On 2026-11-28 six or seven held cars stood at the
+# dock with no reviewer dispatched.
+#
+# THIS IS THE `step.ready` HALF: a `landed-review` opening when its car
+# merges, and a pre-board `review` that was already HELD when it became
+# ready. A hold placed after the review is ready is a metadata merge,
+# not a ready flip, so `a-held-car-review-is-nominated-when-its-hold-is-placed`
+# answers that on `jobs.step.updated`. Who is eligible is
+# `boss_jobs::review_nominee::nominate`, the review doors' own
+# predicates; the handler only reads and writes. An unheld car's
+# pre-board review is owed by nobody and is left.
+#
+# THE ARG: `station` is the subject an alarm is filed about. The alarm
+# rides the telemetry lane, so `an-alarm-item-is-nominated-to-its-owning-seat`
+# nominates it to the seat at algedonic, the station that owns factory
+# health (slice 5).
+[[rule]]
+name = "a-car-review-is-nominated-by-rule-when-it-opens"
+why = """
+A CROSS-REGISTRY REACTOR: who may review a car is a fact of the agents
+registry (rotation, ids and aliases, model class) read against the car's
+builders (its built_by and its builder run's agent), which no
+ship-a-change protocol row can read when its review step opens. Measured
+2026-11-24 to 2026-11-25 (design 3f6b579f): held cars went 14 to 24 while
+reviews moved only on hand orders. It nominates only a ready, unheld-by-
+anyone review of an open car, only to a row the review doors admit that
+did not build it, through the conditional nomination door with the
+nomination_requested record, and writes no automatic_assignment key
+(the_dispatcher_nominates_nobody, e1eaf72b). A car no row may review
+files one telemetry alarm, held while it stays open.
+"""
+version = 1
+on_event = "step.ready.*"
+when = 'workflow_kind = "ship-a-change" AND metadata.agent_profile = "reviewer"'
+[[rule.do]]
+handler = "jobs.nominate_car_reviewer"
+args = { station = "\"algedonic\"" }

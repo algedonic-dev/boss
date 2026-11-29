@@ -1,0 +1,26 @@
+# A completed step wakes the packets blocked on THAT step (backlog
+# e6416efa, David 2026-11-25): "we need a blocked command that also
+# takes the job step the item is blocked on so that the system can
+# automatically trigger the job for readiness when the blocking item is
+# done." `boss block <item> --on <job>:<step>` records the wait as the
+# `waiting_on` edge plus `waiting_on_step`; this rule clears it when
+# that step completes, through the same handler and the same job merge
+# door as the close wake beside it (jobs-clear-waiting-on), so the
+# cleared item is ready work to urgent-first and dispatch again with no
+# order. A whole-packet waiter is left for the close. Most completions
+# have no step-level waiter: one indexed, usually-empty listing read.
+# It listens on `step.done.*`, the completion topic every step-done rule
+# here uses, because that payload carries the step's `spec_slug` — the
+# word a block names — where `jobs.step.completed` carries only ids.
+[[rule]]
+name = "jobs-clear-waiting-on-step"
+why = """
+A CROSS-PACKET REACTOR: one packet's completed step ends the block of
+ANOTHER packet that named it (backlog e6416efa). A Workflow declares
+its own steps and never which other packet waits on one of them, so the
+wake cannot live in either protocol row; it lives beside the close wake
+that does the same for a whole packet.
+"""
+on_event = "step.done.*"
+[[rule.do]]
+handler = "jobs.clear_waiting"

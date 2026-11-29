@@ -1417,14 +1417,14 @@ required_roles = ["platform-admin"]
   [[step_type.fields]]
   name = "locations"
   field_type = "string"
-  required = true
-  description = "Where the credential value lives (e.g. the k8s Secret and the mounts it feeds)."
+  required = false
+  description = "Where the credential value lives (e.g. the k8s Secret and the mounts it feeds). Optional: the credential's registry row (GET /api/credentials, storage_location) is the source, so the scoper notes only what they see beyond it (backlog 8dab12d0)."
 
   [[step_type.fields]]
   name = "consumers"
   field_type = "string"
-  required = true
-  description = "What reads it — every path/unit/helper that would fail if rotation missed it."
+  required = false
+  description = "What reads it — every path/unit/helper that would fail if rotation missed it. Optional: the credential's registry row (GET /api/credentials, consumers) is the source, so the scoper notes only what they see beyond it (backlog 8dab12d0)."
 
   [[step_type.fields]]
   name = "exposure"
@@ -1962,5 +1962,16 @@ them equal (CLAUDE.md §9a), and the step is the one that has to be
 right: it is what the API validates on completion.
 """
 typical_duration_hours = 0.25
+typical_duration_jitter = 0.3
+required_roles = []
+
+[[step_type]]
+kind = "ledger-period-write"
+decision_shaped = false
+label = "Write a reviewed ledger period"
+category = "coordination"
+ux = "expanded"
+version = 1
+description = "Perform a packet's reviewed month lock or reopening. The ledger's event supplies the completion receipt; the protocol declares its fields and predecessor approval."
 typical_duration_jitter = 0.3
 required_roles = []

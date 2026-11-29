@@ -465,16 +465,21 @@ export function routeLines(
   const window = windowHours === null ? 'the window' : windowHours === 24 ? 'the last day' : `the last ${windowHours} h`;
   // A route is judged by its source's departures — or, out of the
   // admission machine, by the station's own arrivals: zero in the window
-  // means nothing can have crossed it.
+  // means nothing can have crossed it. A group's row counts the distinct
+  // steps that arrived anywhere in its subtree (the flow read, backlog
+  // 42fed52a), so the admission title says so rather than implying the
+  // group's own predicate.
   const judged = (from: string, side: 'arrived' | 'departed', bend: number, a: Box, b: Box, key: string, hotKey: string): RouteLine => {
     const f = flowOf(from);
     const c = curve(a, b, bend);
     const unread = 'unread' in f;
     const n = unread ? null : f[side];
-    const what = side === 'arrived' ? 'arrival' : 'departure';
+    const counted = side === 'arrived'
+      ? (n === 0 ? `nothing arrived anywhere in ${from} in ${window}, so nothing crossed here` : `${n} arrival${n === 1 ? '' : 's'} anywhere in ${from} in ${window}`)
+      : (n === 0 ? `${from} recorded no departure in ${window}, so nothing crossed here` : `${from} recorded ${n} departure${n === 1 ? '' : 's'} in ${window}`);
     return {
       key, d: c.d, dashed: n === 0, unread, hot: hot.has(hotKey), lx: c.lx, ly: c.ly, label: null,
-      title: unread ? `not judged: ${f.unread}` : n === 0 ? `${from} recorded no ${what} in ${window}, so nothing crossed here` : `${from} recorded ${n} ${what}${n === 1 ? '' : 's'} in ${window}`,
+      title: unread ? `not judged: ${f.unread}` : counted,
     };
   };
   const pairs = new Set(routes.flatMap((r) => (r.to === null ? [] : [`${r.from}>${r.to}`])));

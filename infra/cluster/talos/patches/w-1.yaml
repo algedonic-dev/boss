@@ -104,6 +104,24 @@ machine:
   # No control plane declares it.
   nodeAnnotations:
     node.longhorn.io/default-node-tags: '["dev-build"]'
+  # THE INSTALL DISK, BY WHAT IT IS (backlog 25d682bd, design ae40927c,
+  # 2026-10-31). The live install section names a kernel device, and
+  # this node holds two 1 TB NVMe disks of exactly one size
+  # (1000204886016 bytes: this Samsung, the system disk, and the Kingston
+  # below), so a reinstall or upgrade after enumeration flips, as the
+  # forge's did on 2026-09-21, would install onto the other disk and wipe
+  # it. Selected by the EXACT model, which matches one disk (talos-get
+  # fb14b652, 2026-10-31T04:50Z) — never a serial, wwid, bus path or
+  # size: both disks share the size, and serials stay out of this field.
+  # A disk matching nothing makes the install refuse rather than guess.
+  # It reads ABSENT until node-converge applies it, narrowed to this one
+  # key; the live kernel name stays beside it, and if Talos refuses the
+  # two together its removal is a node-converge remove op filed as its
+  # own item, never a hand edit (the hand edits are how the seed file
+  # entry above came to be doubled).
+  install:
+    diskSelector:
+      model: Samsung SSD 980 PRO 1TB
 ---
 # THE GATE VOLUME — w-1's second NVMe, ALL of it, one xfs filesystem
 # that Talos mounts at /var/mnt/gate (a user volume is mounted at

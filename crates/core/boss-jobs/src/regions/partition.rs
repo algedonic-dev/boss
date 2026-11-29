@@ -442,11 +442,10 @@ impl Lookups {
 /// that neither receiving nor any other region holds. A packet matching
 /// five predicates still stands in one place.
 ///
-/// A region of its own wins because its predicate is the specific one:
-/// an `agent-run` is an inbound kind by the registry's rule, and until
-/// its `briefed` step completes it has taken nothing in — but it is a run
-/// in flight, and the shop floor counts it. And a station's predicate
-/// matches a STEP: a ready task lands on `q.platform-admin.task` whether
+/// A region of its own wins because its predicate is the specific one.
+/// The shop floor counts an `agent-run` even before its `briefed` step
+/// completes. A station's predicate matches a STEP: a ready task lands
+/// on `q.platform-admin.task` whether
 /// it is an untriaged item's `triage`, a triaged one's `build`, a landed
 /// car's `proven` or a run's `briefed`; only the second is marshalling's.
 pub fn place(packet: &str, lookups: &Lookups) -> Placed {

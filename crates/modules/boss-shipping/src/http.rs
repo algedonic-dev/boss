@@ -1,4 +1,8 @@
 //! Axum HTTP handlers for the shipping API.
+//!
+//! The three data reads (the list, one shipment, the status summary)
+//! ask policy (backlog cda177ef, 2026-11-29): `Read` on `shipment`, at
+//! scope `all`. See [`read_shipments`].
 
 use std::sync::Arc;
 
@@ -12,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use boss_classes_client::ClassesClient;
 use boss_core::primitives::ClassRef;
 use boss_core::publisher::DomainPublisher;
-use boss_policy_client::CurrentUser;
+use boss_policy_client::{CurrentUser, Decision, PolicyClient, Scope, User, controls};
 
 use crate::port::{ShippingError, ShippingRepository};
 
@@ -59,6 +63,10 @@ pub struct ShippingApiState<R: ShippingRepository> {
     /// validation in `boss-jobs`).
     pub classes_client: Option<Arc<dyn ClassesClient>>,
     pub clock: Arc<dyn boss_clock_client::ClockClient>,
+    /// What every data read asks (backlog cda177ef). Not optional: a
+    /// read that runs without a policy client answers its caller
+    /// unasked, which is the defect this field closes.
+    pub policy: Arc<dyn PolicyClient>,
 }
 
 pub fn router<R: ShippingRepository + 'static>(state: ShippingApiState<R>) -> Router {
@@ -100,6 +108,35 @@ async fn health() -> Json<boss_core::startup::HealthResponse> {
     ))
 }
 
+/// Whether `user` may read shipments, or the response that refuses
+/// (backlog cda177ef). The three data reads asked nobody, so a Basic
+/// guest (the `visitor` role, granted nothing on `shipment`) read every
+/// shipment's destination, account, tracking number and contents.
+///
+/// Only a grant at scope `all` reads: a shipment has no owner, team or
+/// department, and these handlers implement no row predicate
+/// (`?account_id=` is the caller's query, not a limit on them), so a
+/// narrower grant is refused saying so rather than widened to every row
+/// or answered with an empty list that reads as "no shipments". A policy
+/// service that cannot answer refuses: a gate that cannot be asked is
+/// not a gate that passed.
+async fn read_shipments(policy: &dyn PolicyClient, user: &User) -> Result<(), Response> {
+    match policy.ask(user, controls::READ_SHIPMENT).await {
+        Ok(Decision::Allow { scope: Scope::All }) => Ok(()),
+        Ok(Decision::Allow { scope }) => Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "the shipping reads match no row to a narrower grant, so only read on shipment at \
+                 scope all reads them; this caller holds it at scope {}",
+                scope.to_db_string()
+            ),
+        )
+            .into_response()),
+        Ok(Decision::Deny { reason }) => Err((StatusCode::FORBIDDEN, reason).into_response()),
+        Err(e) => Err(e.into_response()),
+    }
+}
+
 #[derive(Deserialize)]
 struct StatusSummaryQuery {
     /// "outbound" | "inbound". Required — callers always want one side.
@@ -108,8 +145,12 @@ struct StatusSummaryQuery {
 
 async fn status_summary<R: ShippingRepository + 'static>(
     State(state): State<Arc<ShippingApiState<R>>>,
+    CurrentUser(user): CurrentUser,
     Query(q): Query<StatusSummaryQuery>,
 ) -> Response {
+    if let Err(refused) = read_shipments(state.policy.as_ref(), &user).await {
+        return refused;
+    }
     let requested = match q.direction.as_str() {
         "outbound" => ShipmentDirection::Outbound,
         "inbound" => ShipmentDirection::Inbound,
@@ -138,8 +179,12 @@ async fn status_summary<R: ShippingRepository + 'static>(
 
 async fn list_shipments<R: ShippingRepository + 'static>(
     State(state): State<Arc<ShippingApiState<R>>>,
+    CurrentUser(user): CurrentUser,
     Query(filter): Query<ListFilter>,
 ) -> Response {
+    if let Err(refused) = read_shipments(state.policy.as_ref(), &user).await {
+        return refused;
+    }
     let limit = filter.limit();
     let offset = filter.offset();
     match state
@@ -160,8 +205,12 @@ async fn list_shipments<R: ShippingRepository + 'static>(
 
 async fn get_shipment<R: ShippingRepository + 'static>(
     State(state): State<Arc<ShippingApiState<R>>>,
+    CurrentUser(user): CurrentUser,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(refused) = read_shipments(state.policy.as_ref(), &user).await {
+        return refused;
+    }
     match state.shipping.shipment_by_id(&id).await {
         Ok(Some(ship)) => Json(ship).into_response(),
         Ok(None) => (StatusCode::NOT_FOUND, format!("no shipment with ID {id}")).into_response(),
@@ -527,6 +576,7 @@ mod tests {
             publisher: None,
             classes_client: None,
             clock: Arc::new(boss_clock_client::WallClockClient),
+            policy: Arc::new(boss_policy_client::PermissivePolicyClient),
         })
     }
 
@@ -537,6 +587,7 @@ mod tests {
             publisher: None,
             classes_client: Some(classes),
             clock: Arc::new(boss_clock_client::WallClockClient),
+            policy: Arc::new(boss_policy_client::PermissivePolicyClient),
         })
     }
 

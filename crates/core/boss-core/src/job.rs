@@ -384,6 +384,49 @@ pub struct StepField {
     /// already meant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writer: Option<String>,
+    /// For a REQUIRED field: the explicitly declared values of a sibling
+    /// enum on the same step for which this field may be absent at done
+    /// (design 5415496a Q1, David 2026-11-27; backlog 7c0fd1e3). A
+    /// backlog item's `draft-design` requires `design_id`, and a draft
+    /// that finds the claim dead has no design to name, so the item sat
+    /// there with no honest exit. The exception is versioned registry
+    /// data: a row carries it from the version that declares it, and
+    /// every older version, which carries none, keeps its unconditional
+    /// requirement. An absent sibling, or any value not listed, keeps the
+    /// requirement too, so the exception can only be taken by naming it.
+    /// The workflow compiler (workflow_lint.rs) refuses one on an
+    /// optional field, on itself, or naming a value outside the sibling's
+    /// enum. None (the default) means always required when `required`,
+    /// which is what every field authored before this existed already
+    /// meant — and what an older reader that drops the key enforces, so
+    /// a reader behind the row fails closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optional_when: Option<OptionalWhen>,
+}
+
+/// The sibling-enum exception a required [`StepField`] may declare: it is
+/// optional at done when the step's `field` holds one of `values`.
+/// Strict, because a misspelt key here would silently declare no
+/// exception at all — or, read loosely, a different one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptionalWhen {
+    /// The sibling field on the same step, an enum (`a|b|c`).
+    pub field: String,
+    /// The members of that enum for which the requirement is lifted.
+    pub values: Vec<String>,
+}
+
+impl OptionalWhen {
+    /// Does `metadata` take this exception? Only a string member of the
+    /// declared set does: an absent sibling, another value or a
+    /// non-string keeps the field required.
+    pub fn holds(&self, metadata: &serde_json::Value) -> bool {
+        metadata
+            .get(self.field.as_str())
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| self.values.iter().any(|w| w == v))
+    }
 }
 
 impl StepField {
@@ -402,6 +445,7 @@ impl StepField {
             item_value_max_bytes: None,
             item_one_of: Vec::new(),
             writer: None,
+            optional_when: None,
         }
     }
 }

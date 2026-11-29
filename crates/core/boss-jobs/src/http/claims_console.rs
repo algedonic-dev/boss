@@ -3,6 +3,51 @@
 use super::*;
 
 #[derive(Deserialize, Default)]
+pub(super) struct CapacityQuery {
+    station: Option<String>,
+    as_of: Option<String>,
+    limit: Option<String>,
+    window: Option<String>,
+}
+
+/// Allocation room only. Every active claim and unreturned stock obligation
+/// participates; unlike the history console this response never pages totals.
+pub(super) async fn capacity<R: JobsRepository + 'static, B: EventBus + 'static>(
+    State(state): State<Arc<JobsApiState<R, B>>>,
+    CurrentUser(user): CurrentUser,
+    axum::extract::Query(query): axum::extract::Query<CapacityQuery>,
+) -> Response {
+    let predicate = match state.policy.scope_of(&user, controls::READ_JOB).await {
+        Ok(predicate) => predicate,
+        Err(error) => return error.into_response(),
+    };
+    if JobScope::from_predicate(&user, &predicate) != JobScope::All {
+        return (
+            StatusCode::FORBIDDEN,
+            "current reservation quantities require the existing full job-read scope",
+        )
+            .into_response();
+    }
+    if query.as_of.is_some() || query.limit.is_some() || query.window.is_some() {
+        return (StatusCode::BAD_REQUEST, "current reservation ledger reads are complete and current; as_of, limit and window are unsupported").into_response();
+    }
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        state.jobs.resource_occupancy(query.station.as_deref()),
+    )
+    .await
+    {
+        Ok(Ok(reading)) => Json(reading).into_response(),
+        Ok(Err(error)) => (StatusCode::SERVICE_UNAVAILABLE, error.to_string()).into_response(),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "current reservation ledger read deadline exceeded; no partial total",
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
 pub(super) struct WaitingQuery {
     pool: Option<String>,
 }
@@ -113,7 +158,10 @@ async fn subtree_of<R: JobsRepository + 'static, B: EventBus + 'static>(
         )
             .into_response()
     })?;
-    let nodes = crate::station_tree::subtree(&rows, station)
+    // Membership only: the names and ids below `station`. The automation
+    // rows only fill each node's machines, which this read never looks
+    // at, so it hands none rather than reading the agents registry.
+    let nodes = crate::station_tree::subtree(&rows, &[], station)
         .map_err(|why| (StatusCode::NOT_FOUND, why).into_response())?;
     let Some(top) = nodes.first() else {
         return Err((
@@ -200,7 +248,8 @@ async fn scoped_history<R: JobsRepository + 'static, B: EventBus + 'static>(
 }
 
 /// The claims read's answer shape: the 2 s deadline, Invalid 400,
-/// OutsideRetention 410, everything else a named 503.
+/// everything else a named 503. The 410 for a cut outside retention went
+/// with the historical read that was its only source (backlog 4bec011d).
 async fn answer<T: serde::Serialize>(
     read: impl std::future::Future<Output = Result<T, crate::claims_console::ClaimsError>>,
     trace: crate::claims_console::ReadTrace,
@@ -209,9 +258,6 @@ async fn answer<T: serde::Serialize>(
         Ok(Ok(reading)) => Json(reading).into_response(),
         Ok(Err(error @ crate::claims_console::ClaimsError::Invalid(_))) => {
             (StatusCode::BAD_REQUEST, error.to_string()).into_response()
-        }
-        Ok(Err(error @ crate::claims_console::ClaimsError::OutsideRetention(_))) => {
-            (StatusCode::GONE, error.to_string()).into_response()
         }
         Ok(Err(error)) => (StatusCode::SERVICE_UNAVAILABLE, error.to_string()).into_response(),
         Err(_) => (
@@ -267,7 +313,7 @@ pub(super) async fn read<R: JobsRepository + 'static, B: EventBus + 'static>(
             let now = state.claims_history_clock.now().await.now;
             observer.finish();
             history
-                .read_traced(None, hours, now, observer)
+                .read_traced(hours, now, observer)
                 .await
                 .map(|reading| narrow(reading, within, query.limit))
         },

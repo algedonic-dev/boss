@@ -1,0 +1,41 @@
+# ---------------------------------------------------------------------------
+# folding — the decided designs waiting to be folded into the decision
+# record (backlog 84d94505; design 47c74967 Q1, decided by David
+# 2026-11-28). Its address is /algedonic/engineering/design/folding,
+# derived from `parent` and stored nowhere.
+#
+# WHY. A design-doc's `fold` step is the record of the fold, and no station
+# held it: `design-decided` is the week's flow out of REVIEW, so it holds
+# settled designs too and never one that asked no question and skipped its
+# review. Measured 2026-11-28 22:30Z: 89 open designs at a ready fold, 33
+# of them on that board. What stood in front of people instead was a
+# backlog item per fold, filed by a rule this car retires. This row is the
+# fold queue, so station load reads how many are ready and how long the
+# oldest has waited, and the rule ready-folds-are-offered-as-one-batch-
+# hourly offers them in batches to the seat up this station's line.
+#
+# A GENERIC station of the tree, standing, a queue of Engineering's design
+# stage beside design-review and drafting. It allocates nothing: a fold run
+# borrows its robot slot up the line. The step still declares `at` design
+# (design-doc.toml), so a claim stands where it did.
+# To change this station, bump `version`; `id` never changes.
+# ---------------------------------------------------------------------------
+
+[[station]]
+name = "folding"
+version = 1
+status = "active"
+title = "Folding — decided designs waiting for the decision record"
+kind = "group"
+discipline = ["priority", "age"]
+id = "9d4596ef-2e43-427f-8444-f815370bb557"
+parent = "cc856b32-3667-4e70-b6cd-667f6fe89007"
+mode = "standing"
+
+[station.predicate]
+kind = "design-doc"
+status = "open"
+
+[station.predicate.step]
+slug = "fold"
+status_in = ["ready", "active"]

@@ -41,7 +41,7 @@ async function signedIn(page: Page, row: (r: Route) => Promise<void>): Promise<s
 
 test('a refused people row says the record could not be loaded — never "no matching employee"', async ({ page }) => {
   await signedIn(page, (r) => json(r, 'people store down', 503));
-  await page.goto('/');
+  await page.goto('/me');
 
   const home = page.locator(`.theme-exec ${FAILURE_MARKER}`);
   await expect(home).toHaveAttribute('role', 'alert');
@@ -57,7 +57,7 @@ test('a refused people row says the record could not be loaded — never "no mat
 
 test('control: an answered row is the operator, and the shell reads no roster for it', async ({ page }) => {
   const roster = await signedIn(page, (r) => json(r, EMP));
-  await page.goto('/');
+  await page.goto('/me');
 
   await expect(page.locator('.shell-user-name')).toHaveText('David');
   await expect(page.locator('.shell-sidebar-footer .load-failed')).toHaveCount(0);

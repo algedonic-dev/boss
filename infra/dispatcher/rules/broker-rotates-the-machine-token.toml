@@ -14,10 +14,13 @@
 # handler generates 32 bytes from the operating system's random source
 # and writes them only to the Secrets below.
 #
-# Fires when the SCOPE step of a rotate-a-credential packet about this
-# credential completes — opened ON it (subject_id) or naming it on the
-# scope step (`credential`), the two spellings every broker rule
-# matches. The handler then stages the value in `next` of
+# Fires when the SCOPE step of a rotate-a-credential packet opened ON
+# this credential completes (subject_id). Version 1 also matched a scope
+# step naming it in `credential`, a field any writer may edit until the
+# step completes, so a rotation of another credential could be pointed
+# at this one (backlog fb38a691).
+#
+# The handler then stages the value in `next` of
 # boss/boss-machine-token and boss-dev/boss-machine-token, waits until
 # every service port's machine gate accepts it, promotes it to
 # `current` (the old value moves to `previous`, still accepted), and
@@ -61,8 +64,9 @@ drain window. It adds no routing: it advances the very packet that
 fired it and spawns nothing. Self-issued, on the same protocol as the
 forge, tunnel, GitHub App and ops-runner rules (design 6805c764, car 3).
 """
+version = 2
 on_event = "step.done.credential-rotation"
-when = 'subject_id = "boss-machine-token" OR metadata.credential = "boss-machine-token"'
+when = 'subject_id = "boss-machine-token"'
 [[rule.do]]
 handler = "credential.rotate.self-issued"
 args = { secret_namespace = "\"boss\"", secret_name = "\"boss-machine-token\"", also_in_namespaces = "\"boss-dev\"", credential_id = "\"boss-machine-token\"", drain_minutes = "\"1440\"" }

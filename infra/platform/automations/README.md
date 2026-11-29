@@ -17,12 +17,16 @@ one until car 2's resolver.
 
 **Published by `boss-platform-workflow-seed`**, the same binary and the
 same start as the stations, step plugins, cadence and delivery policy —
-this directory is found as the sibling of `--seed-path`. INSERT-IF-ABSENT
-and nothing else: a row the deployment already holds is KEPT as it is
+this directory is found as the sibling of `--seed-path`. INSERT-IF-ABSENT,
+and one field placed: a row the deployment already holds is KEPT as it is
 (the instance is the truth, design e187198f), and the seed's report line
 names every declared field the live row differs on. So narrowing a role
 in a running instance survives every boot; changing one here changes only
-a fresh database.
+a fresh database. The exception is `station`, which is not authority but
+the tree's own data: a held row standing anywhere other than its file's
+`station` is PLACED there on the next start, with one `automation.placed`
+fact (backlog 096a4354; the rows that predate the column held none).
+Moving an automation to another station is an edit to its file here.
 
 ## Readers, and three rows narrower than they sign (2026-10-07)
 
@@ -120,9 +124,34 @@ tier changed, or which is gone, since the first answer.
 The seed treats the field like the others: inserted with a fresh row
 (and carried on its `automation.declared` fact), never stamped over a
 held row and never revoked by a bundle that omits it — the report line
-names `access_tier` when they differ. There is no door yet that records
-or revokes a tier on a held row; that is owed before any observer is
-qualified through one.
+names `access_tier` when they differ.
+
+**A held row's tier changes through one audited door** (backlog
+fdc9901d, design 308ccde1): `boss automations tier <id> auditor|none
+--why <text>`, over `POST /api/automations/{id}/tier`. It writes
+`access_tier` and no other column, in one transaction with its fact, and
+reads the row back; the pin
+`only_the_seed_and_the_tier_door_write_an_automation_tier` names any
+other writer. REVOKE (`none`) runs on the door alone and states
+`automation.tier.revoked`. RECORD (`auditor`) grants read authority, so
+it is a passkey act — approved on the website with the owner's passkey
+over a plan naming the row and its old and new tier. The approval is a
+`record-an-automation-tier` packet
+(`infra/platform/workflows/record-an-automation-tier.toml`): its
+`approve` step carries `automation_id`, `old_tier` and `new_tier`, and
+the owner's presence stamp signs exactly those words. The record names
+it, `boss automations tier <id> auditor --why <text> --approval
+<packet>`, and the door judges it from the record in the write's own
+transaction (`boss_jobs::agents::tier_approval`): approve completed
+`approved`, a presence stamp with its nonce by an approver the publish
+verb names, over the step's current shape and not voided, the plan equal
+to the request and the row. It then spends the approval
+(`automation_tier_approvals`, keyed by the packet) beside the write and
+its `automation.tier.recorded` fact, so one approval records one tier
+once; a record naming no approval, an unsigned or altered one, or a
+spent one writes nothing and states nothing (as of 2026-11-28, backlog
+fdc9901d). Granting a tier to a live row stays the owner's own act on
+the website; no agent signs it.
 
 ## Adding one
 

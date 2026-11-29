@@ -26,6 +26,83 @@ use boss_testing::{create_dir, feed_stdin, repo_root, scratch_dir, write_exec, w
 
 const DECLARATION: &str = "infra/cluster/talos/netboot.toml";
 
+#[test]
+fn a_join_mac_is_reserved_to_the_verified_platform_admin_signer() {
+    let workflow =
+        boss_jobs::seed_loader::load_workflows(boss_jobs::registry::platform_bundle_path())
+            .unwrap()
+            .into_iter()
+            .find(|w| w.kind == "join-a-node")
+            .unwrap();
+    let measure = workflow
+        .steps
+        .iter()
+        .find(|s| s.title == "authorize-netboot")
+        .unwrap();
+    assert_eq!(measure.kind, "sign-off");
+    let mac = measure
+        .fields
+        .iter()
+        .find(|f| f.name == "hardware_addr")
+        .unwrap();
+    assert_eq!(
+        mac.writer.as_deref(),
+        Some(boss_jobs::field_writer::SIGNER_WRITER)
+    );
+    assert_eq!(measure.sign_offs_required, ["platform-admin"]);
+    assert_eq!(
+        measure.audience,
+        Some(boss_jobs::audience::Audience::Role("platform-admin".into()))
+    );
+    let changed = boss_jobs::field_writer::reserved_keys_changed(
+        &measure.fields,
+        &serde_json::json!({}),
+        &serde_json::json!({"hardware_addr": FX_MAC_A}),
+    );
+    // A caller's asserted role/id never supplies a CredentialedCaller.
+    assert_eq!(
+        boss_jobs::field_writer::refused(&changed, None, None).len(),
+        1
+    );
+}
+
+#[test]
+fn netboot_protocols_keep_the_station_owner_and_legacy_readiness_join() {
+    let workflows =
+        boss_jobs::seed_loader::load_workflows(boss_jobs::registry::platform_bundle_path())
+            .unwrap();
+    for kind in ["join-a-node", "maintenance-netboot-allow"] {
+        let workflow = workflows.iter().find(|w| w.kind == kind).unwrap();
+        assert_eq!(
+            workflow.metadata["owner"], "9660c60f-eb47-4405-ae08-fcbb30c71e5f",
+            "{kind} keeps its station owner"
+        );
+        // The department reader still joins on this key (0fafa280,
+        // failed gate fffa16c6); owner does not replace that reader yet.
+        assert_eq!(workflow.metadata["department"], "it", "{kind}");
+    }
+}
+
+#[test]
+fn apply_requires_an_observed_netboot_retirement_before_configuration() {
+    let workflow =
+        boss_jobs::seed_loader::load_workflows(boss_jobs::registry::platform_bundle_path())
+            .unwrap()
+            .into_iter()
+            .find(|w| w.kind == "join-a-node")
+            .unwrap();
+    let apply = workflow.steps.iter().find(|s| s.title == "apply").unwrap();
+    assert!(
+        apply
+            .fields
+            .iter()
+            .any(|f| f.name == "netboot_retired" && f.required)
+    );
+    let procedure = apply.metadata_defaults["procedure"].as_str().unwrap();
+    assert!(procedure.contains("served boot.ipxe"));
+    assert!(procedure.contains("before applying"));
+}
+
 /// A fixture pair: never the real schematic, which lives in one file.
 const FX_SCHEMATIC: &str = "abababababababababababababababababababababababababababababababab";
 const FX_VERSION: &str = "v0.0.1";
@@ -77,6 +154,7 @@ fn netboot(args: &[&str], env: &[(&str, &Path)]) -> Command {
         "NETBOOT_FACTORY_URL",
         "NETBOOT_IPXE_DIR",
         "NETBOOT_DNSMASQ",
+        "NETBOOT_JOIN_SOURCE",
         "INSTALL_ETC",
         "INSTALL_SYSTEMCTL",
         "INSTALL_APT_GET",
@@ -91,6 +169,12 @@ fn netboot(args: &[&str], env: &[(&str, &Path)]) -> Command {
     }
     for (k, v) in env {
         c.env(k, v);
+        if *k == "NETBOOT_DECLARATION" {
+            let source = v.parent().unwrap().join("joins.json");
+            if source.exists() {
+                c.env("NETBOOT_JOIN_SOURCE", source);
+            }
+        }
     }
     c
 }
@@ -127,10 +211,49 @@ fn write_declaration_for(
         &format!(
             "# fixture\nschematic = \"{FX_SCHEMATIC}\"\nversion = \"{FX_VERSION}\"\n\
              kernel_sha256 = \"{kernel_sha}\"\ninitramfs_sha256 = \"{initramfs_sha}\"\n\
-             kernel_args = \"{args}\"\nnetboot_macs = \"{macs}\"\n"
+             kernel_args = \"{args}\"\n"
         ),
     );
+    write_join_fixture(dir, &macs.split_whitespace().collect::<Vec<_>>());
     p
+}
+
+fn write_join_fixture(dir: &Path, macs: &[&str]) {
+    use serde_json::json;
+    let mut reads = serde_json::Map::new();
+    reads.insert(
+        "/api/workflows/join-a-node".into(),
+        json!({
+            "kind":"join-a-node", "status":"active", "steps":[{
+                "title":"authorize-netboot", "audience":{"role":"platform-admin"},
+                "sign_offs_required":["platform-admin"],
+                "fields":[{"name":"hardware_addr", "writer":"signer"}]
+            }]
+        }),
+    );
+    let mut rows = Vec::new();
+    for (index, mac) in macs.iter().enumerate() {
+        let id = format!("00000000-0000-0000-0000-{:012x}", index + 1);
+        rows.push(json!({"id":id}));
+        reads.insert(
+            format!("/api/jobs/{id}"),
+            json!({
+                "id":id,"kind":"join-a-node","status":"open","steps":[{
+                    "spec_slug":"authorize-netboot","status":"completed","sign_offs_required":["platform-admin"],
+                    "fields":[{"name":"hardware_addr","writer":"signer"}],
+                    "metadata":{"authority_role":"platform-admin","decision":"approved","hardware_addr":mac}
+                },{"spec_slug":"apply","status":"pending"},{"spec_slug":"measure","status":"ready"}]
+            }),
+        );
+    }
+    reads.insert(
+        "/api/jobs?kind=join-a-node&status=open&limit=100&offset=0".into(),
+        json!({"total":rows.len(),"data":rows}),
+    );
+    write_file(
+        &dir.join("joins.json"),
+        &serde_json::to_string(&reads).unwrap(),
+    );
 }
 
 /// Two fixture NICs from the locally-administered range (the 02: bit set),
@@ -377,72 +500,64 @@ fn a_declaration_that_could_carry_an_ipxe_command_is_refused() {
 
 // ── who is answered (review bcff47dd N1, backlog 8cf6faf7) ───────────
 
-/// The allowlist is declared once, in the one declaration, and every
-/// address in it is one iPXE and dnsmasq read the same way. Empty is a
-/// legal value: it answers nobody.
+/// The static override is retired; parser/HTTP tests run in the gate too.
 #[test]
-fn the_allowlist_is_declared_once_and_every_mac_is_well_formed() {
-    let macs = declared("netboot_macs");
-    for m in macs.split(' ').filter(|m| !m.is_empty()) {
-        let parts: Vec<&str> = m.split(':').collect();
-        assert!(
-            parts.len() == 6
-                && parts.iter().all(|p| p.len() == 2
-                    && p.bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
-            "{DECLARATION} netboot_macs holds {m}, not a lowercase colon-separated MAC"
-        );
-    }
+fn the_static_allowlist_is_retired_and_the_packet_reader_is_exercised() {
+    assert!(!read(&repo_root().join(DECLARATION)).contains("netboot_macs"));
     let o = netboot(&["declared"], &[]).output().unwrap();
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     let out = String::from_utf8_lossy(&o.stdout).into_owned();
-    let want = format!("netboot_macs={macs}");
-    assert!(
-        out.lines().any(|l| l == want),
-        "`declared` prints {want}: {out}"
-    );
+    assert!(!out.contains("netboot_macs"), "{out}");
+    let o = Command::new("python3")
+        .arg("-I")
+        .arg(repo_root().join("infra/forge/netboot-allow_test.py"))
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
 }
 
 #[test]
-fn a_malformed_or_repeated_mac_is_refused() {
+fn malformed_macs_are_refused_singly_and_repeated_macs_are_deduplicated() {
     let dir = scratch_dir("netboot-bad-mac");
     for bad in [
-        // iPXE prints ${netX/mac} lowercase, so an uppercase entry would
-        // pass dnsmasq and never match the script's iseq.
-        "02:00:5E:10:00:01",
-        "02-00-5e-10-00-01",
         "02:00:5e:10:00",
         "02:00:5e:10:00:*",
         "02:00:5e:10:00:01  02:00:5e:10:00:02",
         " 02:00:5e:10:00:01",
         "02:00:5e:10:00:01,02:00:5e:10:00:02",
-        "02:00:5e:10:00:01 02:00:5e:10:00:01",
         "*",
     ] {
-        let decl = declaration_for(&dir, bad);
-        let o = netboot(&["declared"], &[("NETBOOT_DECLARATION", &decl)])
-            .output()
-            .unwrap();
-        assert_eq!(o.status.code(), Some(2), "{bad:?}: {}", text(&o));
-        assert!(text(&o).contains("netboot_macs"), "{bad:?}: {}", text(&o));
-    }
-    // A declaration that does not say who is answered is refused by name,
-    // never read as "everyone".
-    let p = dir.join("no-macs.toml");
-    let body = read(&declaration_for(&dir, ""));
-    write_file(
-        &p,
-        &body
-            .lines()
-            .filter(|l| !l.starts_with("netboot_macs"))
-            .map(|l| format!("{l}\n"))
-            .collect::<String>(),
-    );
-    let o = netboot(&["declared"], &[("NETBOOT_DECLARATION", &p)])
+        let decl = declaration_for(&dir, "");
+        write_join_fixture(&dir, &[bad, FX_MAC_B]);
+        let o = netboot(
+            &[
+                "render-dnsmasq",
+                FX_ADDR,
+                "/fixture/tftp",
+                "http://example.invalid/boot.ipxe",
+            ],
+            &[("NETBOOT_DECLARATION", &decl)],
+        )
         .output()
         .unwrap();
-    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
-    assert!(text(&o).contains("netboot_macs"), "{}", text(&o));
+        assert_eq!(o.status.code(), Some(0), "{bad:?}: {}", text(&o));
+        let conf = String::from_utf8_lossy(&o.stdout);
+        assert!(!dnsmasq_answers(&conf, FX_MAC_A), "{bad:?}: {conf}");
+        assert!(dnsmasq_answers(&conf, FX_MAC_B), "{bad:?}: {conf}");
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("refused"),
+            "{}",
+            text(&o)
+        );
+    }
+    let decl = declaration_for(&dir, "");
+    write_join_fixture(&dir, &["02-00-5E-10-00-01", FX_MAC_A]);
+    let conf = render_dnsmasq_for(&decl);
+    assert!(dnsmasq_answers(&conf, FX_MAC_A), "{conf}");
+    assert_eq!(
+        conf.lines().filter(|l| l.starts_with("dhcp-mac=")).count(),
+        1
+    );
 }
 
 fn render_dnsmasq_for(decl: &Path) -> String {
@@ -697,7 +812,14 @@ fn the_dnsmasq_config_is_proxy_dhcp_for_pxe_clients_only() {
 #[test]
 fn the_ipxe_script_boots_the_declared_pair_with_the_factorys_args() {
     let base = "http://192.0.2.15:8079";
-    let o = netboot(&["render-ipxe", base], &[]).output().unwrap();
+    let dir = scratch_dir("netboot-real-pair-fixture-join");
+    write_join_fixture(&dir, &[FX_MAC_A]);
+    let o = netboot(
+        &["render-ipxe", base],
+        &[("NETBOOT_JOIN_SOURCE", &dir.join("joins.json"))],
+    )
+    .output()
+    .unwrap();
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     let body = String::from_utf8_lossy(&o.stdout).into_owned();
     let lines: Vec<&str> = body
@@ -712,14 +834,9 @@ fn the_ipxe_script_boots_the_declared_pair_with_the_factorys_args() {
     // The gate first: each declared MAC jumps to the boot, every other
     // NIC exits to the firmware's next boot device (its disk).
     let mut want: Vec<String> = vec!["#!ipxe".to_string()];
-    want.extend(
-        declared("netboot_macs")
-            .split(' ')
-            .filter(|m| !m.is_empty())
-            .map(|m| format!("iseq ${{netX/mac}} {m} && goto talos ||")),
-    );
+    want.push(format!("iseq ${{netX/mac}} {FX_MAC_A} && goto talos ||"));
     want.extend([
-        "echo BOSS netboot: ${netX/mac} is not declared in infra/cluster/talos/netboot.toml - exiting to the next boot device".to_string(),
+        "echo BOSS netboot: ${netX/mac} has no protected open node join - exiting to the next boot device".to_string(),
         "exit".to_string(),
         ":talos".to_string(),
     ]);
@@ -939,7 +1056,7 @@ impl Forge {
         write_exec(
             &dir.join("bin/systemctl"),
             &format!(
-                "#!/bin/sh\necho \"$*\" >> '{}'\n[ \"$1\" = is-active ] && echo active\nexit 0\n",
+                "#!/bin/sh\nif [ -e /proc/self/fd/9 ]; then echo 'lock descriptor inherited by child' >&2; exit 99; fi\necho \"$*\" >> '{}'\n[ \"$1\" = is-active ] && echo active\nexit 0\n",
                 dir.join("systemctl.log").display()
             ),
         );
@@ -958,9 +1075,17 @@ impl Forge {
     }
 
     fn ensure(&self) -> Output {
+        self.run("ensure")
+    }
+
+    fn run(&self, verb: &str) -> Output {
+        self.command(verb).output().unwrap()
+    }
+
+    fn command(&self, verb: &str) -> Command {
         let d = &self.dir;
         netboot(
-            &["ensure"],
+            &[verb],
             &[
                 ("INSTALL_ETC", &d.join("etc")),
                 ("INSTALL_SYSTEMCTL", &d.join("bin/systemctl")),
@@ -974,8 +1099,6 @@ impl Forge {
                 ("BOSS_RUN_SUMMARY_FILE", &d.join("summary.json")),
             ],
         )
-        .output()
-        .unwrap()
     }
 
     fn systemctl(&self) -> String {
@@ -989,7 +1112,12 @@ fn ensure_converges_a_scratch_forge_and_restarts_only_on_change() {
     let o = f.ensure();
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     let nb = f.dir.join("netboot");
-    for unit in ["forge-netboot-dhcp.service", "forge-netboot-http.service"] {
+    for unit in [
+        "forge-netboot-dhcp.service",
+        "forge-netboot-http.service",
+        "forge-netboot-allow.service",
+        "forge-netboot-allow.timer",
+    ] {
         assert_eq!(
             read(&f.dir.join("etc").join(unit)),
             read(&repo_root().join("infra/forge").join(unit)),
@@ -1048,7 +1176,7 @@ fn ensure_converges_a_scratch_forge_and_restarts_only_on_change() {
     let summary = read(&f.dir.join("summary.json"));
     assert!(summary.contains("netboot"), "{summary}");
     assert!(
-        summary.contains("answering 0 declared MAC(s)"),
+        summary.contains("answering 0 protected packet MAC(s)"),
         "the converge says who it answers: {summary}"
     );
 
@@ -1067,6 +1195,119 @@ fn ensure_converges_a_scratch_forge_and_restarts_only_on_change() {
         log.contains("enable --now forge-netboot-http.service"),
         "{log}"
     );
+}
+
+#[test]
+fn allow_refresh_retires_applied_macs_and_a_dark_source_clears_the_last_answer() {
+    let f = Forge::new("netboot-allow-refresh", |dir| {
+        declaration_for(dir, FX_MAC_A)
+    });
+    let o = f.ensure();
+    assert!(o.status.success(), "{}", text(&o));
+    let conf = f.dir.join("netboot/dnsmasq.conf");
+    let ipxe = f.dir.join("netboot/boot.ipxe");
+    assert!(dnsmasq_answers(&read(&conf), FX_MAC_A));
+    write_join_fixture(&f.dir, &[FX_MAC_B]);
+    let o = f.run("allow");
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(!dnsmasq_answers(&read(&conf), FX_MAC_A));
+    assert!(dnsmasq_answers(&read(&conf), FX_MAC_B));
+    assert!(!ipxe_boots(&read(&ipxe), FX_MAC_A));
+    assert!(ipxe_boots(&read(&ipxe), FX_MAC_B));
+    let log = f.systemctl();
+    assert!(
+        log.rfind("restart forge-netboot-http.service").unwrap()
+            < log.rfind("restart forge-netboot-dhcp.service").unwrap(),
+        "HTTP must adopt the script first: restarting it stops DHCP through BindsTo, so DHCP starts last:\n{log}"
+    );
+    std::fs::remove_file(f.dir.join("systemctl.log")).unwrap();
+    let o = f.run("allow");
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(!f.systemctl().contains("restart"), "{}", f.systemctl());
+
+    let source = f.dir.join("joins.json");
+    let mut reads: serde_json::Value = serde_json::from_str(&read(&source)).unwrap();
+    reads["/api/jobs/00000000-0000-0000-0000-000000000001"]["steps"][1]["status"] = "active".into();
+    write_file(&source, &serde_json::to_string(&reads).unwrap());
+    let o = f.run("allow");
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(!dnsmasq_answers(&read(&conf), FX_MAC_B));
+    assert!(!ipxe_boots(&read(&ipxe), FX_MAC_B));
+
+    write_join_fixture(&f.dir, &[FX_MAC_B]);
+    assert!(f.run("allow").status.success());
+    assert!(dnsmasq_answers(&read(&conf), FX_MAC_B));
+    write_file(&source, "{}");
+    let o = f.run("allow");
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert!(!dnsmasq_answers(&read(&conf), FX_MAC_B));
+    assert!(!ipxe_boots(&read(&ipxe), FX_MAC_B));
+    let summary = read(&f.dir.join("summary.json"));
+    assert!(summary.contains("down"), "{summary}");
+}
+
+#[test]
+fn a_refresh_reads_authorization_after_acquiring_the_shared_lock() {
+    let f = Forge::new("netboot-serialized-read", |dir| {
+        declaration_for(dir, FX_MAC_A)
+    });
+    let o = f.ensure();
+    assert!(o.status.success(), "{}", text(&o));
+    let real_flock = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("flock"))
+        .find(|file| file.is_file())
+        .unwrap();
+    let mut holder = Command::new(&real_flock)
+        .arg(f.dir.join("netboot/.allow.lock"))
+        .args(["sh", "-c", "printf 'held\\n'; read release"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(holder.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line, "held\n");
+    let reached = f.dir.join("lock-reached");
+    write_exec(
+        &f.dir.join("bin/flock"),
+        "#!/bin/sh\n: > \"$NETBOOT_TEST_LOCK_REACHED\"\nexec \"$NETBOOT_TEST_REAL_FLOCK\" \"$@\"\n",
+    );
+    let mut path = vec![f.dir.join("bin")];
+    path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let mut refresh = f
+        .command("allow")
+        .env("PATH", std::env::join_paths(path).unwrap())
+        .env("NETBOOT_TEST_REAL_FLOCK", &real_flock)
+        .env("NETBOOT_TEST_LOCK_REACHED", &reached)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !reached.exists() {
+        if std::time::Instant::now() > until || refresh.try_wait().unwrap().is_some() {
+            feed_stdin(&mut holder, b"release\n");
+            holder.wait().unwrap();
+            let o = refresh.wait_with_output().unwrap();
+            panic!("refresh did not reach its lock: {}", text(&o));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // The refresh has reached the real held lock. Change authorization
+    // before releasing it: a cached pre-lock read would still serve A.
+    write_join_fixture(&f.dir, &[FX_MAC_B]);
+    feed_stdin(&mut holder, b"release\n");
+    assert!(holder.wait().unwrap().success());
+    let o = refresh.wait_with_output().unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let conf = read(&f.dir.join("netboot/dnsmasq.conf"));
+    let ipxe = read(&f.dir.join("netboot/boot.ipxe"));
+    assert!(!dnsmasq_answers(&conf, FX_MAC_A), "{conf}");
+    assert!(dnsmasq_answers(&conf, FX_MAC_B), "{conf}");
+    assert!(!ipxe_boots(&ipxe, FX_MAC_A), "{ipxe}");
+    assert!(ipxe_boots(&ipxe, FX_MAC_B), "{ipxe}");
 }
 
 #[test]

@@ -42,6 +42,7 @@
 
 use crate::registry::{StepSpec, WorkflowSpec};
 use boss_core::job::{Assurance, StepStatus};
+use boss_expr::{BinaryOp, Expr};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Why a version pair is not automatically convertible. Each names the
@@ -93,6 +94,10 @@ pub enum Bites {
     /// so the target's predicate is simply the one they are walked by
     /// (backlog 4c6b4b74). A step the packet does not carry bites.
     IfPastPending,
+    /// Removing trailing readiness conjuncts preserves the opening
+    /// predicate of an ordinary ready or active step. A completed row
+    /// retains its admission judgment, and a missing row needs review.
+    IfCompletedOrMissing,
     /// Structural: the packet cannot be walked either way.
     Always,
 }
@@ -132,13 +137,6 @@ impl Obstacle {
     fn step_past(slug: &str, reason: impl Into<String>) -> Self {
         Self {
             bites: Bites::IfPacketPast,
-            ..Self::step(slug, reason)
-        }
-    }
-    /// A changed predicate: harmless until the step has opened.
-    fn step_if_opened(slug: &str, reason: impl Into<String>) -> Self {
-        Self {
-            bites: Bites::IfPastPending,
             ..Self::step(slug, reason)
         }
     }
@@ -268,6 +266,9 @@ pub fn convertibility_for_packet(
             (Some(slug), Bites::IfNotDone) => !done.contains(slug.as_str()),
             (Some(slug), Bites::IfPacketPast) => past(slug),
             (Some(slug), Bites::IfPastPending) => past_pending(slug),
+            (Some(slug), Bites::IfCompletedOrMissing) => {
+                matches!(at.get(slug), None | Some(StepStatus::Completed))
+            }
         })
         .cloned()
         .collect();
@@ -474,27 +475,17 @@ pub fn convertibility(from: &WorkflowSpec, to: &WorkflowSpec) -> Convertibility 
             ));
         }
 
-        // The predicate decides when a step becomes ready. Editing it
-        // can un-ready a ready step or re-ready a completed one. A
-        // WEAKER predicate is genuinely safe. One bounded proof is
-        // P -> P OR X: the parser preserves P as the exact left branch,
-        // including evaluation order and short-circuiting (efacdfdd).
-        // Other implication claims are referred rather than guessed
-        // — for a step that has OPENED. One still pending or skipped is
-        // re-derived under the target by the re-pin, so for it the
-        // question of implication never arises (backlog 4c6b4b74:
-        // every backlog-item stuck at `measure` on v2-v11 was refused
-        // here on steps that had never been ready).
-        if f.ready_when != t.ready_when && !preserves_left_or_branch(&f.ready_when, &t.ready_when) {
-            obstacles.push(Obstacle::step_if_opened(
-                slug,
-                format!(
-                    "`ready_when` changed ({} -> {}) — this check does not \
-                     prove one predicate implies the other, so it refers \
-                     rather than assumes",
-                    f.ready_when, t.ready_when
-                ),
-            ));
+        if let Some((bites, reason)) = readiness_change_obstacle(f, t) {
+            obstacles.push(Obstacle {
+                bites,
+                ..Obstacle::step(
+                    slug,
+                    format!(
+                        "`ready_when` changed ({} -> {}) — {reason}",
+                        f.ready_when, t.ready_when
+                    ),
+                )
+            });
         }
 
         // Authority. Widening is the loosening we expect most often:
@@ -574,14 +565,54 @@ pub fn convertibility(from: &WorkflowSpec, to: &WorkflowSpec) -> Convertibility 
     }
 }
 
-/// Parentheses and whitespace disappear in the shared expression AST.
-/// Keep the old expression on the LEFT: X OR P could fail evaluating X
-/// before reaching P. Parse failures and every other rewrite stay unknown.
-fn preserves_left_or_branch(before: &str, after: &str) -> bool {
-    let (Ok(before), Ok(after)) = (boss_expr::parse(before), boss_expr::parse(after)) else {
-        return false;
-    };
-    matches!(after, boss_expr::Expr::BinaryOp(boss_expr::BinaryOp::Or, left, _) if *left == before)
+/// Classify only readiness changes. Completion evidence and authority
+/// have their own obstacles. The re-pin re-derives pending and skipped
+/// rows under the target (4c6b4b74).
+fn readiness_change_obstacle(before: &StepSpec, after: &StepSpec) -> Option<(Bites, &'static str)> {
+    if before.ready_when == after.ready_when {
+        return None;
+    }
+    if let (Ok(old), Ok(new)) = (
+        boss_expr::parse(&before.ready_when),
+        boss_expr::parse(&after.ready_when),
+    ) {
+        // P -> P OR X OR Y evaluates the old tree first (c58d87bd).
+        if has_left_prefix(&new, &old, BinaryOp::Or) {
+            return None;
+        }
+        // P AND X AND Y -> P keeps the exact evaluated prefix
+        // (3b0e241a). When the old predicate was true, P was already
+        // evaluated successfully as true before any removed term.
+        if before.terminal.is_none()
+            && after.terminal.is_none()
+            && has_left_prefix(&old, &new, BinaryOp::And)
+        {
+            return Some((
+                Bites::IfCompletedOrMissing,
+                "removing trailing conjuncts preserves a ready or active row. A \
+                 completed or missing row needs review",
+            ));
+        }
+    }
+    Some((
+        Bites::IfPastPending,
+        "this check does not prove one predicate implies the other, so it refers rather than assumes",
+    ))
+}
+
+/// Walk the exact left chain. An insertion, reorder or parse failure
+/// cannot be treated as an equivalent evaluation prefix.
+fn has_left_prefix(mut expression: &Expr, prefix: &Expr, operator: BinaryOp) -> bool {
+    while let Expr::BinaryOp(op, left, _) = expression {
+        if *op != operator {
+            break;
+        }
+        if left.as_ref() == prefix {
+            return true;
+        }
+        expression = left;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1028,6 +1059,125 @@ mod tests {
                 "{build:?} retains its exact predicate"
             );
         }
+    }
+
+    #[test]
+    fn multiple_appended_or_branches_keep_the_old_evaluation_prefix() {
+        let mut build = step("build");
+        let triage = "(steps.triage.done AND steps.triage.metadata.disposition = \"build\")";
+        let review =
+            "(steps.design-review.done AND steps.design-review.metadata.verdict = \"approved\")";
+        let measure = "(steps.measure.done AND steps.measure.metadata.disposition = \"build\")";
+        let draft =
+            "(steps.draft-design.done AND steps.draft-design.metadata.disposition = \"recorded\")";
+        build.ready_when = format!("{triage} OR {review}");
+        let before = wf(vec![build.clone()]);
+        build.ready_when = format!("{triage} OR {review} OR {measure} OR {draft}");
+        let appended = wf(vec![build.clone()]);
+        build.ready_when = format!("{triage} OR {measure} OR {review} OR {draft}");
+        let interleaved = wf(vec![build]);
+
+        for status in [StepStatus::Ready, StepStatus::Active, StepStatus::Completed] {
+            let at = standing(&[("build", status)]);
+            assert!(
+                !convertibility_for_packet(&before, &interleaved, &at).is_automatic(),
+                "an interleaved arm can run before an original arm"
+            );
+            assert_eq!(
+                convertibility_for_packet(&before, &appended, &at),
+                Convertibility::Automatic,
+                "the original prefix runs first for {status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn removing_trailing_conjuncts_preserves_the_left_evaluation_prefix() {
+        let mut build = step("build");
+        let left = "(steps.triage.done OR steps.design-review.done)";
+        let route = "job.metadata.route = \"build\"";
+        build.ready_when = format!("{left} AND {route} AND steps.measure.done");
+        let before = wf(vec![build.clone()]);
+
+        for predicate in [left.to_string(), format!("({left} AND {route})")] {
+            build.ready_when = predicate;
+            let after = wf(vec![build.clone()]);
+            for status in [StepStatus::Ready, StepStatus::Active] {
+                assert_eq!(
+                    convertibility_for_packet(&before, &after, &standing(&[("build", status)])),
+                    Convertibility::Automatic,
+                    "{} retains an exact left AND prefix for {status:?}",
+                    build.ready_when
+                );
+            }
+        }
+
+        for predicate in [
+            format!("{left} AND steps.measure.done"),
+            format!("{route} AND {left}"),
+            format!("{left} AND"),
+        ] {
+            build.ready_when = predicate;
+            let after = wf(vec![build.clone()]);
+            let verdict = convertibility_for_packet(
+                &before,
+                &after,
+                &standing(&[("build", StepStatus::Active)]),
+            );
+            assert!(
+                verdict.obstacles().iter().any(|obstacle| {
+                    obstacle.step.as_deref() == Some("build")
+                        && obstacle.reason.contains("ready_when")
+                }),
+                "{} does not keep the evaluation prefix: {verdict:?}",
+                build.ready_when
+            );
+        }
+    }
+
+    #[test]
+    fn removing_trailing_conjuncts_keeps_independent_conversion_obstacles() {
+        let mut build = step("build");
+        build.ready_when = "steps.triage.done AND steps.measure.done".into();
+        let mut before = wf(vec![build.clone()]);
+        build.ready_when = "steps.triage.done".into();
+        let mut after = wf(vec![build]);
+        for at in [standing(&[]), standing(&[("build", StepStatus::Completed)])] {
+            let verdict = convertibility_for_packet(&before, &after, &at);
+            assert!(
+                verdict
+                    .obstacles()
+                    .iter()
+                    .any(|o| o.reason.contains("ready_when")),
+                "{verdict:?}"
+            );
+        }
+
+        let active = standing(&[("build", StepStatus::Active)]);
+        after.steps[0].authority_role = Some("reviewer".into());
+        let verdict = convertibility_for_packet(&before, &after, &active);
+        assert!(
+            verdict
+                .obstacles()
+                .iter()
+                .any(|o| o.reason.contains("authority narrowed")),
+            "{verdict:?}"
+        );
+        after.steps[0].authority_role = None;
+
+        let terminal = Terminal {
+            outcome: "closed".into(),
+        };
+        before.steps[0].terminal = Some(terminal.clone());
+        after.steps[0].terminal = Some(terminal);
+        let verdict = convertibility_for_packet(&before, &after, &active);
+        assert!(
+            verdict
+                .obstacles()
+                .iter()
+                .any(|o| o.reason.contains("ready_when")),
+            "{verdict:?}"
+        );
     }
 
     #[test]

@@ -37,8 +37,8 @@ impl TenantPublishes for PgTenantPublishes {
             .map_err(|e| storage("opening the tenant publish stamp transaction", e))?;
         sqlx::query(
             "INSERT INTO tenant_publishes \
-             (tenant_id, published_at, published_by, boss_commit, took, writes) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
+             (tenant_id, published_at, published_by, boss_commit, took, writes, tenant_sha) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(&stamp.tenant_id)
         .bind(stamp.published_at)
@@ -46,6 +46,7 @@ impl TenantPublishes for PgTenantPublishes {
         .bind(&stamp.boss_commit)
         .bind(&stamp.took)
         .bind(stamp.writes)
+        .bind(&stamp.tenant_sha)
         .execute(&mut *tx)
         .await
         .map_err(|e| storage("recording the stamp in tenant_publishes", e))?;

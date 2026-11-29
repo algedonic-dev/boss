@@ -115,6 +115,16 @@ const SPAWNS_NOTHING_ON_PURPOSE: &[(&str, &str)] = &[
          roster, spawning no packet is.",
     ),
     (
+        "board-lock-starvation-is-alarmed",
+        "runs `cadence.board_lock_alarm`, which reads the queue-depth boarding cadences' \
+         newest firing records and files an urgent backlog-item ONLY when N consecutive \
+         boards found the conductor lock held with the dock at threshold (30590b0d). On a \
+         tick where boards ran or the dock was below threshold it files NOTHING, which is \
+         the healthy reading; its alarms are backlog-items keyed by `board_lock_rule`, not \
+         a packet kind a sweep could count, and a refused read is an error on the \
+         dispatcher's firing record.",
+    ),
+    (
         SWEEP_RULE,
         "IS the sweep. Its own firing leaves no packet of a kind — its findings are \
          backlog-items keyed by cadence, and a silence in the sweep itself is the gap \
@@ -224,6 +234,21 @@ const SPAWNS_NOTHING_ON_PURPOSE: &[(&str, &str)] = &[
          produces NOTHING, and that zero is the healthy reading.",
     ),
     (
+        "agent-run-dies-when-briefed-never-finishes",
+        "runs `jobs.age_out_step` on an agent-run left at `briefed` with `building` pending \
+         (backlog 130ecb26), ending it on its `died` terminal: the same silence bound as the \
+         building clock, aimed at a run whose build never opened. It files nothing: it \
+         CLOSES packets a dispatch opened, so on an hour with no half-open run it produces \
+         NOTHING, and that zero is the healthy reading.",
+    ),
+    (
+        "an-abandoned-step-is-reclaimed-when-its-unbriefed-run-died",
+        "runs `jobs.reclaim_abandoned_step` for a run that died at `briefed` (backlog \
+         130ecb26), a bound after the death rule above: it puts the work back where the \
+         claim took it from and files nothing, so on an hour with no such dead run it \
+         produces NOTHING, and that zero is the healthy reading.",
+    ),
+    (
         "a-red-gate-returns-the-build-to-its-station",
         "runs `jobs.reclaim_abandoned_step` for a run whose `verdict` a red gate ended \
          `refused` (backlog 2b927025): it puts the item's build back at its station, carrying \
@@ -231,13 +256,36 @@ const SPAWNS_NOTHING_ON_PURPOSE: &[(&str, &str)] = &[
          NOTHING, and that zero is the healthy reading.",
     ),
     (
+        "a-refused-run-returns-its-step-to-its-station",
+        "runs `jobs.reclaim_abandoned_step` for a run whose `building` ended `refused` \
+         (backlog dd49f300): it puts the step back at its station, carrying the run's report, \
+         and files nothing, so on a tick with no refused run holding a step it produces \
+         NOTHING, and that zero is the healthy reading.",
+    ),
+    (
         "an-urgent-item-is-released-when-unrun-and-rescoped-when-long",
         "runs `jobs.urgent_item_watch`, which releases an urgent item's build claimed with no \
-         open agent-run and no car in flight past its bound, and files one alarm per urgent \
-         item that has run for days without converging (backlog 9788e22d). On an hour with \
-         neither it produces NOTHING, and that zero is the healthy reading; what it files is an \
-         alarm keyed by item, not a packet of a kind a sweep could count, and what it releases \
-         goes back to a queue rather than becoming a packet.",
+         open agent-run and no car in flight past its bound (backlog 9788e22d), and records a \
+         rescope request on an unanswered urgent item that has run for days without converging \
+         (design 47c74967 D2). On an hour with neither it produces NOTHING, and that zero is the \
+         healthy reading. Its request is metadata on the item and a released step returns to its queue.",
+    ),
+    (
+        "untriaged-backlog-is-nominated-to-its-seat-hourly",
+        "runs `jobs.nominate_untriaged_batch`, which nominates the oldest backlog items whose \
+         triage step is ready and held by nobody to the one agent seated at the backlog's \
+         owning station, topping that seat's held triage steps up to the declared batch \
+         (backlog 69461314). It opens no packet: it writes an assignee on existing steps, and \
+         an hour with the seat's batch full or no item untriaged writes NOTHING, which is the \
+         healthy reading.",
+    ),
+    (
+        "ready-folds-are-offered-as-one-batch-hourly",
+        "runs `jobs.offer_ready_batch`, which nominates up to ten ready design folds to the \
+         seat that holds the folding station's work, when five are ready or the oldest has \
+         waited seven days (backlog 84d94505). It opens no packet: it writes an assignee on \
+         existing steps, and an hour with too few ready or the seat's batch still standing \
+         writes NOTHING, which is the healthy reading.",
     ),
     (
         "an-idle-actor-holding-urgent-nominations-is-alarmed",
@@ -271,8 +319,8 @@ const SPAWNS_NOTHING_ON_PURPOSE: &[(&str, &str)] = &[
     (
         "agent-held-real-work-is-watched-hourly",
         "runs `jobs.agent_step_overdue`, which files one urgent backlog-item alarm per step \
-         held by an agent past the wait its workflow declares on the rule's args (backlog \
-         078ddcb0), and withdraws it once the step no longer waits. On an hour with no late \
+         held by an agent past the duration_hours its pinned workflow version declares, else \
+         the rule's stated default (backlogs 078ddcb0, 82007279), and withdraws it once the step no longer waits. On an hour with no late \
          step it produces NOTHING, and that zero is the healthy reading; what it files is an \
          alarm keyed by step, not a packet of a kind a sweep could count. It is itself the \
          watch on work no event reports as late.",
@@ -285,6 +333,13 @@ const SPAWNS_NOTHING_ON_PURPOSE: &[(&str, &str)] = &[
          hour with no late unheld review it produces NOTHING, and that zero is the healthy \
          reading; what it files is an alarm keyed by station, not a packet of a kind a sweep \
          could count. It is itself the watch on a claim no event reports as missing.",
+    ),
+    (
+        "an-old-held-review-backlog-is-alarmed",
+        "runs `jobs.held_review_age_watch` for the oldest outstanding head-bound pre-board \
+         review past the factory's age bound (backlog 3eb9526b). A tick with no such wait \
+         produces nothing. The observation files an alarm for the seated coordinator and \
+         leaves the review, car and gate alone.",
     ),
     (
         "a-factory-idle-past-an-hour-alarms-the-owner",
@@ -305,6 +360,15 @@ const SPAWNS_NOTHING_ON_PURPOSE: &[(&str, &str)] = &[
          `publish-to-github-daily` already declares as a cadence on the same mirror, so the \
          sweep already counts them there; a second declaration of that identity would be \
          the same cadence measured twice.",
+    ),
+    (
+        "an-earlier-retro-is-superseded-by-the-next-daily",
+        "runs `jobs.supersede_by_next`, which merges the supersession keys onto an open retro \
+         once a newer one stands on its Subject (design 47c74967 Q4, backlog 21679131). It \
+         opens no packet, and a day with no earlier retro open writes NOTHING, which is the \
+         healthy reading. The retros themselves are `department-retros-weekly`'s cadence, \
+         already on the roster; a refused read or write is an error on the dispatcher's \
+         firing record.",
     ),
     (
         "every-control-has-a-real-person-hourly",

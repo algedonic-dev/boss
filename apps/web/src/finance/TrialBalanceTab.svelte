@@ -3,7 +3,7 @@
   //
   // Three nested tables: trial balance (by account), drill-down (entries
   // touching a selected account), entry detail (lines + fact payload).
-  // Plus the Periods panel with lock/unlock buttons.
+  // Period changes run on their reviewed packets.
 
   import Section from '@boss/web-kit/ui/Section.svelte';
   import EntityLink from '@boss/web-kit/ui/EntityLink.svelte';
@@ -18,14 +18,12 @@
   import { shortId } from '../data/ids';
   import {
     formatUsd,
-    lockPeriod,
     loadEntriesForAccount,
     loadEntryDetail,
     loadEntryIdForFact,
     loadPeriods,
     loadTrialBalance,
     reverseEntry,
-    unlockPeriod,
     type LedgerEntry,
     type LedgerEntryDetail,
     type Period,
@@ -36,6 +34,8 @@
   import { financeOffersWrite } from './readOnly';
   import { permission } from '@boss/web-kit/session/permission.svelte';
   import { listView, okRead, type ReadState } from '../data/readState';
+  import { appToday } from '@boss/web-kit/sim-clock';
+  import { fileReopening, loadPeriodPackets, reopeningEnvelope, type PeriodPackets } from './periodPackets';
   import AccountDrillDown from './AccountDrillDown.svelte';
   import EntryDetail from './EntryDetail.svelte';
 
@@ -95,15 +95,29 @@
   let tbTick = $state(0);
   let periodsTick = $state(0);
 
-  // The read-only floor (backlog 432f0eb4) AND policy's answer for the
-  // session user on the ledger's own period questions (9dad102c): Lock
-  // is Close on `ledger-period`, Unlock is Update on it (boss-ledger
-  // http/periods.rs). Hidden until an Allow arrives; the server's 403
-  // stays the authority.
-  const mayLock = permission('close', 'ledger-period');
-  const mayUnlock = permission('update', 'ledger-period');
-  let offerLock = $derived(financeOffersWrite(session, mayLock.value));
-  let offerUnlock = $derived(financeOffersWrite(session, mayUnlock.value));
+  const mayRequest = permission('create', 'job');
+  let offerRequest = $derived(financeOffersWrite(session, mayRequest.value));
+  let packetRead = $state<PeriodPackets>({ protocols: [], packets: [] });
+  let packetError = $state<string | null>(null);
+  let packetsLoading = $state(true);
+  let reopenReasons = $state<Record<string, string>>({});
+  let filedRequests = $state<Record<string, string>>({});
+  let reopenProtocol = $derived(packetRead.protocols.filter(row => row.action === 'reopen'));
+
+  $effect(() => {
+    void periodsTick;
+    let cancelled = false;
+    packetsLoading = true;
+    packetError = null;
+    loadPeriodPackets().then(result => {
+      if (!cancelled) packetRead = result;
+    }).catch(error => {
+      if (!cancelled) packetError = String(error);
+    }).finally(() => {
+      if (!cancelled) packetsLoading = false;
+    });
+    return () => { cancelled = true; };
+  });
 
   $effect(() => {
     const a = asOf;
@@ -169,28 +183,14 @@
   let periodBusy = $state<Record<string, boolean>>({});
   let periodError = $state<Record<string, string | null>>({});
 
-  async function doLock(p: Period): Promise<void> {
+  async function requestReopening(p: Period): Promise<void> {
     periodBusy = { ...periodBusy, [p.id]: true };
     periodError = { ...periodError, [p.id]: null };
     try {
-      await lockPeriod(p.id);
-      refreshAll();
-    } catch (e) {
-      periodError = { ...periodError, [p.id]: String(e) };
-    } finally {
-      periodBusy = { ...periodBusy, [p.id]: false };
-    }
-  }
-
-  async function doUnlock(p: Period): Promise<void> {
-    const ok = window.confirm(
-      `Unlock ${p.starts_on}? Clears the lock + checksum and allows new entries in this period again.`,
-    );
-    if (!ok) return;
-    periodBusy = { ...periodBusy, [p.id]: true };
-    periodError = { ...periodError, [p.id]: null };
-    try {
-      await unlockPeriod(p.id);
+      const protocol = reopenProtocol[0];
+      if (packetError || packetsLoading || reopenProtocol.length !== 1 || !protocol) throw new Error('The reopening protocol cannot be read uniquely');
+      const id = await fileReopening(reopeningEnvelope(protocol, p, reopenReasons[p.id] ?? '', appToday()));
+      filedRequests = { ...filedRequests, [p.id]: id };
       refreshAll();
     } catch (e) {
       periodError = { ...periodError, [p.id]: String(e) };
@@ -371,7 +371,7 @@
               <th class="r">Credits</th>
               <th>Locked by</th>
               <th>Checksum</th>
-              <th></th>
+              <th>Period packets</th>
             </tr>
           </thead>
           <tbody>
@@ -391,21 +391,32 @@
                   {shortChecksum(p) || '—'}
                 </td>
                 <td class="r">
-                  {#if p.status === 'open' && offerLock}
-                    <button type="button" disabled={periodBusy[p.id]} onclick={() => doLock(p)}>
-                      Lock
-                    </button>
-                  {:else if p.status !== 'open' && offerUnlock}
-                    <button
-                      type="button"
-                      class="secondary"
-                      disabled={periodBusy[p.id]}
-                      onclick={() => doUnlock(p)}
-                    >
-                      Unlock
-                    </button>
+                  {#if packetsLoading}
+                    <span>Loading period packets…</span>
+                  {:else if packetError}
+                    <div class="error small">Period packets could not be loaded: {packetError}</div>
                   {:else}
-                    <span class="text-muted small">—</span>
+                    {#each packetRead.packets.filter(packet => packet.period === p.id) as packet (packet.id)}
+                      <div><a href={`/jobs/${encodeURIComponent(packet.id)}`}>{packet.title}</a> — {packet.stage}</div>
+                    {:else}
+                      <span class="text-muted small">No period packet recorded</span>
+                    {/each}
+                    {#if p.kind === 'year'}
+                      <div class="text-muted small">Fiscal-year close uses its own reviewed protocol. Year reopening is refused.</div>
+                    {:else if p.status === 'locked' && offerRequest && !packetRead.packets.some(packet => packet.period === p.id && packet.action === 'reopen' && packet.open) && !filedRequests[p.id]}
+                      {#if reopenProtocol.length === 1}
+                        <label>Reason for reopening
+                          <textarea value={reopenReasons[p.id] ?? ''} oninput={(event) => { reopenReasons = { ...reopenReasons, [p.id]: event.currentTarget.value }; }}></textarea>
+                        </label>
+                        <button type="button" disabled={periodBusy[p.id] || !(reopenReasons[p.id] ?? '').trim()} onclick={() => requestReopening(p)}>Request reopening</button>
+                        <div class="text-muted small">This files a request for founder approval. The month stays locked.</div>
+                      {:else}
+                        <div class="text-muted small">A unique reviewed reopening protocol is not published.</div>
+                      {/if}
+                    {/if}
+                    {#if filedRequests[p.id]}
+                      <div><a href={`/jobs/${encodeURIComponent(filedRequests[p.id] ?? '')}`}>Reopening request</a> — awaiting review</div>
+                    {/if}
                   {/if}
                   {#if periodError[p.id]}
                     <div class="error small">{periodError[p.id]}</div>

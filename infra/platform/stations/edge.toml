@@ -9,9 +9,13 @@
 # allocates nothing yet. To change this station, bump `version`.
 # ---------------------------------------------------------------------------
 
+# Version 2 (backlog 096a4354; bumped from the LIVE newest, v1): the
+# machines list goes. A station's machines are the automation rows whose
+# station is this row's id, read from them (station_tree::machines_at).
+# Nothing else changed.
 [[station]]
 name = "edge"
-version = 1
+version = 2
 status = "active"
 title = "Edge — the gateway and the public site"
 kind = "group"
@@ -19,7 +23,6 @@ discipline = ["priority", "age"]
 id = "20f2b366-553c-4e60-8a21-c532e784f3a2"
 parent = "9660c60f-eb47-4405-ae08-fcbb30c71e5f"
 mode = "standing"
-machines = ["automation:gateway"]
 
 [station.predicate]
 tags_any = ["station:edge"]

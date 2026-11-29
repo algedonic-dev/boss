@@ -95,5 +95,11 @@ async fn main() -> Result<()> {
             "rebuilt jobs closed over the event bound do not hash to the rows their closes recorded; see the per-close warnings above"
         );
     }
+    if report.externalisations_unverified > 0 {
+        warn!(
+            externalisations_unverified = report.externalisations_unverified,
+            "rebuilt jobs carry evidence externalisations whose references do not name the originals they replaced; see the per-event warnings above"
+        );
+    }
     Ok(())
 }

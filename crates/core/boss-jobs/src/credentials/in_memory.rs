@@ -13,9 +13,12 @@ use std::sync::Mutex;
 use boss_core::event::Event;
 use boss_core::publisher::EventStamp;
 
-use super::port::{CredentialsError, CredentialsRegistry, declared_event};
+use super::port::{
+    CredentialsError, CredentialsRegistry, declared_event, retired_event, retired_id,
+};
 use super::types::{
-    CredentialInput, CredentialRow, CredentialsBatchOutcome, ROTATION_POLICIES, RotationPhase,
+    CredentialInput, CredentialRow, CredentialsBatchOutcome, ROTATION_POLICIES, Retirement,
+    RotationPhase,
 };
 
 /// The registry row a declaration lands as: JSON arrays for the two
@@ -35,6 +38,7 @@ fn row_of(c: &CredentialInput) -> Result<CredentialRow, CredentialsError> {
         rotation_policy: c.rotation_policy.clone(),
         rotated_at: None,
         notes: c.notes.clone(),
+        retired_at: None,
     })
 }
 
@@ -218,8 +222,13 @@ impl CredentialsRegistry for InMemoryCredentials {
             .map_err(|_| CredentialsError::Storage("credential state lock poisoned".into()))?;
         let State { rows, events, .. } = &mut *state;
         let mut inserted = 0;
+        let mut kept_retired: Vec<String> = Vec::new();
         for c in declared {
-            if rows.iter().any(|r| r.id == c.id) {
+            if let Some(held) = rows.iter().find(|r| r.id == c.id) {
+                // A kept row; a retired one stays retired and is named.
+                if held.retired_at.is_some() && !kept_retired.contains(&c.id) {
+                    kept_retired.push(c.id.clone());
+                }
                 continue;
             }
             rows.push(row_of(c)?);
@@ -229,7 +238,52 @@ impl CredentialsRegistry for InMemoryCredentials {
         Ok(CredentialsBatchOutcome {
             received: declared.len(),
             inserted,
+            kept_retired,
         })
+    }
+
+    async fn retire(
+        &self,
+        id: &str,
+        reason: &str,
+        stamp: &EventStamp,
+    ) -> Result<Retirement, CredentialsError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| CredentialsError::Storage("credential state lock poisoned".into()))?;
+        let State { rows, events, .. } = &mut *state;
+        let row = rows
+            .iter_mut()
+            .find(|r| r.id == id)
+            .ok_or_else(|| CredentialsError::UnknownCredential(id.to_string()))?;
+        if row.retired_at.is_some() {
+            return Ok(Retirement {
+                row: row.clone(),
+                recorded: false,
+            });
+        }
+        row.retired_at = Some(stamp.timestamp);
+        events.push(retired_event(stamp, id, reason));
+        Ok(Retirement {
+            row: row.clone(),
+            recorded: true,
+        })
+    }
+
+    async fn restore_retirement(&self, event: &Event) -> Result<(), CredentialsError> {
+        let id = retired_id(event)?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| CredentialsError::Storage("credential state lock poisoned".into()))?;
+        let row = state
+            .rows
+            .iter_mut()
+            .find(|r| r.id == id)
+            .ok_or_else(|| CredentialsError::UnknownCredential(id.to_string()))?;
+        row.retired_at.get_or_insert(event.timestamp);
+        Ok(())
     }
 
     async fn record_rotation(
@@ -306,6 +360,7 @@ mod tests {
             rotation_policy: "on-demand".into(),
             rotated_at: None,
             notes: String::new(),
+            retired_at: None,
         }
     }
 
@@ -646,6 +701,104 @@ mod tests {
         let mut damaged = event.clone();
         damaged.payload["measured"] = json!(10);
         assert!(restored.restore_rotation(&damaged).await.is_err());
+    }
+
+    /// Backlog eb88a82a: a retirement is a fact, not prose. The retire
+    /// stamps `retired_at` with the stamp's instant and leaves ONE
+    /// `credential.retired` naming the row, the reason and the actor; a
+    /// second retire answers the row as it stands and records nothing.
+    #[tokio::test]
+    async fn a_retire_stamps_retired_at_and_leaves_one_fact() {
+        let repo = InMemoryCredentials::new(vec![row("dauld-github-token")]);
+        let s = stamp();
+        let first = repo
+            .retire("dauld-github-token", "nothing reads it", &s)
+            .await
+            .unwrap();
+        assert!(first.recorded);
+        assert_eq!(first.row.retired_at, Some(s.timestamp));
+        let events = repo.recorded_events().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "credential.retired");
+        assert_eq!(events[0].timestamp, s.timestamp);
+        assert_eq!(events[0].payload["credential_id"], "dauld-github-token");
+        assert_eq!(events[0].payload["reason"], "nothing reads it");
+        assert_eq!(events[0].payload["retired_by"], events[0].payload["_actor"]);
+        let again = repo
+            .retire("dauld-github-token", "a second ask", &stamp())
+            .await
+            .unwrap();
+        assert!(!again.recorded, "already retired: no second fact");
+        assert_eq!(again.row.retired_at, Some(s.timestamp));
+        assert_eq!(repo.recorded_events().unwrap().len(), 1);
+        let err = repo.retire("ghost", "x", &s).await.unwrap_err();
+        assert!(matches!(err, CredentialsError::UnknownCredential(id) if id == "ghost"));
+    }
+
+    /// The double's rebuild: the recorded fact, replayed onto a fresh
+    /// registry holding the same row, reproduces the retirement at the
+    /// fact's own instant, twice over, and emits nothing.
+    #[tokio::test]
+    async fn a_replayed_retirement_reproduces_the_row() {
+        let original = InMemoryCredentials::new(vec![row("fixture")]);
+        let s = stamp();
+        original.retire("fixture", "retired", &s).await.unwrap();
+        let event = original.recorded_events().unwrap()[0].clone();
+        let rebuilt = InMemoryCredentials::new(vec![row("fixture")]);
+        rebuilt.restore_retirement(&event).await.unwrap();
+        rebuilt.restore_retirement(&event).await.unwrap();
+        assert_eq!(
+            rebuilt.get("fixture").await.unwrap(),
+            original.get("fixture").await.unwrap()
+        );
+        assert!(rebuilt.recorded_events().unwrap().is_empty());
+        let mut elsewhere = event.clone();
+        elsewhere.payload["credential_id"] = json!("ghost");
+        assert!(rebuilt.restore_retirement(&elsewhere).await.is_err());
+        let mut wrong_kind = event;
+        wrong_kind.kind = "credential.revoked".into();
+        assert!(rebuilt.restore_retirement(&wrong_kind).await.is_err());
+    }
+
+    /// The seed door never revives a retired id: a declaration naming
+    /// it is a kept row, `retired_at` survives, no `credential.declared`
+    /// is left, and the outcome NAMES it as kept retired.
+    #[tokio::test]
+    async fn a_declaration_naming_a_retired_id_keeps_it_retired_and_names_it() {
+        let repo = InMemoryCredentials::new(vec![row("dauld-github-token")]);
+        let s = stamp();
+        repo.retire("dauld-github-token", "retired", &s)
+            .await
+            .unwrap();
+        let out = repo
+            .publish(
+                "acme",
+                &[
+                    declaration("dauld-github-token"),
+                    declaration("stripe-restricted-read"),
+                ],
+                &stamp(),
+            )
+            .await
+            .unwrap();
+        assert_eq!((out.received, out.inserted), (2, 1));
+        assert_eq!(out.kept_retired, vec!["dauld-github-token".to_string()]);
+        assert_eq!(
+            repo.get("dauld-github-token")
+                .await
+                .unwrap()
+                .unwrap()
+                .retired_at,
+            Some(s.timestamp)
+        );
+        let declared: Vec<_> = repo
+            .recorded_events()
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "credential.declared")
+            .map(|e| e.payload["id"].clone())
+            .collect();
+        assert_eq!(declared, vec![json!("stripe-restricted-read")]);
     }
 
     #[tokio::test]

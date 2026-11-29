@@ -19,6 +19,11 @@
 //! argument; a `kill` program run with no signal (TERM by default). A
 //! KILL or `-9` is exempt: it cannot be ignored or blocked. The grain is
 //! the file, as `without_proxy`'s pin reads it.
+//!
+//! crate pin — it walks only this crate's tests/, so `--lint` runs it
+//! whenever the tree implies boss-testing: gate c879eef5 went red on it
+//! after a pre-flight that never looked in tests/ for one (backlog
+//! 136d6b5b).
 
 use boss_testing::repo_root;
 use regex::Regex;

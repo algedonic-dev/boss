@@ -450,7 +450,7 @@ fn app_with_readback_rehold(
     let state = JobsApiState {
         kind_registry: Some(raw_hold_readback::registry(kinds, jobs.clone(), rehold)),
         stations: Some(stations),
-        release_actors: actors,
+        agents: actors,
         roster,
         ..JobsApiState::minimal(
             jobs.clone(),

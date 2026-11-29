@@ -28,6 +28,30 @@ pub fn is_push_only(source: &str) -> bool {
     PUSH_ONLY_SOURCES.contains(&source)
 }
 
+/// The sources that are GAUGES (design 02894662, backlog e955e8e9): a
+/// reading is the state of something at the poll — the Stripe balance
+/// — not an event that happened, so it owes no packet. Polled on the
+/// sensor's cadence with its credential like any other source, but
+/// the poll records and marks and opens nothing (a packet every
+/// fifteen minutes would bury the Finance station), the declaration
+/// carries no `opens` and no `subject_kind`, and the retention sweep
+/// deletes the readings by age, as it does a push-only source's. What
+/// reads them is a projection: boss-ledger's `FinancialAccounts` takes
+/// the newest through `GET /api/sensors/{id}/readings/latest`.
+pub const GAUGE_SOURCES: &[&str] = &["stripe-balance"];
+
+/// Is `source` a gauge?
+pub fn is_gauge(source: &str) -> bool {
+    GAUGE_SOURCES.contains(&source)
+}
+
+/// Do `source`'s readings owe no packet — a push-only source or a
+/// gauge? The one question the retention sweep asks of a source: such
+/// a reading will never be stamped, so age alone decides it.
+pub fn owes_no_packet(source: &str) -> bool {
+    is_push_only(source) || is_gauge(source)
+}
+
 /// The actor a sensor's own poll signs as — the packet's owner, its
 /// `opened_by`, and the one writer the readings door admits to a
 /// POLLED sensor (a push from anyone else would open a packet the
@@ -56,10 +80,13 @@ pub struct SensorInput {
     /// a push-only source, where it says "never polled".
     #[serde(default)]
     pub every_minutes: i32,
-    /// The workflow kind one reading opens.
+    /// The workflow kind one reading opens. Empty (the default) is
+    /// admitted only for a gauge ([`GAUGE_SOURCES`]), which opens none.
+    #[serde(default)]
     pub opens: String,
     /// The subject kind of the packet (its id is the reading's
-    /// external id).
+    /// external id). Empty only for a gauge, as `opens`.
+    #[serde(default)]
     pub subject_kind: String,
     #[serde(default = "enabled_default")]
     pub enabled: bool,
@@ -90,6 +117,11 @@ impl SensorInput {
     pub fn is_push_only(&self) -> bool {
         is_push_only(&self.source)
     }
+
+    /// Declares a gauge ([`GAUGE_SOURCES`]): polled, opens nothing.
+    pub fn is_gauge(&self) -> bool {
+        is_gauge(&self.source)
+    }
 }
 
 /// Why a declaration is refused. Named so the refusal says which test
@@ -116,8 +148,23 @@ pub fn validate_sensor(s: &SensorInput) -> Result<(), String> {
     }
     slug("id", &s.id)?;
     slug("source", &s.source)?;
-    slug("opens", &s.opens)?;
-    slug("subject_kind", &s.subject_kind)?;
+    if s.is_gauge() {
+        // A gauge opens nothing, so a kind it would open and a subject
+        // it would open it about are refused as the untruth they would
+        // be in the registry — the push-only posture on a credential.
+        for (field, v) in [("opens", &s.opens), ("subject_kind", &s.subject_kind)] {
+            if !v.is_empty() {
+                return Err(format!(
+                    "sensor {}: source `{}` is a gauge (its readings open no packet), so it \
+                     takes no {field}",
+                    s.id, s.source
+                ));
+            }
+        }
+    } else {
+        slug("opens", &s.opens)?;
+        slug("subject_kind", &s.subject_kind)?;
+    }
     if s.is_push_only() {
         // Nothing polls it: a credential it would never send and a
         // period it would never wait are refused as the untruth they
@@ -202,6 +249,11 @@ impl SensorRow {
     /// Holds a source nothing polls ([`PUSH_ONLY_SOURCES`]).
     pub fn is_push_only(&self) -> bool {
         is_push_only(&self.source)
+    }
+
+    /// Holds a gauge ([`GAUGE_SOURCES`]): polled, opens nothing.
+    pub fn is_gauge(&self) -> bool {
+        is_gauge(&self.source)
     }
 
     /// Is this sensor due at `now`? Enabled, polled (a push-only
@@ -871,6 +923,68 @@ mod tests {
         assert!(validate_sensor(&s).is_ok(), "{s:?}");
         assert_eq!(s.every_minutes, 0);
         assert!(s.credential.is_empty());
+    }
+
+    /// A GAUGE (design 02894662, backlog e955e8e9): polled like any
+    /// source — a credential and a period are required — but its
+    /// readings open no packet, so the tenant's spelling omits `opens`
+    /// and `subject_kind`, and a declaration that names either is
+    /// refused as the untruth it would be: nothing would ever open it.
+    #[test]
+    fn a_gauge_is_polled_and_opens_nothing() {
+        let s: SensorInput = toml::from_str(
+            "id = \"stripe-balance\"\nsource = \"stripe-balance\"\n\
+             credential = \"stripe-restricted-read\"\nevery_minutes = 15\n",
+        )
+        .unwrap();
+        assert!(s.is_gauge());
+        assert!(!s.is_push_only());
+        assert!(validate_sensor(&s).is_ok(), "{:?}", validate_sensor(&s));
+        assert!(s.opens.is_empty() && s.subject_kind.is_empty());
+
+        let mut bad = s.clone();
+        bad.opens = "receive-a-sponsorship".into();
+        let err = validate_sensor(&bad).unwrap_err();
+        assert!(err.contains("gauge") && err.contains("opens"), "{err}");
+        let mut bad = s.clone();
+        bad.subject_kind = "custom".into();
+        assert!(validate_sensor(&bad).unwrap_err().contains("subject_kind"));
+        // Polled: the credential and the period are still owed.
+        let mut bad = s.clone();
+        bad.credential = String::new();
+        assert!(
+            validate_sensor(&bad)
+                .unwrap_err()
+                .contains("credential is required")
+        );
+        let mut bad = s;
+        bad.every_minutes = 0;
+        assert!(validate_sensor(&bad).unwrap_err().contains("every_minutes"));
+        // Every other polled source still owes its `opens`.
+        let mut charges = input();
+        charges.opens = String::new();
+        assert!(
+            validate_sensor(&charges)
+                .unwrap_err()
+                .contains("opens is required")
+        );
+    }
+
+    /// A gauge is due on its period like any polled source, and its
+    /// readings, like a push-only source's, owe no packet.
+    #[test]
+    fn a_gauge_is_due_on_its_period_and_owes_no_packet() {
+        let now = DateTime::parse_from_rfc3339("2026-09-17T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut gauge = row(Some("2026-09-17T09:45:00Z"), true);
+        gauge.source = "stripe-balance".into();
+        gauge.opens_kind = String::new();
+        assert!(gauge.is_gauge());
+        assert!(gauge.due_at(now));
+        assert!(owes_no_packet("stripe-balance"));
+        assert!(owes_no_packet("site"));
+        assert!(!owes_no_packet("stripe"));
     }
 
     #[test]

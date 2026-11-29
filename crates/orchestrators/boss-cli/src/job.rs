@@ -36,6 +36,67 @@ use serde_json::{Value, json};
 /// which the release door also asks (backlog ed8e5c85).
 pub(crate) use boss_jobs::car_release::looks_like_uuid;
 
+pub(crate) async fn read_publish_source_gate(
+    source_sha: &str,
+    control: Option<(&str, uuid::Uuid)>,
+) -> Result<()> {
+    use boss_jobs::publish_source_gate::{
+        GateReadFailure, SourceGateCheck, SourceMainGate, decode_gate_list_response,
+        read_source_gate_with,
+    };
+
+    let source = SourceMainGate::new("origin/main", source_sha)
+        .context("the publish source must be a full lowercase SHA")?;
+    let control = control
+        .map(|(sha, gate)| {
+            if sha == source_sha || gate.is_nil() {
+                bail!("the positive control needs a different source and a known gate");
+            }
+            let source = SourceMainGate::new("origin/main", sha)
+                .context("the positive control source must be a full lowercase SHA")?;
+            Ok((source, gate))
+        })
+        .transpose()?;
+    let bound_control = control.as_ref().map(|(source, gate)| (source, *gate));
+    let http = crate::sor_client::machine_client_with(
+        reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)),
+    )?;
+    let base = crate::sor_client::jobs_base()?;
+    let url = format!("{}/api/jobs", base.trim_end_matches('/'));
+    let viewer = crate::identity::header(&crate::identity::reader());
+    let observed_at = boss_clock_client::ClockClient::now(&boss_clock_client::WallClockClient)
+        .await
+        .now;
+    let observed = read_source_gate_with(&source, bound_control, observed_at, async |source| {
+        let response = http
+            .get(&url)
+            .header("x-boss-user", &viewer)
+            .query(&source.list_query())
+            .send()
+            .await
+            .map_err(|error| {
+                let detail = match error.downcast::<reqwest::Error>() {
+                    Ok(error) => error.without_url().to_string(),
+                    Err(error) => error.to_string(),
+                };
+                GateReadFailure::Unavailable(detail)
+            })?;
+        decode_gate_list_response(response).await
+    })
+    .await;
+    let evidence = observed.into_approval_evidence();
+    println!("{}", serde_json::to_string(&evidence)?);
+    match evidence.source_gate_check {
+        SourceGateCheck::NoKnownFailure => Ok(()),
+        SourceGateCheck::KnownFailure => {
+            bail!("the exact-source full main gate recorded a failure")
+        }
+        SourceGateCheck::Unavailable => {
+            bail!("the exact-source full main gate evidence is unavailable")
+        }
+    }
+}
+
 /// Resolve a job reference against fetched rows, in `boss job`'s own
 /// vocabulary. The matching semantics live in `prove::matching_jobs`
 /// — shared, not copied — but the refusals speak about jobs of any
@@ -735,11 +796,13 @@ fn resolve_channel(kind: &str, flag: Option<&str>, md: &Option<Value>) -> Result
 /// What a filing records about its own origin, beside the lane:
 /// `--source` and `--area` (design 3036296f mechanism D; the rules are
 /// in `item_source`), and `--defect-class` (backlog f4b0ad41 rule 2; the
-/// rules are in `defect_class`).
+/// rules are in `defect_class`), and `--not-duplicate-of` with `--why`
+/// (backlog eaa23544; the rules are in `near_duplicate`).
 pub struct Origin {
     pub source: Option<String>,
     pub area: Option<String>,
     pub defect_class: Option<String>,
+    pub not_duplicate: crate::near_duplicate::Waiver,
 }
 
 pub async fn file(
@@ -795,6 +858,29 @@ pub(crate) async fn file_on(
     filing: Filing<'_>,
     origin: Origin,
 ) -> Result<String> {
+    file_admitted_on(wire, filing, origin, Admission::Ordinary).await
+}
+
+/// Which admission a filing asks the create route for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Admission {
+    /// The route's own: fenced only if the protocol declares it.
+    Ordinary,
+    /// Only if no open packet of this kind already names the subject,
+    /// under the jobs API's open-subject fence (backlog 66304b06,
+    /// `boss_jobs::open_subject`). An occupied subject is refused naming
+    /// the open packet, and an answer that does not say it was fenced is
+    /// an error naming what was filed.
+    IfNoOpenSubject,
+}
+
+/// [`file_on`] asking for a named [`Admission`].
+pub(crate) async fn file_admitted_on(
+    wire: &crate::steps::Wire,
+    filing: Filing<'_>,
+    origin: Origin,
+    admission: Admission,
+) -> Result<String> {
     let Filing {
         kind,
         title,
@@ -836,6 +922,16 @@ pub(crate) async fn file_on(
     // 5083d6f5). Resolved BEFORE the POST so an unnamed caller is
     // refused with the fix rather than filing under automation.
     let owner = wire.signer(&reqwest::Method::POST, "/api/jobs")?;
+    crate::defect_class::check_registered_filing_evidence(
+        wire,
+        &owner,
+        kind,
+        lane.as_deref(),
+        class.as_deref(),
+        area.as_deref(),
+        &md,
+    )
+    .await?;
     let source = match &source {
         Some(s) => {
             let get =
@@ -858,20 +954,45 @@ pub(crate) async fn file_on(
             return Ok(report);
         }
     }
+    // No open item names the class — so read the area for one whose
+    // title reads like this one, and refuse it naming that item unless
+    // the filer answered it (backlog eaa23544; rules in near_duplicate).
+    let area = md
+        .get(crate::item_source::AREA_KEY)
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if let Some(answer) = crate::near_duplicate::check(
+        wire,
+        kind,
+        lane.as_deref(),
+        area.as_deref(),
+        title,
+        &origin.not_duplicate,
+    )
+    .await?
+    {
+        md[crate::near_duplicate::NOT_DUPLICATE_OF_KEY] = answer;
+    }
     let origin_keys = [
         crate::item_source::SOURCE_KEY,
         crate::item_source::AREA_KEY,
         crate::defect_class::DEFECT_CLASS_KEY,
+        crate::near_duplicate::NOT_DUPLICATE_OF_KEY,
     ];
     let recorded: serde_json::Map<String, Value> = origin_keys
         .iter()
         .filter_map(|k| md.get(*k).map(|v| (k.to_string(), v.clone())))
         .collect();
     let body = envelope(kind, title, priority, subject_id, &owner, Some(md));
-    let created = wire
-        .call(reqwest::Method::POST, "/api/jobs", Some(body))
-        .await?
-        .context("the create returned no body")?;
+    let created = match admission {
+        Admission::Ordinary => wire
+            .call(reqwest::Method::POST, "/api/jobs", Some(body))
+            .await?
+            .context("the create returned no body")?,
+        Admission::IfNoOpenSubject => {
+            create_if_no_open_subject(wire, kind, subject_id.unwrap_or_default(), body).await?
+        }
+    };
     let id = created
         .get("id")
         .and_then(Value::as_str)
@@ -906,6 +1027,48 @@ pub(crate) async fn file_on(
     ))
 }
 
+/// The fenced create (backlog 66304b06): answers the create's body, or
+/// refuses naming the open packet that occupies the subject. A 201 that
+/// does not say it was fenced came from a jobs API that ignored the
+/// query parameter; the packet it names WAS filed, so the error says
+/// which, rather than that nothing landed.
+async fn create_if_no_open_subject(
+    wire: &crate::steps::Wire,
+    kind: &str,
+    subject: &str,
+    body: Value,
+) -> Result<Value> {
+    use boss_jobs::open_subject::{ADMITTED, OCCUPIED, QUERY_PARAM};
+    let path = format!("/api/jobs?{QUERY_PARAM}=true");
+    let (status, bytes) = wire
+        .call_answering(reqwest::Method::POST, &path, Some(body))
+        .await?;
+    let answer: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    if status == reqwest::StatusCode::CONFLICT
+        && answer.get("code").and_then(Value::as_str) == Some(OCCUPIED)
+    {
+        bail!(
+            "refused: an open {kind} packet already names subject {subject} ({}); nothing was \
+             filed. Act on that packet, or file again once it has closed.",
+            answer.get("open").unwrap_or(&Value::Null)
+        );
+    }
+    if !status.is_success() {
+        bail!(
+            "POST {path} answered {status}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+    if answer.get("admission").and_then(Value::as_str) != Some(ADMITTED) {
+        bail!(
+            "the jobs API filed {} WITHOUT the open-subject fence this filing asked for (it \
+             predates {QUERY_PARAM}); that packet exists and was not guarded",
+            answer.get("id").unwrap_or(&Value::Null)
+        );
+    }
+    Ok(answer)
+}
+
 pub async fn patch(job_ref: &str, path: &std::path::Path) -> Result<()> {
     let http = crate::sor_client::machine_client()?;
     let sent: Value = serde_json::from_str(
@@ -916,34 +1079,243 @@ pub async fn patch(job_ref: &str, path: &std::path::Path) -> Result<()> {
         bail!("a metadata patch must be a JSON object of key -> value (null removes)");
     }
     let id = fetch_and_resolve(&http, job_ref).await?;
-    crate::sor_client::api(
-        &http,
+    let jobs_base = crate::sor_client::resolve_jobs_base(None)?;
+    let content = crate::tenant_publish::service_on_door(&jobs_base, "content")?;
+    let path = format!("/api/jobs/{id}/metadata");
+    let signature =
+        crate::identity::signature_for(&reqwest::Method::PATCH, &path, crate::identity::caller());
+    let report = patch_at(&http, &jobs_base, &content, signature, &id, &sent).await?;
+    print!("{report}");
+    Ok(())
+}
+
+/// [`patch`] against explicit bases, signed by the caller's decision —
+/// the seam its wire tests go through.
+///
+/// A value over `boss_core::evidence::EXTERNALISE_ABOVE_BYTES` is kept
+/// WHOLE in the file store, attached to this packet and read back, and
+/// the patch carries its verified `{"$evidence": …}` reference instead
+/// (backlog 4f8783fb, design 6ab85352 point 3): the specimen was this
+/// very write, a short note refused because the packet already held
+/// 146 KB evidence values inline. If any value cannot be stored and
+/// read back, nothing is patched — the refusal names the key, and every
+/// original already stored for an earlier key, by file id.
+///
+/// The same bytes already held for ANOTHER packet cannot be attached to
+/// this one: the store keeps one attachment per stored object (review
+/// 17c64e1a B1). Such a value goes inline, as it did before this verb
+/// stored anything, and the report says so by key; when inline is more
+/// than the packet admits, the refusal names the key, that limit, and
+/// what to do next.
+///
+/// Once the read-back confirms the patch, each original it references is
+/// pinned to this packet under its key ([`pin_references`]), so the
+/// store refuses its detach and the GC sweep keeps its bytes.
+pub(crate) async fn patch_at(
+    http: &crate::machine_http::MachineClient,
+    jobs_base: &str,
+    content_base: &str,
+    signature: crate::identity::Signature,
+    id: &str,
+    sent: &Value,
+) -> Result<String> {
+    let object = sent
+        .as_object()
+        .context("a metadata patch must be a JSON object of key -> value (null removes)")?;
+    let store = crate::evidence_store::FileStore::new(http, content_base, signature.clone(), id);
+    let out = boss_core::evidence::externalise_large_values(&store, object)
+        .await
+        .with_context(|| format!("packet {id}"))?;
+    let sent = Value::Object(out.object.clone());
+    if let Err(e) = crate::sor_client::api_at_signed(
+        http,
+        jobs_base,
         reqwest::Method::PATCH,
         &format!("/api/jobs/{id}/metadata"),
         Some(sent.clone()),
+        signature.clone(),
     )
-    .await?;
+    .await
+    {
+        return Err(match refused_after_store(id, &out) {
+            Some(said) => e.context(said),
+            None => e,
+        });
+    }
 
     // The status code said yes; the packet is the authority.
-    let job = crate::sor_client::api(
-        &http,
+    let job = crate::sor_client::api_at_signed(
+        http,
+        jobs_base,
         reqwest::Method::GET,
         &format!("/api/jobs/{id}"),
         None,
+        signature.clone(),
     )
     .await?
     .context("could not read the patched job back")?;
     let now = job.get("metadata").cloned().unwrap_or_else(|| json!({}));
-    let (report, all_took) = confirm_patch(&now, &sent);
-    print!("{report}");
+    let (mut report, all_took) = confirm_patch(&now, &sent);
     if !all_took {
+        // A CONFIRMED REFERENCE IS PINNED EVEN WHEN ANOTHER KEY IS NOT
+        // (review 2748d351 B2). The patch committed, and a concurrent
+        // writer may have changed one of its keys before this read-back:
+        // each reference the packet still holds is pinned, and one it no
+        // longer carries is not — a pin naming a reference no packet
+        // holds would be permanent and wrong.
+        let (confirmed, gone): (Vec<_>, Vec<_>) = out
+            .by_reference
+            .iter()
+            .cloned()
+            .partition(|(key, _)| now.get(key) == sent.get(key));
+        let (report, mut unpinned) =
+            pin_each(http, content_base, signature, id, &confirmed, report).await;
+        unpinned.extend(gone.iter().map(|(key, r)| {
+            format!(
+                "file {} under key {key:?} is NOT pinned (the packet no longer carries its \
+                 reference)",
+                r.file_id
+            )
+        }));
         bail!(
-            "the API answered 204 but the packet does not hold what was sent — \
-             a silent no-op (write-once field, or a key the API ignores)"
+            "{report}the API answered 204 but the packet does not hold what was sent — \
+             a silent no-op (write-once field, or a key the API ignores){}",
+            if unpinned.is_empty() {
+                String::new()
+            } else {
+                format!("; {}", unpinned.join("; "))
+            }
         );
     }
-    println!("boss job: {id} patched — confirmed by reading it back");
-    Ok(())
+    for (key, r) in &out.by_reference {
+        report.push_str(&format!(
+            "  {key}: held whole as file {} ({} bytes, sha256 {}), attached to the packet \
+             and read back; the packet carries the verified reference\n",
+            r.file_id, r.size_bytes, r.sha256
+        ));
+    }
+    for (key, said) in &out.kept_inline {
+        report.push_str(&format!(
+            "  {key:?}: kept inline ({} bytes) — {}; it counts against this packet's budget \
+             ({said})\n",
+            inline_bytes(&sent[key]),
+            HELD_ELSEWHERE
+        ));
+    }
+    report.push_str(&format!(
+        "boss job: {id} patched — confirmed by reading it back\n"
+    ));
+    pin_references(http, content_base, signature, id, &out.by_reference, report).await
+}
+
+/// Pin each original the committed patch now references (design 6ab85352
+/// car 3's door, backlog 4f8783fb): until it is pinned, the reference
+/// names bytes a detach or the GC sweep may still take. It runs only
+/// after the read-back confirmed the patch, so a refused patch leaves no
+/// pin naming a reference no packet holds. A refused pin cannot unsay the
+/// patch, so the error names what landed, each file left unpinned, and
+/// the re-run that pins it: the same patch reuses the stored original
+/// and the pin door answers a pinned row with the pin it already has.
+async fn pin_references(
+    http: &crate::machine_http::MachineClient,
+    content_base: &str,
+    signature: crate::identity::Signature,
+    id: &str,
+    by_reference: &[(String, boss_core::evidence::EvidenceRef)],
+    report: String,
+) -> Result<String> {
+    let (report, unpinned) =
+        pin_each(http, content_base, signature, id, by_reference, report).await;
+    if !unpinned.is_empty() {
+        bail!(
+            "{report}packet {id} patched, and its references stand, but {}; until pinned, a \
+             detach or the GC sweep may take those bytes. Next: re-run the same patch — it \
+             reuses each stored original and pins it",
+            unpinned.join("; ")
+        );
+    }
+    Ok(report)
+}
+
+/// Try the pin of each reference, appending each one pinned to `report`
+/// and answering, beside it, every one left unpinned with why.
+async fn pin_each(
+    http: &crate::machine_http::MachineClient,
+    content_base: &str,
+    signature: crate::identity::Signature,
+    id: &str,
+    by_reference: &[(String, boss_core::evidence::EvidenceRef)],
+    mut report: String,
+) -> (String, Vec<String>) {
+    let mut unpinned = Vec::new();
+    for (key, r) in by_reference {
+        match crate::evidence_store::pin_at(
+            http,
+            content_base,
+            signature.clone(),
+            r.file_id,
+            id,
+            key,
+        )
+        .await
+        {
+            Ok(pin) => report.push_str(&format!(
+                "  {key}: file {} pinned as evidence of packet {} under key {}{}\n",
+                r.file_id,
+                pin.packet,
+                pin.key,
+                if pin.now { "" } else { " (already pinned)" }
+            )),
+            Err(e) => unpinned.push(format!(
+                "file {} under key {key:?} is NOT pinned ({e:#})",
+                r.file_id
+            )),
+        }
+    }
+    (report, unpinned)
+}
+
+/// Why a value over the line rode inline after all (review 17c64e1a B1).
+const HELD_ELSEWHERE: &str = "the file store already holds these exact bytes under another \
+     attachment, and it keeps one attachment per stored object, so they could not also be \
+     attached to this packet";
+
+fn inline_bytes(value: &Value) -> usize {
+    serde_json::to_vec(value)
+        .map(|b| b.len())
+        .unwrap_or_default()
+}
+
+/// What a refused PATCH owes its reader after the store was touched:
+/// each value that went inline because its bytes are held under another
+/// attachment — the key, the limit and the next step — and each original
+/// already stored, which stays attached. `None` when the store was not
+/// touched, so the refusal reads as it always did.
+fn refused_after_store(id: &str, out: &boss_core::evidence::Externalised) -> Option<String> {
+    let mut said = Vec::new();
+    for (key, why) in &out.kept_inline {
+        said.push(format!(
+            "metadata key {key:?} ({} bytes) went inline: {HELD_ELSEWHERE} ({why}). The patch \
+             carrying it was refused (below), so packet {id} was not patched. Next: patch a \
+             smaller excerpt of it here, or a short note naming the packet whose attachment \
+             already holds this original; one stored object under many packets is follow-up \
+             work on the file store (backlog 4f8783fb)",
+            inline_bytes(&out.object[key])
+        ));
+    }
+    if !out.by_reference.is_empty() {
+        let named: Vec<String> = out
+            .by_reference
+            .iter()
+            .map(|(key, r)| format!("{key:?} as file {}", r.file_id))
+            .collect();
+        said.push(format!(
+            "packet {id} was not patched; these originals were already stored and stay attached \
+             to it: {}; a re-run of the same patch reuses them",
+            named.join(", ")
+        ));
+    }
+    (!said.is_empty()).then(|| said.join(". "))
 }
 
 /// `--to 3` or `--to v3` — the version the way `boss job get` prints it
@@ -1022,15 +1394,18 @@ pub async fn convert(job_ref: &str, to: Option<&str>, dry_run: bool) -> Result<(
     let to = to.map(parse_version).transpose()?;
     let http = crate::sor_client::machine_client()?;
     let id = fetch_and_resolve(&http, job_ref).await?;
-    let query = to.map(|v| format!("?to_version={v}")).unwrap_or_default();
-    let preview = crate::sor_client::api(
-        &http,
-        reqwest::Method::GET,
-        &format!("/api/jobs/{id}/convert{query}"),
-        None,
-    )
-    .await?
-    .context("the conversion preview returned no body")?;
+    convert_on(&crate::steps::Wire::live()?, &id, to, dry_run).await
+}
+
+/// [`convert`] for one resolved packet, over any wire — the seam its
+/// tests and the cohort mode go through.
+pub(crate) async fn convert_on(
+    wire: &crate::steps::Wire,
+    id: &str,
+    to: Option<i32>,
+    dry_run: bool,
+) -> Result<()> {
+    let preview = judge(wire, id, to).await?;
     if preview.get("reason").is_some() {
         println!(
             "boss job convert: {id} — {} (v{})",
@@ -1040,7 +1415,7 @@ pub async fn convert(job_ref: &str, to: Option<&str>, dry_run: bool) -> Result<(
         return Ok(());
     }
     print!("{}", render_move(&preview));
-    let convertible = preview.get("convertible").and_then(Value::as_bool) == Some(true);
+    let convertible = is_convertible(&preview);
     if dry_run {
         println!(
             "boss job convert: {id} — dry run, nothing written ({})",
@@ -1058,21 +1433,51 @@ pub async fn convert(job_ref: &str, to: Option<&str>, dry_run: bool) -> Result<(
             preview["to"]
         );
     }
+    let now = move_judged(wire, id, to, &preview).await?;
+    println!("boss job convert: {id} moved to v{now} — confirmed by reading it back");
+    Ok(())
+}
 
-    let before = crate::sor_client::api(
-        &http,
+/// THE per-packet verdict: the body `GET /api/jobs/{id}/convert`
+/// answers — a READ, nothing written. One function for the single
+/// packet and the cohort (backlog 56b81861), so a cohort's verdict on a
+/// member cannot differ from the member's own.
+pub(crate) async fn judge(wire: &crate::steps::Wire, id: &str, to: Option<i32>) -> Result<Value> {
+    let query = to.map(|v| format!("?to_version={v}")).unwrap_or_default();
+    wire.call(
         reqwest::Method::GET,
-        &format!("/api/jobs/{id}"),
+        &format!("/api/jobs/{id}/convert{query}"),
         None,
     )
     .await?
-    .context("could not read the packet before moving it")?;
+    .context("the conversion preview returned no body")
+}
+
+/// Whether a judged move may be made: the verdict's own word, and
+/// nothing else read into it.
+pub(crate) fn is_convertible(preview: &Value) -> bool {
+    preview.get("convertible").and_then(Value::as_bool) == Some(true)
+}
+
+/// THE per-packet move, for a packet [`judge`] answered convertible:
+/// the POST, then the packet read back. CONFIRMATION OVER STATUS CODES
+/// — it FAILS unless the packet is pinned to the judged target and its
+/// `repins` record grew by one. Answers the version it now holds.
+pub(crate) async fn move_judged(
+    wire: &crate::steps::Wire,
+    id: &str,
+    to: Option<i32>,
+    preview: &Value,
+) -> Result<i64> {
+    let before = wire
+        .packet(id)
+        .await
+        .context("could not read the packet before moving it")?;
     let body = match to {
         Some(v) => json!({ "to_version": v }),
         None => json!({}),
     };
-    crate::sor_client::api(
-        &http,
+    wire.call(
         reqwest::Method::POST,
         &format!("/api/jobs/{id}/convert"),
         Some(body),
@@ -1080,14 +1485,10 @@ pub async fn convert(job_ref: &str, to: Option<&str>, dry_run: bool) -> Result<(
     .await?;
 
     // The status code said yes; the packet is the authority.
-    let after = crate::sor_client::api(
-        &http,
-        reqwest::Method::GET,
-        &format!("/api/jobs/{id}"),
-        None,
-    )
-    .await?
-    .context("could not read the moved packet back")?;
+    let after = wire
+        .packet(id)
+        .await
+        .context("could not read the moved packet back")?;
     let repins = |job: &Value| {
         job.pointer("/metadata/repins")
             .and_then(Value::as_array)
@@ -1102,11 +1503,9 @@ pub async fn convert(job_ref: &str, to: Option<&str>, dry_run: bool) -> Result<(
             repins(&before)
         );
     }
-    println!(
-        "boss job convert: {id} moved to v{} — confirmed by reading it back",
-        after["workflow_version"]
-    );
-    Ok(())
+    after["workflow_version"]
+        .as_i64()
+        .context("the moved packet reads back with no workflow_version")
 }
 
 /// The priority word as the API spells it, or the refusal naming the
@@ -1328,7 +1727,7 @@ pub async fn outcome(job_ref: &str, dry_run: bool) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// eb26059d: `boss job priority` takes the API's own words and
     /// refuses any other before a request is made, naming the four.
     #[test]
@@ -2010,7 +2409,9 @@ mod tests {
     // and the login door as the binary mounts it, in memory — so the
     // two can never contradict again without a red here (CLAUDE.md §9a).
     // ------------------------------------------------------------------
-    mod filing_meets_admission {
+    // `pub(crate)` so `boss job early` drives its filing through this
+    // same router rather than a second copy of it (backlog 66304b06).
+    pub(crate) mod filing_meets_admission {
         use std::sync::Arc;
 
         use boss_jobs::registry::seedable_platform_workflows;
@@ -2025,10 +2426,10 @@ mod tests {
         /// The login the CLI signs with (BOSS_ACTOR on the pod) and the
         /// actor the agents registry maps it to — the two spellings the
         /// live refusal named.
-        const LOGIN: &str = "claude@algedonic.dev";
-        const AGENT: &str = "agent-claude";
+        pub(crate) const LOGIN: &str = "claude@algedonic.dev";
+        pub(crate) const AGENT: &str = "agent-claude";
 
-        async fn serve() -> (String, Arc<InMemoryJobs>) {
+        pub(crate) async fn serve() -> (String, Arc<InMemoryJobs>) {
             let jobs = Arc::new(InMemoryJobs::new());
             let policy: Arc<dyn PolicyClient> = Arc::new(
                 // The SHIPPED platform grants (`default_rules`), not a
@@ -2052,7 +2453,7 @@ mod tests {
                 Arc::new(boss_jobs::agents::InMemoryAgents::new().with_agent(AGENT, [LOGIN]));
             let state = boss_jobs::http::JobsApiState {
                 kind_registry: Some(kinds as Arc<dyn WorkflowRegistry>),
-                release_actors: Some(agents.clone()),
+                agents: Some(agents.clone()),
                 ..boss_jobs::http::JobsApiState::minimal(
                     jobs.clone(),
                     bus,
@@ -2081,7 +2482,7 @@ mod tests {
             (format!("http://{addr}"), jobs)
         }
 
-        fn wire(base: String) -> crate::steps::Wire {
+        pub(crate) fn wire(base: String) -> crate::steps::Wire {
             crate::steps::Wire::at(
                 base,
                 Some(crate::identity::Caller {
@@ -2108,6 +2509,7 @@ mod tests {
                 source: None,
                 area: Some("cli".into()),
                 defect_class: None,
+                not_duplicate: Default::default(),
             }
         }
 
@@ -2152,6 +2554,7 @@ mod tests {
                 source: None,
                 area: Some(area.into()),
                 defect_class: None,
+                not_duplicate: Default::default(),
             };
             let err = file_on(&wire(base.clone()), filing(None), in_area("it-map"))
                 .await
@@ -2531,6 +2934,7 @@ mod tests {
                     source: None,
                     area: None,
                     defect_class: None,
+                    not_duplicate: Default::default(),
                 },
             )
             .await
@@ -2594,7 +2998,16 @@ mod tests {
                 })
                 .collect();
             let _admitted = jobs
-                .create_job_with_steps_at(&car, &steps, stamp.timestamp, &[], &step_events)
+                .create_job_with_steps_at(
+                    &car,
+                    &steps,
+                    stamp.timestamp,
+                    &[stamp.event(
+                        boss_jobs::events::JOB_CREATED,
+                        serde_json::to_value(&car).expect("a car birth"),
+                    )],
+                    &step_events,
+                )
                 .await
                 .expect("the car stands at the dock");
         }
@@ -2635,6 +3048,7 @@ mod tests {
                 source,
                 area: Some("prove".into()),
                 defect_class: Some(CLASS.into()),
+                not_duplicate: Default::default(),
             };
             let report = file_on(&wire(base.clone()), filing(None), class_origin(None))
                 .await
@@ -2699,12 +3113,219 @@ mod tests {
                     source: Some(format!("packet:{item}")),
                     area: None,
                     defect_class: None,
+                    not_duplicate: Default::default(),
                 },
             )
             .await
             .expect_err("a follow-up names its class");
             assert!(format!("{err:#}").contains("--defect-class"), "{err:#}");
             assert_eq!(stored(&jobs).await.len(), 2, "nothing landed");
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn agent_filing_requires_class_and_area_in_four_defect_lanes() {
+            let (base, jobs) = serve().await;
+            let agent = wire(base.clone());
+            let source = file_on(&agent, filing(None), no_origin()).await.unwrap();
+            let source = source.split_whitespace().nth(3).unwrap().to_string();
+            let canonical_agent = crate::steps::Wire::at(
+                base.clone(),
+                Some(crate::identity::Caller {
+                    id: AGENT.into(),
+                    source: crate::identity::Source::Env,
+                }),
+            )
+            .unwrap();
+            for (index, lane) in [
+                "review-finding",
+                "discovery-while-working",
+                "pipeline-failure",
+                "telemetry/monitoring",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let caller = if index % 2 == 0 {
+                    &agent
+                } else {
+                    &canonical_agent
+                };
+                // One title per lane: the four land in one area, and a
+                // title said again there is a near-duplicate (eaa23544).
+                let title = format!("A backlog item filed through the verb in lane {index}");
+                let item = |area: Option<serde_json::Value>| Filing {
+                    title: &title,
+                    channel: area.is_none().then_some(lane),
+                    metadata: area.map(|area| json!({"area": area, "input_channel": lane})),
+                    ..filing(None)
+                };
+                let class = format!("missing-fixture-evidence-{index}");
+                let origin = |class: Option<String>| Origin {
+                    source: Some(format!("packet:{source}")),
+                    area: None,
+                    defect_class: class,
+                    not_duplicate: Default::default(),
+                };
+                let refusal = file_on(caller, item(None), origin(None)).await.unwrap_err();
+                assert!(
+                    format!("{refusal:#}").contains("--defect-class"),
+                    "{refusal:#}"
+                );
+                for area in [
+                    None,
+                    Some(json!("")),
+                    Some(json!(false)),
+                    Some(json!("Long title")),
+                ] {
+                    let refusal = file_on(caller, item(area), origin(Some(class.clone())))
+                        .await
+                        .unwrap_err();
+                    assert!(format!("{refusal:#}").contains("--area"), "{refusal:#}");
+                }
+                file_on(
+                    caller,
+                    item(Some(json!("infra/gate"))),
+                    origin(Some(class.clone())),
+                )
+                .await
+                .unwrap();
+                let rows = stored(&jobs).await;
+                assert_eq!(rows.len(), index + 2);
+                assert!(rows.iter().any(|row| row.metadata["area"] == "infra/gate"
+                    && row.metadata["defect_class"] == class
+                    && row.metadata["opened_by"] == AGENT));
+            }
+        }
+
+        /// A NEAR-DUPLICATE IS REFUSED, NAMING THE OPEN ITEM (backlog
+        /// eaa23544): a filing in an inflow lane whose title reads like an
+        /// open item of its area — under a class no open item names — is
+        /// refused with nothing written, until `--not-duplicate-of <id>
+        /// --why` answers it, and then the answer is recorded.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_near_duplicate_in_its_area_is_refused_naming_the_open_item() {
+            let (base, jobs) = serve().await;
+            let agent = wire(base);
+            let said = |title: &'static str, lane: &'static str| Filing {
+                title,
+                channel: Some(lane),
+                ..filing(None)
+            };
+            let origin = |area: &str, class: &str, waiver: crate::near_duplicate::Waiver| Origin {
+                source: None,
+                area: Some(area.into()),
+                defect_class: Some(class.into()),
+                not_duplicate: waiver,
+            };
+            const SAID: &str = "The probe reads an unconverged car as failed";
+            const AGAIN: &str = "Probe reads unconverged car as failed again";
+            const LANE: &str = "telemetry/monitoring";
+            let first = file_on(
+                &agent,
+                said(SAID, LANE),
+                origin(
+                    "prove",
+                    "probe-reads-unconverged-as-failed",
+                    Default::default(),
+                ),
+            )
+            .await
+            .expect("the first files");
+            let held = first.split_whitespace().nth(3).unwrap().to_string();
+
+            // Said again under another class: refused, naming the item.
+            let refusal = file_on(
+                &agent,
+                said(AGAIN, LANE),
+                origin("prove", "probe-judges-unconverged-red", Default::default()),
+            )
+            .await
+            .expect_err("a near-duplicate is refused");
+            let refusal = format!("{refusal:#}");
+            assert!(
+                refusal.contains(&held)
+                    && refusal.contains("NOT filed")
+                    && refusal.contains("--defect-class probe-reads-unconverged-as-failed")
+                    && refusal.contains("--not-duplicate-of"),
+                "{refusal}"
+            );
+            assert_eq!(stored(&jobs).await.len(), 1, "nothing landed");
+
+            // Answered: it files, and the answer is on the record.
+            let waiver = crate::near_duplicate::Waiver {
+                ids: vec![held[..8].to_string()],
+                why: Some("a different probe on another host".into()),
+            };
+            let report = file_on(
+                &agent,
+                said(AGAIN, LANE),
+                origin("prove", "probe-judges-unconverged-red", waiver),
+            )
+            .await
+            .expect("an answered near-duplicate files");
+            let filed = report.split_whitespace().nth(3).unwrap().to_string();
+            let rows = stored(&jobs).await;
+            let row = rows.iter().find(|r| r.id.to_string() == filed).unwrap();
+            assert_eq!(
+                row.metadata["not_duplicate_of"],
+                json!({"items": [held], "why": "a different probe on another host"})
+            );
+
+            // Another area, or a lane the check does not read, files.
+            file_on(
+                &agent,
+                said(SAID, LANE),
+                origin(
+                    "jobs",
+                    "probe-reads-unconverged-as-failed-jobs",
+                    Default::default(),
+                ),
+            )
+            .await
+            .expect("another area is not this area's duplicate");
+            file_on(
+                &agent,
+                said(SAID, "roadmap"),
+                origin(
+                    "prove",
+                    "probe-reads-unconverged-roadmap",
+                    Default::default(),
+                ),
+            )
+            .await
+            .expect("a roadmap filing is not checked");
+            assert_eq!(stored(&jobs).await.len(), 4);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn human_and_automation_filing_keep_the_existing_telemetry_contract() {
+            let (base, jobs) = serve().await;
+            for actor in [HUMAN, crate::identity::CONDUCTOR] {
+                let caller = crate::steps::Wire::at(
+                    base.clone(),
+                    Some(crate::identity::Caller {
+                        id: actor.into(),
+                        source: crate::identity::Source::Env,
+                    }),
+                )
+                .unwrap();
+                file_on(
+                    &caller,
+                    Filing {
+                        channel: Some("telemetry/monitoring"),
+                        ..filing(None)
+                    },
+                    Origin {
+                        source: None,
+                        area: None,
+                        defect_class: None,
+                        not_duplicate: Default::default(),
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            assert_eq!(stored(&jobs).await.len(), 2);
         }
 
         /// THE ITEM CLOSED AFTER IT WAS CHOSEN (review f9707c00 of car
@@ -2719,6 +3340,7 @@ mod tests {
                 source: None,
                 area: Some("prove".into()),
                 defect_class: Some(CLASS.into()),
+                not_duplicate: Default::default(),
             };
             file_on(&wire(base.clone()), filing(None), origin())
                 .await
@@ -2769,6 +3391,7 @@ mod tests {
                 source: None,
                 area: Some("prove".into()),
                 defect_class: Some(CLASS.into()),
+                not_duplicate: Default::default(),
             };
             let w = wire(base.clone());
             let entry =
@@ -2836,6 +3459,429 @@ mod tests {
                 "{said}"
             );
             assert!(stored(&jobs).await.is_empty(), "nothing landed");
+        }
+
+        // --------------------------------------------------------------
+        // `boss job patch` keeps a large value WHOLE as verified
+        // evidence (backlog 4f8783fb, design 6ab85352 car 2). Through
+        // the real jobs router and its packet budget, and the real
+        // files router.
+        // --------------------------------------------------------------
+
+        async fn filed(base: &str, jobs: &InMemoryJobs) -> String {
+            file_on(&wire(base.to_string()), filing(None), no_origin())
+                .await
+                .expect("admitted");
+            stored(jobs).await[0].id.to_string()
+        }
+
+        fn signed() -> crate::identity::Signature {
+            crate::identity::Signature::As(LOGIN.into())
+        }
+
+        /// An original over the packet budget (737,280 bytes) on its own.
+        fn over_budget() -> serde_json::Value {
+            json!("é — the full original receipt\r\n".repeat(26_000))
+        }
+
+        /// The CAUSE first: inline, the budget refuses this patch, short
+        /// note and all — the specimen's shape on 6cd6c935. Through the
+        /// verb, the original is held whole and the note lands with it.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_patch_the_budget_refuses_inline_lands_with_its_original_by_reference() {
+            let (base, jobs) = serve().await;
+            let id = filed(&base, &jobs).await;
+            let content = crate::attach::tests::store().await;
+            let http = crate::sor_client::machine_client().unwrap();
+            let original = over_budget();
+            assert!(serde_json::to_vec(&original).unwrap().len() > 737_280);
+            let sent = json!({"note": "a short evidence note", "receipt": original});
+
+            let inline = crate::sor_client::api_at_signed(
+                &http,
+                &base,
+                reqwest::Method::PATCH,
+                &format!("/api/jobs/{id}/metadata"),
+                Some(sent.clone()),
+                signed(),
+            )
+            .await
+            .expect_err("inline, the packet budget refuses it");
+            assert!(format!("{inline:#}").contains("413"), "{inline:#}");
+
+            let report = super::super::patch_at(&http, &base, &content, signed(), &id, &sent)
+                .await
+                .expect("patched by reference");
+            assert!(report.contains("held whole as file"), "{report}");
+            assert!(report.contains("patched — confirmed"), "{report}");
+
+            let row = &stored(&jobs).await[0];
+            assert_eq!(row.metadata["note"], json!("a short evidence note"));
+            let held = &row.metadata["receipt"];
+            let reference = boss_core::evidence::EvidenceRef::from_value(held)
+                .expect("a reference")
+                .unwrap();
+            let store = crate::evidence_store::FileStore::new(&http, &content, signed(), &id);
+            // The original, byte for byte, from the store.
+            assert_eq!(
+                boss_core::evidence::resolve(&store, held).await.unwrap(),
+                sent["receipt"]
+            );
+            assert!(report.contains(&reference.file_id.to_string()), "{report}");
+        }
+
+        /// The files a packet's references name, as the store lists them.
+        async fn files_of(content: &str, id: &str) -> Vec<serde_json::Value> {
+            crate::sor_client::machine_client()
+                .unwrap()
+                .get(format!(
+                    "{content}/api/files?target_kind=job&target_id={id}"
+                ))
+                .header("x-boss-user", crate::identity::header(LOGIN))
+                .send()
+                .await
+                .unwrap()
+                .json::<Vec<serde_json::Value>>()
+                .await
+                .unwrap()
+        }
+
+        /// Car 3 built the pin and left this writer owing the call
+        /// (backlog 4f8783fb): the bytes the patched reference names are
+        /// pinned to this packet under this key once the patch has
+        /// committed, so the store refuses their detach.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_patched_reference_pins_its_original_to_the_packet_and_key() {
+            let (base, jobs) = serve().await;
+            let id = filed(&base, &jobs).await;
+            let content = crate::attach::tests::store().await;
+            let http = crate::sor_client::machine_client().unwrap();
+            let sent = json!({"receipt": copied_receipt()});
+
+            let report = super::super::patch_at(&http, &base, &content, signed(), &id, &sent)
+                .await
+                .expect("patched and pinned");
+            let reference = boss_core::evidence::EvidenceRef::from_value(
+                &metadata_of(&jobs, &id).await["receipt"],
+            )
+            .expect("a reference")
+            .unwrap();
+            let file = reference.file_id.to_string();
+            assert!(
+                report.contains(&format!("pinned as evidence of packet {id}")),
+                "{report}"
+            );
+            let row = files_of(&content, &id)
+                .await
+                .into_iter()
+                .find(|r| r["id"] == json!(file))
+                .expect("the original, attached");
+            assert_eq!(row["pin"]["packet"], json!(id), "{row}");
+            assert_eq!(row["pin"]["key"], json!("receipt"), "{row}");
+            let detach = http
+                .delete(format!("{content}/api/files/{file}"))
+                .header("x-boss-user", crate::identity::header(LOGIN))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(detach.status(), reqwest::StatusCode::CONFLICT);
+
+            // A re-run of the same patch reuses the original and its pin.
+            let again = super::super::patch_at(&http, &base, &content, signed(), &id, &sent)
+                .await
+                .expect("the same patch again");
+            assert!(again.contains(&file), "{again}");
+            assert_eq!(files_of(&content, &id).await.len(), 1, "no twin");
+        }
+
+        /// Review 2748d351 B2: a PATCH commits references under two keys,
+        /// and a concurrent writer replaces one of them before the
+        /// read-back. The reference the packet still holds is pinned; the
+        /// one it no longer carries is not, and the refusal names both.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_concurrent_writer_leaves_the_confirmed_reference_pinned_and_says_so() {
+            let id = "0b8e5a52-4a39-4d6e-9c55-7a1a2f6f0c21";
+            let held = Arc::new(std::sync::Mutex::new(json!({})));
+            let (on_patch, on_get) = (held.clone(), held.clone());
+            let router = axum::Router::new()
+                .route(
+                    &format!("/api/jobs/{id}/metadata"),
+                    axum::routing::patch(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                        let held = on_patch.clone();
+                        async move {
+                            let mut held = held.lock().unwrap();
+                            for (k, v) in body.as_object().unwrap() {
+                                held[k] = v.clone();
+                            }
+                            // The concurrent writer, landing between this
+                            // patch's commit and its read-back.
+                            held["second"] = json!("a concurrent writer's value");
+                            axum::http::StatusCode::NO_CONTENT
+                        }
+                    }),
+                )
+                .route(
+                    &format!("/api/jobs/{id}"),
+                    axum::routing::get(move || {
+                        let held = on_get.clone();
+                        async move {
+                            let metadata = held.lock().unwrap().clone();
+                            axum::Json(json!({"id": id, "metadata": metadata}))
+                        }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let content = crate::attach::tests::store().await;
+            let http = crate::sor_client::machine_client().unwrap();
+            let sent = json!({
+                "first": json!("the first original, held by reference\r\n".repeat(2_500)),
+                "second": json!("the second original, replaced before the read-back\r\n".repeat(2_500)),
+            });
+
+            let err = super::super::patch_at(&http, &base, &content, signed(), id, &sent)
+                .await
+                .expect_err("the packet does not hold all that was sent");
+            let said = format!("{err:#}");
+            let first =
+                boss_core::evidence::EvidenceRef::from_value(&held.lock().unwrap()["first"])
+                    .expect("the confirmed reference")
+                    .unwrap()
+                    .file_id
+                    .to_string();
+            let rows = files_of(&content, id).await;
+            assert_eq!(rows.len(), 2, "both originals were stored: {rows:?}");
+            for row in &rows {
+                if row["id"] == json!(first) {
+                    assert_eq!(row["pin"]["packet"], json!(id), "{row}");
+                    assert_eq!(row["pin"]["key"], json!("first"), "{row}");
+                } else {
+                    assert!(
+                        row["pin"].is_null(),
+                        "a reference the packet no longer carries is never pinned: {row}"
+                    );
+                }
+            }
+            let second = rows.iter().find(|r| r["id"] != json!(first)).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            for want in [
+                "silent no-op".to_string(),
+                format!("first: file {first} pinned as evidence of packet {id}"),
+                format!("file {second} under key \"second\" is NOT pinned"),
+                "no longer carries".to_string(),
+            ] {
+                assert!(said.contains(&want), "{want:?} missing from: {said}");
+            }
+        }
+
+        /// The pin runs AFTER the patch committed, so a refused pin cannot
+        /// say nothing landed: it names the packet patched, each file left
+        /// unpinned under its key, and the re-run that pins it.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_refused_pin_names_the_patch_that_landed_and_the_file_left_unpinned() {
+            let (base, jobs) = serve().await;
+            let id = filed(&base, &jobs).await;
+            let content = crate::attach::tests::store_refusing_pins().await;
+            let http = crate::sor_client::machine_client().unwrap();
+            let sent = json!({"note": "lands", "receipt": copied_receipt()});
+
+            let err = super::super::patch_at(&http, &base, &content, signed(), &id, &sent)
+                .await
+                .expect_err("the pin door is dark");
+            let said = format!("{err:#}");
+            let md = metadata_of(&jobs, &id).await;
+            assert_eq!(md["note"], json!("lands"), "the patch committed");
+            let reference = boss_core::evidence::EvidenceRef::from_value(&md["receipt"])
+                .expect("a reference")
+                .unwrap();
+            for want in [
+                format!("{id} patched"),
+                format!(
+                    "file {} under key \"receipt\" is NOT pinned",
+                    reference.file_id
+                ),
+                "503".to_string(),
+                "re-run the same patch".to_string(),
+            ] {
+                assert!(said.contains(&want), "{want:?} missing from: {said}");
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_store_that_cannot_hold_the_original_patches_nothing() {
+            let (base, jobs) = serve().await;
+            let id = filed(&base, &jobs).await;
+            let http = crate::sor_client::machine_client().unwrap();
+            let before = stored(&jobs).await[0].metadata.clone();
+            // Nothing listens here: the upload cannot land.
+            let sent = json!({"note": "kept back too", "receipt": over_budget()});
+            let err =
+                super::super::patch_at(&http, &base, "http://127.0.0.1:9", signed(), &id, &sent)
+                    .await
+                    .expect_err("no original stored, no patch");
+            let said = format!("{err:#}");
+            assert!(said.contains("was not patched"), "{said}");
+            assert!(said.contains("\"receipt\""), "{said}");
+            assert_eq!(stored(&jobs).await[0].metadata, before, "nothing landed");
+        }
+
+        /// A patch of ordinary values needs no file store at all.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_small_patch_lands_inline_without_the_store() {
+            let (base, jobs) = serve().await;
+            let id = filed(&base, &jobs).await;
+            let http = crate::sor_client::machine_client().unwrap();
+            let sent = json!({"note": "x".repeat(60_000)});
+            let report =
+                super::super::patch_at(&http, &base, "http://127.0.0.1:9", signed(), &id, &sent)
+                    .await
+                    .expect("patched inline");
+            assert!(!report.contains("held whole"), "{report}");
+            assert_eq!(stored(&jobs).await[0].metadata["note"], sent["note"]);
+        }
+
+        // --------------------------------------------------------------
+        // Review run 17c64e1a of car b49db10f: what the store will not
+        // hold twice, and what a refusal after an upload owes its reader.
+        // --------------------------------------------------------------
+
+        /// File one more packet beside those already filed, and name it.
+        async fn filed_another(base: &str, jobs: &InMemoryJobs) -> String {
+            let before: Vec<_> = stored(jobs).await.iter().map(|j| j.id).collect();
+            file_on(&wire(base.to_string()), filing(None), no_origin())
+                .await
+                .expect("admitted");
+            stored(jobs)
+                .await
+                .into_iter()
+                .find(|j| !before.contains(&j.id))
+                .expect("a new packet")
+                .id
+                .to_string()
+        }
+
+        async fn metadata_of(jobs: &InMemoryJobs, id: &str) -> serde_json::Value {
+            stored(jobs)
+                .await
+                .into_iter()
+                .find(|j| j.id.to_string() == id)
+                .expect("the packet")
+                .metadata
+        }
+
+        /// Over the 64 KiB line, well under the packet budget.
+        fn copied_receipt() -> serde_json::Value {
+            json!("the same receipt copied onto a second packet\r\n".repeat(2_500))
+        }
+
+        /// B1. The file store holds ONE attachment per stored object, so
+        /// a value already held for packet A cannot also be attached to
+        /// packet B (409). Before this car B took it inline; it still
+        /// does when it fits, and the verb says so, naming the key.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_value_already_held_for_another_packet_lands_inline_and_says_so() {
+            let (base, jobs) = serve().await;
+            let a = filed_another(&base, &jobs).await;
+            let b = filed_another(&base, &jobs).await;
+            let content = crate::attach::tests::store().await;
+            let http = crate::sor_client::machine_client().unwrap();
+            let value = copied_receipt();
+            assert!(serde_json::to_vec(&value).unwrap().len() > 64 * 1024);
+            let sent = json!({"receipt": value});
+
+            super::super::patch_at(&http, &base, &content, signed(), &a, &sent)
+                .await
+                .expect("A holds it by reference");
+            assert!(
+                boss_core::evidence::EvidenceRef::from_value(
+                    &metadata_of(&jobs, &a).await["receipt"]
+                )
+                .is_some(),
+                "A carries a reference"
+            );
+
+            let report = super::super::patch_at(&http, &base, &content, signed(), &b, &sent)
+                .await
+                .expect("B takes the same bytes inline");
+            assert_eq!(
+                metadata_of(&jobs, &b).await["receipt"],
+                sent["receipt"],
+                "the original, inline on B"
+            );
+            assert!(report.contains("\"receipt\""), "{report}");
+            assert!(report.contains("kept inline"), "{report}");
+            assert!(report.contains("another attachment"), "{report}");
+            assert!(report.contains("patched — confirmed"), "{report}");
+        }
+
+        /// B1, when it does not fit: refused loudly, naming the key, the
+        /// limit, and what to do next; B unchanged.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_value_held_for_another_packet_that_cannot_fit_inline_is_refused_by_name() {
+            let (base, jobs) = serve().await;
+            let a = filed_another(&base, &jobs).await;
+            let b = filed_another(&base, &jobs).await;
+            let content = crate::attach::tests::store().await;
+            let http = crate::sor_client::machine_client().unwrap();
+            let sent = json!({"receipt": over_budget()});
+            super::super::patch_at(&http, &base, &content, signed(), &a, &sent)
+                .await
+                .expect("A holds it by reference");
+            let before = metadata_of(&jobs, &b).await;
+
+            let err = super::super::patch_at(&http, &base, &content, signed(), &b, &sent)
+                .await
+                .expect_err("too large for B inline, and not attachable to B");
+            let said = format!("{err:#}");
+            assert!(said.contains("\"receipt\""), "{said}");
+            assert!(said.contains("one attachment per stored object"), "{said}");
+            assert!(said.contains("413"), "the budget's own refusal: {said}");
+            assert!(said.contains("Next:"), "{said}");
+            assert_eq!(metadata_of(&jobs, &b).await, before, "nothing landed");
+        }
+
+        /// B2. The second of two large values is refused after the first
+        /// was attached: the error names the first's file id, and the
+        /// packet is not patched.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_later_key_refused_names_the_originals_already_attached() {
+            let (base, jobs) = serve().await;
+            let id = filed_another(&base, &jobs).await;
+            let content = crate::attach::tests::store().await;
+            let http = crate::sor_client::machine_client().unwrap();
+            let before = metadata_of(&jobs, &id).await;
+            // k2 is over the store's part limit, so its upload is refused
+            // after k1's has landed (keys go in order).
+            let sent = json!({"k1": copied_receipt(), "k2": "x".repeat(2_200_000)});
+
+            let err = super::super::patch_at(&http, &base, &content, signed(), &id, &sent)
+                .await
+                .expect_err("k2 cannot be stored");
+            let said = format!("{err:#}");
+            let listed: serde_json::Value = http
+                .get(format!(
+                    "{content}/api/files?target_kind=job&target_id={id}"
+                ))
+                .header("x-boss-user", crate::identity::header(LOGIN))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let files = listed.as_array().expect("a listing");
+            assert_eq!(files.len(), 1, "k1's original is attached: {listed}");
+            let k1 = files[0]["id"].as_str().unwrap();
+            assert!(said.contains("\"k2\""), "{said}");
+            assert!(said.contains(k1), "names k1's file: {said}");
+            assert!(said.contains("\"k1\""), "{said}");
+            assert!(!said.contains("nothing was sent"), "{said}");
+            assert!(said.contains("not patched"), "{said}");
+            assert!(said.contains("re-run"), "{said}");
+            assert_eq!(metadata_of(&jobs, &id).await, before, "nothing landed");
         }
     }
 }

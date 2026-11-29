@@ -145,3 +145,17 @@ home_env = "CODEX_HOME"
 home_default = ".codex"
 glob = "sessions/*/*/*/rollout-*.jsonl"
 runtime_glob = "sessions/*/*/*/rollout-*-{runtime}.jsonl"
+
+# The native session a Codex shell carries (backlog 5c58d393, slice S2 of
+# plan 4eeb127e). codex-cli names each tool-call shell's own thread in
+# CODEX_THREAD_ID: read off the 0.167.1 binary and one recorded tool output
+# by run 39a576c5, not documented on the hooks page. Another family, so
+# another variable AND another key: a Codex id is looked up only under
+# `codex_thread_id` and never matches a Claude row. NO WRITER records that
+# key yet (slice S3), so until one does a dispatch from a Codex shell links
+# no session, and says so on stderr. A launched process never inherits the
+# variable: the roster refuses a pass list that names it.
+[session]
+namespace = "codex"
+env = "CODEX_THREAD_ID"
+key = "codex_thread_id"

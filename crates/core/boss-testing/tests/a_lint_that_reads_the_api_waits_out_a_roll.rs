@@ -448,6 +448,44 @@ fn a_handed_registry_read_is_judged_without_a_request() {
             r.stderr
         );
         assert!(r.stderr.contains("HTTP 000"), "{rel}:\n{}", r.stderr);
+        // A hand-over whose URL is EMPTY while its code or body is set
+        // (backlog 37ac46f4, review f11aa430 N1): a launcher's variable
+        // that expanded to nothing. Until then lint_sor_read read the
+        // empty URL as "nothing handed in" and sent the tokenless request
+        // the hand-over exists to remove — measured on registry-drift.sh,
+        // with the pin green 20/20.
+        for (case, code, body) in [
+            ("code-and-body", "200", body.as_str()),
+            ("code-alone", "200", ""),
+            ("body-alone", "", body.as_str()),
+        ] {
+            let r = run_lint(
+                &s,
+                rel,
+                var,
+                &[
+                    ("BOSS_LINT_SOR_HANDED_URL", ""),
+                    ("BOSS_LINT_SOR_HANDED_CODE", code),
+                    ("BOSS_LINT_SOR_HANDED_BODY", body),
+                    ("STUB_CODE", "200"),
+                ],
+            );
+            assert!(
+                read_lines(&s.calls).is_empty(),
+                "{rel} (empty url, {case}): a half-made hand-over sent the lint's own request:\n{}",
+                r.stderr
+            );
+            assert_eq!(
+                r.code, 3,
+                "{rel} (empty url, {case}):\n{}\n{}",
+                r.stdout, r.stderr
+            );
+            assert!(
+                r.stderr.contains("named no URL"),
+                "{rel} (empty url, {case}): the refusal is not said:\n{}",
+                r.stderr
+            );
+        }
     }
 }
 

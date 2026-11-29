@@ -10,7 +10,7 @@ mod attempt;
 pub(super) mod bay;
 #[cfg(test)]
 mod identity_tests;
-mod line_order;
+pub(super) mod line_order;
 mod settlement;
 mod source_claim;
 mod staging;
@@ -143,29 +143,46 @@ async fn launch_legacy_on(
     create_on(doors, &intent, &bytes, now).await
 }
 
-pub(super) async fn ownership_policy(http: &crate::machine_http::MachineClient) -> Result<Value> {
-    staging::policy_on(&Doors::live(http)?).await
-}
-
-pub(super) async fn launch(
+/// A durable place in the gate line for a gate the conductor files itself
+/// (backlog 09530543): the steps `boss gate` takes, with no source run to
+/// bind — the request is the dock's. A policy naming any owner but the
+/// resident refuses, because nothing would launch the place.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn queue_for_conductor(
     http: &crate::machine_http::MachineClient,
+    jobs: &str,
     packet: &str,
     namespace: &str,
     head: &str,
     mode: &str,
     manifest: &str,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<String> {
-    launch_legacy_on(
-        &Doors::live(http)?,
-        packet,
-        namespace,
-        head,
-        mode,
-        manifest,
-        now,
-    )
-    .await
+) -> Result<()> {
+    let doors = Doors::conductor(http, jobs)?;
+    let policy = crate::gate::resident_policy(staging::policy_on(&doors).await?)?;
+    capability_on(&doors).await?;
+    renew_on(&doors, packet, now).await?;
+    let (intent, _) = prepare_on(&doors, packet, namespace, head, mode, manifest).await?;
+    let mut patch = json!({
+        "mode": intent.mode,
+        "gate_queue_policy": policy,
+        "gate_queue_selection": "dock-regate",
+    });
+    // A lint delta gates the head its car is green at, on purpose: without
+    // the reason the supervisor's twin guard (`gated_car_guard`) would
+    // withdraw it as a request with nothing left to decide.
+    if crate::gate::lints_of_mode(mode).is_some() {
+        patch["force_regate_reason"] = json!(
+            "a lint delta: the lints main changed, run against the head its car is green at \
+             (backlog ce60b5c6)"
+        );
+    }
+    submission::submit_on(&doors, &intent, &patch).await?;
+    Ok(())
+}
+
+pub(super) async fn ownership_policy(http: &crate::machine_http::MachineClient) -> Result<Value> {
+    staging::policy_on(&Doors::live(http)?).await
 }
 
 pub(super) async fn submit(
@@ -205,58 +222,6 @@ pub(super) async fn observe(http: &crate::machine_http::MachineClient, packet: &
     }
 }
 
-/// The resident places still waiting for a bay in `namespace`, each at
-/// its ORIGINAL ACCEPTANCE — the server receipt's instant, the one the
-/// resident supervisor orders by (backlog b56bfc29). A legacy waiter
-/// merges these into its line ([`super::mixed_line`]) so a resident
-/// place taken before its own is ahead of it, and one taken after is
-/// not; the supervisor counts legacy places against the same instant.
-/// Read from the receipt and never from the packet's client stamps,
-/// because two owners reading two instants for one place can each
-/// count the other ahead and hold a free bay between them.
-///
-/// A resident whose original acceptance cannot be read is not counted:
-/// the supervisor retains it unlaunched on the same read, so it holds
-/// no place either side would honour. Nor is one the packet itself
-/// refuses ([`off_packet`]), for the same reason (backlog 48b1b7b4). A
-/// read that fails in transit is uncounted for that one poll too; the
-/// bay taken at the create (backlog ac8d3157) still bounds every launch,
-/// so the worst it costs is one waiter taking a bay a pass early, never
-/// a bay over the bound. An UNKNOWN forge answer IS counted: the next
-/// pass may launch it.
-pub(super) async fn resident_places(
-    http: &crate::machine_http::MachineClient,
-    open: &[Value],
-    namespace: &str,
-) -> Result<Vec<(chrono::DateTime<chrono::Utc>, String)>> {
-    resident_places_on(&Doors::live(http)?, open, namespace).await
-}
-
-async fn resident_places_on(
-    http: &Doors<'_>,
-    open: &[Value],
-    namespace: &str,
-) -> Result<Vec<(chrono::DateTime<chrono::Utc>, String)>> {
-    let mut places = Vec::new();
-    for row in open {
-        let waiting = row.get("metadata").is_some_and(model::waiting_for_native);
-        let Some(packet) = row.get("id").and_then(Value::as_str).filter(|_| waiting) else {
-            continue;
-        };
-        if let Ok((submission, receipt, current)) = submission::accepted_on(http, packet).await
-            && submission.intent.namespace == namespace
-            && matches!(
-                off_packet(packet, &current, &submission.intent.head),
-                Ok(None)
-            )
-        {
-            places.push((receipt.applied_at, packet.to_owned()));
-        }
-    }
-    places.sort();
-    Ok(places)
-}
-
 /// Why the resident supervisor will not launch a request, read off the
 /// packet alone — before any forge or car read.
 #[derive(Debug, PartialEq, Eq)]
@@ -273,13 +238,10 @@ pub(super) enum OffPacket {
 /// PURE: what the packet `current` says against launching the resident
 /// request accepted at `head`, or `None` while it says nothing.
 ///
-/// ONE QUESTION, TWO READERS (backlog 48b1b7b4). The supervisor refuses
-/// on it, and a legacy waiter ([`resident_places`]) counts a resident
-/// ahead of itself only while it answers `None`. Before this the waiter
-/// counted every waiting resident whose acceptance it could read, so one
-/// the supervisor refused on every pass held a bay from legacy gates
-/// until someone withdrew it by hand. An unreadable source is an error,
-/// which the supervisor retains and the waiter does not count.
+/// The supervisor refuses on it (backlog 48b1b7b4), and an unreadable
+/// source is an error, which it retains. Its other reader was the dock's
+/// count of residents past the age bound, which went when the dock's
+/// re-gate joined the line (backlog 09530543).
 pub(super) fn off_packet(packet: &str, current: &Value, head: &str) -> Result<Option<OffPacket>> {
     if let Some(why) = launch_target_refusal(packet, current) {
         return Ok(Some(OffPacket::Refused(why)));

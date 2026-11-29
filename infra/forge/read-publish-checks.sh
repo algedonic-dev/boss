@@ -26,8 +26,9 @@
 # read-publish-checks-on-read-checks-ready files an ops-request for the
 # forge, and the root ops-runner runs THIS script with no arguments. It:
 #
-#   1. finds the one open publish-to-github packet whose `read-checks`
-#      step is ready, and takes the PR's head sha and url off its
+#   1. reads the publish named by the request. A cadence request with
+#      no link rotates among waiting publishes in job-id order using
+#      its recorded quarter-hour. It takes the PR's head sha and url off its
 #      completed `open-pr` step — the sha publish-github-pr RECORDED
 #      when it pushed (`snapshot_commit`), never re-derived;
 #   2. reads GET /repos/<mirror>/commits/<head>/check-runs ONCE — the
@@ -283,9 +284,53 @@ drop_stale_checks_slot
 BASE="${BOSS_JOBS_URL%/}"
 check_inputs || refuse "inputs incomplete (see above); nothing was read"
 
+# One answered request has one for_publish edge and one verdict. Honor
+# the edge the step-ready rule filed. On a clock request the edge is
+# initially absent, so use its admission instant to rotate through a
+# stable waiting set (e77504f8). Runner delay cannot change that choice.
+job_id_pattern='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+selection_failed() { echo "$me: FAILED before selecting a publish — $*" >&2; exit 1; }
+record_get() {
+    curl -q -fsS -H "x-boss-user: $BOSS_USER" ${MT_HDR:+-H "$MT_HDR"} \
+        "$BASE/api/jobs$1" 2> "$workdir/err"
+}
+
+request_id="${OPS_REQUEST_ID:-}"
+linked=""
+quarter=0
+if [ -n "$request_id" ]; then
+    [[ "$request_id" =~ $job_id_pattern ]] \
+        || selection_failed "the runner did not supply a full ops request id"
+    record_get "/$request_id" > "$workdir/request" \
+        || selection_failed "could not read ops request $request_id — $(head -c 200 "$workdir/err" | tr '\n' ' ')"
+    jq_doc_file "$workdir/request" \
+        && jq -e --arg id "$request_id" '
+            .id == $id and .kind == "ops-request"
+            and .metadata.verb == "read-publish-checks"
+            and (.metadata.for_publish | . == null or (type == "string" and length > 0))
+        ' "$workdir/request" >/dev/null 2>&1 \
+        || selection_failed "ops request $request_id has an unreadable identity or publish link"
+    linked=$(jq -r '.metadata.for_publish // ""' "$workdir/request")
+    if [ -n "$linked" ]; then
+        [[ "$linked" =~ $job_id_pattern ]] \
+            || selection_failed "ops request $request_id has an invalid publish link"
+    else
+        request_at=$(jq -r '.opened_at | strings' "$workdir/request")
+        case "$request_at" in
+            ????-??-??T*) request_epoch=$(date -u -d "$request_at" +%s 2>/dev/null) \
+                || selection_failed "ops request $request_id has an unreadable admission instant" ;;
+            *) selection_failed "ops request $request_id has no admission instant" ;;
+        esac
+        case "$request_epoch" in
+            ''|*[!0-9]*) selection_failed "ops request $request_id has an invalid admission epoch" ;;
+        esac
+        quarter=$((request_epoch / 900))
+    fi
+fi
+
 # 0. WHAT BECAME OF EACH PUBLISH PULL REQUEST (backlog 663589cd). Every
-#    run, before and whatever the reading below finds: the re-read rule
-#    files this verb every fifteen minutes, so a PR David closes or
+#    valid run, before and whatever the reading below finds: the re-read
+#    rule files this verb every fifteen minutes, so a PR David closes or
 #    merges — or one whose checks turn red after its reading was taken —
 #    is on its packet as `pr_state` within the quarter hour, where the
 #    daily --measure used to be the only reader and #244 alarmed 22 hours
@@ -295,38 +340,45 @@ check_inputs || refuse "inputs incomplete (see above); nothing was read"
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/publish-pr-state.sh"
 publish_pr_states "read-publish-checks"
 
-# 1. The packet: the open publish whose read-checks is ready or active
-#    (a rule fired on readiness), and what its open-pr recorded.
-#    The read carries the machine token as the writes do (backlog
-#    44b2087e: it went out with x-boss-user alone, six times in half an
-#    hour on 2026-10-07, each a caller the jobs gate would refuse).
-if ! curl -q -fsS -H "x-boss-user: $BOSS_USER" \
-        ${MT_HDR:+-H "$MT_HDR"} \
-        "$BASE/api/jobs?kind=publish-to-github&status=open&limit=20&full=true" > "$workdir/jobs" 2> "$workdir/err"; then
-    fail "jobs API unreachable at $BASE — $(cat "$workdir/err")"
-fi
-target=$(jq -c '
+# A failed or incomplete queue read cannot select a packet. The total is
+# part of the envelope for this full=true listing, including an empty one.
+record_get "?kind=publish-to-github&status=open&limit=20&full=true" > "$workdir/jobs" \
+    || selection_failed "waiting publishes could not be read — $(head -c 200 "$workdir/err" | tr '\n' ' ')"
+jq_doc_file "$workdir/jobs" \
+    || selection_failed "waiting publishes are not one JSON document"
+target=$(jq -ecr --arg linked "$linked" --arg id_pattern "$job_id_pattern" --argjson quarter "$quarter" '
     # Slug first, title as fallback — the boss-step.sh idiom.
     def step($slug): (((.steps // []) | map(select(.spec_slug == $slug)) | .[0])
                       // ((.steps // []) | map(select(.title == $slug)) | .[0]));
-    (if type == "object" and has("data") then .data else . end)
+    if type != "object" or (.data | type) != "array" or .total != (.data | length) then
+        error("incomplete list")
+    else .data end
+    | if (all(.[]; type == "object" and (.id | type) == "string"
+                       and (.id | test($id_pattern))
+                       and (.status | IN("open", "closed", "cancelled", "draft"))
+                       and (.steps | type) == "array")
+          and (length == ([.[].id] | unique | length)))
+      then . else error("unreadable or duplicate packet") end
     | map(select(.status == "open"))
-    | map({id, title, read: step("read-checks"), open: step("open-pr")})
+    | map({id, read: step("read-checks"), open: step("open-pr")})
     | map(select(.read != null and (.read.status == "ready" or .read.status == "active")))
-    | .[0] // empty' "$workdir/jobs" 2>/dev/null || true)
+    | if $linked != "" then map(select(.id == $linked)) | .[0] // ""
+      elif length == 0 then ""
+      else sort_by(.id) | .[$quarter % length] end
+' "$workdir/jobs" 2>/dev/null) \
+    || selection_failed "waiting publishes are incomplete or unreadable"
 if [ -z "$target" ]; then
-    # The jq above is written once; a shape it cannot read is a
-    # failure to say so, not "nothing to do".
-    # NOTHING READ is not "nothing to do", and that is the input
-    # `jq -e` alone calls a pass (d96e38ab).
-    if ! jq_doc_file "$workdir/jobs" \
-        || ! jq -e '(if type == "object" and has("data") then .data else . end) | type == "array"' "$workdir/jobs" >/dev/null 2>&1; then
-        fail "the jobs API answered something that is not a packet list: $(head -c 200 "$workdir/jobs" | tr '\n' ' ')"
+    if [ -n "$linked" ]; then
+        say "publish $linked no longer waits at read-checks — nothing to do"
+    else
+        say "no open publish-to-github packet has its read-checks step ready — nothing to do"
     fi
-    say "no open publish-to-github packet has its read-checks step ready — nothing to do"
     exit 0
 fi
 job_id=$(printf '%s' "$target" | jq -r '.id')
+step_id=$(printf '%s' "$target" | jq -r '.read.id')
+[[ "$step_id" =~ $job_id_pattern ]] \
+    || selection_failed "publish $job_id has an unreadable read-checks step id"
 
 # 1a. THE REQUEST NAMES THE PACKET IT READ (backlog fd808d90, measured
 #     2026-09-27). The answer rule complete-publish-read-checks-on-read-
@@ -340,21 +392,18 @@ job_id=$(printf '%s' "$target" | jq -r '.id')
 #     it read, so it writes the edge onto its own request (the runner's
 #     OPS_REQUEST_ID) HERE — before any refusal, and before the reading
 #     — and every answer, a refusal included, then reaches the step the
-#     same way the step-ready rule's requests do. It also corrects that
-#     rule's edge when this run read a different packet than the one
-#     whose step went ready: the answer is about the packet read.
+#     same way the step-ready rule's already-linked requests do.
 #     A hand run has no request, and writes nothing here.
-if [[ "${OPS_REQUEST_ID:-}" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+if [ -n "$request_id" ] && [ -z "$linked" ]; then
     jq -n -c --arg p "$job_id" '{for_publish: $p}' > "$workdir/for-publish"
     if curl -q -fsS -X PATCH -H "content-type: application/json" -H "x-boss-user: $BOSS_USER" \
             ${MT_HDR:+-H "$MT_HDR"} \
-            --data-binary @"$workdir/for-publish" "$BASE/api/jobs/$OPS_REQUEST_ID/metadata" > /dev/null 2>"$workdir/err"; then
-        say "request ${OPS_REQUEST_ID:0:8} names publish $job_id (for_publish)"
+            --data-binary @"$workdir/for-publish" "$BASE/api/jobs/$request_id/metadata" > /dev/null 2>"$workdir/err"; then
+        say "request ${request_id:0:8} names publish $job_id (for_publish)"
     else
-        say "request ${OPS_REQUEST_ID:0:8} could not be written for_publish=$job_id — $(head -c 200 "$workdir/err" | tr '\n' ' '); a failure below reaches no step"
+        selection_failed "request ${request_id:0:8} could not record its link to publish $job_id — $(head -c 200 "$workdir/err" | tr '\n' ' ')"
     fi
 fi
-step_id=$(printf '%s' "$target" | jq -r '.read.id')
 open_status=$(printf '%s' "$target" | jq -r '.open.status // "absent"')
 head=$(printf '%s' "$target" | jq -r '.open.metadata.snapshot_commit // ""')
 pr_url=$(printf '%s' "$target" | jq -r '.open.metadata.pr_url // ""')

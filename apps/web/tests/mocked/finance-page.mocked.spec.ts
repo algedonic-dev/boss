@@ -26,7 +26,7 @@ import { isPageWrite } from './_smokeMocks';
 //             payables, was folded into it). The headline reads the ledger since car 1.
 //   b7263ac5  the nightly ledger recognize / replay runs declare no department, so the
 //             page's department panel cannot show them
-//   e536e91a  Lock and Unlock are one confirm and one POST: no protocol, no reason recorded
+//   e536e91a  period writes run from reviewed packets; reopening files a reason and exact lock
 //   c8b71886  the Tax liability tab describes the brewery simulator's generator and
 //             hard-codes the account descriptions
 
@@ -46,6 +46,14 @@ import { trailingYear } from '../../src/finance/window';
 const parseRoute = (path: string, search = '') => parseRouteAt(path, search, ADDRESSES);
 
 const PATH = pageAt('finance');
+const PERIOD_PROTOCOLS = ['lock', 'reopen'].map(action => ({ kind: `fixture-${action}`, status: 'active', metadata: {
+  ledger_period_action: action, filing_subject: { subject_kind: 'custom', id: 'fixture-company' }, filing_owner_id: 'emp-founder',
+} }));
+
+async function installPeriodProtocols(page: Page): Promise<void> {
+  await page.route(/\/api\/workflows$/, r => json(r, PERIOD_PROTOCOLS));
+  await page.route(/\/api\/jobs\?kind=fixture-(lock|reopen)&full=true&limit=1000&offset=0$/, r => json(r, { data: [], total: 0, limit: 1000, offset: 0 }));
+}
 
 const json = (r: Route, body: unknown, status = 200): Promise<void> =>
   r.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
@@ -363,13 +371,14 @@ test.describe('/finance — the frame', () => {
     await expect(header.locator('p')).toHaveText('Income statement unavailable');
   });
 
-  test('eight tabs, the registry of FINANCE_TABS, each opening its own statement', async ({ page }) => {
+  test('nine tabs, the registry of FINANCE_TABS, each opening its own statement', async ({ page }) => {
     await install(page);
     await mountPage(page, PATH);
     await expect(page.getByRole('tablist').first().getByRole('tab')).toHaveText(FINANCE_TABS.map((t) => t.label));
     await expect(tab(page, 'Overview')).toHaveAttribute('aria-selected', 'true');
 
     const headings: ReadonlyArray<readonly [string, ReadonlyArray<string>]> = [
+      ['Financial accounts', ['Financial accounts']],
       ['Overview', ['Accounts receivable aging', 'Accounts payable aging', 'Gross margin by product line (trailing 12 months)']],
       ['PO Approvals', ['Pending approval (1)', 'Recently approved']],
       ['Income statement', ['Income statement']],
@@ -964,66 +973,45 @@ test.describe('/finance — Trial Balance', () => {
     await expect.poll(() => reads(sent, ENDPOINTS.trialBalance).length).toBe(t0 + 1);
   });
 
-  test('Lock names no locker, and the row re-reads the one the ledger recorded', async ({ page }) => {
-    let locked = false;
-    const sent = await install(page, { periods: (r: Route) => json(r, [locked ? PERIOD_LOCKED : PERIOD_OPEN]) });
-    await page.route(/\/api\/ledger\/periods\/per-2026-09\/lock$/, (r) => {
-      locked = true;
-      return json(r, { checksum: PERIOD_LOCKED.locked_checksum });
-    });
+  test('period writes live on reviewed packets, not direct buttons', async ({ page }) => {
+    const sent = await install(page);
+    await installPeriodProtocols(page);
     await mountPage(page, `${PATH}?tab=trial-balance`);
-    await expect(periodRow(page)).toHaveText(/2026-09-01\s*open\s*1\s*\$1\.00\s*\$1\.00\s*—\s*—\s*Lock/);
-
-    await periodRow(page).getByRole('button', { name: 'Lock' }).click();
-    // 975c228f: the body names no one — the ledger records the signed
-    // caller as the locker (and refuses a body naming anyone else), and
-    // the Locked by column renders what it recorded. Until then the page
-    // sent the literal 'operator'.
-    // e536e91a: no protocol and no sign-off stand between the click and
-    // the lock.
-    await expect(periodRow(page)).toHaveText(/2026-09-01\s*locked\s*1\s*\$1\.00\s*\$1\.00\s*emp-david\s*abcdef012345\s*Unlock/);
-    expect(writes(sent).map((s) => [s.method, new URL(s.url).pathname, s.body])).toEqual([
-      ['POST', '/api/ledger/periods/per-2026-09/lock', JSON.stringify({})],
-    ]);
-  });
-
-  test('a refused Lock says so on its row, with the status and the reason', async ({ page }) => {
-    await install(page);
-    await page.route(/\/api\/ledger\/periods\/per-2026-09\/lock$/, refuse(403, 'not permitted to lock periods'));
-    await mountPage(page, `${PATH}?tab=trial-balance`);
-    await periodRow(page).getByRole('button', { name: 'Lock' }).click();
-    await expect(periodRow(page).locator('.error')).toHaveText('Error: lock failed: 403 not permitted to lock periods');
-    await expect(periodRow(page).getByRole('button', { name: 'Lock' })).toBeEnabled();
-    await expect(periodRow(page)).toContainText('open');
-  });
-
-  test('Unlock asks first, sends nothing when declined, and records no reason when accepted', async ({ page }) => {
-    const sent = await install(page, { periods: [PERIOD_LOCKED] });
-    await page.route(/\/api\/ledger\/periods\/per-2026-09\/unlock$/, (r) => r.fulfill({ status: 204 }));
-    await mountPage(page, `${PATH}?tab=trial-balance`);
-
-    let asked = '';
-    page.once('dialog', (d) => { asked = d.message(); void d.dismiss(); });
-    await periodRow(page).getByRole('button', { name: 'Unlock' }).click();
-    expect(asked).toBe('Unlock 2026-09-01? Clears the lock + checksum and allows new entries in this period again.');
+    await expect(periodRow(page)).toContainText('No period packet recorded');
+    await expect(periodRow(page).getByRole('button', { name: /^(Lock|Unlock)$/ })).toHaveCount(0);
     expect(writes(sent)).toEqual([]);
-
-    page.once('dialog', (d) => void d.accept());
-    await periodRow(page).getByRole('button', { name: 'Unlock' }).click();
-    // e536e91a: one confirm and one POST, with no body — no reason is
-    // asked for or recorded for reopening a closed month.
-    await expect.poll(() => writes(sent).map((s) => [s.method, new URL(s.url).pathname, s.body])).toEqual([
-      ['POST', '/api/ledger/periods/per-2026-09/unlock', null],
-    ]);
   });
 
-  test('a refused Unlock says so on its row', async ({ page }) => {
-    await install(page, { periods: [PERIOD_LOCKED] });
-    await page.route(/\/api\/ledger\/periods\/per-2026-09\/unlock$/, refuse(409, 'period has a successor lock'));
+  test('an unread packet registry is visible rather than an empty packet claim', async ({ page }) => {
+    await install(page);
+    await page.route(/\/api\/workflows$/, refuse(503, 'registry unavailable'));
     await mountPage(page, `${PATH}?tab=trial-balance`);
-    page.once('dialog', (d) => void d.accept());
-    await periodRow(page).getByRole('button', { name: 'Unlock' }).click();
-    await expect(periodRow(page).locator('.error')).toHaveText('Error: unlock failed: 409 period has a successor lock');
+    await expect(periodRow(page)).toContainText('Period packets could not be loaded');
+    await expect(periodRow(page)).not.toContainText('No period packet recorded');
+  });
+
+  test('reopening files an exact-lock request and leaves the ledger alone', async ({ page }) => {
+    const sent = await install(page, { periods: [PERIOD_LOCKED] });
+    await installPeriodProtocols(page);
+    await page.route(/\/api\/jobs$/, r => json(r, { id: 'request-1' }));
+    await mountPage(page, `${PATH}?tab=trial-balance`);
+    await expect(periodRow(page).getByRole('button', { name: 'Request reopening' })).toBeDisabled();
+    await periodRow(page).getByLabel('Reason for reopening').fill('Correct reconciliation');
+    await periodRow(page).getByRole('button', { name: 'Request reopening' }).click();
+    await expect(periodRow(page).getByRole('link', { name: 'Reopening request' })).toHaveAttribute('href', '/jobs/request-1');
+    const posted = writes(sent);
+    expect(posted.map(row => new URL(row.url).pathname)).toEqual(['/api/jobs']);
+    expect(JSON.parse(posted[0]!.body!)).toMatchObject({ kind: 'fixture-reopen', metadata: {
+      period_id: PERIOD_LOCKED.id, reason: 'Correct reconciliation', locked_at: PERIOD_LOCKED.locked_at, locked_checksum: PERIOD_LOCKED.locked_checksum,
+    } });
+  });
+
+  test('a locked month offers no direct unlock without a published reopening protocol', async ({ page }) => {
+    await install(page, { periods: [PERIOD_LOCKED] });
+    await page.route(/\/api\/workflows$/, r => json(r, []));
+    await mountPage(page, `${PATH}?tab=trial-balance`);
+    await expect(periodRow(page)).toContainText('A unique close and reopening protocol must be published');
+    await expect(periodRow(page).getByRole('button')).toHaveCount(0);
   });
 
   test('Reverse this entry asks, then posts every line flipped', async ({ page }) => {
@@ -1178,7 +1166,7 @@ test.describe('/finance — an auditor reads, and writes nothing', () => {
 test.describe('/finance — each write is offered only when policy allows it', () => {
   const PERIODS = { periods: [PERIOD_OPEN, { ...PERIOD_LOCKED, id: 'per-2026-08', starts_on: '2026-08-01' }] };
 
-  test('Allow on all four: every write shows, and each question is asked once, as the session', async ({ page }) => {
+  test('allowed finance writes show, while period writes stay on their packets', async ({ page }) => {
     await install(page, PERIODS);
     const asked: string[] = [];
     const bodies: unknown[] = [];
@@ -1194,8 +1182,8 @@ test.describe('/finance — each write is offered only when policy allows it', (
     await expect(page.getByRole('link', { name: '+ New invoice' })).toBeVisible();
     await expect(page.getByRole('link', { name: '+ New journal entry' })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Reverse this entry' })).toBeVisible();
-    await expect(panel(page).locator('table.tb-periods').getByRole('button')).toHaveText(['Lock', 'Unlock']);
-    expect([...asked].sort()).toEqual(['close ledger-period', 'create invoice', 'create ledger', 'update ledger-period']);
+    await expect(panel(page).locator('table.tb-periods').getByRole('button', { name: /^(Lock|Unlock)$/ })).toHaveCount(0);
+    expect([...asked].sort()).toEqual(['create invoice', 'create job', 'create ledger']);
     expect(new Set(bodies.map((u) => JSON.stringify(u)))).toEqual(new Set([JSON.stringify({ id: 'emp-001', role: 'ceo' })]));
   });
 
@@ -1207,8 +1195,7 @@ test.describe('/finance — each write is offered only when policy allows it', (
     await expect(page.getByRole('link', { name: '+ New journal entry' })).toBeVisible();
     await expect(page.getByRole('link', { name: '+ New invoice' })).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Reverse this entry' })).toBeVisible();
-    await expect(panel(page).locator('table.tb-periods').getByRole('button')).toHaveText(['Unlock']);
-    await expect(panel(page).locator('table.tb-periods tbody tr').first().locator('td').last()).toHaveText('—');
+    await expect(panel(page).locator('table.tb-periods').getByRole('button', { name: /^(Lock|Unlock)$/ })).toHaveCount(0);
   });
 
   test('a check that fails hides every write it gates', async ({ page }) => {

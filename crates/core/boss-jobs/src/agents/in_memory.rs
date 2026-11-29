@@ -30,9 +30,12 @@ use boss_core::event::Event;
 use boss_core::publish::PublishMode;
 use boss_core::publisher::EventStamp;
 
-use super::automations::{AutomationActor, AutomationsSeedOutcome, classify, validate_all};
+use super::automations::{
+    AutomationActor, AutomationsSeedOutcome, TierRevoke, classify, validate_all,
+};
 use super::port::{
-    AgentsError, AgentsRegistry, automation_declared_event, declared_event, updated_event,
+    AgentsError, AgentsRegistry, automation_declared_event, automation_placed_event,
+    automation_tier_revoked_event, declared_event, updated_event,
 };
 use super::types::{
     AgentInput, AgentRow, AgentsBatchOutcome, KeptRow, SeatOutcome, UpdatedRow, is_agent_id,
@@ -407,7 +410,51 @@ impl AgentsRegistry for InMemoryAgents {
             held.insert(d.id.clone(), d.clone());
             events.push(automation_declared_event(stamp, d)?);
         }
+        // Placement, as the Pg adapter's guarded UPDATE: only a row that
+        // still stands elsewhere moves, and each move is one fact.
+        for d in declared.iter().filter(|d| outcome.placed.contains(&d.id)) {
+            if let (Some(row), Some(station)) = (held.get_mut(&d.id), d.station.as_deref())
+                && row.station.as_deref() != Some(station)
+            {
+                events.push(automation_placed_event(
+                    stamp,
+                    &d.id,
+                    row.station.as_deref(),
+                    station,
+                ));
+                row.station = Some(station.to_string());
+            }
+        }
         Ok(outcome)
+    }
+
+    async fn revoke_automation_tier(
+        &self,
+        id: &str,
+        why: &str,
+        stamp: &EventStamp,
+    ) -> Result<TierRevoke, AgentsError> {
+        // One lock over the read and the write: the Pg adapter's
+        // `FOR UPDATE` row lock.
+        let mut held = self.automations.lock().expect("automations lock");
+        let Some(row) = held.get_mut(id) else {
+            return Ok(TierRevoke::NotHeld);
+        };
+        let before = row.clone();
+        let Some(old) = before.access_tier else {
+            return Ok(TierRevoke::NoTier);
+        };
+        row.access_tier = None;
+        let after = row.clone();
+        self.events
+            .lock()
+            .expect("events lock")
+            .push(automation_tier_revoked_event(stamp, id, old, why));
+        Ok(TierRevoke::Revoked {
+            old,
+            before: Box::new(before),
+            after: Box::new(after),
+        })
     }
 
     async fn count_unresolved_login(&self, event: &Event) -> Result<(), AgentsError> {
@@ -429,5 +476,78 @@ impl super::port::AgentSelectionRows for LockedSelectionRows<'_> {
     }
     fn automations(&self) -> &[AutomationActor] {
         &self.observed_automations
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::automations::AUTOMATION_PLACED;
+
+    fn at(station: Option<&str>) -> AutomationActor {
+        AutomationActor {
+            id: "automation:estate-observer".to_string(),
+            role: "platform-admin".to_string(),
+            description: "observes the estate".to_string(),
+            signs_for: None,
+            access_tier: None,
+            station: station.map(str::to_string),
+        }
+    }
+
+    /// THE SEED PLACES A HELD ROW, ONCE, ON THE RECORD (backlog 096a4354).
+    /// A row inserted before the bundle named a station holds none; the
+    /// next start brings it to the bundle's station and leaves one
+    /// `automation.placed` fact naming where it stood before, and a third
+    /// start finds nothing to do and records nothing.
+    #[tokio::test]
+    async fn a_held_row_is_placed_at_its_bundle_station_once() {
+        let registry = InMemoryAgents::new();
+        let stamp = EventStamp::new(
+            "jobs",
+            boss_core::actor::ActorId::Automation("platform-workflow-seed".into()),
+        );
+        registry
+            .declare_automations(&[at(None)], &stamp)
+            .await
+            .unwrap();
+        let placed = registry
+            .declare_automations(&[at(Some("station-estate"))], &stamp)
+            .await
+            .unwrap();
+        assert_eq!(placed.placed, ["automation:estate-observer"]);
+        assert!(placed.inserted.is_empty(), "{placed}");
+        assert_eq!(
+            registry.list_automations().await.unwrap(),
+            [at(Some("station-estate"))]
+        );
+        let facts: Vec<Event> = registry
+            .recorded_events()
+            .into_iter()
+            .filter(|e| e.kind == AUTOMATION_PLACED)
+            .collect();
+        assert_eq!(facts.len(), 1, "{facts:?}");
+        assert_eq!(facts[0].payload["id"], "automation:estate-observer");
+        assert_eq!(facts[0].payload["station"], "station-estate");
+        assert_eq!(facts[0].payload["from"], serde_json::Value::Null);
+        assert_eq!(
+            facts[0].payload["placed_by"],
+            "automation:platform-workflow-seed"
+        );
+
+        let again = registry
+            .declare_automations(&[at(Some("station-estate"))], &stamp)
+            .await
+            .unwrap();
+        assert!(again.placed.is_empty(), "{again}");
+        assert_eq!(
+            registry
+                .recorded_events()
+                .iter()
+                .filter(|e| e.kind == AUTOMATION_PLACED)
+                .count(),
+            1,
+            "a second start records nothing"
+        );
     }
 }

@@ -23,3 +23,14 @@ adapter = "claude-subagent"
 home_env = "CLAUDE_CONFIG_DIR"
 home_default = ".claude"
 glob = "projects/*/*/subagents/agent-*.jsonl"
+
+# The native session a shell of this CLI carries (backlog 5c58d393, slice S2
+# of plan 4eeb127e). Claude Code sets CLAUDE_CODE_SESSION_ID in every shell
+# it runs, and the session-start hook records that same id on the session's
+# work-session as `session_id` (infra/dev/hooks/lib.sh). Both Claude files
+# are one CLI with one id space, so they declare one namespace, and
+# `boss dispatch` links a run to the work-session carrying the shell's id.
+[session]
+namespace = "claude-code"
+env = "CLAUDE_CODE_SESSION_ID"
+key = "session_id"

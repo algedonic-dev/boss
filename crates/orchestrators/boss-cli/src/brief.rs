@@ -1289,14 +1289,18 @@ pub(crate) fn invariants_with(
     let mut worker_lines = worker_head;
     // How to use the controller is said only where there is one to use.
     if matches!(route, crate::door_env::DevChild::Forward(_)) {
+        // Backlog e5ac0174 (2026-11-21): this said rehearsals went through
+        // put, which refuses target/ and dirties the tree at a source path,
+        // and sent SoR probes to the forge account while builder rule 7
+        // rehearses them on the pod. Scripts ride stdin; rule 7 decides.
         worker_lines.extend::<[String; 7]>([
             "Run candidate pre-flight and direct interpreters through this published controller;".into(),
             "the controller maps the worktree cwd to the worker and refuses a missing or changed binding.".into(),
-            "Transfer changed files and rehearsals through the published put/get doors (the file goes on".into(),
-            "stdin: put <session> <path> < <file>, and zero bytes are refused); host scratch paths".into(),
-            "are not worker paths. Preserve returned output and exit status in the trusted run record.".into(),
-            "Pure source probes run in the worker; probes reading the system of record stay on the".into(),
-            "forge probe account under the approved network fence, never a worker credential or proxy.".into(),
+            "Changed source files go through the put/get doors (on stdin: put <session> <path> < <file>;".into(),
+            "zero bytes are refused); host scratch paths are not worker paths. A probe never enters the".into(),
+            "tree: exec --stdin <session> -- bash -s < <scratch>/probe.sh; one reading the system of record".into(),
+            "rehearses on the pod via infra/dev/probe-rehearsal (builder rule 7), never a worker credential".into(),
+            "or proxy. Preserve output and exit status in the trusted run record.".into(),
         ]);
     }
     worker_lines.extend([
@@ -1431,6 +1435,14 @@ pub(crate) fn foreign_sources(inv: &Invariant) -> Vec<(String, Vec<String>)> {
 /// than an empty header — silence reads as "nothing to know here",
 /// which is a claim this function is in no position to make.
 pub(crate) fn invariant_section(invs: &[Invariant], lane: &str) -> String {
+    invariant_section_with_references(invs, lane, &std::collections::BTreeSet::new())
+}
+
+pub(crate) fn invariant_section_with_references(
+    invs: &[Invariant],
+    lane: &str,
+    quoted: &std::collections::BTreeSet<String>,
+) -> String {
     let mine: Vec<&Invariant> = invs.iter().filter(|i| i.lanes.contains(&lane)).collect();
     let mut out = format!(
         "== THE INVARIANTS — for the `{lane}` lane, each read out of the file named \
@@ -1451,6 +1463,13 @@ pub(crate) fn invariant_section(invs: &[Invariant], lane: &str) -> String {
             Grounding::Derived(_) => String::new(),
         };
         out.push_str(&format!("\n{}   [{}{mark}]\n", inv.name, inv.authority));
+        if quoted.contains(inv.name) {
+            out.push_str(&format!(
+                "    See invariant:{} in THE RULES below; its body and sources are in this START.\n",
+                inv.name
+            ));
+            continue;
+        }
         for l in block(inv) {
             out.push_str(&format!("    {l}\n"));
         }
@@ -1926,9 +1945,28 @@ pub(crate) fn step_section(step: &Value) -> Option<String> {
         out.push_str("\nrequired at done — the step's own `fields`:\n");
         for f in fields {
             let g = |k: &str| f.get(k).and_then(Value::as_str).unwrap_or("?");
+            // A declared sibling-enum exception (design 5415496a Q1) is
+            // part of the contract: a brief that printed a bare REQUIRED
+            // would hide the exit the row grants (backlog 7c0fd1e3).
+            let unless = f
+                .get("optional_when")
+                .and_then(|w| {
+                    let values: Vec<&str> = w
+                        .get("values")?
+                        .as_array()?
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect();
+                    Some(format!(
+                        " (not when {} is {})",
+                        w.get("field")?.as_str()?,
+                        values.join("|")
+                    ))
+                })
+                .unwrap_or_default();
             let required = match f.get("required").and_then(Value::as_bool) {
-                Some(true) => "REQUIRED",
-                _ => "optional",
+                Some(true) => format!("REQUIRED{unless}"),
+                _ => "optional".to_string(),
             };
             out.push_str(&format!(
                 "  {}   {}   {}   filled by {}\n",
@@ -2203,7 +2241,33 @@ pub(crate) fn render_for(
     let lane = crate::documents::lane(repo, profile)?;
     let mut out = String::new();
     if let Some(job) = job {
+        use boss_jobs::rescope::{FINISH_LINE, REQUEST, finish_line_stated};
+
         let at = selected_step(job, step)?;
+        if job.get("kind").and_then(Value::as_str) == Some("backlog-item")
+            && !finish_line_stated(job["metadata"].get(FINISH_LINE))
+            && let Some(ask) = job["metadata"]
+                .get(REQUEST)
+                .and_then(|request| request.get("ask"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|ask| !ask.is_empty())
+        {
+            use boss_jobs::execution_inputs::Source;
+            let source = Source::Job {
+                key: REQUEST.to_owned(),
+            };
+            let shown = if listed.is_some_and(|entries| entries.contains(&source.pointer())) {
+                "Read the rescope request in THE ORIGINALS."
+            } else if ask.len() > 512 {
+                "Read the rescope request in THE PACKET."
+            } else {
+                ask
+            };
+            out.push_str("== RESCOPE REQUEST ==\n\n");
+            out.push_str(shown);
+            out.push_str("\n\n");
+        }
         out.push_str(&packet_section_for(job, at, listed));
         out.push('\n');
         if step.is_none()
@@ -2244,9 +2308,11 @@ pub(crate) fn render_for(
             out.push('\n');
         }
     }
-    out.push_str(&invariant_section(&invs, &lane));
+    let (invariant_text, rules_text) =
+        crate::documents::sections(repo, profile, &invs, &lane, trailer)?;
+    out.push_str(&invariant_text);
     out.push_str(&format!("\n{HOW_TO_USE}\n\n"));
-    out.push_str(&crate::documents::section(repo, profile, &invs, trailer)?);
+    out.push_str(&rules_text);
     Ok(out)
 }
 
@@ -2321,7 +2387,8 @@ pub async fn run(
             step.as_deref(),
             &profile,
             active.as_ref(),
-            fetch
+            fetch,
+            crate::review_verdict::forge_sha,
         )
         .await?
     );
@@ -2333,17 +2400,19 @@ pub async fn run(
 /// One seam, so a test renders through the very call `run` makes — mutant
 /// M4, passing `None` for the repair here, survived every test while the
 /// reads and the render were inline in `run`.
-pub(crate) async fn render_reading<F, Fut>(
+pub(crate) async fn render_reading<F, Fut, G>(
     repo: &Path,
     job: Option<&Value>,
     step: Option<&str>,
     profile: &str,
     active: Option<&Value>,
     fetch: F,
+    forge: G,
 ) -> Result<String>
 where
-    F: Fn(String) -> Fut,
-    Fut: std::future::Future<Output = Result<Option<Value>>>,
+    F: Fn(String) -> Fut + Sync,
+    Fut: std::future::Future<Output = Result<Option<Value>>> + Send,
+    G: Fn(&str) -> Result<String>,
 {
     // What is already named (7562d7a0): read as the dispatch reads it,
     // so a human reading the brief before dispatching sees what the
@@ -2358,15 +2427,21 @@ where
     // The repair (f2b4385a): read as the dispatch reads it, so a car a
     // review sent back with changes is named in a hand-run brief too —
     // and a read that failed is SAID, never taken for "no repair owed"
-    // (review 097cb662 B1).
+    // (review 097cb662 B1). A delivery read-back takes none, as its
+    // dispatch takes none (c84fffc5).
+    let read_back = job.is_some_and(|j| {
+        crate::dispatch::choose_step(j, step)
+            .is_ok_and(|s| crate::dispatch::is_delivery_read_back(j, s))
+    });
     let repair = match job {
-        Some(j) => repair_for(j, &fetch).await.unwrap_or_else(|line| {
+        Some(_) if read_back => None,
+        Some(j) => repair_for(j, &fetch, &forge).await.unwrap_or_else(|line| {
             eprintln!("boss brief: {line}");
             None
         }),
         None => None,
     };
-    render_with(
+    let mut rendered = render_with(
         repo,
         job,
         // `boss brief --step` (05b9a54d): the step the profile was
@@ -2378,6 +2453,172 @@ where
         crate::documents::supplied_trailer().as_deref(),
         prior.as_ref(),
         repair.as_ref(),
+    )?;
+    rendered.push_str(&review_evidence_sections(job, profile, true, &fetch).await);
+    Ok(rendered)
+}
+
+/// Both verbs print the same read-only review context (c6e4d75e).
+pub(crate) async fn review_evidence_sections<F, Fut>(
+    job: Option<&Value>,
+    profile: &str,
+    read_member_packets: bool,
+    fetch: F,
+) -> String
+where
+    F: Fn(String) -> Fut + Sync,
+    Fut: std::future::Future<Output = Result<Option<Value>>> + Send,
+{
+    let mut evidence = review_identity_section(job, profile, &fetch).await;
+    evidence
+        .push_str(&bundle_review_members_section(job, profile, read_member_packets, fetch).await);
+    evidence
+}
+
+/// A review of a bundle must consider every item the recorded car names.
+/// Read the item packets by full ID and show excerpts for navigation.
+/// The brief grants no authority and records no member verdict.
+async fn bundle_review_members_section<F, Fut>(
+    job: Option<&Value>,
+    profile: &str,
+    read_member_packets: bool,
+    fetch: F,
+) -> String
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Value>>>,
+{
+    use boss_jobs::car::{ALSO_ANSWERS, BACKLOG_ITEM, BUNDLE_MAX_ITEMS, PARTIAL_ITEM};
+    use uuid::Uuid;
+
+    let Some(car) = job.filter(|j| j["kind"] == "ship-a-change" && profile == "reviewer") else {
+        return String::new();
+    };
+    let metadata = &car["metadata"];
+    let extras = &metadata[ALSO_ANSWERS];
+    if extras.is_null() || extras.as_array().is_some_and(Vec::is_empty) {
+        return String::new();
+    }
+    let heading = "\n== BUNDLE REVIEW MEMBERS ==\n";
+    let invalid = |why: &str| format!("{heading}Member list unread: {why}.\n");
+    let Some(extras) = extras.as_array() else {
+        return invalid("also_answers is not a list");
+    };
+    if extras.len() >= BUNDLE_MAX_ITEMS {
+        return invalid(&format!(
+            "declaration exceeds the {BUNDLE_MAX_ITEMS}-item bound"
+        ));
+    }
+    let (own, role) = match (&metadata[BACKLOG_ITEM], &metadata[PARTIAL_ITEM]) {
+        (Value::Null, Value::Null) => return invalid("primary or partial item is missing"),
+        (primary, Value::Null) => (primary, "primary answer"),
+        (Value::Null, partial) => (partial, "partial scope"),
+        _ => return invalid("both primary and partial items were declared"),
+    };
+    let mut seen = BTreeSet::new();
+    let mut members = Vec::with_capacity(extras.len() + 1);
+    for (value, role) in
+        std::iter::once((own, role)).chain(extras.iter().map(|extra| (extra, "additional answer")))
+    {
+        let Some(id) = value.as_str().and_then(|text| Uuid::parse_str(text).ok()) else {
+            return invalid("member IDs must be full UUIDs");
+        };
+        if !seen.insert(id) {
+            return invalid("member IDs repeat");
+        }
+        members.push((id, role));
+    }
+
+    let mut out =
+        format!("{heading}Read each full packet before judging its scope against the car head.\n");
+    let mut unread = false;
+    for (id, role) in members {
+        let id = id.to_string();
+        let path = format!("/api/jobs/{id}");
+        if !read_member_packets {
+            out.push_str(&format!("{id} — {role} ({path})\n"));
+            continue;
+        }
+        if let Ok(Some(packet)) = fetch(path.clone()).await
+            && packet["id"].as_str() == Some(id.as_str())
+        {
+            let title = crate::envelope::job_title(&packet).unwrap_or("(title absent)");
+            let finish = match &packet["metadata"]["finish_line"] {
+                Value::String(text) => text,
+                Value::Null => "(finish line absent)",
+                _ => "(finish line is not inline text; read the full packet)",
+            };
+            out.push_str(&format!(
+                "{id} — {role} ({path})\n  title: {:?}\n  finish line: {:?}\n",
+                crate::job::fit(title, 180),
+                crate::job::fit(finish, 700),
+            ));
+        } else {
+            unread = true;
+            out.push_str(&format!("{id} — packet unread ({role}, {path})\n"));
+        }
+    }
+    if !read_member_packets {
+        out.push_str("Read member packets under your own reviewer access.\n");
+    } else if unread {
+        out.push_str("Member evidence is incomplete.\n");
+    }
+    out
+}
+
+struct ReviewIdentityReader<'a, F>(&'a F);
+
+#[async_trait::async_trait]
+impl<F, Fut> boss_jobs::car_release::ExecutorRecordReader for ReviewIdentityReader<'_, F>
+where
+    F: Fn(String) -> Fut + Sync,
+    Fut: std::future::Future<Output = Result<Option<Value>>> + Send,
+{
+    async fn release_actor_rows(&self) -> Result<Vec<Value>> {
+        boss_jobs::car_release::agents_snapshot((self.0)("/api/agents".into()).await?)
+    }
+
+    async fn job_packet(&self, id: &str) -> Result<Option<Value>> {
+        (self.0)(format!("/api/jobs/{id}")).await
+    }
+
+    async fn protocol_version(&self, _: &str, _: i64) -> Result<Option<Value>> {
+        bail!("the identity diagnostic does not read executor eligibility")
+    }
+
+    async fn executor_original(
+        &self,
+        _: uuid::Uuid,
+        _: uuid::Uuid,
+        _: &str,
+    ) -> Result<Option<boss_jobs::first_record::FirstRecord>> {
+        bail!("the identity diagnostic does not read native bindings")
+    }
+}
+
+/// The brief precedes run admission, so it names NO reviewer run or native
+/// invocation. Unknown reads remain visible; none can change dispatch's
+/// claim or the review/release doors' later judgement (d0c1d10f).
+async fn review_identity_section<F, Fut>(job: Option<&Value>, profile: &str, fetch: F) -> String
+where
+    F: Fn(String) -> Fut + Sync,
+    Fut: std::future::Future<Output = Result<Option<Value>>> + Send,
+{
+    let Some(car) = job.filter(|j| j["kind"] == "ship-a-change" && profile == "reviewer") else {
+        return String::new();
+    };
+    let builder =
+        boss_jobs::car_release::read_builder_actor(&ReviewIdentityReader(&fetch), car).await;
+    let why = builder.as_ref().err().map(|error| format!("{error:#}"));
+    let evidence = boss_jobs::car_release::review_identity_diagnostic(
+        car,
+        None,
+        builder
+            .as_ref()
+            .map_err(|_| why.as_deref().unwrap_or("identity read unavailable")),
+    );
+    format!(
+        "\n== REVIEW IDENTITY EVIDENCE — explanatory, no eligibility granted ==\n\n{evidence}\n"
     )
 }
 
@@ -2394,19 +2635,21 @@ where
 /// 2170bf0a B1) — so nothing was judged and the brief names
 /// no repair it could not rule out (review 097cb662 B1: this comment said
 /// so of all three reads while only the first was said).
-pub(crate) async fn repair_for<F, Fut>(
+pub(crate) async fn repair_for<F, Fut, G>(
     job: &Value,
     fetch: F,
+    forge: G,
 ) -> std::result::Result<Option<crate::dispatch::Repair>, String>
 where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = Result<Option<Value>>>,
+    G: Fn(&str) -> Result<String>,
 {
     use crate::dispatch::RepairRead;
     let Some(id) = job.get("id").and_then(Value::as_str) else {
         return Ok(None);
     };
-    match crate::dispatch::read_item_cars(id, fetch).await {
+    match crate::dispatch::read_item_cars(id, fetch, forge).await {
         Ok(read) => match (read.in_flight, read.unread_partials) {
             (Some((_, RepairRead::Owed(r))), _) => Ok(Some(r)),
             (Some((car, RepairRead::Unread(why))), _) => {
@@ -2428,6 +2671,152 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bundle_review_brief_names_all_members_and_exposes_an_unread_member() {
+        let primary = uuid::Uuid::from_u128(1);
+        let extra = uuid::Uuid::from_u128(2);
+        let unread = uuid::Uuid::from_u128(3);
+        let car = json!({"kind":"ship-a-change", "metadata": {
+            "built_by":"agent-builder",
+            "backlog_item": primary,
+            "also_answers": [extra, unread]
+        }});
+        let rendered = render_reading(
+            &repo(),
+            Some(&car),
+            None,
+            "reviewer",
+            None,
+            |path| async move {
+                match path.rsplit('/').next().unwrap() {
+                    id if id == primary.to_string() => Ok(Some(json!({
+                        "id": primary, "kind": "backlog-item", "title": "First delivery",
+                        "metadata": {"finish_line": "First check passes"}
+                    }))),
+                    id if id == extra.to_string() => Ok(Some(json!({
+                        "id": extra, "kind": "backlog-item", "title": "Second delivery",
+                        "metadata": {"finish_line": "Second check passes"}
+                    }))),
+                    id if id == unread.to_string() => Ok(None),
+                    _ => Ok(Some(json!({"data": [], "total": 0}))),
+                }
+            },
+            |_| anyhow::bail!("no repair car"),
+        )
+        .await
+        .unwrap();
+        let (_, member_section) = rendered
+            .split_once("== BUNDLE REVIEW MEMBERS ==")
+            .expect("the reviewer brief must bring the member packets into view");
+        assert!(member_section.contains("First delivery"));
+        assert!(member_section.contains("First check passes"));
+        assert!(member_section.contains("Second delivery"));
+        assert!(member_section.contains("Second check passes"));
+        assert!(member_section.contains(&format!("{unread} — packet unread")));
+    }
+
+    #[tokio::test]
+    async fn bundle_review_brief_refuses_invalid_members_before_reading_them() {
+        let primary = uuid::Uuid::from_u128(1);
+        let mut car = json!({"kind":"ship-a-change", "metadata": {
+            "backlog_item": primary,
+            "also_answers": ["../../jobs"]
+        }});
+        let no_reads = |_| async {
+            panic!("an invalid bundle must not make a request");
+            #[allow(unreachable_code)]
+            Ok(None)
+        };
+        let invalid = bundle_review_members_section(Some(&car), "reviewer", true, no_reads).await;
+        assert!(invalid.contains("member IDs must be full UUIDs"));
+        car["metadata"]["also_answers"] = json!([primary]);
+        let duplicate = bundle_review_members_section(Some(&car), "reviewer", true, no_reads).await;
+        assert!(duplicate.contains("member IDs repeat"));
+        car["metadata"]["also_answers"] =
+            json!((2..=7).map(uuid::Uuid::from_u128).collect::<Vec<_>>());
+        let oversized = bundle_review_members_section(Some(&car), "reviewer", true, no_reads).await;
+        assert!(oversized.contains("exceeds the 6-item bound"));
+        let builder = bundle_review_members_section(Some(&car), "builder", true, no_reads).await;
+        assert!(builder.is_empty());
+        car["metadata"]["also_answers"] = json!([]);
+        let solo = bundle_review_members_section(Some(&car), "reviewer", true, no_reads).await;
+        assert!(solo.is_empty());
+    }
+
+    #[tokio::test]
+    async fn bundle_review_brief_delegated_actor_receives_links_without_packet_reads() {
+        let primary = uuid::Uuid::from_u128(1);
+        let extra = uuid::Uuid::from_u128(2);
+        let car = json!({"kind":"ship-a-change", "metadata": {
+            "built_by": "agent-builder",
+            "partial_item": primary,
+            "also_answers": [extra]
+        }});
+        let rendered = review_evidence_sections(Some(&car), "reviewer", false, |path| async move {
+            assert_eq!(path, "/api/agents", "members must be read by the reviewer");
+            Ok(Some(json!({"data": [], "total": 0})))
+        })
+        .await;
+        assert!(rendered.contains(&format!("{primary} — partial scope (/api/jobs/{primary})")));
+        assert!(rendered.contains(&format!("{extra} — additional answer (/api/jobs/{extra})")));
+        assert!(rendered.contains("Read member packets under your own reviewer access"));
+    }
+
+    #[tokio::test]
+    async fn bundle_review_brief_binds_reads_and_bounds_quoted_evidence() {
+        let primary = uuid::Uuid::from_u128(1);
+        let extra = uuid::Uuid::from_u128(2);
+        let car = json!({"kind":"ship-a-change", "metadata": {
+            "partial_item": primary,
+            "also_answers": [extra]
+        }});
+        let rendered =
+            bundle_review_members_section(Some(&car), "reviewer", true, |path| async move {
+                if path.ends_with(&primary.to_string()) {
+                    return Ok(Some(json!({
+                        "id": primary, "kind": "backlog-item", "title": "Partial parent",
+                        "metadata": {"finish_line": format!("first\n{}", "漢".repeat(2000))}
+                    })));
+                }
+                Ok(Some(
+                    json!({"id": primary, "kind": "backlog-item", "title": "Wrong packet"}),
+                ))
+            })
+            .await;
+        assert!(rendered.contains(&format!("{primary} — partial scope")));
+        assert!(rendered.contains("\"first\\n漢"));
+        assert!(rendered.contains("...\""));
+        assert!(rendered.len() < 3000);
+        assert!(rendered.contains(&format!("{extra} — packet unread")));
+        assert!(!rendered.contains("Wrong packet"));
+    }
+
+    #[tokio::test]
+    async fn a_review_brief_names_recorded_identity_without_claiming_authentication() {
+        let car = json!({"kind":"ship-a-change", "metadata":{"built_by":"builder@example"}});
+        let section = render_reading(&repo(), Some(&car), None, "reviewer", None, |path| async move {
+            assert_eq!(path, "/api/agents");
+            Ok(Some(json!({"data":[{"id":"agent-builder","aliases":["builder@example"]}],"total":1})))
+        }, |_| anyhow::bail!("this identity fixture has no repair car")).await.unwrap();
+        assert!(section.contains("REVIEW IDENTITY EVIDENCE"));
+        assert!(section.contains("agent-builder"));
+        assert!(section.contains("builder@example"));
+        assert!(section.contains("\"authenticated_principal\":\"unknown\""));
+        assert!(section.contains("not-judged: no reviewer run supplied"));
+        let unread = review_identity_section(Some(&car), "reviewer", |_| async {
+            Err(anyhow::anyhow!("registry unavailable"))
+        })
+        .await;
+        assert!(unread.contains("\"actor_check\":\"unknown\""));
+        let absent = review_identity_section(None, "builder", |_| async {
+            panic!("a non-review brief reads no review identities");
+            #[allow(unreachable_code)]
+            Ok(None)
+        })
+        .await;
+        assert!(absent.is_empty());
+    }
 
     /// `render_with` without prior work — the tests' shorthand. It was a
     /// top-level `pub(crate)` read only by these tests, dead in the bin's
@@ -3515,6 +3904,24 @@ mod tests {
     /// tree it stands in — and a packet declaring no profile is briefed
     /// as a builder rather than with nothing.
     #[test]
+    fn a_rescope_request_opens_the_dispatch_brief() {
+        let mut item = json!({
+            "kind": "backlog-item",
+            "metadata": {"rescope_requested": {"ask": "Write the observable finish line."}},
+            "steps": [{"spec_slug": "build", "status": "ready"}],
+        });
+        let brief = |item: &Value| render(&repo(), Some(item), "builder", None, None).unwrap();
+        assert!(
+            brief(&item).starts_with("== RESCOPE REQUEST ==\n\nWrite the observable finish line.")
+        );
+        let mut answered = item.clone();
+        answered["metadata"]["finish_line"] = json!("The output includes the result.");
+        assert!(brief(&answered).starts_with("== THE PACKET"));
+        item["metadata"]["rescope_requested"]["ask"] = json!(" ");
+        assert!(brief(&item).starts_with("== THE PACKET"));
+    }
+
+    #[test]
     fn the_brief_ends_with_the_rules_for_the_steps_profile() {
         let declared = json!({
             "id": "39d0b528-ff69-4cb8-ba82-408b641da66c",
@@ -3646,6 +4053,35 @@ mod tests {
                 },
             ],
         })
+    }
+
+    /// A REQUIRED field with a declared sibling-enum exception (design
+    /// 5415496a Q1; backlog 7c0fd1e3) names the exception, so the
+    /// analyst at draft-design reads the stale and decline exits in the
+    /// contract instead of a bare REQUIRED that says there are none.
+    #[test]
+    fn a_required_field_names_its_declared_exception() {
+        let job = json!({
+            "steps": [{
+                "spec_slug": "draft-design",
+                "title": "Draft the design",
+                "kind": "task",
+                "status": "active",
+                "fields": [
+                    {"name": "design_id", "field_type": "string", "required": true,
+                     "optional_when": {"field": "disposition", "values": ["stale", "decline"]}},
+                    {"name": "disposition", "field_type": "filed|stale|decline", "required": false},
+                ],
+                "metadata": {"procedure": "Draft it."},
+            }],
+        });
+        let out = now_step(&job)
+            .and_then(step_section)
+            .expect("a step with fields has a section");
+        assert!(
+            out.contains("REQUIRED (not when disposition is stale|decline)"),
+            "{out}"
+        );
     }
 
     /// THE BRIEF CARRIES THE THING IT SENDS THE READER TO FOLLOW
@@ -3865,6 +4301,7 @@ mod tests {
             "reviewer",
             None,
             none,
+            |_| anyhow::bail!("this brief needs no forge read"),
         )
         .await
         .expect("renders");
@@ -3874,9 +4311,17 @@ mod tests {
         );
         assert!(!out.contains("ONE BRIEF OF SEVERAL"), "{out}");
 
-        let err = render_reading(&repo(), Some(&job), Some("nope"), "builder", None, none)
-            .await
-            .expect_err("an unknown slug is refused");
+        let err = render_reading(
+            &repo(),
+            Some(&job),
+            Some("nope"),
+            "builder",
+            None,
+            none,
+            |_| anyhow::bail!("this brief needs no forge read"),
+        )
+        .await
+        .expect_err("an unknown slug is refused");
         assert!(format!("{err:#}").contains("has no step `nope` to brief"));
 
         assert_eq!(
@@ -4994,10 +5439,12 @@ tenant_repo = \"acme/no-ref\"
     #[tokio::test]
     async fn a_hand_run_brief_reads_the_repair_the_dispatch_would() {
         let packet = repair_packet();
-        let repair = repair_for(&packet, held_car_store("changes", None))
-            .await
-            .expect("every read answered")
-            .expect("a changes verdict at the hold's head is a repair, briefed by hand too");
+        let repair = repair_for(&packet, held_car_store("changes", None), |_| {
+            Ok("1".repeat(40))
+        })
+        .await
+        .expect("every read answered")
+        .expect("a changes verdict at the hold's head is a repair, briefed by hand too");
         assert_eq!(
             (
                 repair.car.as_str(),
@@ -5009,7 +5456,10 @@ tenant_repo = \"acme/no-ref\"
         assert_eq!(repair.findings, "B1 (blocking): the lock races.");
 
         assert_eq!(
-            repair_for(&packet, held_car_store("release", None)).await,
+            repair_for(&packet, held_car_store("release", None), |_| Ok(
+                "1".repeat(40)
+            ))
+            .await,
             Ok(None),
             "a released car is owed no repair, so the brief names none — and says nothing"
         );
@@ -5031,9 +5481,13 @@ tenant_repo = \"acme/no-ref\"
             format!("/api/jobs/{REPAIR_REVIEWER}"),
             crate::dispatch::review_runs_query(REPAIR_CAR),
         ] {
-            let said = repair_for(&packet, held_car_store("changes", Some(failed.clone())))
-                .await
-                .expect_err("a failed read is said, never taken for no repair");
+            let said = repair_for(
+                &packet,
+                held_car_store("changes", Some(failed.clone())),
+                |_| Ok("1".repeat(40)),
+            )
+            .await
+            .expect_err("a failed read is said, never taken for no repair");
             for want in [&REPAIR_CAR[..8], failed.as_str(), "no REPAIR section"] {
                 assert!(said.contains(want), "{want:?} in {said}");
             }
@@ -5045,6 +5499,7 @@ tenant_repo = \"acme/no-ref\"
                 "changes",
                 Some(crate::dispatch::cars_for_item_query(REPAIR_PACKET)),
             ),
+            |_| Ok("1".repeat(40)),
         )
         .await
         .expect_err("an unreadable cars list is said");
@@ -5067,6 +5522,7 @@ tenant_repo = \"acme/no-ref\"
             "builder",
             None,
             held_car_store("changes", None),
+            |_| Ok("1".repeat(40)),
         )
         .await
         .expect("renders");
@@ -5088,9 +5544,52 @@ tenant_repo = \"acme/no-ref\"
             "builder",
             None,
             held_car_store("release", None),
+            |_| Ok("1".repeat(40)),
         )
         .await
         .expect("renders");
         assert!(!out.contains("== REPAIR"), "{out}");
+    }
+
+    /// …but a brief for a delivery READ-BACK names no repair (backlog
+    /// c84fffc5, 154092f7): the dispatch of that step reads none, and an
+    /// analyst reading the live system adopts no branch. The same item
+    /// briefed at its build, or before its build was delivered, still does.
+    #[tokio::test]
+    async fn a_delivery_read_backs_brief_names_no_repair() {
+        let at = |step: &str, disposition: &str| {
+            let mut packet = repair_packet();
+            packet["status"] = json!("open");
+            packet["steps"] = json!([
+                { "id": "s-build", "spec_slug": "build", "status": "completed",
+                  "metadata": { "disposition": disposition } },
+                { "id": "s-step", "spec_slug": step, "status": "ready", "title": "A step",
+                  "metadata": {} },
+            ]);
+            packet
+        };
+        for (packet, step, named) in [
+            (
+                at("prove-delivery", "delivered"),
+                Some("prove-delivery"),
+                false,
+            ),
+            (at("prove-delivery", "delivered"), None, false),
+            (at("prove-delivery", "stale"), Some("prove-delivery"), true),
+            (at("triage", "delivered"), Some("triage"), true),
+        ] {
+            let out = render_reading(
+                &repo(),
+                Some(&packet),
+                step,
+                "analyst",
+                None,
+                held_car_store("changes", None),
+                |_| Ok("1".repeat(40)),
+            )
+            .await
+            .expect("renders");
+            assert_eq!(out.contains("== REPAIR"), named, "{step:?} of {packet}");
+        }
     }
 }

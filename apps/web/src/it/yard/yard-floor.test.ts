@@ -592,6 +592,22 @@ describe('the gate QUEUE lane — runs waiting for a bay', () => {
 });
 
 describe('the dock and the garage', () => {
+  test('dock wagons use the current server headlines and keep the packet fallback', () => {
+    const s = scene(
+      yardOf({ dock: [car('c1', 'fix/a'), car('c2', 'fix/b'), car('c3', 'fix/c')] }),
+      statusOf({
+        dock: [
+          { id: 'c1', title: 'Current free scope', branch: 'fix/a', parked_since: NOW_ISO },
+        ],
+        held_cars: [{ ...heldCar('c2', 'fix/b', 'needs review'), title: 'Current held scope' }],
+      }),
+      NOW,
+    );
+    expect(wagon(s, 'c1').title).toBe('Current free scope');
+    expect(wagon(s, 'c2').title).toBe('Current held scope');
+    expect(wagon(s, 'c3').title).toBe('Car c3');
+  });
+
   test('a parked car sits on the dock in server order, since the server\'s parked_since', () => {
     const s = scene(
       yardOf({ dock: [car('c1', 'fix/a'), car('c2', 'fix/b', { skipReason: 'track occupied' })] }),

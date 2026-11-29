@@ -1,0 +1,7 @@
+{
+  "about": "READ-ONLY: bounded disk attribution evidence collection through existing forge ops_kubectl authority. One registered Talos node; fixed GETs for its Node and Longhorn Node, known Longhorn Namespace, desired manager DaemonSet, named orphan CRD and complete namespace orphan List. Preserves original native stdout and stderr bytes as base64 alongside parsed identity summaries and collection interval; strict UID, address, API/kind, served v1beta2 schema and completeness checks. Manager desired image is not executing version; Node metadata is not a Talos/APIserver handshake. Allocated bytes UNKNOWN, remainder UNAVAILABLE. No size inference, host filesystem access, paths followed, Secrets, writes or cleanup. Each read20s/input1MiB per stream; complete output96KiB or loud refusal before runner truncation. Timeout300s includes existing image door. Existing node-disk-usage output is unchanged; actual installed collector acceptance and attribution remain separate.",
+  "hosts": ["forge"],
+  "argv": ["infra/forge/node-disk-evidence.sh", "{1}"],
+  "params": [{"name":"node","pattern":"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"}],
+  "timeout": 300
+}

@@ -42,7 +42,7 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
-use crate::http::require_asset_update_on;
+use crate::http::{require_asset_read_on, require_asset_update_on};
 
 /// An asset's software config was set: the full row as written.
 pub const SOFTWARE_CONFIG_UPSERTED: &str = "assets.software_config.upserted";
@@ -55,7 +55,7 @@ pub struct SystemPartsState {
     /// Stamps each staged fact: the caller's actor, wall time and the
     /// sim-origin probe the event doors' publisher carries.
     pub publisher: DomainPublisher,
-    /// The policy client both writes ask. Required: the router cannot
+    /// The policy client every read and both writes ask. Required: the router cannot
     /// be built without one (backlog 2b49ab60).
     pub policy: Arc<dyn PolicyClient>,
 }
@@ -141,8 +141,12 @@ pub struct AppendAccessoryRequest {
 /// 404 — the UI can show "no data" without a special case.
 async fn list_parts(
     State(state): State<SystemPartsState>,
+    CurrentUser(user): CurrentUser,
     Path(asset_id): Path<String>,
 ) -> Response {
+    if let Err(refused) = require_asset_read_on(state.policy.as_ref(), &user).await {
+        return refused;
+    }
     let mut parts: Vec<Part> = Vec::new();
 
     // Software config (0 or 1 rows).
@@ -169,8 +173,12 @@ async fn list_parts(
 
 async fn get_software_config(
     State(state): State<SystemPartsState>,
+    CurrentUser(user): CurrentUser,
     Path(asset_id): Path<String>,
 ) -> Response {
+    if let Err(refused) = require_asset_read_on(state.policy.as_ref(), &user).await {
+        return refused;
+    }
     match fetch_software_config(&state.pool, &asset_id).await {
         Ok(Some(cfg)) => Json(cfg).into_response(),
         Ok(None) => (StatusCode::NOT_FOUND, "no software config").into_response(),
@@ -252,8 +260,12 @@ async fn upsert_software_config(
 
 async fn list_accessories(
     State(state): State<SystemPartsState>,
+    CurrentUser(user): CurrentUser,
     Path(asset_id): Path<String>,
 ) -> Response {
+    if let Err(refused) = require_asset_read_on(state.policy.as_ref(), &user).await {
+        return refused;
+    }
     match fetch_installed_accessories(&state.pool, &asset_id).await {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),

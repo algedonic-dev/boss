@@ -45,7 +45,12 @@
 #      registry's owner (`kubectl get deploy,sts,cronjob -A`, the same
 #      kubectl resolution the census uses), and specifically the tag
 #      deploy/boss in namespace boss serves — the cluster-watchdog's
-#      own read. No deploy/boss image = refuse.
+#      own read. No deploy/boss image = refuse. An image a template
+#      names by DIGEST (`name@sha256:<d>`, with or without a tag) keeps
+#      that manifest AND the tag whose index is it or names it, before
+#      any rule for the tag's name; a live digest the registry does not
+#      show as a tag's index, an index's child or a listed version =
+#      refuse (review run 2f85eb79, P1).
 #   2. THE ROLLBACK TARGET. The last-converged stamp the deploy runner
 #      writes and the watchdog rolls to BY NAME
 #      (`$BOSS_FORGE_LAST_BUILT`, default forge-defaults.sh's
@@ -59,12 +64,32 @@
 #      every sha-shaped token an OPEN train carries — the union, never
 #      the sweep's closed-minus-open (backlog 8d77d670, M3). A read that
 #      cannot answer, or no closed train, = refuse.
-#   4. `latest` — the quickstart tag and the chores' image, never a
+#   4. THE CI RECIPES (backlog 0f51be18). Since 2026-10-18 (backlog
+#      399ee6c3) CI names its runner image `boss-ci:<stamp>`, the
+#      sha256 of infra/forge/boss-ci/Dockerfile + required-tools.txt —
+#      64 hex, one per RECIPE, and every train of that recipe runs in
+#      it. Rule 7 called that "not a sha" and kept every one forever
+#      with its layers, while the recipe changed about seven times in
+#      two months. So a 64-hex boss-ci tag is judged as a recipe: kept
+#      when a cluster template names it exactly (rule 1's live keep,
+#      checked first and never replaced by the rest), when it is MAIN's (the stamp of the tree this runs from, which
+#      the ops runner keeps on main — the same `cat | sha256sum` the
+#      locomotive recomputes), or one of the newest three stamps by
+#      push time (a train or a revert carrying the recipe just
+#      replaced finds its image without a rebuild), or under 24 h;
+#      any other is a retired recipe and goes, children and all. The
+#      floating `rust1.96` is a name, not a recipe, and stays under
+#      rule 7; whatever recipe it serves keeps its layers through it.
+#      Recipe files that cannot be read = refuse, judged by the read's
+#      exit status and not by the hash's shape: an underivable main
+#      recipe, or one hashed from a partial read, would make every
+#      stamp look retired.
+#   5. `latest` — the quickstart tag and the chores' image, never a
 #      build artifact of the converge (prune-registry-tags.lib.sh).
-#   5. EVERYTHING NEWER THAN 24 h (BOSS_PRUNE_KEEP_HOURS): a push in
+#   6. EVERYTHING NEWER THAN 24 h (BOSS_PRUNE_KEEP_HOURS): a push in
 #      flight, a train not yet closed, a gate's hand build.
-#   6. EVERYTHING IT CANNOT CLASSIFY: a tag that is not a sha
-#      (`rust1.96`), a version whose created_at does not parse, a tag
+#   7. EVERYTHING IT CANNOT CLASSIFY: a tag that is neither a sha nor a
+#      boss-ci recipe stamp (`rust1.96`), a version whose created_at does not parse, a tag
 #      whose index could not be read (its children are unknown), and —
 #      while ANY index was unreadable — every untagged version no
 #      readable index references. Unclassified is kept and named.
@@ -174,6 +199,8 @@
 #   BOSS_FORGE_LAST_BUILT      the converge's stamp file
 #                              (default: forge-defaults.sh's STAMP_FILE)
 #   BOSS_PRUNE_KEEP_HOURS      the freshness window (default: 24)
+#   BOSS_PRUNE_CI_RECIPE_DIR   the boss-ci recipe whose stamp is main's
+#                              (default: this tree's infra/forge/boss-ci)
 #   BOSS_PRUNE_DF_PATH         the directory df measures (default:
 #                              /opt/forgejo/data; unmeasured if absent);
 #                              Forgejo's app.ini is read under it at
@@ -241,7 +268,7 @@ case "$KEEP_HOURS" in
     ''|*[!0-9]*) refuse "BOSS_PRUNE_KEEP_HOURS must be a whole number of hours, not \`$KEEP_HOURS\`" ;;
 esac
 
-for tool in jq curl date; do
+for tool in jq curl date sha256sum; do
     command -v "$tool" >/dev/null 2>&1 || { say "$tool is not on PATH, so nothing can be read. Nothing was deleted."; exit 1; }
 done
 
@@ -251,7 +278,8 @@ JOBS_URL="${BOSS_JOBS_URL:-}"
 # --- the registry, derived from the image the converge pushes --------------
 # `<host:port>/<owner>/boss` -> the host, the owner, and the two
 # packages this verb touches: boss (the converge's image) and boss-ci
-# (the per-train CI image, .forgejo/workflows/ci.yml). Nothing else in
+# (the CI runner image, .forgejo/workflows/ci.yml — one per recipe
+# stamp since 2026-10-18, one per train before). Nothing else in
 # the registry — boss-ci-cache, the mirrored bases — is ever a
 # candidate: a version of another name is not read. The image repo is
 # forge-defaults.sh's, the same one the converge pushes.
@@ -352,7 +380,32 @@ jq -r --arg prefix "$REG_HOST/$OWNER/" '
       | .image // empty
       | select(startswith($prefix))
       | ltrimstr($prefix) ]
-    | unique[]' "$TMP/cluster.json" > "$TMP/live.txt" 2>/dev/null
+    | unique[]' "$TMP/cluster.json" > "$TMP/live.txt" 2>/dev/null \
+    || refuse "the cluster's image list could not be read out of kubectl's answer — every live image is a keep, a recipe stamp's included, so a partial list is not a keep set"
+# Each live reference, split the way a pull reads it: name<TAB>tag<TAB>
+# digest. A template may name its image `name:tag`, `name@sha256:<d>` or
+# `name:tag@sha256:<d>`, and a pull by digest ignores the tag. Every
+# reader below takes these fields and never re-splits the raw line: the
+# positive control split `boss-ci@sha256:<d>` at its first colon into a
+# package `boss-ci@sha256`, skipped it as foreign, and the recipe keep
+# matched only `name:tag`, so a retired recipe's child the cluster ran by
+# digest was deleted as "child of a deleted tag" (review run 2f85eb79,
+# P1). A bare name is `latest`, the way a pull reads it. An ABSENT field
+# is `-`, which no tag or digest can be: bash's `read` folds a run of
+# tabs into one, so an empty middle field would hand the digest to the
+# tag (measured on this repair's first green leg). One left empty after
+# its `:` or `@` is `(empty)`, which no listed version is, so the
+# positive control below refuses it rather than reading it as absent.
+: > "$TMP/live-refs.tsv"
+while IFS= read -r t; do
+    [ -n "$t" ] || continue
+    base="${t%%@*}"; dig=-
+    [ "$base" = "$t" ] || dig="${t#*@}"
+    lname="${base%%:*}"; ltag=-
+    [ "$lname" = "$base" ] || ltag="${base#*:}"
+    [ "$ltag" != - ] || [ "$dig" != - ] || ltag=latest
+    printf '%s\t%s\t%s\n' "$lname" "${ltag:-(empty)}" "${dig:-(empty)}" >> "$TMP/live-refs.tsv"
+done < "$TMP/live.txt"
 LIVE_MAIN=$(jq -r --arg prefix "$REG_HOST/$OWNER/" --arg name "$IMAGE_NAME" '
     .items[]
     | select(.kind == "Deployment" and .metadata.name == "boss" and .metadata.namespace == "boss")
@@ -370,6 +423,27 @@ if ! [[ "$STAMP" =~ ^[0-9a-f]{7,40}$ ]]; then
     refuse "the rollback target in $STAMP_FILE is \`$STAMP\`, not a sha, so the keep set cannot be derived"
 fi
 say "keep: stamp: $STAMP (the rollback target, $STAMP_FILE)"
+
+# (b2) main's CI recipe (keep rule 4): the stamp CI tags boss-ci by, read
+# off the tree this runs from — locomotive.sh's own `cat | sha256sum`.
+CI_NAME="${IMAGE_NAME}-ci"
+RECIPE_DIR="${BOSS_PRUNE_CI_RECIPE_DIR:-$REPO/infra/forge/boss-ci}"
+KEEP_RECIPES=3
+RECIPE=""
+# The READ's exit status is the verdict, not the shape of the hash: a
+# file that passes -r and still fails to read (a directory named
+# Dockerfile) leaves cat's partial output, and sha256sum hashes that into
+# a well-formed stamp of the wrong bytes — which then deleted main's real
+# recipe as retired (review run 18d6f27e, P1). pipefail carries cat's
+# failure into the assignment's status, and under `set -u` alone an
+# unsuccessful assignment does not exit, so it is judged here.
+if [ -r "$RECIPE_DIR/Dockerfile" ] && [ -r "$RECIPE_DIR/required-tools.txt" ] \
+    && ! RECIPE=$(cat "$RECIPE_DIR/Dockerfile" "$RECIPE_DIR/required-tools.txt" 2> "$TMP/recipe.err" | sha256sum | cut -d' ' -f1); then
+    RECIPE=""
+    say "reading the CI recipe failed: $(tr '\n' ' ' < "$TMP/recipe.err")"
+fi
+[[ "$RECIPE" =~ ^[0-9a-f]{64}$ ]] || refuse "main's CI recipe cannot be derived: $RECIPE_DIR/Dockerfile and required-tools.txt must both be readable (CI tags $CI_NAME by their sha256), and without it every recipe stamp would look retired"
+say "keep: recipe: $RECIPE (main's, $RECIPE_DIR), and the newest $KEEP_RECIPES $CI_NAME recipe stamps"
 
 # (c) the trains, through the lib the disk sweep trusts — its one read,
 # answered as its two HALVES. The sweep asks which images are
@@ -393,13 +467,13 @@ say "keep: landed: $LANDED_COUNT sha(s) from the newest $LOOKBACK pr-train packe
 say "keep: latest, and every version newer than $KEEP_HOURS h"
 
 # The keep keys: seven-hex, the lib's convention — a boss tag is seven
-# (git rev-parse --short), a boss-ci tag is forty (github.sha), and the
-# first seven is one comparison for both. key<TAB>reason.
+# (git rev-parse --short), a boss-ci tag was forty (github.sha) until
+# 2026-10-18, and the first seven is one comparison for both. A recipe
+# stamp (64 hex) is judged by rule 4, never by these keys. key<TAB>reason.
 {
-    for t in $(cat "$TMP/live.txt"); do
-        tag="${t#*:}"
-        [[ "$tag" =~ ^[0-9a-f]{7,40}$ ]] && printf '%s\tlive (%s)\n' "${tag:0:7}" "$t"
-    done
+    while IFS=$'\t' read -r lname ltag dig; do
+        [[ "$ltag" =~ ^[0-9a-f]{7,40}$ ]] && printf '%s\tlive (%s:%s)\n' "${ltag:0:7}" "$lname" "$ltag"
+    done < "$TMP/live-refs.tsv"
     printf '%s\tstamp (rollback target)\n' "${STAMP:0:7}"
     grep . "$TMP/trains-closed.txt" | sed 's/$/\tlanded train/'
     grep . "$TMP/trains-open.txt" | sed 's/$/\topen train/'
@@ -518,6 +592,7 @@ fi
 ACCEPT='Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
 : > "$TMP/children.tsv"     # name<TAB>tag<TAB>child-digest
 : > "$TMP/unreadable.tsv"   # name<TAB>tag<TAB>code
+: > "$TMP/tag-digests.tsv"  # name<TAB>tag<TAB>sha256:<the index's own digest>
 if [ "$INDEX_OK" = 1 ]; then
     while IFS=$'\t' read -r name ver created epoch; do
         case "$ver" in sha256:*) continue ;; esac
@@ -530,6 +605,13 @@ if [ "$INDEX_OK" = 1 ]; then
             continue
         fi
         jq -r --arg n "$name" --arg t "$ver" '(.manifests // [])[] | .digest // empty | [$n, $t, .] | @tsv' "$TMP/manifest.json" >> "$TMP/children.tsv"
+        # The tag's own digest: a manifest's digest is the sha256 of the
+        # bytes the registry serves, so a template naming the INDEX by
+        # digest is placed here (review run 2f85eb79, P1). A hash that
+        # fails leaves the tag unplaced, and a live digest naming it is
+        # then a refusal below — the safe direction.
+        tdig=$(sha256sum < "$TMP/manifest.json" | cut -d' ' -f1)
+        [[ "$tdig" =~ ^[0-9a-f]{64}$ ]] && printf '%s\t%s\tsha256:%s\n' "$name" "$ver" "$tdig" >> "$TMP/tag-digests.tsv"
     done < "$TMP/versions.tsv"
 fi
 UNREADABLE=$(grep -c . "$TMP/unreadable.tsv" || true)
@@ -570,12 +652,30 @@ fi
 # it (backlog 8d77d670, M1; until the re-review of 1bef55a6 this only
 # held the orphans, and a run whose listing missed its live image still
 # deleted tags and passed). A refusal, naming each missing tag.
-missing=$({
-    for t in $(cat "$TMP/live.txt"); do
-        n="${t%%:*}"; tag="${t#*:}"
+# A live DIGEST must be placed as well: a tag's own index, a child an
+# index names, or a listed version. One that is none of them, or is not
+# a sha256 digest at all, is a keep this cannot locate, so it cannot be
+# sure a DELETE spares it — a refusal before any, never a skip (review
+# run 2f85eb79, P1).
+missing=$(while IFS=$'\t' read -r n tag dig; do
+    [ "$dig" != - ] || continue
+    case " $PACKAGES " in *" $n "*) ;; *) continue ;; esac
+    if ! [[ "$dig" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+        printf '%s@%s (live, by digest: not a sha256 digest) ' "$n" "$dig"
+        continue
+    fi
+    awk -F'\t' -v n="$n" -v d="$dig" '
+        FILENAME == ARGV[1] && $1 == n && $2 == d { f = 1 }
+        FILENAME != ARGV[1] && $1 == n && $3 == d { f = 1 }
+        END { exit !f }' "$TMP/versions.tsv" "$TMP/children.tsv" "$TMP/tag-digests.tsv" \
+        || printf '%s@%s (live, by digest: no tag, index child or listed version is it) ' "$n" "$dig"
+done < "$TMP/live-refs.tsv")
+missing="$missing$({
+    while IFS=$'\t' read -r n tag dig; do
+        [ "$tag" != - ] || continue
         case " $PACKAGES " in *" $n "*) ;; *) continue ;; esac
         printf '%s\t%s\tlive\n' "$n" "$tag"
-    done
+    done < "$TMP/live-refs.tsv"
     printf '%s\t%s\tstamp\n' "$IMAGE_NAME" "$STAMP"
     printf '%s\tlatest\tlatest\n' "$IMAGE_NAME"
 } | while IFS=$'\t' read -r n tag why; do
@@ -584,7 +684,7 @@ missing=$({
     else
         awk -F'\t' -v n="$n" -v k="$tag" '$1 == n && $2 == k { f = 1 } END { exit !f }' "$TMP/versions.tsv"
     fi || printf '%s:%s (%s) ' "$n" "$tag" "$why"
-done)
+done)"
 [ -z "$missing" ] || refuse "keep tag(s) not in the listing: ${missing% } — the listing does not show what the cluster and the converge know is there, so nothing can be judged on it"
 
 # --- the classification ------------------------------------------------------
@@ -594,41 +694,122 @@ done)
 # version reaches `delete` only by passing every keep test.
 FRESH_BEFORE=$((NOW - KEEP_HOURS * 3600))
 : > "$TMP/classes.tsv"
-classify_tag() { # <name> <ver> <epoch> -> class<TAB>reason
-    local name="$1" ver="$2" epoch="$3" key reason
+# The newest KEEP_RECIPES recipe stamps by push time (keep rule 4). A
+# stamp whose created_at does not parse is not ranked; it is unclassified
+# below either way. A ranking that fails would keep FEWER, so it refuses;
+# only grep's "no stamp at all" (exit 1) is an answer.
+awk -F'\t' -v n="$CI_NAME" '$1 == n { print $4 "\t" $2 }' "$TMP/versions.tsv" > "$TMP/recipes.tsv" \
+    || refuse "the $CI_NAME versions could not be read to rank its recipe stamps"
+grep -E $'^[0-9]+\t[0-9a-f]{64}$' "$TMP/recipes.tsv" > "$TMP/recipes-ranked.tsv"
+[ "$?" -le 1 ] || refuse "the $CI_NAME recipe stamps could not be ranked by push time"
+sort -t "$(printf '\t')" -k1,1nr "$TMP/recipes-ranked.tsv" \
+    | awk -F'\t' -v k="$KEEP_RECIPES" 'NR <= k { print $2 }' > "$TMP/recipes-newest.txt" \
+    || refuse "the $CI_NAME recipe stamps could not be ranked by push time"
+# A keep lookup answers three ways: found (0), not found (1), and a read
+# that FAILED (anything else). Under `set -uo pipefail` a command
+# substitution's status is unchecked and an `if awk` has no error arm, so
+# a failed read of live-refs.tsv answered "not live" and an old recipe
+# the cluster still runs fell through to `retired` (review run 4144673d,
+# CHANGES on 9039acff). Every keep read below goes through one of these
+# two, and a classify function that meets a failure prints what it could
+# not read and returns 2; its caller refuses before any DELETE.
+row_in() { # <file> <awk condition> [awk -v ...] -> 0 found, 1 not, 2 failed
+    local file="$1" cond="$2" rc
+    shift 2
+    awk -F'\t' "$@" "$cond { f = 1 } END { exit !f }" "$file"
+    rc=$?
+    [ "$rc" -le 1 ] || rc=2
+    return "$rc"
+}
+lookup_failed() { # <what> <input file(s)...> -> the reason on stdout, status 2
+    local what="$1"
+    shift
+    printf 'the %s keep lookup could not read %s' "$what" "$(basename -a "$@" | paste -sd ' ')"
+    return 2
+}
+classify_tag() { # <name> <ver> <epoch> -> class<TAB>reason; 2 = a keep read failed
+    local name="$1" ver="$2" epoch="$3" key reason gone rc
     if [ "$ver" = latest ]; then printf 'keep\tlatest\n'; return; fi
-    if ! [[ "$ver" =~ ^[0-9a-f]{7,40}$ ]]; then printf 'unclassified\ttag is not a sha\n'; return; fi
-    key="${ver:0:7}"
-    reason=$(awk -F'\t' -v k="$key" '$1 == k { print $2; exit }' "$TMP/keys.tsv")
-    if [ -n "$reason" ]; then printf 'keep\t%s\n' "$reason"; return; fi
+    # A digest the cluster runs keeps the tag that holds it — the tag's own
+    # index, or a child that index names — before any rule for the tag's
+    # NAME is read: a retired recipe's index went, and its child the
+    # cluster pulled by digest went with it (review run 2f85eb79, P1).
+    reason=$(awk -F'\t' -v n="$name" -v t="$ver" '
+        FILENAME == ARGV[1] { if ($1 == n && $3 != "-") live[$3] = 1; next }
+        $1 == n && $2 == t && ($3 in live) { print $3; exit }' \
+        "$TMP/live-refs.tsv" "$TMP/tag-digests.tsv" "$TMP/children.tsv") \
+        || { lookup_failed live-digest "$TMP/live-refs.tsv" "$TMP/tag-digests.tsv" "$TMP/children.tsv"; return; }
+    if [ -n "$reason" ]; then printf 'keep\tlive by digest (%s@%s)\n' "$name" "$reason"; return; fi
+    if [ "$name" = "$CI_NAME" ] && [[ "$ver" =~ ^[0-9a-f]{64}$ ]]; then
+        # The live keep comes FIRST: keys.tsv holds only sha-shaped live
+        # tags, so a recipe stamp a cluster template still names was
+        # invisible to it and went with its children, leaving a workload
+        # that cannot pull its declared image (review run 18d6f27e, P1).
+        # Main's recipe, the newest three and freshness add keeps; none
+        # replaces this one. Its children stay through classify_child.
+        row_in "$TMP/live-refs.tsv" '$1 == n && $2 == t' -v n="$name" -v t="$ver"
+        case $? in
+            0) printf 'keep\tlive (%s:%s)\n' "$name" "$ver"; return ;;
+            1) ;;
+            *) lookup_failed "live recipe" "$TMP/live-refs.tsv"; return ;;
+        esac
+        if [ "$ver" = "$RECIPE" ]; then printf "keep\tmain's CI recipe\n"; return; fi
+        grep -qxF "$ver" "$TMP/recipes-newest.txt"
+        case $? in
+            0) printf 'keep\tone of the newest %s CI recipes\n' "$KEEP_RECIPES"; return ;;
+            1) ;;
+            *) lookup_failed "newest-recipes" "$TMP/recipes-newest.txt"; return ;;
+        esac
+        gone="a retired CI recipe: not main's, not among the newest $KEEP_RECIPES"
+    else
+        if ! [[ "$ver" =~ ^[0-9a-f]{7,40}$ ]]; then printf 'unclassified\ttag is not a sha\n'; return; fi
+        key="${ver:0:7}"
+        reason=$(awk -F'\t' -v k="$key" '$1 == k { print $2; exit }' "$TMP/keys.tsv") \
+            || { lookup_failed sha "$TMP/keys.tsv"; return; }
+        if [ -n "$reason" ]; then printf 'keep\t%s\n' "$reason"; return; fi
+        gone="older than the keep set"
+    fi
     case "$epoch" in
         ''|*[!0-9]*) printf 'unclassified\tcreated_at does not parse\n'; return ;;
     esac
     if [ "$epoch" -ge "$FRESH_BEFORE" ]; then printf 'keep\tnewer than %s h\n' "$KEEP_HOURS"; return; fi
     if [ "$INDEX_OK" != 1 ]; then printf 'unclassified\tchildren unknown (no bearer)\n'; return; fi
-    if awk -F'\t' -v n="$name" -v t="$ver" '$1 == n && $2 == t { f = 1 } END { exit !f }' "$TMP/unreadable.tsv"; then
-        printf 'unclassified\tindex unreadable (HTTP %s)\n' "$(awk -F'\t' -v n="$name" -v t="$ver" '$1 == n && $2 == t { print $3; exit }' "$TMP/unreadable.tsv")"
-        return
-    fi
-    printf 'delete\tolder than the keep set\n'
+    reason=$(awk -F'\t' -v n="$name" -v t="$ver" '$1 == n && $2 == t { print "HTTP " $3; exit }' "$TMP/unreadable.tsv") \
+        || { lookup_failed unreadable-index "$TMP/unreadable.tsv"; return; }
+    if [ -n "$reason" ]; then printf 'unclassified\tindex unreadable (%s)\n' "$reason"; return; fi
+    printf 'delete\t%s\n' "$gone"
 }
+# A failed keep read is a refusal here, before the plan and any DELETE —
+# never a verdict written into classes.tsv (review run 4144673d).
 while IFS=$'\t' read -r name ver created epoch; do
     case "$ver" in sha256:*) continue ;; esac
-    verdict=$(classify_tag "$name" "$ver" "$epoch")
+    verdict=$(classify_tag "$name" "$ver" "$epoch") \
+        || refuse "judging $name:$ver: ${verdict:-a keep lookup failed} — a failed read is not an empty keep, so nothing is judged"
     printf '%s\t%s\t%s\n' "$name" "$ver" "$verdict" >> "$TMP/classes.tsv"
 done < "$TMP/versions.tsv"
-classify_child() { # <name> <digest> <epoch> -> class<TAB>reason
+classify_child() { # <name> <digest> <epoch> -> class<TAB>reason; 2 = a keep read failed
     local name="$1" dig="$2" epoch="$3" refs kept
+    # The manifest a template names by digest stays, whatever became of
+    # the tag whose index holds it (review run 2f85eb79, P1).
+    row_in "$TMP/live-refs.tsv" '$1 == n && $3 == d' -v n="$name" -v d="$dig"
+    case $? in
+        0) printf 'keep\tlive (%s@%s)\n' "$name" "$dig"; return ;;
+        1) ;;
+        *) lookup_failed live-digest "$TMP/live-refs.tsv"; return ;;
+    esac
     case "$epoch" in
         ''|*[!0-9]*) printf 'unclassified\tcreated_at does not parse\n'; return ;;
     esac
     if [ "$epoch" -ge "$FRESH_BEFORE" ]; then printf 'keep\tnewer than %s h\n' "$KEEP_HOURS"; return; fi
-    # The tags whose index names this digest, and whether any is staying.
-    refs=$(awk -F'\t' -v n="$name" -v d="$dig" '$1 == n && $3 == d { print $2 }' "$TMP/children.tsv")
+    # The tags whose index names this digest, and the first of them that
+    # is staying — one read of each input, so a failure of either is seen.
+    refs=$(awk -F'\t' -v n="$name" -v d="$dig" '$1 == n && $3 == d { print $2 }' "$TMP/children.tsv") \
+        || { lookup_failed kept-parent "$TMP/children.tsv"; return; }
     if [ -n "$refs" ]; then
-        kept=$(printf '%s\n' "$refs" | while IFS= read -r t; do
-            awk -F'\t' -v n="$name" -v t="$t" '$1 == n && $2 == t && $3 != "delete" { print $2; exit }' "$TMP/classes.tsv"
-        done | awk 'NR == 1')
+        kept=$(printf '%s\n' "$refs" | awk -F'\t' -v n="$name" '
+            NR == FNR { ref[$0] = 1; next }
+            $1 == n && ($2 in ref) && $3 != "delete" { print $2; exit }' - "$TMP/classes.tsv") \
+            || { lookup_failed kept-parent "$TMP/classes.tsv"; return; }
         if [ -n "$kept" ]; then printf 'keep\treferenced by a kept tag (%s)\n' "$kept"; return; fi
         printf 'delete\tchild of a deleted tag (%s)\n' "$(printf '%s\n' "$refs" | awk 'NR == 1')"
         return
@@ -641,7 +822,8 @@ classify_child() { # <name> <digest> <epoch> -> class<TAB>reason
 }
 while IFS=$'\t' read -r name ver created epoch; do
     case "$ver" in sha256:*) ;; *) continue ;; esac
-    verdict=$(classify_child "$name" "$ver" "$epoch")
+    verdict=$(classify_child "$name" "$ver" "$epoch") \
+        || refuse "judging $name@$ver: ${verdict:-a keep lookup failed} — a failed read is not an empty keep, so nothing is judged"
     printf '%s\t%s\t%s\n' "$name" "$ver" "$verdict" >> "$TMP/classes.tsv"
 done < "$TMP/versions.tsv"
 
@@ -935,6 +1117,7 @@ jq -n -c \
     --arg verb "$ME" --argjson dry "$( [ "$DRY" = 1 ] && echo true || echo false )" \
     --arg registry "$REG_HOST" --arg owner "$OWNER" --arg pkgs "$PACKAGES" \
     --arg live_main "$LIVE_MAIN" --argjson live "$LIVE_JSON" --arg stamp "$STAMP" \
+    --arg ci_recipe "$RECIPE" --argjson keep_recipes "$KEEP_RECIPES" \
     --argjson landed "$LANDED_COUNT" --argjson open "$OPEN_COUNT" --argjson keep_trains "$KEEP_TRAINS" --argjson lookback "$LOOKBACK" \
     --arg ceiling "$CEILING" \
     --argjson max_delete "$MAX_DELETE" --argjson max_percent "$MAX_PERCENT" --arg ceiling_source "$CEILING_SOURCE" \
@@ -953,7 +1136,8 @@ jq -n -c \
     --arg list_file "$LIST_FILE" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
     def or_null: if . == "" then null else . end;
     { verb: $verb, dry_run: $dry, registry: $registry, owner: $owner, packages_read: ($pkgs | split(" ")),
-      keep: { live_main: $live_main, live: $live, stamp: $stamp, landed_trains: $landed,
+      keep: { live_main: $live_main, live: $live, stamp: $stamp,
+              ci_recipe: $ci_recipe, ci_recipes_newest: $keep_recipes, landed_trains: $landed,
               open_trains: $open,
               keep_trains: $keep_trains, trains_read: $lookback, latest: true, newer_than_hours: $hours },
       listed: $listed, forge_total: (if $total == "" then null else ($total | tonumber? // $total) end),

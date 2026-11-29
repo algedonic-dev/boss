@@ -1,0 +1,7 @@
+# ddf0773e: 59 unregistered report facts, 2026-10-08 through 2026-11-15.
+# Preserves boss_jobs_api.rs's calendar caller; grants no new role.
+[[automation]]
+id = "automation:jobs"
+role = "platform-admin"
+description = "The jobs service's calendar calls (boss_jobs_api.rs), at the role its signed client already sends."
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"

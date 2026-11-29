@@ -118,6 +118,27 @@ def normalized(job):
 
 
 def generations(template):
+    """Every shape below, then each again as stamped before the pull pin.
+
+    Backlog dafb35b4 (2026-11-20) moved both containers from `Always` to
+    `IfNotPresent`. A worker the conductor stamped before that converge is
+    retained a day like every other, with BOTH containers `Always`; that
+    whole shape is admitted, never a hybrid. Delete the second half once
+    no retained worker predates that converge.
+    """
+    for shape in shape_generations(template):
+        yield shape
+        pods = shape["spec"]["template"]["spec"]
+        containers = pods["initContainers"] + pods["containers"]
+        if all(c.get("imagePullPolicy") == "IfNotPresent" for c in containers):
+            pulled = copy.deepcopy(shape)
+            pod = pulled["spec"]["template"]["spec"]
+            for container in pod["initContainers"] + pod["containers"]:
+                container["imagePullPolicy"] = "Always"
+            yield pulled
+
+
+def shape_generations(template):
     """The owning template, then the one shape it retains from before.
 
     Backlog 37742794 (2026-10-09) appended `$EDIT_LEVEL` to the worker's

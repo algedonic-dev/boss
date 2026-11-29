@@ -517,6 +517,19 @@ const svelteFiles: ReadonlyArray<readonly [string, string]> = (() => {
   );
 })();
 
+describe('shell menu items use the Enamel corner radius', () => {
+  for (const [file, selector] of [
+    ['shell/StationTrail.svelte', 'trail-menu-item'],
+    ['web-kit/PerspectiveTabs.svelte', 'perspective-more-item'],
+  ] as const) {
+    it(`${selector} uses the shared radius`, () => {
+      const source = svelteFiles.find(([path]) => path === file)?.[1] ?? '';
+      const rule = source.match(new RegExp(`^\\s*\\.${selector}\\s*\\{([^}]*)\\}`, 'm'))?.[1];
+      expect(rule?.match(/\bborder-radius\s*:\s*([^;]+);/)?.[1]?.trim()).toBe('var(--radius)');
+    });
+  }
+});
+
 /** A text-entry control, with zero specificity: every input a person types
  *  into, and no box that is ticked, slid, picked or pressed. */
 const TEXT_ENTRY =
@@ -686,6 +699,24 @@ const componentRules = (file: string): ReadonlyMap<string, ReadonlyMap<string, s
   }
   return map;
 };
+
+describe('station views use the Enamel corner radius', () => {
+  for (const [file, selector, radius] of [
+    ['StationCard.svelte', '.st', 'var(--radius)'],
+    ['StationCard.svelte', '.rail', 'var(--radius) 0 0 var(--radius)'],
+    ['StationCard.svelte', '.band', 'var(--radius) var(--radius) 0 0'],
+    ['StationFloor.svelte', '.rlabel', 'var(--radius)'],
+    ['StationFloor.svelte', '.pile', 'var(--radius)'],
+    ['StationPage.svelte', '.view-toggle', 'var(--radius)'],
+    ['StationPage.svelte', '.band', 'var(--radius)'],
+    ['StationPage.svelte', '.failed-read', 'var(--radius)'],
+    ['StationPage.svelte', '.failed-read .rail', 'var(--radius) 0 0 var(--radius)'],
+  ] as const) {
+    it(`${file} ${selector} keeps its corner shape with the shared radius`, () => {
+      expect(componentRules(`it/tree/${file}`).get(selector)?.get('border-radius')).toBe(radius);
+    });
+  }
+});
 
 /** The failed read is the board's red rail (backlog 6f471ff6, car 3). The
  *  round-2 board's `.st.failed` under `.t-enamel`: a white card squared to

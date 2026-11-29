@@ -10,11 +10,13 @@ use sqlx::{PgPool, Row};
 
 use boss_core::publisher::EventStamp;
 
-use super::port::{CredentialsError, CredentialsRegistry, declared_event};
-use super::types::{CredentialInput, CredentialRow, CredentialsBatchOutcome, RotationPhase};
+use super::port::{CredentialsError, CredentialsRegistry, declared_event, retired_event};
+use super::types::{
+    CredentialInput, CredentialRow, CredentialsBatchOutcome, Retirement, RotationPhase,
+};
 
 const COLUMNS: &str = "id, kind, issuer, principal, scopes, storage_location, consumers, \
-                       rotation_policy, rotated_at, notes";
+                       rotation_policy, rotated_at, notes, retired_at";
 
 pub struct PgCredentials {
     pool: PgPool,
@@ -46,6 +48,7 @@ fn row_of(row: &sqlx::postgres::PgRow) -> Result<CredentialRow, CredentialsError
         rotation_policy: row.try_get("rotation_policy").map_err(storage)?,
         rotated_at: row.try_get("rotated_at").map_err(storage)?,
         notes: row.try_get("notes").map_err(storage)?,
+        retired_at: row.try_get("retired_at").map_err(storage)?,
     })
 }
 
@@ -139,6 +142,7 @@ impl CredentialsRegistry for PgCredentials {
     ) -> Result<CredentialsBatchOutcome, CredentialsError> {
         let mut tx = self.pool.begin().await.map_err(storage)?;
         let mut inserted = 0;
+        let mut kept_retired: Vec<String> = Vec::new();
         for c in declared {
             let scopes = serde_json::to_value(&c.scopes).map_err(|e| storage_json(&e))?;
             let consumers = serde_json::to_value(&c.consumers).map_err(|e| storage_json(&e))?;
@@ -178,12 +182,75 @@ impl CredentialsRegistry for PgCredentials {
                 .await
                 .map_err(CredentialsError::Storage)?;
                 inserted += 1;
+            } else if !kept_retired.contains(&c.id) {
+                // A kept row. Retired, it stays retired (the insert
+                // touched nothing) and the answer names it.
+                let retired: bool = sqlx::query_scalar(
+                    "SELECT retired_at IS NOT NULL FROM credentials WHERE id = $1",
+                )
+                .bind(&c.id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(storage)?;
+                if retired {
+                    kept_retired.push(c.id.clone());
+                }
             }
         }
         tx.commit().await.map_err(storage)?;
         Ok(CredentialsBatchOutcome {
             received: declared.len(),
             inserted,
+            kept_retired,
+        })
+    }
+
+    async fn retire(
+        &self,
+        id: &str,
+        reason: &str,
+        stamp: &EventStamp,
+    ) -> Result<Retirement, CredentialsError> {
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        // FOR UPDATE: two concurrent retires serialize here, so exactly
+        // one sees the row live and records the fact.
+        let held = sqlx::query(&format!(
+            "SELECT {COLUMNS} FROM credentials WHERE id = $1 FOR UPDATE"
+        ))
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage)?
+        .as_ref()
+        .map(row_of)
+        .transpose()?
+        .ok_or_else(|| CredentialsError::UnknownCredential(id.to_string()))?;
+        if held.retired_at.is_some() {
+            return Ok(Retirement {
+                row: held,
+                recorded: false,
+            });
+        }
+        // `retired_at` binds the SAME instant the event carries
+        // (stamp.timestamp), so the rebuild's replay sets what this did.
+        let row = sqlx::query(&format!(
+            "UPDATE credentials SET retired_at = $2 WHERE id = $1 RETURNING {COLUMNS}"
+        ))
+        .bind(id)
+        .bind(stamp.timestamp)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(storage)?;
+        let row = row_of(&row)?;
+        // OUTBOX, in the update's own transaction: the row and its
+        // `credential.retired` fact commit or roll back together.
+        boss_events::outbox::record_event_in_tx(&mut tx, &retired_event(stamp, id, reason))
+            .await
+            .map_err(CredentialsError::Storage)?;
+        tx.commit().await.map_err(storage)?;
+        Ok(Retirement {
+            row,
+            recorded: true,
         })
     }
 

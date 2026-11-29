@@ -22,8 +22,19 @@
 //! export's 50,000-row cap is REFUSED, never counted: a capped page is
 //! a smaller question answered, and a writer in its unread tail would
 //! read as absent (a limit is not a filter, e7cf78c6).
+//!
+//! `boss automations tier <id> auditor|none --why <text>` — the verb
+//! over the one audited door for a held row's read tier, `POST
+//! /api/automations/{id}/tier` (backlog fdc9901d, design 308ccde1). It
+//! sends the id, the tier and the why and prints what the registry read
+//! back; the SERVER judges everything, so the verb holds no copy of any
+//! rule. `none` revokes, on the door alone. `auditor` records, and
+//! recording grants read authority, so it is a passkey act (Q1): it
+//! carries `--approval <packet>`, the record-an-automation-tier packet
+//! the owner signed, and the door judges that packet and spends it once.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use boss_jobs::agents::AutomationActor;
@@ -51,6 +62,89 @@ pub enum Action {
         #[arg(long, default_value_t = 24)]
         hours: u32,
     },
+    /// Record (auditor) or revoke (none) a held automation row's read tier through its one audited door. A revoke writes that column alone and states automation.tier.revoked; a record is a passkey act, accepted only with --approval naming a record-an-automation-tier packet the platform owner signed, and states automation.tier.recorded.
+    Tier {
+        /// The exact automation id, automation:<slug>.
+        id: String,
+        /// auditor (record) or none (revoke).
+        #[arg(value_parser = ["auditor", "none"])]
+        tier: String,
+        /// Why the tier changes — carried on the fact. SINGLE-quote it,
+        /// or use --why-file.
+        #[arg(long, required_unless_present = "why_file")]
+        why: Option<String>,
+        /// The reason, read from this file (2376b89e). Exclusive with --why.
+        #[arg(long, conflicts_with = "why")]
+        why_file: Option<PathBuf>,
+        /// A record's approval: the full id of the record-an-automation-tier packet whose approve step the platform owner signed with a passkey over this row, its old tier and the new one. The door judges it and spends it once.
+        #[arg(long)]
+        approval: Option<String>,
+    },
+}
+
+/// The tier door's path and body for `boss automations tier`: `none` is
+/// a JSON null, never the word, so the door reads a revoke as one. An
+/// `approval` rides as its own member only when one was named; the
+/// door, not the verb, judges whether it belongs.
+pub(crate) fn tier_request(
+    id: &str,
+    tier: &str,
+    why: &str,
+    approval: Option<&str>,
+) -> (String, serde_json::Value) {
+    let tier = match tier {
+        "none" => serde_json::Value::Null,
+        word => serde_json::Value::String(word.to_string()),
+    };
+    let mut body = serde_json::json!({"tier": tier, "why": why});
+    if let (Some(approval), Some(map)) = (approval, body.as_object_mut()) {
+        map.insert("approval".into(), approval.into());
+    }
+    (format!("/api/automations/{id}/tier"), body)
+}
+
+/// What the door answered, as one line: the id, the tier it held and
+/// holds now, and the row the registry read back.
+pub(crate) fn render_tier(answer: &serde_json::Value) -> String {
+    use boss_jobs::agents::{AUTOMATION_TIER_RECORDED, AUTOMATION_TIER_REVOKED};
+    let word = |v: &serde_json::Value| v.as_str().unwrap_or("none").to_string();
+    let fact = if answer["new"].is_null() {
+        AUTOMATION_TIER_REVOKED
+    } else {
+        AUTOMATION_TIER_RECORDED
+    };
+    format!(
+        "{}: access_tier {} -> {} (read back: {}); fact {fact}; why: {}\n",
+        answer["id"].as_str().unwrap_or("?"),
+        word(&answer["old"]),
+        word(&answer["new"]),
+        word(&answer["row"]["access_tier"]),
+        answer["why"].as_str().unwrap_or(""),
+    )
+}
+
+/// Send one tier request, signed as `signature` says (the seam the wire
+/// test goes through; `dispatch` signs as the actor running the verb,
+/// and an unnamed one is refused before anything is sent).
+async fn tier(
+    http: &crate::machine_http::MachineClient,
+    base: &str,
+    (id, tier, why): (&str, &str, &str),
+    approval: Option<&str>,
+    signature: crate::identity::Signature,
+) -> Result<String> {
+    let (path, body) = tier_request(id, tier, why, approval);
+    let answer = crate::sor_client::api_at_signed(
+        http,
+        base,
+        reqwest::Method::POST,
+        &path,
+        Some(body),
+        signature,
+    )
+    .await?
+    .with_context(|| format!("POST {path} answered no body"))?;
+    Ok(render_tier(&answer))
 }
 
 /// The one-hour pages covering `[end - hours, end)`, oldest first.
@@ -128,9 +222,50 @@ pub(crate) fn render(
 /// (the one boss-cli file no-wallclock admits), so the report pages
 /// back from a single instant.
 pub async fn dispatch(cmd: Cmd, end: DateTime<Utc>) -> Result<()> {
-    let Cmd::Automations {
-        action: Action::Unregistered { hours },
-    } = cmd;
+    let hours = match cmd {
+        Cmd::Automations {
+            action: Action::Unregistered { hours },
+        } => hours,
+        Cmd::Automations {
+            action:
+                Action::Tier {
+                    id,
+                    tier: word,
+                    why,
+                    why_file,
+                    approval,
+                },
+        } => {
+            // The id rides in the PATH, so it is held to the one shape
+            // the door accepts before it is sent: anything else could
+            // spell a different path (`..`, `?`, `/`) rather than a row.
+            if !boss_jobs::agents::automations::is_automation_id(&id) {
+                bail!(
+                    "{id} is not an exact automation:<slug> id; a tier is an automation row's \
+                     own. Nothing was sent"
+                );
+            }
+            let why = crate::prose::text_or_file("--why", "--why-file", why, why_file.as_deref())?;
+            let base = crate::sor_client::resolve_jobs_base(None)?;
+            let http = crate::sor_client::machine_client()?;
+            let (path, _) = tier_request(&id, &word, "", None);
+            let signature = crate::identity::signature_for(
+                &reqwest::Method::POST,
+                &path,
+                crate::identity::caller(),
+            );
+            let out = tier(
+                &http,
+                base.trim_end_matches('/'),
+                (&id, &word, why.trim()),
+                approval.as_deref(),
+                signature,
+            )
+            .await?;
+            print!("{out}");
+            return Ok(());
+        }
+    };
     if hours == 0 {
         bail!("--hours 0 reads no window; name at least one hour");
     }
@@ -276,5 +411,95 @@ mod tests {
             clean.ends_with("unregistered: 0 of 0 automation writers\n"),
             "{clean}"
         );
+    }
+
+    /// `boss automations tier <id> auditor|none --why <text>` (design
+    /// 308ccde1): the two words the door knows, and a reason, required —
+    /// as a flag or as its file twin, never both. Any other tier word is
+    /// refused by the parser before anything is sent.
+    #[test]
+    fn the_tier_verb_takes_auditor_or_none_and_a_why() {
+        use clap::Parser;
+        // Every case names the same row; what follows the id varies.
+        let parse = |args: &[&str]| {
+            crate::Cli::try_parse_from(
+                [
+                    "boss",
+                    "automations",
+                    "tier",
+                    "automation:movement-observer",
+                ]
+                .iter()
+                .chain(args)
+                .copied()
+                .collect::<Vec<_>>(),
+            )
+        };
+        for ok in [
+            &["none", "--why", "narrow it"][..],
+            &["auditor", "--why", "qualify it"][..],
+            &["auditor", "--why", "qualify it", "--approval", "a-packet"][..],
+            &["none", "--why-file", "why.txt"][..],
+        ] {
+            assert!(parse(ok).is_ok(), "{ok:?}");
+        }
+        for refused in [
+            &["operator", "--why", "widen it"][..],
+            &["none"][..],
+            &["none", "--why", "a", "--why-file", "b"][..],
+            &["--why", "no tier"][..],
+        ] {
+            assert!(parse(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    /// On the wire: `none` is a JSON null — never the word, which the
+    /// door would refuse as a tier it cannot name — the request is signed
+    /// as the actor running the verb, and the line printed is the row the
+    /// registry read back.
+    #[tokio::test]
+    async fn a_revoke_posts_a_null_tier_and_prints_the_row_read_back() {
+        let (base, req) = crate::sor_client::stub::one_request(
+            r#"{"id":"automation:movement-observer","old":"auditor","new":null,"why":"not yet","row":{"id":"automation:movement-observer","role":"audit-readonly","description":"x"}}"#,
+        )
+        .await;
+        let http = crate::sor_client::machine_client().unwrap();
+        let out = tier(
+            &http,
+            &base,
+            ("automation:movement-observer", "none", "not yet"),
+            None,
+            crate::identity::Signature::As("emp-david".into()),
+        )
+        .await
+        .unwrap();
+        let head = req.await.unwrap().unwrap();
+        assert!(
+            head.starts_with("POST /api/automations/automation:movement-observer/tier "),
+            "{head}"
+        );
+        assert!(head.contains("emp-david"), "signed as the runner: {head}");
+        let body: serde_json::Value =
+            serde_json::from_str(head.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body, serde_json::json!({"tier": null, "why": "not yet"}));
+        assert_eq!(
+            out,
+            "automation:movement-observer: access_tier auditor -> none (read back: none); fact \
+             automation.tier.revoked; why: not yet\n"
+        );
+        assert_eq!(
+            tier_request("automation:movement-observer", "auditor", "q", None).1["tier"],
+            "auditor"
+        );
+        // A record carries the approval it names, and nothing names one
+        // the caller did not (design 308ccde1 Q1).
+        let (_, record) = tier_request(
+            "automation:movement-observer",
+            "auditor",
+            "q",
+            Some("00000000-0000-0000-0000-000000000001"),
+        );
+        assert_eq!(record["approval"], "00000000-0000-0000-0000-000000000001");
+        assert!(body.get("approval").is_none(), "{body}");
     }
 }

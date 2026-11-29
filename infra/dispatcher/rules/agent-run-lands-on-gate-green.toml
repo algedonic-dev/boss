@@ -38,6 +38,14 @@
 # completes whichever is open: `building` on a run admitted before that
 # version, `verdict` on one handed to its gate. Never both — a run's
 # `verdict` opens only once `building` is done.
+#
+# THE GATE-RUN IS NAMED AS ONE (backlog 65d7de09, v4). The evidence named
+# every closing packet `car`, so a run's `building` read
+# `gate_run.car = 387162a9`, a gate-run, while its car was 6032a604.
+# `evidence_id = id` names it `gate_run.id`, the key `boss gate`'s
+# hand-off writes (`boss_jobs::gate_handoff::EVIDENCE_ID`, pinned to
+# these three rules by their handler's tests); records written before
+# keep `car`.
 [[rule]]
 name = "agent-run-lands-on-gate-green"
 why = """
@@ -51,9 +59,9 @@ pipeline: the edge is declared by the gate at launch
 behalf, and not one of those builds had a packet of its own to land —
 the run existed in a terminal transcript and nowhere in the record.
 """
-version = 3
+version = 4
 on_event = "jobs.job.closed"
 when = "kind = \"gate-run\" AND outcome = \"completed\""
 [[rule.do]]
 handler = "jobs.complete_linked_step"
-args = { link = "\"agent_run\"", steps = "\"building,verdict\"", evidence_key = "\"gate_run\"", done_metadata = '"{\"result\": \"gated\"}"', metadata_envelope = '"gate_submission"', metadata_pointer = '"/source"', metadata_version = '"1"', metadata_equal = '"branch,sha,agent_run,worktree"' }
+args = { link = "\"agent_run\"", steps = "\"building,verdict\"", evidence_key = "\"gate_run\"", evidence_id = "\"id\"", done_metadata = '"{\"result\": \"gated\"}"', metadata_envelope = '"gate_submission"', metadata_pointer = '"/source"', metadata_version = '"1"', metadata_equal = '"branch,sha,agent_run,worktree"' }

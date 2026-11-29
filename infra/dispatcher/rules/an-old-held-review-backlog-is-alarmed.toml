@@ -1,0 +1,22 @@
+[[rule]]
+name = "an-old-held-review-backlog-is-alarmed"
+why = """
+A TIMER over the age of the factory's review backlog (design 3f6b579f,
+slice 5, backlog 3eb9526b). The held-car pile grew from 14 to 24 during
+2026-11-24 to 2026-11-25 while reviews needed individual orders. Read
+the oldest outstanding head-bound pre-board review, from the queue's
+recorded ready flip, even after assignment or claim. A day here is a
+queue health bound; the pinned workflow's shorter step bounds still
+govern the separate per-step alarms. File one telemetry item for the
+Algedonic seat through its existing nomination rule. It records the
+blocking car and the head, with no release, repair or claim action.
+The episode is that car at that head: a newer oldest is appended to the
+open item and renames it, and a reading with no wait past the bound
+holds the item open RECOVERED for the default seven-day window and then
+withdraws it (backlog bffa790a: alarm 3487fcce named a closed car).
+"""
+version = 1
+schedule = { cadence = "hourly", anchor_date = "2026-11-26" }
+[[rule.do]]
+handler = "jobs.held_review_age_watch"
+args = { station = "\"algedonic\"", age_hours = "24" }

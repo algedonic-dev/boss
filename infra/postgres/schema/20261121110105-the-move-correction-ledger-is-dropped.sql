@@ -1,0 +1,35 @@
+-- 20261121110105-the-move-correction-ledger-is-dropped.sql — the two
+-- projection tables of the replay-era yard-move correction ledger,
+-- dropped with the code that wrote and read them (backlog a9c424ee).
+--
+-- THE DECISION. The diagnosis, admission-observation, correction and
+-- withdrawal routes under one recorded move served the replay scrubber,
+-- whose UI was deleted in 7381cde96 (2026-11-08). Measured 2026-11-21:
+-- the live ledger held two diagnoses (both `unknown`, both naming
+-- original 13538, an unstamped row the band no longer counts) and one
+-- admission observation, the newest written 2026-10-16, and never a
+-- correction or a withdrawal. No live read changed with it. The routes,
+-- the domain modules, the overlay on the moves read and the rebuild's
+-- reconstruction are deleted in the same car.
+--
+-- NO HISTORY IS LOST. Every row here was a projection of an immutable
+-- `jobs.yard.move.*` event in audit_log; those events stay, and their
+-- four kinds stay declared in `event_kinds` (the CREATE files' rows), so
+-- the integrity sweep never reads them as emitted-but-undeclared. The
+-- jobs rebuild reads and skips them.
+--
+-- THE LOCK. Each DROP takes ACCESS EXCLUSIVE on its table, and dropping
+-- a table's foreign key to `yard_moves` locks `yard_moves` too, inside
+-- migrate.sh's per-file transaction under its 5 s lock_timeout, on
+-- boss-init's boot path. boss deploys with a Recreate rollout
+-- (infra/cluster/manifests/boss.yaml), so the jobs API — which writes
+-- the moves record and is every reader of these tables — is stopped
+-- before boss-init runs; a
+-- lock that could not be had would roll the file back and fail the boot
+-- loudly, never half-drop.
+--
+-- The CREATE files stay: migrations are append-only history
+-- (migrations-append-only.sh), and a fresh database applies them and
+-- then this drop. The child goes before its parent.
+DROP TABLE IF EXISTS yard_move_admission_observations;
+DROP TABLE IF EXISTS yard_move_corrections;

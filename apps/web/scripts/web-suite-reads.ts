@@ -54,6 +54,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 
 import { TEST_FILE_GLOB } from './each-test-file-alone';
+import { PLAYWRIGHT_OUTPUT_DIR } from './playwright-output';
 
 export type Derived = Readonly<{
   /** Repo-relative prefixes: a changed path equal to or under one is read. Sorted. */
@@ -117,10 +118,15 @@ const LOADED = /\.(?:[cm]?[jt]sx?|svelte|html|css)$/;
 const SKIP_DIRS = new Set(['node_modules', 'dist']);
 
 /// Every file under `dir`, relative to it, without descending SKIP_DIRS.
-function walk(dir: string, prefix = ''): string[] {
+function walk(dir: string, prefix = '', outputDir?: string): string[] {
   return readdirSync(join(dir, prefix), { withFileTypes: true }).flatMap((e) => {
     const rel = prefix ? `${prefix}/${e.name}` : e.name;
-    if (e.isDirectory()) return SKIP_DIRS.has(e.name) ? [] : walk(dir, rel);
+    // Only the app's configured output root is excluded. A source
+    // subdirectory sharing its basename still needs to be read. Never
+    // swallow a source ENOENT: an incomplete scan cannot authorize a skip.
+    if (e.isDirectory()) {
+      return SKIP_DIRS.has(e.name) || rel === outputDir ? [] : walk(dir, rel, outputDir);
+    }
     return e.isFile() ? [rel] : [];
   });
 }
@@ -200,7 +206,7 @@ export function webSuiteReads(repoRoot: string, app = 'apps/web'): Derived {
   const unitGlob = new Bun.Glob(TEST_FILE_GLOB);
   for (const tree of trees) {
     const units = unitRoots(repo, tree);
-    const files = walk(join(repo, tree))
+    const files = walk(join(repo, tree), '', tree === app ? PLAYWRIGHT_OUTPUT_DIR : undefined)
       .filter((f) => LOADED.test(f))
       .filter((f) => !(unitGlob.match(f) && units.some((root) => f.startsWith(`${root}/`))))
       .sort();

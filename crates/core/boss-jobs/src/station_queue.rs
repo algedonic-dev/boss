@@ -370,21 +370,6 @@ pub const RETURNED_FOR_CHANGES: &str = "returned_for_changes";
 /// build it returns (`jobs.dock_red_returns_the_build`, backlog 8f3d731a).
 pub const RETURNED_FOR_RED: &str = "returned_for_red";
 
-/// The notes that mark a step as a RETURNED REPAIR: the build of a car
-/// already built, gated and judged, sent back to its station to be
-/// repaired rather than begun.
-pub const RETURNED_REPAIR_NOTES: [&str; 2] = [RETURNED_FOR_CHANGES, RETURNED_FOR_RED];
-
-/// PURE: is `step` a returned repair WAITING at its station — ready, and
-/// carrying one of [`RETURNED_REPAIR_NOTES`]? A noted step taken again is
-/// a repair in hand, not one waiting.
-pub fn returned_repair(step: &Step) -> bool {
-    step.status == StepStatus::Ready
-        && RETURNED_REPAIR_NOTES
-            .iter()
-            .any(|k| step.metadata.get(k).is_some_and(|v| !v.is_null()))
-}
-
 /// The ratified default: `priority, then age`.
 pub fn default_discipline() -> Vec<DisciplineKey> {
     vec![DisciplineKey::Priority, DisciplineKey::Age]
@@ -394,14 +379,69 @@ pub fn default_discipline() -> Vec<DisciplineKey> {
 /// `Ord` on the enum) so the ordering stays a station-discipline
 /// concern, not an accidental global. The top board's `outranks` read
 /// (`crate::outranks`) asks this same rank which priorities drain
-/// before standard, so the board and every station agree on it.
-pub(crate) fn priority_rank(p: Priority) -> u8 {
+/// before standard. Named dispatch uses it before lifting a repair.
+pub fn priority_rank(p: Priority) -> u8 {
     match p {
         Priority::Emergency => 0,
         Priority::Urgent => 1,
         Priority::Standard => 2,
         Priority::Scheduled => 3,
     }
+}
+
+/// The rank a CHANGES repair drains at: its item's plus ONE level, never
+/// past urgent and never down (backlog 544984e5; design 3f6b579f D1 rule
+/// 3, as David amended it 2026-11-26) — a standard item's repair ranks
+/// urgent, a scheduled one's standard. One function, read by this queue
+/// (and so by the station pull `boss dispatch --next` takes) and by
+/// `boss dispatch`'s urgent-first door, so the door can never refuse the
+/// repair the queue ranks next (D1 rule 4).
+pub fn changes_repair_rank(rank: u8) -> u8 {
+    let urgent = priority_rank(Priority::Urgent);
+    if rank > urgent { rank - 1 } else { rank }
+}
+
+/// WORK OWED ON SOMETHING ALREADY BUILT, which drains ahead of fresh work
+/// of its own rank (backlog 205ce78a for the repairs; backlog 544984e5,
+/// design 3f6b579f D1 rule 1, for the reviews). Within a rank the repairs
+/// (either kind) drain first, then a review owed on a car, then — absent
+/// from this enum — fresh work. Measured 2026-11-25: five cars on standard items held
+/// CHANGES verdicts, and first their repairs and then, re-gated by
+/// 21:44Z, their re-reviews waited behind fresh builds while the held
+/// pile rose from 25 cars to 30 with no train arriving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Owed {
+    /// A build a CHANGES verdict returned ([`RETURNED_FOR_CHANGES`]):
+    /// ranks one level up ([`changes_repair_rank`]).
+    ChangesRepair,
+    /// A build a red dock re-gate returned ([`RETURNED_FOR_RED`]): keeps
+    /// its item's rank, as the door keeps it.
+    RedRepair,
+    /// A car's ready `review` (held — an unheld car's is owed after it
+    /// lands, `car::is_unheld_preboarding_review`) or `landed-review`.
+    Review,
+}
+
+/// PURE: what `step` of `job` is owed as, if anything. Only a step
+/// WAITING — ready — is: a noted build taken again is a repair in hand,
+/// and a review claimed is somebody's.
+pub fn owed(job: &Job, step: &Step) -> Option<Owed> {
+    if step.status != StepStatus::Ready {
+        return None;
+    }
+    let noted = |key: &str| step.metadata.get(key).is_some_and(|v| !v.is_null());
+    if noted(RETURNED_FOR_CHANGES) {
+        return Some(Owed::ChangesRepair);
+    }
+    if noted(RETURNED_FOR_RED) {
+        return Some(Owed::RedRepair);
+    }
+    let slug = step.spec_slug.as_deref();
+    let review = slug == Some(crate::car::REVIEW_SLUG)
+        && !crate::car::is_unheld_preboarding_review(&job.kind, slug, &step.metadata);
+    (job.kind == crate::regions::CAR_KIND
+        && (review || slug == Some(crate::car::LANDED_REVIEW_SLUG)))
+    .then_some(Owed::Review)
 }
 
 /// The date a packet last moved: its close date once it closed, its
@@ -414,16 +454,21 @@ fn compare_by_key(
     key: DisciplineKey,
     a: &Job,
     b: &Job,
-    returned: &BTreeSet<String>,
+    owed: &BTreeMap<String, Owed>,
 ) -> std::cmp::Ordering {
-    // Within one priority a returned repair goes first (backlog
-    // 205ce78a): `false` sorts before `true`, so "not returned" is the
-    // second half of the rank. No level is invented and none is moved.
+    // A CHANGES repair ranks a level up (backlog 544984e5), and within
+    // one rank work owed on something already built goes first, in
+    // lanes (backlog 205ce78a): the repairs, either kind, as one lane
+    // that age then orders, then the reviews owed on cars, then fresh
+    // work. No level is invented.
     let rank = |j: &Job| {
-        (
-            priority_rank(j.priority),
-            !returned.contains(&j.id.to_string()),
-        )
+        let level = priority_rank(j.priority);
+        match owed.get(&j.id.to_string()) {
+            Some(Owed::ChangesRepair) => (changes_repair_rank(level), 0),
+            Some(Owed::RedRepair) => (level, 0),
+            Some(Owed::Review) => (level, 1),
+            None => (level, 2),
+        }
     };
     match key {
         DisciplineKey::Priority => rank(a).cmp(&rank(b)),
@@ -443,18 +488,18 @@ fn compare_by_key(
 /// falls back to the ratified default. Deterministic: after every
 /// declared key ties break on the job id's string form.
 pub fn order_by_discipline(discipline: &[DisciplineKey], jobs: &mut [Job]) {
-    order_returns_first(discipline, jobs, &BTreeSet::new());
+    order_owed_first(discipline, jobs, &BTreeMap::new());
 }
 
-/// [`order_by_discipline`], where `returned` names the packets (by id)
-/// whose step at this station is a [`returned_repair`]: under the
-/// `priority` key each drains before the fresh work of its own priority.
-/// The queue reader and the station pull both order through here, so the
-/// head a pull takes is the first row the queue shows.
-pub fn order_returns_first(
+/// [`order_by_discipline`], where `owed` names the packets (by id) whose
+/// step at this station is [`owed`] work: under the `priority` key a
+/// CHANGES repair ranks a level up, and each drains before the fresh work
+/// of its rank. The queue reader and the station pull both order through
+/// here, so the head a pull takes is the first row the queue shows.
+pub fn order_owed_first(
     discipline: &[DisciplineKey],
     jobs: &mut [Job],
-    returned: &BTreeSet<String>,
+    owed: &BTreeMap<String, Owed>,
 ) {
     let effective: Vec<DisciplineKey> = if discipline.is_empty() {
         default_discipline()
@@ -463,7 +508,7 @@ pub fn order_returns_first(
     };
     jobs.sort_by(|a, b| {
         for key in &effective {
-            let ord = compare_by_key(*key, a, b, returned);
+            let ord = compare_by_key(*key, a, b, owed);
             if ord != std::cmp::Ordering::Equal {
                 return ord;
             }
@@ -564,36 +609,53 @@ pub fn addressed_here(
                     StepStatus::Ready
                 }
         })
-        .any(|step| {
-            let defaults = protocol
-                .steps
-                .iter()
-                .find(|s| Some(s.title.as_str()) == step.spec_slug.as_deref())
-                .map(|s| &s.metadata_defaults);
-            let field = |key: &str| {
-                step.metadata
-                    .get(key)
-                    .or_else(|| defaults.and_then(|d| d.get(key)))
-            };
-            // Presence is deliberate: a malformed declaration must not
-            // fall through to the owner and invent a different address.
-            if let Some(at) = field("at") {
-                return at.as_str().is_some_and(|s| inside.contains(s));
-            }
-            if field("fulfilled_by").is_some() {
-                return false;
-            }
-            if let Some(executor) = field("executor")
-                .and_then(Value::as_str)
-                .and_then(|s| s.strip_prefix("equipment:"))
-            {
-                return inside.contains(executor);
-            }
-            if let Some(station) = field("audience").and_then(|a| a.get("station")) {
-                return station.as_str().is_some_and(|s| inside.contains(s));
-            }
-            crate::station_tree::protocol_owner(protocol).is_some_and(|s| inside.contains(s))
-        })
+        .any(|step| step_addressed_in(inside, Some(protocol), step))
+}
+
+/// Whether ONE step's declared address is inside: its `at`, else its
+/// equipment executor, else its station audience, else its protocol's
+/// owner — the step's own metadata first, then its protocol row's
+/// defaults. [`addressed_here`] asks it of a packet's current step; the
+/// flow read asks it of every step that moved in its window (backlog
+/// 42fed52a). `protocol` is `None` where no row is wired, and then only
+/// the step's own declaration speaks.
+pub fn step_addressed_in(
+    inside: &BTreeSet<String>,
+    protocol: Option<&crate::registry::WorkflowSpec>,
+    step: &Step,
+) -> bool {
+    let defaults = protocol.and_then(|protocol| {
+        protocol
+            .steps
+            .iter()
+            .find(|s| Some(s.title.as_str()) == step.spec_slug.as_deref())
+            .map(|s| &s.metadata_defaults)
+    });
+    let field = |key: &str| {
+        step.metadata
+            .get(key)
+            .or_else(|| defaults.and_then(|d| d.get(key)))
+    };
+    // Presence is deliberate: a malformed declaration must not
+    // fall through to the owner and invent a different address.
+    if let Some(at) = field("at") {
+        return at.as_str().is_some_and(|s| inside.contains(s));
+    }
+    if field("fulfilled_by").is_some() {
+        return false;
+    }
+    if let Some(executor) = field("executor")
+        .and_then(Value::as_str)
+        .and_then(|s| s.strip_prefix("equipment:"))
+    {
+        return inside.contains(executor);
+    }
+    if let Some(station) = field("audience").and_then(|a| a.get("station")) {
+        return station.as_str().is_some_and(|s| inside.contains(s));
+    }
+    protocol
+        .and_then(crate::station_tree::protocol_owner)
+        .is_some_and(|s| inside.contains(s))
 }
 
 /// Evaluate a station over a packet universe: keep what is inside the
@@ -629,13 +691,16 @@ pub fn evaluate_station(
     } else {
         BTreeMap::new()
     };
-    let returned: BTreeSet<String> = kept
+    // A packet's strongest owed step, in [`Owed`]'s order.
+    let owed_work: BTreeMap<String, Owed> = kept
         .iter()
-        .filter(|(_, steps)| steps.iter().any(returned_repair))
-        .map(|(job, _)| job.id.to_string())
+        .filter_map(|(job, steps)| {
+            let o = steps.iter().filter_map(|s| owed(job, s)).min()?;
+            Some((job.id.to_string(), o))
+        })
         .collect();
     let mut members: Vec<Job> = kept.into_iter().map(|(job, _)| job).collect();
-    order_returns_first(&spec.discipline, &mut members, &returned);
+    order_owed_first(&spec.discipline, &mut members, &owed_work);
     let discipline = if spec.discipline.is_empty() {
         default_discipline()
     } else {
@@ -1145,9 +1210,12 @@ mod tests {
     /// CHANGES verdict had returned to their station stood ready, all
     /// standard, behind 1365 open items in a `priority, then age` queue —
     /// 2.1 to 3.5 days, each holding a built, gated car off the train.
-    /// No priority level is invented and none is moved: an urgent fresh
-    /// build still drains first, and only within one priority does the
-    /// repair of a car already built go ahead of a build not yet begun.
+    /// Within one rank the repair of a car already built goes ahead of a
+    /// build not yet begun. Since backlog 544984e5 (design 3f6b579f D1
+    /// rule 3, as David amended it 2026-11-26) a CHANGES repair also
+    /// ranks ONE LEVEL above its item — the standard one as urgent, the
+    /// scheduled one as standard — while a red dock re-gate's repair keeps
+    /// its item's rank, as `boss dispatch`'s door judges both.
     #[test]
     fn a_returned_repair_drains_before_fresh_work_of_its_priority() {
         let ready = |note: Option<&str>| {
@@ -1181,19 +1249,104 @@ mod tests {
         assert_eq!(
             order,
             vec![
-                urgent.id,
                 changes.id,
+                urgent.id,
                 red.id,
+                scheduled.id,
                 fresh.id,
                 taken.id,
-                scheduled.id
             ],
-            "urgent first; within standard the two returns, oldest first, then fresh work"
+            "the standard CHANGES repair ranks urgent and, returned, heads the urgent build; \
+             within standard the red return and the scheduled CHANGES repair a level up, \
+             oldest first, then fresh work"
         );
         // A discipline that does not rank by priority is not reordered.
         spec.discipline = vec![DisciplineKey::Age];
         let q = evaluate_station(&spec, packets, day(28));
         assert_eq!(q.data[0].id, fresh.id, "age alone: the oldest first");
+    }
+
+    /// THE 2026-11-25 COHORT, AS A SEAT'S QUEUE (backlog 544984e5;
+    /// design 3f6b579f D1 rules 1 and 3). Five cars held CHANGES verdicts
+    /// (97fac683, c33ac171, f82e386f, 4739d541, 05d28e1e) on STANDARD
+    /// items, their repairs then their re-reviews waited behind fresh
+    /// urgent builds, and the held pile rose from 25 to 30 with no train.
+    /// One queue holds the seat's whole subtree — builds, repairs and the
+    /// cars' reviews — so the order it shows is the order `--next` pulls:
+    /// a CHANGES repair a level up, and within a rank the repairs, then
+    /// the reviews owed on cars, then fresh work. An UNHELD car's
+    /// pre-board review is owed after it lands, not now, and an older
+    /// fresh build still drains before it.
+    #[test]
+    fn a_changes_repair_ranks_a_level_up_and_an_owed_review_heads_fresh_work_of_its_rank() {
+        let mut spec = dock_spec();
+        spec.predicate.kind = None;
+        let build = |note: Option<&str>| {
+            let mut s = step("build", StepStatus::Ready);
+            if let Some(key) = note {
+                s.metadata = serde_json::json!({ key: {"review": "ab677408"} });
+            }
+            s
+        };
+        let review = |slug: &str, held: bool| {
+            let mut s = step(slug, StepStatus::Ready);
+            if held {
+                s.metadata =
+                    serde_json::json!({ "hold": "trust-boundary car: waits for its review" });
+            }
+            s
+        };
+        let car = crate::regions::CAR_KIND;
+        let urgent_build = job("backlog-item", Priority::Urgent, 1);
+        let repair = job("backlog-item", Priority::Standard, 20);
+        let re_review = job(car, Priority::Standard, 22);
+        let landed = job(car, Priority::Standard, 23);
+        let unheld = job(car, Priority::Standard, 24);
+        let fresh = job("backlog-item", Priority::Standard, 2);
+        let packets = vec![
+            (fresh.clone(), vec![build(None)]),
+            (unheld.clone(), vec![review(crate::car::REVIEW_SLUG, false)]),
+            (
+                landed.clone(),
+                vec![review(crate::car::LANDED_REVIEW_SLUG, false)],
+            ),
+            (
+                re_review.clone(),
+                vec![review(crate::car::REVIEW_SLUG, true)],
+            ),
+            (repair.clone(), vec![build(Some(RETURNED_FOR_CHANGES))]),
+            (urgent_build.clone(), vec![build(None)]),
+        ];
+        let q = evaluate_station(&spec, packets, day(28));
+        let order: Vec<_> = q.data.iter().map(|j| j.id).collect();
+        assert_eq!(
+            order,
+            vec![
+                repair.id,
+                urgent_build.id,
+                re_review.id,
+                landed.id,
+                fresh.id,
+                unheld.id,
+            ],
+            "repair (a level up) and the urgent build; then the held re-review and the landed \
+             review ahead of an older fresh build; the unheld pre-board review is fresh work"
+        );
+    }
+
+    /// One level, never past urgent, and never down: the rank a CHANGES
+    /// repair takes, the one function the queue and `boss dispatch`'s
+    /// urgent-first door both read.
+    #[test]
+    fn a_changes_repair_takes_one_level_and_never_passes_urgent() {
+        let rank = |p| changes_repair_rank(priority_rank(p));
+        assert_eq!(rank(Priority::Scheduled), priority_rank(Priority::Standard));
+        assert_eq!(rank(Priority::Standard), priority_rank(Priority::Urgent));
+        assert_eq!(rank(Priority::Urgent), priority_rank(Priority::Urgent));
+        assert_eq!(
+            rank(Priority::Emergency),
+            priority_rank(Priority::Emergency)
+        );
     }
 
     #[test]

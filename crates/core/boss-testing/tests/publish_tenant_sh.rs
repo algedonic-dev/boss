@@ -557,7 +557,7 @@ fn the_plan_names_the_tree_the_take_the_check_and_the_live_registries() {
         "seeds/locations.toml: 1 declared row(s) — 1 the same live, 0 differ, 0 not live".to_string(),
         // A registry the export has no read of says so (F3).
         "seeds/departments.toml: NOT READ".to_string(),
-        format!("boss tenant publish . --door {DOOR} --take classes"),
+        format!("boss tenant publish . --door {DOOR} --take classes --tenant-sha {main}"),
     ] {
         assert!(out.contains(&needle), "the plan lacks `{needle}`:\n{out}");
     }
@@ -636,8 +636,11 @@ fn the_write_publishes_only_the_plan_whose_hash_it_is_handed_and_reads_it_back()
     assert_eq!(code, 0, "{stdout}\n{err}");
     assert_eq!(
         f.publishes(),
-        vec![format!("tenant publish . --door {DOOR} --take classes")],
-        "exactly one publish, through the door, with the planned take"
+        vec![format!(
+            "tenant publish . --door {DOOR} --take classes --tenant-sha {}",
+            f.main_sha()
+        )],
+        "exactly one publish, through the door, with the planned take and source"
     );
     assert_eq!(f.live("seeds/classes.json"), TREE_CLASSES);
     // The read-back, row by row: the taken class converged, the agent
@@ -681,6 +684,41 @@ fn the_write_publishes_only_the_plan_whose_hash_it_is_handed_and_reads_it_back()
             "{re} vs {effect}"
         );
     }
+}
+
+#[test]
+fn a_new_tenant_commit_with_the_same_tree_requires_a_new_plan() {
+    let f = fixture();
+    let (code, plan, err) = f.plan("none");
+    assert_eq!(code, 0, "{plan}\n{err}");
+    let approved_hash = sha256(&f.root, &plan);
+    let approved_main = f.main_sha();
+    let tree = git(&f.bare, &["rev-parse", "refs/heads/main^{tree}"]);
+
+    git(
+        &f.work,
+        &["commit", "-q", "--allow-empty", "-m", "new main"],
+    );
+    git(&f.work, &["push", "-q", "forge", "main"]);
+    let next_main = f.main_sha();
+    assert_ne!(approved_main, next_main);
+    assert_eq!(tree, git(&f.bare, &["rev-parse", "refs/heads/main^{tree}"]));
+
+    let (code, out, err) = f.run(&["prod", "none", &approved_hash], &[]);
+    assert_eq!(code, 78, "{out}\n{err}");
+    assert!(f.publishes().is_empty(), "a stale approval published");
+
+    let (code, plan, err) = f.plan("none");
+    assert_eq!(code, 0, "{plan}\n{err}");
+    let next_hash = sha256(&f.root, &plan);
+    let (code, out, err) = f.run(&["prod", "none", &next_hash], &[]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(
+        f.publishes(),
+        [format!(
+            "tenant publish . --door {DOOR} --tenant-sha {next_main}"
+        )]
+    );
 }
 
 #[test]

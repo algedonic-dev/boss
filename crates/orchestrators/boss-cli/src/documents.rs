@@ -317,6 +317,7 @@ pub(crate) fn fill_trailer(body: &str, supplied: Option<&str>) -> Result<String>
 /// them again — one reading of `infra/gate.sh --roster` per brief, and
 /// the rules a builder reads cannot quote a different set from the one
 /// printed above them.
+#[cfg(test)]
 pub(crate) fn section(
     repo: &Path,
     profile: &str,
@@ -338,10 +339,200 @@ pub(crate) fn section(
     })
 }
 
+/// Plan both sections together: a quoted body stays in the rules, while
+/// the invariant inventory and later quotes point to that same START.
+pub(crate) fn sections(
+    repo: &Path,
+    profile: &str,
+    invariants: &[crate::brief::Invariant],
+    lane: &str,
+    trailer: Option<&str>,
+) -> Result<(String, String)> {
+    let Some(doc) = read(repo, profile)? else {
+        return Ok((
+            crate::brief::invariant_section(invariants, lane),
+            format!(
+                "== THE RULES — profile `{profile}` has no document ==\n\n\
+                 No file serves this profile. One would live at {} with a front-matter \
+                 `profile: {profile}` line.\n",
+                path_for(profile)
+            ),
+        ));
+    };
+    let (quoted, expanded) = plan_rules(&body(&doc), invariants)?;
+    Ok((
+        crate::brief::invariant_section_with_references(invariants, lane, &quoted),
+        format!(
+            "== THE RULES — profile `{profile}`, from {} ==\n\n{}",
+            path_for(profile),
+            fill_trailer(&expanded, trailer)?
+        ),
+    ))
+}
+
+fn plan_rules(
+    body: &str,
+    invariants: &[crate::brief::Invariant],
+) -> Result<(std::collections::BTreeSet<String>, String)> {
+    let mut quoted = std::collections::BTreeSet::new();
+    let mut out = String::new();
+    let mut rest = body;
+    while let Some(at) = rest.find(OPEN) {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + OPEN.len()..];
+        let end = tail
+            .find(CLOSE)
+            .context("unterminated invariant quote in a rules document")?;
+        let name = tail[..end].trim();
+        // Reuse the existing quote validator and block formatter, including
+        // foreign-source attribution, rather than copying their semantics.
+        let block = expand(&format!("{OPEN}{name}{CLOSE}\n"), invariants)?;
+        let inv = invariants
+            .iter()
+            .find(|inv| inv.name == name)
+            .context("validated invariant disappeared")?;
+        // Explicit quotes also serve reviewers whose step lane deliberately
+        // includes car checks. Preserve that existing applicability override.
+        if quoted.insert(name.to_string()) {
+            let mark = match inv.grounding {
+                crate::brief::Grounding::Written => format!(" {}", crate::brief::WRITTEN_MARK),
+                crate::brief::Grounding::Derived(_) => String::new(),
+            };
+            out.push_str(&format!(
+                "    invariant:{name} [{}{mark}]\n{block}",
+                inv.authority
+            ));
+        } else {
+            out.push_str(&format!(
+                "    See invariant:{name} earlier in THE RULES; its body and sources are in this START.\n"
+            ));
+        }
+        rest = tail[end + CLOSE.len()..]
+            .strip_prefix('\n')
+            .unwrap_or(&tail[end + CLOSE.len()..]);
+    }
+    out.push_str(rest);
+    Ok((quoted, out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_profile_start_prints_each_quoted_invariant_body_once() {
+        let root = repo();
+        let invs = crate::brief::invariants(&root).expect("invariants");
+        for profile in [
+            "builder",
+            "reviewer",
+            "tenant-builder",
+            "tenant-reviewer",
+            "analyst",
+        ] {
+            let doc = read(&root, profile).expect("profile").expect("document");
+            let start =
+                crate::brief::render_with(&root, None, None, profile, None, None, None, None)
+                    .expect("profile brief");
+            for inv in invs.iter().filter(|inv| doc.contains(&quote_of(inv.name))) {
+                let block = crate::brief::block(inv)
+                    .iter()
+                    .map(|line| format!("    {line}\n"))
+                    .collect::<String>();
+                assert_eq!(
+                    start.matches(&block).count(),
+                    1,
+                    "{profile}: {} duplicated or lost",
+                    inv.name
+                );
+                assert!(
+                    start.contains(&inv.authority),
+                    "{} authority lost",
+                    inv.name
+                );
+            }
+            assert!(!start.contains(OPEN), "unresolved invariant quote");
+        }
+    }
+
+    #[test]
+    fn builder_start_points_preflight_rules_to_the_rendered_body() {
+        let root = repo();
+        let start = crate::brief::render_with(&root, None, None, "builder", None, None, None, None)
+            .expect("builder brief");
+        let (_, rules) = start.split_once("== THE RULES").expect("rules section");
+        let (preamble, _) = rules.split_once("\n0. ").expect("numbered rules");
+        assert!(preamble.contains("\n    invariant:pre-flight ["));
+        assert!(preamble.contains("infra/gate.sh --lint"));
+
+        for (number, reference) in [
+            ("4. ", "pre-flight invariant above rule 0"),
+            ("9. ", "pre-flight door above rule 0"),
+            ("16. ", "pre-flight invariant above rule 0"),
+        ] {
+            let rule = rules
+                .lines()
+                .find(|line| line.starts_with(number))
+                .expect("pre-flight rule");
+            assert!(rule.contains(reference), "{rule}");
+        }
+
+        for line in rules.lines() {
+            assert!(
+                !line.contains("carried below")
+                    && !line.contains("under rule 4")
+                    && !line.contains("quoted in rule 4"),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_section_plan_keeps_repeated_quotes_and_unquoted_bodies_in_the_same_start() {
+        use crate::brief::{Grounding, Invariant, Reading};
+        let invs = vec![
+            Invariant {
+                name: "quoted",
+                authority: "authority.toml".into(),
+                lines: vec!["required α bytes".into()],
+                lanes: vec![crate::brief::LANE_CAR],
+                grounding: Grounding::Derived(vec![Reading::read("second.toml", "α")]),
+            },
+            Invariant {
+                name: "unquoted",
+                authority: "written.rs".into(),
+                lines: vec!["other required body".into()],
+                lanes: vec![crate::brief::LANE_CAR],
+                grounding: Grounding::Written,
+            },
+        ];
+        let (names, rules) = plan_rules(
+            "before\n{{invariant:quoted}}\nbetween\n{{invariant:quoted}}\nafter\n",
+            &invs,
+        )
+        .expect("plan");
+        let start = format!(
+            "{}{}",
+            crate::brief::invariant_section_with_references(&invs, crate::brief::LANE_CAR, &names),
+            rules
+        );
+        assert_eq!(names.len(), 1);
+        assert_eq!(start.matches("    required α bytes\n").count(), 1);
+        assert_eq!(start.matches("    other required body\n").count(), 1);
+        assert_eq!(start.matches("(α read from second.toml)").count(), 1);
+        assert!(start.contains("invariant:quoted [authority.toml]"));
+        assert!(start.contains("See invariant:quoted in THE RULES below"));
+        assert!(start.contains("See invariant:quoted earlier in THE RULES"));
+        for prose in ["before\n", "between\n", "after\n"] {
+            assert!(start.contains(prose));
+        }
+        let (none, untouched) = plan_rules("no quotes\n", &invs).expect("unquoted rules");
+        assert!(none.is_empty());
+        assert_eq!(untouched, "no quotes\n");
+        assert!(plan_rules("{{invariant:missing}}", &invs).is_err());
+        assert!(plan_rules("{{invariant:quoted", &invs).is_err());
+    }
 
     /// The repo this test's own crate lives in — three levels up from
     /// `crates/orchestrators/boss-cli`.

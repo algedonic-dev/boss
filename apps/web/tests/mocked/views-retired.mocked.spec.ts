@@ -17,14 +17,14 @@ for (const path of ['/ux/views', '/views']) {
 test('Home navigation retains Inbox and schedule while retiring Views', async ({ page }) => {
   await installSmokeMocks(page);
   await signInWithPolicy(page);
-  await mountPage(page, '/');
+  await mountPage(page, '/me');
   await expect(page.getByRole('link', { name: 'Views', exact: true })).toHaveCount(0);
   await expect(page.getByRole('link', { name: 'Inbox', exact: true }).first()).toBeVisible();
   await expect(page.getByRole('link', { name: 'My schedule', exact: true }).first()).toBeVisible();
 });
 
 // /ux/jobs left this list with the jobs list (step 1 of design 01fa5bdf).
-for (const path of ['/me/inbox', '/', '/me/calendar']) {
+for (const path of ['/me/inbox', '/me', '/me/calendar']) {
   test(`remaining Home page ${path} keeps rendering`, async ({ page }) => {
     await installSmokeMocks(page);
     await signInWithPolicy(page);

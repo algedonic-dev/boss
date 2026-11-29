@@ -33,7 +33,6 @@
 // StationTrail.svelte and AppShell.svelte own the strokes.
 
 import type { Route } from '../router';
-import { stationHref } from '../it/tree/station-page';
 import { ROUTE_CATALOG, type NavItem } from './nav-catalog';
 import type { StationAddresses, StationAt } from './page-address';
 import { sectionForRoute } from './sections';
@@ -49,8 +48,7 @@ export type Viewing =
   | Readonly<{ kind: 'unplaced'; name: string }>;
 
 /** The route kinds that are the person's own station's pages (backlog
- *  5cb56bb3). `/` renders My Day in place and is one of them until it
- *  renders the company root. */
+ *  5cb56bb3), separate from the company root at /. */
 const PERSONAL_KINDS: ReadonlySet<Route['kind']> = new Set(['me', 'inbox', 'myCalendar']);
 
 /** What `route` views, in the tree as read. */
@@ -101,13 +99,10 @@ export type Trail =
   | Readonly<{ kind: 'failed'; why: string }>
   | Readonly<{ kind: 'ready'; home: boolean; stops: ReadonlyArray<TrailStop> }>;
 
-/** Where a station's link goes: the address the router places it at — its
- *  prefix, the derivation every route uses. The root's own address is /,
- *  which still renders the person's day in place (router.ts), so its link
- *  is the root's station page by name, the address the router gives that
- *  page today; when / renders the root, this is the prefix too. */
+/** Where a station's link goes: its derived prefix, with the company's
+ *  empty prefix spelled / — the company station, separate from Home. */
 function hrefOf(s: StationAt): string {
-  return s.prefix === '' ? stationHref(s.name) : s.prefix;
+  return s.prefix || '/';
 }
 
 const rootOf = (stations: ReadonlyArray<StationAt>): StationAt | undefined => stations.find((s) => s.parent === null);

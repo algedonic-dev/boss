@@ -2682,37 +2682,10 @@ mod tests {
         );
     }
 
-    /// What one closure logs, as text, at every level — a subscriber
-    /// for this thread and this call only.
+    /// What one closure logs, as text, at every level — through the one
+    /// capture that holds in a many-test binary (backlog 8a2b216a gap 3).
     fn logged(f: impl FnOnce()) -> String {
-        #[derive(Clone, Default)]
-        struct Sink(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Sink {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let sink = Sink::default();
-        let writer = sink.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::TRACE)
-            .with_writer(move || writer.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, f);
-        let bytes = sink
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        String::from_utf8_lossy(&bytes).into_owned()
+        boss_testing::log_capture::capture(tracing::Level::TRACE, f).1
     }
 
     /// N2, said: at the mount and at every changed reading the gate

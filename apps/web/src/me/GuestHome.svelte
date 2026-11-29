@@ -17,6 +17,7 @@
   // sent, and the honest way to show what became of it is to stand
   // each piece at the stop it reached.
   import PageHeader from '@boss/web-kit/ui/PageHeader.svelte';
+  import { jobsWindowUrl } from '../data/paginated';
   import { href, navigate } from '../router';
   import { treeHref } from '../it/tree/station-tree';
   import { NO_TRACK, placeOnTrack, type FeedbackPacket, type PacketTrack } from './packetTrack';
@@ -35,7 +36,7 @@
     let cancelled = false;
     (async () => {
       try {
-        const r = await fetch('/api/jobs?kind=user-feedback&limit=100');
+        const r = await fetch(jobsWindowUrl('/api/jobs?kind=user-feedback', 100));
         if (!r.ok) {
           // Read scope says no: no panel, no error. Anything else
           // failing is an outage, not an answer.

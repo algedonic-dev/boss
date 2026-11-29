@@ -19,6 +19,7 @@
     fetchMyDay,
     claimStep,
     assignmentPacket,
+    recoveryObservation,
     filterByProtocol,
     protocolCounts,
     waitingOf,
@@ -39,6 +40,7 @@
   import DecideModal from './DecideModal.svelte';
   import HumanPresentation from './HumanPresentation.svelte';
   import { humanPresentation } from './humanPresentation';
+  import { routedOwnedWait } from './assignment-owned-wait';
   import PasskeysPanel from './PasskeysPanel.svelte';
 
   // The session rune exposes the current user. The fetch effect
@@ -59,10 +61,9 @@
   // does not have. So it forks before the queues are ever fetched.
   let isBreakGlass = $derived(userRole === BREAK_GLASS_ROLE);
 
-  // My Day is the assignments lens now (queue-visibility Q1, in the decision record): one
-  // indexed call whose WHERE clause IS the queue definition, instead
-  // of the capped jobs?status=open scan filtered client-side. The
-  // page just presents the queues.
+  // The canonical personal read lands before the larger shared read.
+  // Their unavailable states stay separate: a dark role queue cannot
+  // keep a person's own decision off the page (128e3917).
   let queues = $state<MyDayQueues | null>(null);
   let loading = $state(true);
   // The last failed fetch (HTTP status; 0 = the network itself), null
@@ -71,6 +72,9 @@
   // the same honesty convention the watchlist section keeps: an error
   // is said in words, never mimed as an empty day.
   let loadError = $state<number | null>(null);
+  let loadReason = $state<string | null>(null);
+  let sharedLoading = $state(false);
+  let sharedError = $state<string | null>(null);
   let claimNote = $state<string | null>(null);
 
   // Protocol filter (David, 2026-08-14). One chip per protocol present,
@@ -114,17 +118,30 @@
   let today = $state(appToday());
   async function loadQueues(uid: string, role: string): Promise<void> {
     const seq = ++queueSeq;
-    const res = await fetchMyDay(uid, role);
-    if (seq !== queueSeq || uid !== userId) return;
+    const res = await fetchMyDay(uid, role, personal => {
+      if (seq !== queueSeq || uid !== userId || role !== userRole) return;
+      queues = personal;
+      today = appToday();
+      loading = false;
+      loadError = null;
+      loadReason = null;
+      sharedLoading = true;
+      sharedError = null;
+    });
+    if (seq !== queueSeq || uid !== userId || role !== userRole) return;
     loading = false;
+    sharedLoading = false;
     if (res.kind === 'ready') {
       queues = res.queues;
       today = appToday();
       loadError = null;
+      loadReason = null;
+      sharedError = res.sharedError;
     } else {
       // Keep whatever was last known-good; the template says which
       // failure this is (nothing yet vs. stale view).
       loadError = res.status;
+      loadReason = res.reason ?? null;
     }
   }
 
@@ -140,6 +157,9 @@
       protocol = null;
       queues = null;
       loadError = null;
+      loadReason = null;
+      sharedLoading = false;
+      sharedError = null;
     }
     lastUid = uid;
     loading = true;
@@ -339,7 +359,7 @@
           </FilterButton>
         {/each}
       </div>
-      {#if protocol !== null && totalShown === 0}
+      {#if protocol !== null && totalShown === 0 && !loading && !sharedLoading && sharedError === null}
         <div class="myday-empty">
           Nothing left under <strong>{protocol}</strong> — it may have drained
           since you filtered. Pick All to see the rest.
@@ -354,7 +374,7 @@
            it anyway. -->
       <div class="myday-stale-note load-failed" role="alert">
         <span>
-          Couldn't refresh ({errLabel(loadError)}) — showing the last
+          Couldn't refresh ({loadReason ?? errLabel(loadError)}) — showing the last
           good view.
         </span>
         <button
@@ -375,7 +395,7 @@
         <Section title="Your queues" wide>
           <div class="myday-fetch-error load-failed" role="alert">
             <span>
-              Couldn't load your queues ({errLabel(loadError)}). Your
+              Couldn't load your queues ({loadReason ?? errLabel(loadError)}). Your
               day is unknown, not empty.
             </span>
             <button type="button" class="myday-retry-btn" onclick={retryLoad}>
@@ -408,6 +428,7 @@
                      (3bc896be, design 5877860d q2). -->
                 <div class="myday-grab-row myday-verdict-row">
                   {#if humanPresentation(row.step.metadata).kind === 'ready'}
+                    {#if recoveryObservation(row)}<p class="recovery-observation">{recoveryObservation(row)}</p>{/if}
                     <HumanPresentation metadata={row.step.metadata} jobId={row.job_id} stepId={row.step.id} jobTitle={row.job_title} stepTitle={row.step.title} onOpen={() => (deciding = row)} />
                   {:else}
                     <PacketCard card={assignmentPacket(row)} />
@@ -443,7 +464,8 @@
                  Enter opens the job detail. -->
             <div class="myday-jobs-list">
               {#each shown.mine as row (row.step.id)}
-                {#if humanPresentation(row.step.metadata).kind === 'ready'}
+                {#if !routedOwnedWait(row) && humanPresentation(row.step.metadata).kind === 'ready'}
+                  {#if recoveryObservation(row)}<p class="recovery-observation">{recoveryObservation(row)}</p>{/if}
                   <HumanPresentation metadata={row.step.metadata} jobId={row.job_id} stepId={row.step.id} jobTitle={row.job_title} stepTitle={row.step.title} onOpen={() => (deciding = row)} />
                 {:else}
                   <PacketCard card={assignmentPacket(row)} />
@@ -454,6 +476,11 @@
         </Section>
 
         <Section title="Up for grabs" wide>
+          {#if loading || sharedLoading}
+            <div class="myday-loading" role="status">Loading shared work…</div>
+          {:else if sharedError !== null}
+            <div class="load-failed" role="alert">{sharedError} Your assigned work is shown above.</div>
+          {:else}
           {#if claimNote}
             <div class="myday-claim-note" role="status">{claimNote}</div>
           {/if}
@@ -468,6 +495,7 @@
                      card is the packet, the claim is queue mechanics. -->
                 <div class="myday-grab-row">
                   {#if humanPresentation(row.step.metadata).kind === 'ready'}
+                    {#if recoveryObservation(row)}<p class="recovery-observation">{recoveryObservation(row)}</p>{/if}
                     <HumanPresentation metadata={row.step.metadata} jobId={row.job_id} stepId={row.step.id} jobTitle={row.job_title} stepTitle={row.step.title} />
                   {:else}
                   <PacketCard card={assignmentPacket(row)} />
@@ -484,6 +512,7 @@
               </div>
             {/if}
           {/if}
+          {/if}
         </Section>
 
         <!-- Role-matched, unclaimed, and NOT a person's job. The
@@ -496,7 +525,7 @@
              the queue above entirely, since a human claiming an
              agent-completion step is how a protocol silently becomes
              manual. -->
-        {#if shown.notMineToDo.length > 0}
+        {#if !sharedLoading && sharedError === null && shown.notMineToDo.length > 0}
           <Section title="Waiting on automation" wide>
             <div class="myday-automation-note">
               The protocol says these complete without a person — an agent
@@ -628,6 +657,11 @@
 {/if}
 
 <style>
+  .recovery-observation {
+    grid-column: 1 / -1;
+    margin: 0;
+    font-size: var(--font-size-sm, 0.875rem);
+  }
   /* Protocol chips sit above the queues, not inside one, because they
      filter all three. Wraps rather than scrolls — the count grows with
      the number of protocols in flight, and a hidden chip is a filter

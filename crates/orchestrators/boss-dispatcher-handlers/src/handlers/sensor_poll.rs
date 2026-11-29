@@ -12,7 +12,9 @@
 //! cursor, records the readings (insert-if-absent), opens ONE packet
 //! per reading that still owes one, stamps it, and marks the poll.
 //! The product knows how to read a source; WHAT to open for it is the
-//! sensor row — tenant data.
+//! sensor row — tenant data. A GAUGE (`GAUGE_SOURCES`: `stripe-balance`,
+//! design 02894662) is read and recorded the same way and opens
+//! nothing: its reading is a state, read by a projection.
 //!
 //! THE READING IS NOT THE FACT; THE PACKET IS. David, 2026-09-16: "the
 //! audit_log just needs to capture all work that is done; sensors
@@ -1332,6 +1334,22 @@ impl SensorPoll {
             if has_refusals {
                 self.raise_or_refresh(sensor,&Alarm::unreadable(format!("sensor configuration fault: single-reading POST413, bound version {READINGS_BOUND_VERSION}; witnessed keys retained")), now).await?;
             }
+        }
+        // A GAUGE opens nothing (design 02894662, backlog e955e8e9):
+        // its reading is the state of the source at the poll, and its
+        // reader is a projection of the newest one — a packet every
+        // period would bury the station it serves. Recorded and marked,
+        // so the cursor is the newest instant the source stated, and a
+        // good read is the unreadable alarm's recovery as for any source.
+        if sensor.is_gauge() {
+            self.mark_polled(sensor, now, cursor).await?;
+            if !has_refusals {
+                self.recover(sensor, Condition::Unreadable, now).await?;
+            }
+            return Ok(PollOutcome::Read {
+                recorded,
+                opened: 0,
+            });
         }
         // Open a packet per reading still owed one — the ones just
         // recorded and any an earlier firing recorded but could not
@@ -3325,6 +3343,135 @@ mod tests {
     /// is filed naming the reading, and the cursor is the arrival date.
     /// Once the kind is published the same reading opens the packet
     /// `describe` says — title, amount, arrival, payout id, provenance.
+    #[tokio::test]
+    async fn a_gauge_poll_records_one_reading_and_opens_no_packet() {
+        // Design 02894662 (backlog e955e8e9): the Stripe balance is a
+        // GAUGE — polled on its period with the restricted key through
+        // the real adapter, recorded, marked, and opened as nothing. A
+        // packet every fifteen minutes would bury the Finance station.
+        use super::super::stripe_balance::{StripeBalance, stub};
+
+        let stub_jobs = stub_jobs_api(vec![]).await;
+        stub_jobs
+            .sensors
+            .publish(
+                "acme",
+                &[boss_jobs::sensors::SensorInput {
+                    id: "stripe-balance".into(),
+                    source: "stripe-balance".into(),
+                    credential: "stripe-restricted-read".into(),
+                    every_minutes: 15,
+                    opens: String::new(),
+                    subject_kind: String::new(),
+                    enabled: true,
+                    selector: None,
+                }],
+            )
+            .await
+            .unwrap();
+        let (stripe, seen) = stub::stub_stripe(200, None, Some(stub::STUB_DATE)).await;
+        let mut sources: HashMap<String, Arc<dyn SensorSource>> = HashMap::new();
+        sources.insert(
+            "stripe-balance".into(),
+            Arc::new(StripeBalance::new(stripe)),
+        );
+        let h = SensorPoll::new(
+            stub_jobs.base.clone(),
+            sources,
+            CredentialValues::new().with(
+                "stripe-restricted-read",
+                "BOSS_BROKER_STRIPE_KEY",
+                Some("rk_test_good".into()),
+            ),
+            Arc::new(boss_core::platform_owner::Fixed("emp-owner".into())),
+        );
+
+        h.invoke(&[], &ctx()).await.unwrap();
+        assert!(stub_jobs.packets().is_empty(), "{:#?}", stub_jobs.packets());
+        assert!(
+            stub_jobs.writes("PUT /api/sensors").is_empty(),
+            "nothing stamped"
+        );
+        let readings = stub_jobs.sensors.readings().await;
+        assert_eq!(readings.len(), 1, "{readings:#?}");
+        assert_eq!(readings[0].external_id, "balance@2026-11-18T02:15:07Z");
+        assert_eq!(readings[0].payload["available"][0]["currency"], "usd");
+        assert_eq!(readings[0].packet_id, None);
+        let row = &stub_jobs.sensors.list().await.unwrap()[0];
+        assert_eq!(row.last_polled_at, Some(at("2026-09-17T10:05:00Z")));
+        assert_eq!(row.cursor_at, Some(at("2026-11-18T02:15:07Z")));
+        assert_eq!(*seen.lock().unwrap(), ["Bearer rk_test_good"]);
+
+        // Five minutes on: not due. Fifteen on: read again, still no
+        // packet — the period is the cadence, the gauge is still a gauge.
+        h.invoke(&[], &ctx_at("2026-09-17T10:10:00+00:00"))
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        h.invoke(&[], &ctx_at("2026-09-17T10:20:00+00:00"))
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(stub_jobs.packets().is_empty());
+        assert!(stub_jobs.alarms.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_gauge_whose_key_lacks_balance_read_alarms_by_name() {
+        use super::super::stripe_balance::{StripeBalance, stub};
+
+        let stub_jobs = stub_jobs_api(vec![]).await;
+        stub_jobs
+            .sensors
+            .publish(
+                "acme",
+                &[boss_jobs::sensors::SensorInput {
+                    id: "stripe-balance".into(),
+                    source: "stripe-balance".into(),
+                    credential: "stripe-restricted-read".into(),
+                    every_minutes: 15,
+                    opens: String::new(),
+                    subject_kind: String::new(),
+                    enabled: true,
+                    selector: None,
+                }],
+            )
+            .await
+            .unwrap();
+        let (stripe, _) = stub::stub_stripe(403, None, Some(stub::STUB_DATE)).await;
+        let mut sources: HashMap<String, Arc<dyn SensorSource>> = HashMap::new();
+        sources.insert(
+            "stripe-balance".into(),
+            Arc::new(StripeBalance::new(stripe)),
+        );
+        let h = SensorPoll::new(
+            stub_jobs.base.clone(),
+            sources,
+            CredentialValues::new().with(
+                "stripe-restricted-read",
+                "BOSS_BROKER_STRIPE_KEY",
+                Some("rk_test_good".into()),
+            ),
+            Arc::new(boss_core::platform_owner::Fixed("emp-owner".into())),
+        );
+        h.invoke(&[], &ctx()).await.unwrap();
+        let packets = stub_jobs.packets();
+        assert_eq!(packets.len(), 1, "{packets:#?}");
+        assert_eq!(
+            packets[0]["metadata"]["estate_finding"],
+            "sensor_unreadable:stripe-balance"
+        );
+        let reason = packets[0]["metadata"]["reason"].as_str().unwrap();
+        assert!(reason.contains("balance: read"), "{reason}");
+        assert!(stub_jobs.sensors.readings().await.is_empty());
+        let row = &stub_jobs.sensors.list().await.unwrap()[0];
+        assert_eq!(row.last_polled_at, Some(at("2026-09-17T10:05:00Z")));
+        assert_eq!(
+            row.cursor_at, None,
+            "the cursor never moves on a failed read"
+        );
+    }
+
     #[tokio::test]
     async fn a_payouts_sensor_whose_kind_is_not_published_alarms_and_opens_once_it_is() {
         use super::super::stripe_payouts::{StripePayouts, stub};

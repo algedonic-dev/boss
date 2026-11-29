@@ -78,13 +78,22 @@ async fn render_regions<R: JobsRepository + 'static, B: EventBus + 'static>(
     let sensor =
         super::sensor_regions::read(&state, &user, now, window_hours, rows.reads_every_packet)
             .await;
+    let main_overdue = if rows.reads_every_packet {
+        main_gate_priority(&state, &rows.read.open_trains, now).await
+    } else {
+        None
+    };
     map.regions = map
         .regions
         .into_iter()
-        .map(|r| {
+        .map(|mut r| {
             if r.name == "sensors" {
                 sensor.clone()
             } else {
+                if r.name == "gates" && main_overdue.is_some() {
+                    r.why.push_str("; ");
+                    r.why.push_str(crate::full_gate_on_main::OVERDUE_PLACE);
+                }
                 r
             }
         })
@@ -165,8 +174,53 @@ async fn render_regions<R: JobsRepository + 'static, B: EventBus + 'static>(
     let mut v = with_now(map, now);
     if let Some(obj) = v.as_object_mut() {
         obj.insert("flow_as_of".to_string(), serde_json::json!(rows.flow_as_of));
+        obj.insert(
+            "stranded_builds".to_string(),
+            serde_json::json!({
+                "coverage": "urgent-and-emergency-backlog-builds",
+                "reading": rows.stranded_builds(),
+            }),
+        );
     }
     Ok(v)
+}
+
+async fn main_gate_priority<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &JobsApiState<R, B>,
+    open_trains: &[(Job, Vec<Step>)],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<crate::full_gate_on_main::Overdue> {
+    use crate::full_gate_on_main as full;
+    let gates = JobFilter {
+        kind: Some("gate-run".into()),
+        metadata_contains: Some(serde_json::json!({"branch": full::BRANCH})),
+        ..Default::default()
+    };
+    let trains = JobFilter {
+        kind: Some("pr-train".into()),
+        status: Some(JobStatus::Closed),
+        metadata_contains: Some(serde_json::json!({"outcome": "arrived"})),
+        ..Default::default()
+    };
+    let ((gates, gates_total), (trains, trains_total)) = tokio::try_join!(
+        state.jobs.list_jobs(&gates, full::PAGE as i64, 0),
+        state.jobs.list_jobs(&trains, full::ARRIVALS_PAGE as i64, 0),
+    )
+    .ok()?;
+    if gates.len() as i64 != gates_total.min(full::PAGE as i64)
+        || trains.len() as i64 != trains_total.min(full::ARRIVALS_PAGE as i64)
+    {
+        return None;
+    }
+    let (gates, trains) = tokio::try_join!(
+        super::yard::rows_with_steps(state.jobs.as_ref(), gates),
+        super::yard::rows_with_steps(state.jobs.as_ref(), trains),
+    )
+    .ok()?;
+    let packet = |(job, steps): &(Job, Vec<Step>)| regions::packet_value(job, steps);
+    let gates: Vec<_> = gates.iter().map(packet).collect();
+    let trains: Vec<_> = open_trains.iter().chain(&trains).map(packet).collect();
+    full::overdue(&gates, &trains, now)
 }
 
 async fn response_reason(response: Response) -> String {
@@ -461,6 +515,12 @@ pub(super) struct MapRows {
     /// a failed read: the board says it could not read the list, never
     /// that nothing outranks.
     outranking: Option<Vec<(Job, Vec<Step>)>>,
+    /// The runs the outranking claims name on their `agent_run` edge that
+    /// `agent_runs` does not carry, closed ones included
+    /// ([`read_named_runs`], backlog 06a6a11a).
+    named_runs: crate::outranks::NamedRuns,
+    /// Whether the car and gate pages contained every row in the yard window.
+    handoffs_whole: bool,
     /// THE CALLER'S POLICY SCOPE READS NO PACKETS (backlog e5f7b51e) —
     /// which is what a request with no identity is. The rows above are
     /// then the empty map; a read beside them that is not scoped by
@@ -484,6 +544,91 @@ pub(super) struct MapRows {
 }
 
 impl MapRows {
+    /// The unassigned build steps MY WORK cannot see (dd49f300). Use the
+    /// existing board reads, which cover urgent and emergency real work.
+    /// A scoped or capped run list cannot establish that a run is gone.
+    fn stranded_builds(&self) -> serde_json::Value {
+        use serde_json::json;
+
+        let (packets, runs) = match (&self.outranking, &self.agent_runs) {
+            _ if !self.reads_every_packet => return json!({"state": "withheld"}),
+            (Some(_), Some(_)) if !self.agent_runs_whole => {
+                return json!({"state": "open-runs-capped"});
+            }
+            (Some(_), Some(_)) if !self.handoffs_whole => {
+                return json!({"state": "handoffs-capped"});
+            }
+            (Some(packets), Some(runs)) => (packets, runs),
+            _ => return json!({"state": "unread"}),
+        };
+        // A gate-run row binds the handoff to the builder that sent it.
+        // Early cars already name a builder before launch, and an
+        // adopted car can retain a prior builder's gate stamp. For
+        // gates outside the window, use the exact run's durable stamp.
+        let handed_off: std::collections::HashSet<_> = self
+            .gate_runs
+            .iter()
+            .filter_map(|job| job.metadata[crate::agent_runs::EDGE_KEY].as_str())
+            .collect();
+        let mut count = 0;
+        let mut unread = 0;
+        for (job, steps) in packets.iter().filter(|(job, _)| job.kind == "backlog-item") {
+            if build_wait_declared(&job.metadata) {
+                continue;
+            }
+            let packet = job.id.to_string();
+            for step in steps.iter().filter(|step| {
+                step.status == boss_core::job::StepStatus::Active
+                    && step.assignee_id.is_none()
+                    && step.spec_slug.as_deref() == Some("build")
+                    && !build_wait_declared(&step.metadata)
+            }) {
+                let edge = step.metadata[crate::agent_runs::EDGE_KEY].as_str();
+                if edge.is_some_and(|edge| handed_off.contains(edge))
+                    || runs.iter().any(|(run, _)| {
+                        run.status == JobStatus::Open
+                            && crate::outranks::run_names(run, &packet, step)
+                    })
+                {
+                    continue;
+                }
+                let Some(edge) = edge.and_then(|edge| uuid::Uuid::parse_str(edge.trim()).ok())
+                else {
+                    unread += 1;
+                    continue;
+                };
+                let run = runs
+                    .iter()
+                    .map(|(run, _)| run)
+                    .chain(&self.named_runs.runs)
+                    .find(|run| run.id == boss_core::job::JobId::from_uuid(edge));
+                match run {
+                    Some(run)
+                        if run.kind == crate::agent_budget::RUN_KIND
+                            && crate::outranks::run_names(run, &packet, step) =>
+                    {
+                        match run.status {
+                            JobStatus::Closed | JobStatus::Cancelled
+                                if !build_wait_declared(&run.metadata)
+                                    && crate::gate_handoff::stamp_for(
+                                        &run.metadata,
+                                        &run.id.to_string(),
+                                    )
+                                    .is_none() =>
+                            {
+                                count += 1;
+                            }
+                            JobStatus::Draft => unread += 1,
+                            _ => {}
+                        }
+                    }
+                    _ => unread += 1,
+                }
+            }
+        }
+        json!({"state": "read", "count": count, "unread": unread})
+    }
+
     /// The top board's first row, over this pass's own rows: the
     /// outranking packets, the stations the marshalling region was
     /// judged on for where each stands, and the shop floor's open runs
@@ -504,7 +649,10 @@ impl MapRows {
         // reads only the open ones.
         let runs = match self.agent_runs.as_deref() {
             Some(open) if self.agent_runs_whole && self.reads_every_packet => {
-                Some(crate::outranks::Runs { open })
+                Some(crate::outranks::Runs {
+                    open,
+                    named: &self.named_runs,
+                })
             }
             _ => None,
         };
@@ -549,6 +697,21 @@ impl MapRows {
     }
 }
 
+fn build_wait_declared(metadata: &serde_json::Value) -> bool {
+    let waiting_on = &metadata[crate::block::WAITING_ON];
+    crate::block::waits_on(metadata).is_some()
+        || crate::step_wait::Declaration::parse(waiting_on).is_some()
+        || waiting_on["resource"]
+            .as_str()
+            .is_some_and(|resource| !resource.trim().is_empty())
+        // The affected design-wait item recorded this legacy declaration
+        // before the shared packet block carried a reason.
+        || metadata
+            .pointer("/completion_contract_design/design")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|design| uuid::Uuid::parse_str(design).is_ok())
+}
+
 /// The map's read sequence. A caller whose scope is empty gets an
 /// empty, well-formed map rather than a 403 — the same read gate every
 /// queue surface keeps — so this answers empty rows, not an error.
@@ -590,6 +753,8 @@ pub(super) async fn read_map<R: JobsRepository + 'static, B: EventBus + 'static>
             agent_ids: None,
             predecessors: Vec::new(),
             outranking: Some(Vec::new()),
+            named_runs: crate::outranks::NamedRuns::default(),
+            handoffs_whole: true,
             reads_no_packets: true,
             reads_every_packet: false,
             flow_as_of: None,
@@ -769,7 +934,7 @@ pub(super) async fn read_map_as<R: JobsRepository + 'static, B: EventBus + 'stat
     // Cars: live OR closed within reach, in one read (`closed_since`
     // combines with `status` as OR), with steps — the shed is a step,
     // and so is the dock wait's start.
-    let car_rows = match state
+    let (car_rows, cars_total) = match state
         .jobs
         .list_jobs(
             &tail("ship-a-change", Some(JobStatus::Open), None),
@@ -778,7 +943,7 @@ pub(super) async fn read_map_as<R: JobsRepository + 'static, B: EventBus + 'stat
         )
         .await
     {
-        Ok((rows, _)) => rows,
+        Ok(read) => read,
         Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()),
     };
     let car_ids: Vec<_> = car_rows.iter().map(|job| job.id).collect();
@@ -810,7 +975,7 @@ pub(super) async fn read_map_as<R: JobsRepository + 'static, B: EventBus + 'stat
 
     // Gate-runs: rows only. `opened_at`, `closed_at` and `outcome` are
     // on the metadata, which is all the duration and the reds need.
-    let gate_runs = match state
+    let (gate_runs, gates_total) = match state
         .jobs
         .list_jobs(
             &tail("gate-run", Some(JobStatus::Open), None),
@@ -819,9 +984,12 @@ pub(super) async fn read_map_as<R: JobsRepository + 'static, B: EventBus + 'stat
         )
         .await
     {
-        Ok((rows, _)) => rows,
+        Ok(read) => read,
         Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()),
     };
+
+    let handoffs_whole = usize::try_from(cars_total) == Ok(cars.len())
+        && usize::try_from(gates_total) == Ok(gate_runs.len());
 
     // THE OPEN PACKETS, WITH THEIR STEPS, READ ONCE (design 62de32ae
     // decision 4). The stations are judged over them, and the same steps
@@ -1010,6 +1178,12 @@ pub(super) async fn read_map_as<R: JobsRepository + 'static, B: EventBus + 'stat
     // WHAT OUTRANKS REGULAR ORDER (backlog 74569e94): narrowed in the
     // query, one priority at a time, every page of each.
     let outranking = read_outranking(state, scope.clone(), open_packets.as_deref(), &active).await;
+    let named_runs = match (&outranking, &agent_runs) {
+        (Some(packets), Some(runs)) if agent_runs_whole && reads_every_packet => {
+            read_named_runs(state, packets.iter().flat_map(|(_, s)| s), runs).await
+        }
+        _ => crate::outranks::NamedRuns::default(),
+    };
     lap.mark("publish_and_outranking");
 
     // The open packets' pinned versions too: a step standing at a station
@@ -1043,6 +1217,8 @@ pub(super) async fn read_map_as<R: JobsRepository + 'static, B: EventBus + 'stat
         agent_ids,
         predecessors,
         outranking,
+        named_runs,
+        handoffs_whole,
         reads_no_packets: matches!(scope, crate::port::JobScope::None),
         reads_every_packet,
         flow_as_of,
@@ -1209,9 +1385,9 @@ const NEXT_UP_WITHHELD: &str = "this caller's policy scope does not read every p
 /// (`edge_hold` in boss-cli's conductor): a row that came back is
 /// `Found` with its steps, a row the store does not hold is `Absent`,
 /// and every failure is `Unreadable` — which the dock, like the
-/// conductor, counts as boardable and SAYS it could not judge. One
-/// failed read therefore never fails the map, and never reads as "no
-/// such car" either.
+/// conductor, counts as HELD and says it could not read (backlog
+/// c303aa90). One failed read therefore never fails the map, and never
+/// reads as "no such car" either.
 ///
 /// READ BY ID, JUDGED AGAINST THE CALLER'S SCOPE (review 500f8a23 of
 /// backlog 0964ba80). The id comes off the caller's own car, but the row
@@ -1229,9 +1405,11 @@ async fn read_predecessors<R: JobsRepository + 'static, B: EventBus + 'static>(
     for id in ids {
         let reading = match parse_job_id(id) {
             // The edge is ref-checked and prefix-normalised at the write,
-            // so a stored value that is not an id is a malformed stamp —
-            // not an answer about any Job.
-            None => Predecessor::Unreadable(format!("'{id}' is not a job id")),
+            // so a stored value that is not an id is a malformed stamp: a
+            // fact about the stored reference that no retry clears, so it
+            // is the hold a person fixes, beside the id the store does not
+            // hold (design 87c7a624 D3) — never an unread wait.
+            None => Predecessor::Absent,
             Some(job_id) => match state.jobs.get_job(&job_id).await {
                 Ok(None) => Predecessor::Absent,
                 Err(e) => Predecessor::Unreadable(e.to_string()),
@@ -1396,6 +1574,59 @@ pub(super) async fn read_whole_open_runs<R: JobsRepository + 'static, B: EventBu
         return None;
     }
     with_steps(state, rows).await
+}
+
+/// The runs `steps` name on their `agent_run` edge that `open` does not
+/// carry, read by id whatever their status
+/// ([`crate::outranks::named_runs`]): the top board and the caller's own
+/// queue both read them here, so a reviewer that recorded its verdict and
+/// closed reads `delivered` in every section or in none (backlog
+/// 06a6a11a).
+///
+/// A FAILED READ IS UNREAD, NOT ABSENT (review run 5839100c, CHANGES at
+/// 85beb6d2). This first answered a storage error with no runs, so each
+/// claim it covered read `no-run` and printed STALLED — a delivered
+/// current-head review back in the false alarm this read exists to
+/// remove. One query reads them all; when it fails, each id is read on
+/// its own, so one bad row unreads only its own claim, and an id whose
+/// read fails again lands in [`crate::outranks::NamedRuns::unread`]. A
+/// read that answers and finds no such run is not unread: that claim
+/// outlived its run and still reads `no-run`.
+pub(super) async fn read_named_runs<'a, R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &JobsApiState<R, B>,
+    steps: impl IntoIterator<Item = &'a Step>,
+    open: &[(Job, Vec<Step>)],
+) -> crate::outranks::NamedRuns {
+    let ids = crate::outranks::named_runs(steps, open);
+    if ids.is_empty() {
+        return crate::outranks::NamedRuns::default();
+    }
+    let error = match state.jobs.get_jobs(&ids).await {
+        Ok(runs) => {
+            return crate::outranks::NamedRuns {
+                runs,
+                unread: Vec::new(),
+            };
+        }
+        Err(e) => e,
+    };
+    tracing::warn!(
+        ids = ids.len(),
+        error = %error,
+        "the runs claims name failed their read together; reading each on its own"
+    );
+    let mut named = crate::outranks::NamedRuns::default();
+    for id in ids {
+        match state.jobs.get_job(&id).await {
+            Ok(Some(run)) => named.runs.push(run),
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(run = %id, error = %e, "a run a claim names is unread");
+                named.unread.push(id);
+            }
+        }
+    }
+    named
 }
 
 /// One page of the OPEN runs, and whether it held every one the filter
@@ -1992,5 +2223,48 @@ mod station_flow_tests {
             "the fixture places a packet in marshalling, or it proves nothing"
         );
         assert_eq!(snapshot(&placed), snapshot(&counted));
+    }
+}
+
+#[cfg(test)]
+mod predecessor_read_tests {
+    use super::*;
+    use crate::InMemoryJobs;
+    use crate::car::Predecessor;
+    use boss_core::port::EventBus;
+    use boss_core::publisher::DomainPublisher;
+
+    /// A MALFORMED PREDECESSOR ID IS ABSENT, NOT UNREADABLE (backlog
+    /// c303aa90, design 87c7a624 D3). A stored `boards_after` that is not
+    /// a job id is a fact about the stored reference: retrying never
+    /// clears it, so it is the hold a person must fix, beside the id the
+    /// store does not hold. Read as unreadable it would wait forever on
+    /// a next pass that can only answer the same.
+    #[tokio::test]
+    async fn a_malformed_predecessor_id_is_absent_not_unreadable() {
+        let jobs = Arc::new(InMemoryJobs::new());
+        let bus = boss_testing::RecordingEventBus::new();
+        let publisher = DomainPublisher::new(bus.clone() as Arc<dyn EventBus>, "jobs");
+        let state = Arc::new(JobsApiState::minimal(
+            jobs,
+            bus,
+            publisher,
+            Arc::new(boss_policy_client::FakePolicyClient::builder().build()),
+            Arc::new(boss_clock_client::WallClockClient),
+        ));
+        let missing = "dddddddd-1111-2222-3333-444444444444".to_string();
+        let read = read_predecessors(
+            &state,
+            &crate::port::JobScope::All,
+            &["not-a-job-id".to_string(), missing.clone()],
+        )
+        .await;
+        assert_eq!(
+            read,
+            vec![
+                ("not-a-job-id".to_string(), Predecessor::Absent),
+                (missing, Predecessor::Absent),
+            ]
+        );
     }
 }

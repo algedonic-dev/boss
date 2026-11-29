@@ -15,8 +15,10 @@
 //! broker rule and a stub `kubectl` that answers the Secret read from
 //! files in scratch, base64-encoding them the way the API server does and
 //! answering NotFound for a Secret with no directory. Fixture tokens are
-//! fake and assembled here; every case also checks that the token never
-//! reaches the script's output.
+//! fake and assembled here; every case also checks that no run of four or
+//! more of a token's characters reaches the script's output (backlog
+//! 76b90bfd) — its state line lands in an ops-request's answer and the
+//! audit log, both immutable, so a suffix printed there is printed forever.
 
 use boss_testing::{repo_root, scratch_dir, write_exec};
 use std::os::unix::fs::PermissionsExt;
@@ -28,9 +30,24 @@ const RULE: &str = "infra/dispatcher/rules/broker-rotates-the-github-dr-push-tok
 const CONVERGE: &str = "infra/forge/forge-converge.sh";
 const OFFSITE_JSON: &str = "infra/forge/offsite-push.json";
 
-// Shaped like an installation token, fake.
-const TOKEN: &str = "ghs_fixture0000000000000000000000render01";
-const NEWER: &str = "ghs_fixture1111111111111111111111render02";
+// Shaped like an installation token, fake. Mixed case with no digit runs,
+// so no four characters of either occur in anything the script honestly
+// prints (its own name, the paths, the request ids, a timestamp): the
+// fragment check below then catches a printed suffix and nothing else.
+const TOKEN: &str = "ghs_QzVwKxPmJtRyBnHfLdGsAeUoQiKqVwZrTx";
+const NEWER: &str = "ghs_ZrHtQmXbNkCwVyGjPdSfLaEuRoNhIxZyWk";
+
+/// The fragment check: every run of `MIN_RUN` characters of `token` that
+/// appears in `text`. Four, because a credential's last eight was the
+/// shape that leaked (backlog 76b90bfd) and any shorter fingerprint of
+/// the value is still part of the value.
+const MIN_RUN: usize = 4;
+fn leaked_runs<'a>(token: &'a str, text: &str) -> Vec<&'a str> {
+    (0..=token.len() - MIN_RUN)
+        .map(|i| &token[i..i + MIN_RUN])
+        .filter(|run| text.contains(run))
+        .collect()
+}
 
 /// The stub kubectl: the one copy in boss-testing, shared with
 /// github_act_sh.rs, which drives this render for real (backlog 4ce4ec55).
@@ -136,7 +153,11 @@ impl Case {
             String::from_utf8_lossy(&out.stderr)
         );
         for t in [TOKEN, NEWER] {
-            assert!(!text.contains(t), "a token reached the output:\n{text}");
+            let runs = leaked_runs(t, &text);
+            assert!(
+                runs.is_empty(),
+                "part of a token reached the output ({runs:?}):\n{text}"
+            );
         }
         (out.status.code().unwrap_or(-1), text)
     }
@@ -161,8 +182,10 @@ fn at(minutes: i64) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
-fn last8(s: &str) -> &str {
-    &s[s.len() - 8..]
+/// What the state line says of a token: its length and where it is —
+/// never any of its characters (backlog 76b90bfd).
+fn chars_at(token: &str, path: &std::path::Path) -> String {
+    format!("{} chars at {}", token.len(), path.display())
 }
 
 #[test]
@@ -173,7 +196,10 @@ fn a_live_token_is_rendered_root_only_with_its_expiry_beside_it() {
     let (rc, out) = c.run();
     assert_eq!(rc, 0, "{out}");
     assert!(
-        out.contains(&format!("rendered: …{}", last8(TOKEN))),
+        out.contains(&format!(
+            "rendered: {}, valid until {exp}",
+            chars_at(TOKEN, &c.dest)
+        )),
         "{out}"
     );
     assert_eq!(std::fs::read_to_string(&c.dest).unwrap(), TOKEN);
@@ -184,7 +210,13 @@ fn a_live_token_is_rendered_root_only_with_its_expiry_beside_it() {
     // The next tick with the same value touches nothing.
     let (rc, out) = c.run();
     assert_eq!(rc, 0, "{out}");
-    assert!(out.contains(&format!("held: …{}", last8(TOKEN))), "{out}");
+    assert!(
+        out.contains(&format!(
+            "held: {}, valid until {exp}",
+            chars_at(TOKEN, &c.dest)
+        )),
+        "{out}"
+    );
 
     // A re-mint reaches the file on the next tick.
     let exp2 = at(59);
@@ -305,7 +337,10 @@ fn expire_marks_the_token_the_act_used_expired_and_the_next_render_drops_it() {
     let (rc, out) = c.run_expire(TOKEN);
     assert_eq!(rc, 0, "{out}");
     assert!(
-        out.contains(&format!("marked expired: …{}", last8(TOKEN))),
+        out.contains(&format!(
+            "marked expired: the token the act used ({}) in boss/github-dr-push-token",
+            chars_at(TOKEN, &c.root.join("used.token"))
+        )),
         "{out}"
     );
     assert!(!c.dest.exists() && !c.expires_file().exists(), "{out}");
@@ -340,9 +375,12 @@ fn expire_leaves_a_newer_token_alone() {
     c.held(TOKEN, &at(30));
     let (rc, out) = c.run_expire(TOKEN);
     assert_eq!(rc, 0, "{out}");
-    assert!(out.contains("left:"), "{out}");
     assert!(
-        out.contains(last8(NEWER)) && out.contains(last8(TOKEN)),
+        out.contains(&format!(
+            "left: boss/github-dr-push-token holds another token ({} chars), not the token the act used ({})",
+            NEWER.len(),
+            chars_at(TOKEN, &c.root.join("used.token"))
+        )),
         "{out}"
     );
     assert_eq!(
@@ -491,7 +529,10 @@ fn expire_marks_only_the_requests_own_key() {
     );
     assert_eq!(rc, 0, "{out}");
     assert!(
-        out.contains(&format!("marked expired: …{}", last8(TOKEN))),
+        out.contains(&format!(
+            "marked expired: the token the act used ({}) in boss/github-app-algedonic-dev",
+            chars_at(TOKEN, &used)
+        )),
         "{out}"
     );
     let marked =
@@ -594,6 +635,71 @@ fn a_key_not_minted_for_its_request_is_never_rendered() {
             "{why}: a token minted for someone else was left in the slot: {out}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// No part of the token in the state line (backlog 76b90bfd). The line is
+// what a GitHub act's ops-request answers with (github-act.sh,
+// publish-github-pr.sh, lib/github-job-log.sh's "checks token:"), and the
+// packet and the audit log are immutable: on 2026-09-29 request e27a5702
+// recorded "held: …<last eight>", and 28 answers carried one by 11-21. So
+// the line names a token by its length and its path, on every path that
+// holds one — `Case::run_args` checks every run of every test, and this
+// drives each such path by name, so a path no other test reaches still is.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn no_four_characters_of_a_token_reach_the_output_on_any_path() {
+    // Control: the check sees the shape that leaked, so it is not vacuous.
+    let old = format!("held: …{}, valid until", &TOKEN[TOKEN.len() - 8..]);
+    assert!(!leaked_runs(TOKEN, &old).is_empty(), "{old}");
+
+    let mut reached = Vec::new();
+    let mut seen = |word: &str, rc: i32, out: String| {
+        assert!(
+            out.contains(word),
+            "{word} was not reached (exit {rc}): {out}"
+        );
+        for t in [TOKEN, NEWER] {
+            let runs = leaked_runs(t, &out);
+            assert!(
+                runs.is_empty(),
+                "{word}: {runs:?} reached the output: {out}"
+            );
+        }
+        reached.push(word.to_string());
+    };
+
+    let c = Case::new("leak-rendered");
+    let exp = at(50);
+    c.secret(&[("token", TOKEN), ("token.expires-at", &exp)]);
+    let (rc, out) = c.run();
+    seen("rendered: ", rc, out);
+    let (rc, out) = c.run();
+    seen("held: ", rc, out);
+    let (rc, out) = c.run_expire(TOKEN);
+    seen("marked expired: ", rc, out);
+
+    let c = Case::new("leak-expired");
+    c.secret(&[("token", TOKEN), ("token.expires-at", &at(-5))]);
+    let (rc, out) = c.run();
+    seen("expired: ", rc, out);
+
+    let c = Case::new("leak-left");
+    c.secret(&[("token", NEWER), ("token.expires-at", &at(55))]);
+    let (rc, out) = c.run_expire(TOKEN);
+    seen("left: ", rc, out);
+
+    let c = Case::per_request("leak-not-ours");
+    c.secret(&[
+        (&format!("token-{R2}"), NEWER),
+        (&format!("token-{R2}.expires-at"), &at(55)),
+        (&format!("token-{R2}.minted-for"), R1),
+    ]);
+    let (rc, out) = c.run_args(ORG_RULE, &["--request", R2]);
+    seen("not ours: ", rc, out);
+
+    assert_eq!(reached.len(), 6, "{reached:?}");
 }
 
 fn converge_code() -> Vec<String> {

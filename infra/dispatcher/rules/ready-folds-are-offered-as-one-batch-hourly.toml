@@ -1,0 +1,46 @@
+# Ready design folds are offered to the seat that holds design work, one
+# batch at a time (backlog 84d94505; design 47c74967 Q1, decided by David
+# 2026-11-28).
+#
+# IT REPLACES A RULE THAT FILED THE WORK TWICE. A design's `fold` step
+# goes ready when its last question is answered, and
+# `file-a-fold-item-when-a-design-reaches-its-fold` (77ac4f30, 2026-11-18)
+# filed a backlog item for each one beside it. Measured 2026-11-28: 57
+# items filed in 48 hours, 88 open, 2 ever closed. D1 retires that rule:
+# its file is deleted by the car that adds this one, so the next converge's
+# seed retires its row (infra/dispatcher/rules/README.md), and the design's
+# own `fold` step is the only record of the work.
+#
+# THE ARGS ARE THE DECLARATION:
+#   - kind, step: which step of which protocol is offered.
+#   - station, "folding": where those steps stand. The batch goes to the
+#     one agent the registry seats there, else at its nearest ancestor
+#     with a seat; folding and design seat nobody, so today it is
+#     engineering's. None or several nominate nobody, in the journal.
+#   - batch, 10; min_ready, 5; max_wait_days, 7: the decision's numbers. A
+#     batch is offered when five are ready or the oldest has waited seven
+#     days since its step became ready. What the seat still holds counts
+#     against the ten, and nothing is offered until five places are free.
+#   - ask: what each step's nomination record says, which is what the
+#     brief of whoever is dispatched on one of them prints.
+[[rule]]
+name = "ready-folds-are-offered-as-one-batch-hourly"
+why = """
+A TIMER over a THRESHOLD, the standing exemption: the condition is how many
+fold steps stand ready and how long the oldest has waited, and no event
+says "five are ready now" or "a week passed". Decided on design 47c74967 Q1
+(David, 2026-11-28), which retires the rule
+file-a-fold-item-when-a-design-reaches-its-fold: it filed a backlog item
+for every design that reached its fold step, though the step is the record,
+and 57 were filed in 48 hours with 88 open and 2 ever closed. This one
+files nothing. It nominates only ready fold steps held by nobody, only to
+the one agent seated up the line of the station they stand at, only up to
+the declared batch counting what that seat already holds, with the
+nomination_requested record boss step nominate writes, and it writes no
+automatic_assignment key (the_dispatcher_nominates_nobody, e1eaf72b).
+"""
+version = 1
+schedule = { cadence = "hourly", anchor_date = "2026-11-28" }
+[[rule.do]]
+handler = "jobs.offer_ready_batch"
+args = { kind = "\"design-doc\"", step = "\"fold\"", station = "\"folding\"", batch = "10", min_ready = "5", max_wait_days = "7", ask = "\"ONE car folds the whole batch into docs/architecture-decisions.md: dispatch one of these steps by name and let that run carry them all, and if another step of the batch is already active under a run, that run carries it, so build nothing. Read each design's markdown and review resolutions, measure on origin/main whether the record already states its decision, and write it where its subject belongs, citing the design and saying whether it is built or decided and not built, as of a date. Leave out a design whose fold step is no longer ready or active in your name. After the car is green, boss fold each design it carries: fold_change names the car and what current truth gained, folded_into the file and the anchor. A design that adds nothing folds into none, with its reason. The fold step is the record: no backlog item answers it, so the car states --park-no-item.\"" }

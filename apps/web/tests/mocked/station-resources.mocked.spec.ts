@@ -54,51 +54,74 @@ async function mocks(page: Page): Promise<void> {
   await page.route(STREAM, (r) => r.fulfill({ status: 204, body: '' }));
 }
 
-test('the toggle opens a station\'s resources: units where the claims hold them, seats in their station, pressure in words', async ({ page }) => {
+const snapshot = () => ({
+  basis: 'current-reservation-ledger', consistency: 'read-only-repeatable-read; claim-ledger-and-registries-in-one-database',
+  complete: true, station: 'engineering', read_finished_at: '2026-11-23T01:00:00Z', physical_use: null,
+  station_rows: treeRead('company', ROWS).data.map((n) => n.station),
+  pools: POOL_ROWS.map((pool) => ({ pool_key: pool.name, pool, held: pool.name === 'robots:opus' ? '1' : '0',
+    unreserved: pool.capacity.state === 'unknown' ? null : pool.name === 'robots:opus' ? '5' : '32',
+    unavailable: pool.capacity.state === 'unknown' ? 'capacity-unknown' : null,
+    line: pool.capacity.state === 'unknown' ? [] : [{ station: 'engineering', holds: '3', drawn: '1' },
+      { station: 'company', holds: pool.name === 'host:w-1' ? '32' : '6', drawn: pool.name === 'robots:opus' ? '1' : '0' }],
+    line_room: pool.capacity.state === 'unknown' ? null : '2' })),
+  total_pools: POOL_ROWS.length, total_claims: 1, total_stock_obligations: 0, stock_obligations: [],
+  claims: [{ run: 'j-run', run_basis: 'claim-packet', claim: {
+    version: 3, id: 'fixture-claim', job_id: 'j-run', step_id: 'fixture-step', holder: 'fixture-executor', workflow_kind: 'agent-run',
+    allocations: [{ pool: 'robots:opus', amount: '1', version: 2, reserved: '1', borrowed: '0' }],
+    observed: [{ pool: 'robots:opus', levels: [{ station: 'build' }] }], claimed_at: '2026-11-23T00:59:00Z',
+  } }],
+});
+const CAPACITY = /\/api\/claims\/capacity\?/;
+
+test('one authoritative reading shows reservations and holders without calling them runnable slots', async ({ page }) => {
   await mocks(page);
-  await page.goto('/tree/engineering');
-  const toggle = page.locator('[data-station-page="engineering"] [data-view-toggle] a[data-view="resources"]');
-  await expect(toggle).toHaveAttribute('href', '/tree/engineering/resources');
-  await toggle.click();
-  await expect(page).toHaveURL(/\/tree\/engineering\/resources$/);
-
+  await page.route(CAPACITY, (r) => json(r, snapshot()));
+  // Independent legacy reads must not supply these figures.
+  await page.route(POOLS, (r) => json(r, [], 503));
+  await page.route(CLAIMS, (r) => json(r, {}, 503));
+  await page.goto('/tree/engineering/resources');
   const root = page.locator('[data-resources="engineering"]');
-  await expect(root.locator('h1')).toHaveText('engineering');
-
-  // Three opus units, engineering's allocation: one held at build, two idle and lendable in the rail.
+  await expect(root.locator('[data-capacity-reading]')).toContainText('current reservation ledger');
+  await expect(root.locator('[data-pool="robots:opus"]')).toContainText('1 held');
+  await expect(root.locator('[data-pool="robots:opus"]')).toContainText('5 unreserved globally');
+  await expect(root.locator('[data-pool="robots:opus"]')).toContainText('2 station line room');
+  await expect(root.locator('[data-capacity-reading]')).toContainText('Physical use and executor account availability are not measured');
+  await expect(root.locator('[data-holder="fixture-claim"]')).toContainText('fixture-executor');
+  await expect(root.locator('[data-pool="budget:robots"]')).toContainText('unknown');
+  await expect(root.locator('[data-unit][data-lendable="true"]')).toHaveCount(0);
   await expect(root.locator('[data-unit^="robots:opus#"]')).toHaveCount(3);
-  await expect(root.locator('[data-unit="robots:opus#0"]')).toHaveAttribute('data-unit-box', 'build');
-  await expect(root.locator('[data-unit-box="pool"]')).toHaveCount(2);
-  await expect(root.locator('[data-unit][data-lendable="true"]')).toHaveCount(3);
-  await expect(root.locator('[data-pool="robots:opus"]')).toContainText('3 slots · 1 held · 2 lendable free');
-
-  // The robots' budget says plainly that its rate is unread.
-  await expect(root.locator('[data-pool="budget:robots"] [data-rate]')).toHaveText('rate not read: no reader sums the robots hourly budgets yet');
-
-  // Pressure: build works; gates' seats are its own and one is claimed; loading-dock has 30 open while units sit idle.
-  await expect(root.locator('[data-box="build"]')).toHaveAttribute('data-pressure', 'working');
-  await expect(root.locator('[data-box="gates"] [data-pressure-words]')).toHaveText('working: 1 of 2 seats claimed');
-  await expect(root.locator('[data-seat^="gates#"]')).toHaveCount(2);
-  await expect(root.locator('[data-box="loading-dock"] [data-pressure-words]')).toHaveText('starved: 30 open here while 2 units sit idle');
-  await expect(root.locator('[data-box="forge"]')).toHaveAttribute('data-pressure', 'quiet');
-
-  // The claim line and the record.
-  await expect(root.locator('[data-line-empty="robots:opus"]')).toHaveText('robots:opus: nothing waits.');
-  await expect(root.locator('[data-moves-none]')).toBeVisible();
-
-  // A stream that ended is said, and the view reads on a clock.
-  await expect(root.locator('[data-feed="down"]')).toContainText('the event stream is down');
-
-  // And back: Work is the station page.
   await root.locator('[data-view-toggle] a[data-view="work"]').click();
-  await expect(page).toHaveURL(/\/tree\/engineering$/);
   await expect(page.locator('[data-station-page="engineering"]')).toBeVisible();
 });
 
-test('a failed claims read draws no unit and says why', async ({ page }) => {
+test('an incomplete reading shows no availability or idle units', async ({ page }) => {
   await mocks(page);
-  await page.route(CLAIMS, (r) => r.fulfill({ status: 503, body: 'claims history unavailable' }));
+  await page.route(CAPACITY, (r) => json(r, { ...snapshot(), complete: false }));
   await page.goto('/tree/engineering/resources');
-  await expect(page.locator('[data-resources-failed="claims"]')).toContainText('where each unit is held is unknown');
+  await expect(page.locator('[data-resources-failed="capacity"]')).toBeVisible();
+  await expect(page.locator('[data-pool]')).toHaveCount(0);
+  await expect(page.locator('[data-unit]')).toHaveCount(0);
+});
+
+test('a failed refresh retains the timestamp and explicitly marks the reading stale', async ({ page }) => {
+  await mocks(page);
+  let reads = 0;
+  await page.route(CAPACITY, (r) => ++reads === 1 ? json(r, snapshot()) : json(r, {}, 503));
+  await page.clock.install();
+  await page.goto('/tree/engineering/resources');
+  await expect(page.locator('[data-capacity-reading]')).toBeVisible();
+  await page.clock.fastForward(21_000);
+  await expect(page.locator('[data-capacity-stale]')).toContainText('HTTP 503');
+  await expect(page.locator('[data-capacity-reading]')).toContainText('2026-11-23');
+  await expect(page.locator('[data-pool="robots:opus"]')).toContainText('5 unreserved globally');
+});
+
+test('a mixed station layout keeps the ledger and draws no idle positions', async ({ page }) => {
+  await mocks(page);
+  const raw = snapshot();
+  await page.route(CAPACITY, (r) => json(r, { ...raw, station_rows: raw.station_rows.map((s) => s.name === 'engineering' ? { ...s, allocation: { 'robots:opus': '0' } } : s) }));
+  await page.goto('/tree/engineering/resources');
+  await expect(page.locator('[data-pool="robots:opus"]')).toContainText('5 unreserved globally');
+  await expect(page.locator('[data-layout-unavailable]')).toContainText('differ');
   await expect(page.locator('[data-unit]')).toHaveCount(0);
 });

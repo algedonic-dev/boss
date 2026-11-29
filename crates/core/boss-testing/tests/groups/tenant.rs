@@ -7,6 +7,8 @@ mod a_tenant_site_per_instance;
 mod a_tenant_source_per_instance;
 #[path = "../example_reference_rows_sh.rs"]
 mod example_reference_rows_sh;
+#[path = "../export_tenant_sh.rs"]
+mod export_tenant_sh;
 #[path = "../generate_configs_sh.rs"]
 mod generate_configs_sh;
 #[path = "../merge_tenant_main_sh.rs"]

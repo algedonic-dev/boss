@@ -194,7 +194,7 @@ fn app_with_design_review_declaration(human_only: Option<bool>) -> (Router, Arc<
     let state = JobsApiState {
         kind_registry: Some(kinds as Arc<dyn WorkflowRegistry>),
         roster: Some(Arc::new(FixedRoster)),
-        presence_key: Some(Arc::new(boss_jobs::http::PresenceKey::fixed(
+        gateway_verifier: Some(Arc::new(boss_jobs::http::FixtureGatewayVerifier::new(
             boss_testing::passkey::TEST_GATEWAY_KEY.to_vec(),
         ))),
         ..JobsApiState::minimal(

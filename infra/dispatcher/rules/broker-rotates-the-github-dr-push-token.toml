@@ -20,6 +20,11 @@
 # by a_token_that_pushes_this_tree_may_write_its_workflows in
 # crates/core/boss-dispatcher/tests/github_app_installation_token_rules.rs.
 #
+# WHY THE SUBJECT ALONE (version 3, backlog fb38a691, 2026-11-29). v1 and
+# v2 also matched a scope step naming this token in `credential`, a field
+# any writer may edit until the step completes, so a rotation of another
+# credential could be pointed at this one.
+#
 # THE ROOT is the GitHub App on the algedonic-dev organisation — its App
 # id, installation id and private key, placed ONCE by David in Secret
 # boss/boss-credential-broker-root (keys github-app.id,
@@ -71,9 +76,9 @@ fired it and spawns nothing. Design 76155676 (2026-09-27). Version 2
 widens the narrowing by workflows:write, which GitHub requires of any
 push carrying .github/workflows (backlog d76cc3ac).
 """
-version = 2
+version = 3
 on_event = "step.done.credential-rotation"
-when = 'subject_id = "github-dr-push-token" OR metadata.credential = "github-dr-push-token"'
+when = 'subject_id = "github-dr-push-token"'
 [[rule.do]]
 handler = "credential.rotate.github-app-installation"
 args = { secret_namespace = "\"boss\"", secret_name = "\"github-dr-push-token\"", secret_key = "\"token\"", credential_id = "\"github-dr-push-token\"", verify_repo = "\"algedonic-dev/boss-dr\"", repositories = "\"boss-dr\"", permissions = "\"contents:write,metadata:read,workflows:write\"" }

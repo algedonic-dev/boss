@@ -123,6 +123,45 @@ fn req_body(id: &str, status: &str) -> Requisition {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_new_requisition_requires_a_matching_recorded_manager_department() {
+    let db = TestDb::new().await;
+    seed_employee_and_location(&db.pool).await;
+    sqlx::query("INSERT INTO employees (id) VALUES ('emp-pending-manager')")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let app = build_app(db.pool.clone()).await;
+    for (manager_id, department) in [
+        ("emp-missing", "service"),
+        ("emp-pending-manager", "service"),
+        ("emp-mgr-001", "hr"),
+    ] {
+        let requisition = Requisition {
+            hiring_manager_id: manager_id.into(),
+            department: department.into(),
+            ..req_body("req-invalid-manager-department", "open")
+        };
+        let response = TestRequest::post("/api/people/requisitions")
+            .json(&requisition)
+            .send(&app)
+            .await;
+        response.assert_status(StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.body_text(),
+            "department must match the recorded hiring manager department"
+        );
+    }
+    assert!(snapshot_requisitions(&db.pool).await.is_empty());
+    let opened: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM event_outbox WHERE kind = 'people.requisition.opened'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(opened, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn requisitions_survive_rebuild() {
     let db = TestDb::new().await;
     seed_employee_and_location(&db.pool).await;

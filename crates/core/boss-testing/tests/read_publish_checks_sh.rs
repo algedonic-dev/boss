@@ -119,7 +119,7 @@ impl Run {
         let jobs = root.join("jobs.json");
         write_file(
             &jobs,
-            &serde_json::json!({"data": [{
+            &serde_json::json!({"total": 1, "data": [{
                 "id": JOB, "title": "publish to github", "status": "open",
                 "metadata": {"target": "origin/main"},
                 "steps": [
@@ -367,6 +367,19 @@ exit 22
         let mut text = String::from_utf8_lossy(&out.stdout).to_string();
         text.push_str(&String::from_utf8_lossy(&out.stderr));
         (out.status.code().unwrap_or(-1), text)
+    }
+
+    fn request(&self, opened_at: &str, linked: Option<&str>) {
+        let request = self.root.join("request.json");
+        write_file(
+            &request,
+            &serde_json::json!({
+                "id": REQUEST, "kind": "ops-request", "opened_at": opened_at,
+                "metadata": {"verb": "read-publish-checks", "for_publish": linked}
+            })
+            .to_string(),
+        );
+        self.route(&format!("/api/jobs/{REQUEST}"), &request);
     }
 
     fn writes(&self) -> String {
@@ -1660,7 +1673,7 @@ fn review_an_error_after_the_render_leaves_no_token_in_the_slot() {
 fn a_slot_a_killed_run_left_is_removed_by_the_next_run() {
     let run = Run::new("stale-slot", open_pr_done());
     let jobs = run.root.join("none.json");
-    write_file(&jobs, r#"{"data": []}"#);
+    write_file(&jobs, r#"{"total": 0, "data": []}"#);
     run.route("none.invalid/api/jobs?kind=publish-to-github", &jobs);
     let slot = run.checks_slot();
     std::fs::create_dir_all(slot.parent().unwrap()).unwrap();
@@ -2099,6 +2112,77 @@ fn a_packet_whose_open_pr_recorded_no_head_is_refused_naming_the_step() {
 
 /// The ops-request the runner hands the verb as `OPS_REQUEST_ID`.
 const REQUEST: &str = "00000000-0000-0000-0000-0000000000ee";
+const SECOND_JOB: &str = "11111111-0000-0000-0000-0000000000ff";
+
+#[test]
+fn a_waiting_publish_is_not_hidden_by_the_first_one() {
+    for (opened_at, linked, expected) in [
+        ("1970-01-01T00:14:59Z", None, JOB),
+        ("1970-01-01T00:15:00Z", None, SECOND_JOB),
+        ("1970-01-01T00:00:00Z", Some(SECOND_JOB), SECOND_JOB),
+    ] {
+        let run = Run::new("fair-waiting", serde_json::json!({"pr_url": PR_URL}));
+        let path = run.root.join("jobs.json");
+        let mut jobs: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut second = jobs["data"][0].clone();
+        second["id"] = serde_json::json!(SECOND_JOB);
+        jobs["data"].as_array_mut().unwrap().insert(0, second);
+        jobs["total"] = serde_json::json!(2);
+        write_file(&path, &jobs.to_string());
+
+        run.request(opened_at, linked);
+
+        // Both fixtures lack a head so the read stops at its normal
+        // refusal, after recording its target on the correct request.
+        let (code, output) = run.go(&[], &[("OPS_REQUEST_ID", REQUEST)]);
+        assert_eq!(code, 2, "{output}");
+        assert!(
+            output.contains(&format!("packet {}:", &expected[..8])),
+            "{output}"
+        );
+        let writes = run.writes();
+        if linked.is_none() {
+            let recorded = serde_json::json!({rule_link(): expected}).to_string();
+            assert!(writes.contains(&recorded), "{writes}");
+        } else {
+            assert_eq!(writes, "", "an existing attribution is never rewritten");
+        }
+    }
+}
+
+#[test]
+fn a_waiting_publish_page_without_its_full_count_refuses_before_selection() {
+    for total in [serde_json::json!(2), serde_json::Value::Null] {
+        let run = Run::new("incomplete-waiting", open_pr_done());
+        let path = run.root.join("jobs.json");
+        let mut jobs: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        jobs["total"] = total;
+        write_file(&path, &jobs.to_string());
+        run.request("1970-01-01T00:00:00Z", None);
+
+        let (code, output) = run.go(&[], &[("OPS_REQUEST_ID", REQUEST)]);
+        assert_eq!(code, 1, "{output}");
+        assert!(
+            output.contains("FAILED before selecting a publish"),
+            "{output}"
+        );
+        assert_eq!(run.writes(), "");
+        assert_eq!(check_run_reads(&run), 0);
+    }
+}
+
+#[test]
+fn a_request_for_a_publish_that_is_not_waiting_does_not_read_another_one() {
+    let run = Run::new("link-no-longer-waits", open_pr_done());
+    run.request("1970-01-01T00:00:00Z", Some(SECOND_JOB));
+    let (code, output) = run.go(&[], &[("OPS_REQUEST_ID", REQUEST)]);
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains(SECOND_JOB), "{output}");
+    assert_eq!(run.writes(), "");
+    assert_eq!(check_run_reads(&run), 0);
+}
 
 /// The edge key the answer rule follows from a closed request to the
 /// publish packet — its `link` arg, off its file, never retyped.
@@ -2126,6 +2210,7 @@ fn rule_link() -> String {
 #[test]
 fn a_run_names_the_packet_it_read_on_its_own_request_before_it_refuses() {
     let run = Run::new("names-its-packet", serde_json::json!({"pr_url": PR_URL}));
+    run.request("1970-01-01T00:00:00Z", None);
     let (code, text) = run.go(&[], &[("OPS_REQUEST_ID", REQUEST)]);
     assert_eq!(code, 2, "{text}");
     assert!(text.contains("REFUSED"), "{text}");
@@ -2145,15 +2230,26 @@ fn a_run_names_the_packet_it_read_on_its_own_request_before_it_refuses() {
         "the run says which packet it named:\n{text}"
     );
 
-    // A hand run carries no request id, and one that is not a whole id
-    // names nothing — so neither writes anything anywhere.
-    for id in [None, Some("0000000e")] {
-        let run = Run::new("names-no-packet", serde_json::json!({"pr_url": PR_URL}));
-        let extra: Vec<(&str, &str)> = id.map(|i| ("OPS_REQUEST_ID", i)).into_iter().collect();
-        let (code, text) = run.go(&[], &extra);
-        assert_eq!(code, 2, "{text}");
-        assert_eq!(run.writes(), "", "request id {id:?}: nothing was written");
-    }
+    // A hand run carries no request id, so it can inspect the waiting
+    // step without adding an edge to an ops request.
+    let hand = Run::new("names-no-packet", serde_json::json!({"pr_url": PR_URL}));
+    let (code, text) = hand.go(&[], &[]);
+    assert_eq!(code, 2, "{text}");
+    assert_eq!(hand.writes(), "");
+}
+
+#[test]
+fn a_malformed_request_id_refuses_before_any_remote_call() {
+    let run = Run::new("bad-request-id", open_pr_done());
+    run.route_pr239_complete();
+    let (code, output) = run.go(&[], &[("OPS_REQUEST_ID", "0000000e"), NO_CEILING]);
+    assert_eq!(code, 1, "{output}");
+    assert!(
+        output.contains("FAILED before selecting a publish"),
+        "{output}"
+    );
+    assert!(run.calls().is_empty(), "{:?}", run.calls());
+    assert_eq!(run.writes(), "");
 }
 
 /// The happy path names it too, FIRST — before the reading and the
@@ -2161,6 +2257,7 @@ fn a_run_names_the_packet_it_read_on_its_own_request_before_it_refuses() {
 #[test]
 fn a_completed_read_names_its_packet_before_it_writes_the_reading() {
     let run = Run::new("names-then-reads", open_pr_done());
+    run.request("1970-01-01T00:00:00Z", None);
     run.route_pr239_complete();
     let (code, text) = run.go(&[], &[("OPS_REQUEST_ID", REQUEST), NO_CEILING]);
     assert_eq!(code, 0, "{text}");
@@ -2181,7 +2278,7 @@ fn a_completed_read_names_its_packet_before_it_writes_the_reading() {
 /// after its close. The re-read rule files this verb every fifteen
 /// minutes, and every run now asks — even with no reading waiting.
 fn a_closed_packet_whose_pr_is_standing(judge_verdict: &str) -> serde_json::Value {
-    serde_json::json!({"data": [{
+    serde_json::json!({"total": 1, "data": [{
         "id": JOB, "title": "publish to github", "status": "closed",
         "metadata": {"pr_state": {"pr_url": PR_URL, "state": "open", "merged": false,
                                   "read_at": "2026-09-19T00:00:55Z"}},
@@ -2256,6 +2353,60 @@ fn every_run_reads_a_standing_prs_state_and_its_checks_now() {
 }
 
 #[test]
+fn standing_pr_uses_retained_gate_names_only_for_the_same_check_run() {
+    for (case, evidence_head, evidence_url, evidence_id, evidence_count, detailed) in [
+        ("matched", HEAD, PR_URL, 1, 2, true),
+        ("other-head", HEAD_245, PR_URL, 1, 2, false),
+        ("other-pr", HEAD, PR_URL_245, 1, 2, false),
+        ("rerun", HEAD, PR_URL, 2, 2, false),
+        ("count-mismatch", HEAD, PR_URL, 1, 3, false),
+    ] {
+        let run = Run::new(case, open_pr_done());
+        let mut jobs = a_closed_packet_whose_pr_is_standing("real");
+        jobs["data"][0]["metadata"]["code_scanning"] = serde_json::json!({
+            "head": evidence_head,
+            "pr_url": evidence_url,
+            "failing": [{"name": MIRROR_GATE, "conclusion": "failure",
+                         "failed_checks": [{"name": "web unit"}, {"name": "test"}]}],
+        });
+        jobs["data"][0]["metadata"]["failing_annotations"] = serde_json::json!([{
+            "check": MIRROR_GATE, "id": evidence_id, "conclusion": "failure",
+            "declared": evidence_count, "read": 2,
+        }]);
+        write_file(&run.root.join("jobs.json"), &jobs.to_string());
+        let pull = run.root.join("pull-open.json");
+        write_file(
+            &pull,
+            &serde_json::json!({"number": 239, "state": "open", "head": {"sha": HEAD}}).to_string(),
+        );
+        run.route("/pulls/239", &pull);
+        let checks = run.root.join("failed-checks.json");
+        let mut reply = pr239_with_a_clean_scan_and_the_gate("failure");
+        let gate = reply["check_runs"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|check| check["name"] == MIRROR_GATE)
+            .unwrap();
+        gate["output"]["annotations_count"] = serde_json::json!(2);
+        write_file(&checks, &reply.to_string());
+        run.route(&format!("/commits/{HEAD}/check-runs"), &checks);
+
+        let (code, text) = run.go(&[], &[]);
+        assert_eq!(code, 0, "{case}: {text}");
+        let state = pr_state_written(&run);
+        assert_eq!(state["checks"], "failure", "{case}: {state}");
+        let expected = if detailed {
+            format!("{MIRROR_GATE}: failure (failed: web unit, test)")
+        } else {
+            format!("{MIRROR_GATE}: failure")
+        };
+        assert_eq!(state["failing"], expected, "{case}: {state}");
+        assert!(!run.log().contains("/annotations"), "{case}: {}", run.log());
+    }
+}
+
+#[test]
 fn a_pr_closed_without_a_merge_is_recorded_with_its_reason() {
     let run = Run::new("pr-state-closed", open_pr_done());
     write_file(
@@ -2306,7 +2457,7 @@ fn a_pr_closed_without_a_merge_is_recorded_with_its_reason() {
 fn no_packet_waiting_for_its_reading_is_nothing_to_do() {
     let run = Run::new("nothing", open_pr_done());
     let jobs = run.root.join("none.json");
-    write_file(&jobs, r#"{"data": []}"#);
+    write_file(&jobs, r#"{"total": 0, "data": []}"#);
     // Routes are first-match and `new` routed the packet on the
     // jobs.invalid host, so this case reads a jobs API of its own.
     run.route("none.invalid/api/jobs?kind=publish-to-github", &jobs);

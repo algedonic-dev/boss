@@ -14,6 +14,7 @@ use sqlx::PgPool;
 use std::sync::Arc;
 
 use boss_assets_client::{AssetsClient, AssetsClientError};
+use boss_policy_client::CurrentUser;
 
 /// Page bounds for `GET /api/people/accounts` — the same pair
 /// boss-assets and boss-commerce use. `MAX_LIST_LIMIT` is public so a
@@ -763,14 +764,18 @@ async fn replace_contacts(
 async fn delete_account(
     State(state): State<AccountsState>,
     Path(id): Path<String>,
-    _headers: axum::http::HeaderMap,
+    CurrentUser(caller): CurrentUser,
 ) -> Response {
     // Cross-service guard: refuse to delete a account that still has
     // unresolved service work on any of its installed devices. If
     // assets is unreachable, fail closed — a account delete is a rare
     // destructive operation and quietly succeeding is worse than a
     // loud 503 telling the operator to try again once assets is back.
-    match state.assets_client.open_ticket_count_for_account(&id).await {
+    match state
+        .assets_client
+        .open_ticket_count_for_account(&caller, &id)
+        .await
+    {
         Ok(0) => {}
         Ok(n) => {
             return (

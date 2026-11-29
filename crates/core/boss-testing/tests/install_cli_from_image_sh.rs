@@ -636,6 +636,7 @@ struct Image {
     no_counter: bool,
     top_zstd: bool,
     bootstrap_link: bool,
+    control_link: bool,
     bootstrap_duplicate: bool,
     bootstrap_whiteout: bool,
     control_config: bool,
@@ -712,6 +713,11 @@ impl Case {
             "published control artifact bytes",
         );
         base_members.push("opt/boss/dev-control.tar");
+        if image.control_link {
+            std::fs::remove_file(base.join("opt/boss/dev-control.tar")).unwrap();
+            std::os::unix::fs::symlink("dev-control", base.join("opt/boss/dev-control.tar"))
+                .unwrap();
+        }
         // The bootstrap records the argv it was run with and answers
         // STUB_BOOTSTRAP_RC, so a re-activation case can read both.
         write_exec(
@@ -1314,6 +1320,92 @@ fn the_control_artifact_lands_as_inert_bytes_in_the_verified_cli_generation() {
 }
 
 #[test]
+fn control_staging_failure_names_its_phase_exit_and_whole_stderr_without_replacing_old_state() {
+    assert!(
+        tools(),
+        "staging diagnostics require the real fixture archive tools"
+    );
+    let real_tar = Command::new("sh")
+        .args(["-c", "command -v tar"])
+        .output()
+        .unwrap();
+    let real_tar = String::from_utf8(real_tar.stdout).unwrap();
+    for member in ["opt/boss/dev-control.tar", "opt/boss/dev-control"] {
+        for failure in ["extract", "open"] {
+            let c = Case::new(&format!(
+                "control-staging-{failure}-{}",
+                member.replace('/', "-")
+            ));
+            assert_eq!(c.run(SHA_A, &[]).0, 0);
+            let old_binary = std::fs::read(c.store.join(SHA_A).join("boss")).unwrap();
+            let old_archive = std::fs::read(c.store.join(SHA_A).join("dev-control.tar")).unwrap();
+            let selector = c.activated(SHA_A);
+            let old_selector = std::fs::read_link(&selector).unwrap();
+            let stderr = "tar: DISTINCTIVE-STAGING-BEGIN\ntar: Wrote only 2048 of 10240 bytes (injected)\ntar: DISTINCTIVE-STAGING-END\n";
+            write_exec(
+                &c.bin.join("tar"),
+                &format!(
+                    r#"#!/usr/bin/env bash
+if [ "$1" = -tzf ] && [ "${{STUB_STAGE_FAILURE:-}}" = open ]; then
+  mkdir -p "$BOSS_CLI_STORE/.staging-{SHA_B}/${{STUB_STAGE_MEMBER##*/}}"
+fi
+if [ "$1" = -xOzf ] && [ "${{3:-}}" = -- ] && [ "${{4:-}}" = "${{STUB_STAGE_MEMBER:-}}" ] && [ "${{STUB_STAGE_FAILURE:-}}" = extract ]; then
+  printf '%s' partial-member-bytes
+  printf '%s' '{stderr}' >&2
+  exit 73
+fi
+exec '{}' "$@"
+"#,
+                    real_tar.trim()
+                ),
+            );
+            let (rc, out) = c.run(
+                SHA_B,
+                &[
+                    ("STUB_STAGE_MEMBER", member.into()),
+                    ("STUB_STAGE_FAILURE", failure.into()),
+                ],
+            );
+            assert_eq!(rc, 1, "{out}");
+            assert_eq!(c.current().as_deref(), Some(SHA_A), "{out}");
+            assert_eq!(
+                std::fs::read(c.store.join(SHA_A).join("boss")).unwrap(),
+                old_binary
+            );
+            assert_eq!(
+                std::fs::read(c.store.join(SHA_A).join("dev-control.tar")).unwrap(),
+                old_archive
+            );
+            assert_eq!(std::fs::read_link(selector).unwrap(), old_selector);
+            assert!(!c.store.join(SHA_B).exists(), "{out}");
+            assert!(!c.root.join("bootstrap-executed").exists(), "{out}");
+            assert!(
+                !out.contains("not a regular readable file"),
+                "valid member was misdiagnosed: {out}"
+            );
+            assert!(out.contains("staging extraction/write"), "{out}");
+            assert!(out.contains(member), "{out}");
+            if failure == "extract" {
+                assert!(out.contains("exit 73"), "{out}");
+                assert!(out.contains(stderr), "complete original stderr: {out}");
+                assert!(c.summary("cli_result").contains("exit 73"), "{out}");
+            } else {
+                assert!(out.contains("exit 1"), "{out}");
+                assert!(
+                    out.contains("Is a directory"),
+                    "shell output-open stderr: {out}"
+                );
+            }
+            assert!(out.contains("storage observation"), "{out}");
+            assert!(
+                !out.contains("No space left"),
+                "no invented storage cause: {out}"
+            );
+        }
+    }
+}
+
+#[test]
 fn malformed_or_deleted_control_bootstrap_is_never_installed_or_executed() {
     assert!(tools(), "owning bootstrap controls require fixture tools");
     for (name, image, expected) in [
@@ -1351,6 +1443,28 @@ fn malformed_or_deleted_control_bootstrap_is_never_installed_or_executed() {
         );
         assert!(!c.root.join("bootstrap-executed").exists(), "{name}: {out}");
     }
+}
+
+#[test]
+fn a_nonregular_control_archive_remains_a_validation_refusal() {
+    assert!(tools());
+    let c = Case::with_image(
+        "control-archive-link",
+        Image {
+            control_link: true,
+            ..Image::default()
+        },
+    );
+    let (rc, out) = c.run(SHA_A, &[]);
+    assert_eq!(rc, 1, "{out}");
+    assert!(
+        out.contains("control artifact in layer 0 is not a regular readable file"),
+        "{out}"
+    );
+    assert!(!out.contains("staging extraction/write"), "{out}");
+    assert!(c.current().is_none(), "{out}");
+    assert!(!c.store.join(SHA_A).exists(), "{out}");
+    assert!(!c.root.join("bootstrap-executed").exists(), "{out}");
 }
 
 // ---------------------------------------------------------------------

@@ -445,6 +445,7 @@ remove_tree() {
 WT_PASS=skipped; WT_PASS_REASON=""
 WT_MAIN_SHA=""; WT_MAIN_TS=""
 WT_REMOVED=0; WT_REMOVED_MIB=0; WT_REMOVED_BY_CONTENT=0; WT_REMOVED_BY_RECORD=0
+WT_REMOVED_BY_RECORD_NAMES=""; WT_REMOVED_BY_RECORD_NAMES_OMITTED=0
 WT_KEPT_NO_LANDING=0; WT_KEPT_SOR_UNREAD=0; WT_SOR_UNREAD_REASON=""
 WT_KEPT_DIRTY=0; WT_KEPT_DIRTY_NAMES=""
 WT_KEPT_UNREFERENCED=0; WT_KEPT_UNREFERENCED_NAMES=""
@@ -1087,6 +1088,10 @@ audit_home_client_config() {
 # still released when the record says the agent is done — every run that
 # gated from the tree closed, a grace ago (`harness_lock_released`,
 # backlog 3a84cbf5), because the pid it names is the operator's session.
+# A lock whose whole text is `agent-run <id>` is released when that run's
+# own record names this tree and it closed a grace ago, and the tree has
+# been quiet the unpushed window (`named_lock_released`, backlog
+# dd89f9b1); a lock of any other text stays somebody's.
 # Only a tree about to be removed is unlocked, and it is re-locked if
 # git then refuses, so a stale lock the pass keeps stays as it was.
 # `git worktree remove` still runs without --force, a second lock on
@@ -1180,7 +1185,8 @@ proc_view_is_pods() {
 # gone, or pid alive with another start, means the locker is gone —
 # measured 2026-09-23 (backlog e14a741c), two locks named pid 355 start
 # 94472290 while pid 355 had started at 95092646, and their trees were
-# kept forever. Any other reason is a human's lock and is never judged.
+# kept forever. Any other reason is never judged stale here: no process
+# it names can be read (its record can, below — `named_lock_released`).
 # The comm field is split at its LAST `) `, since a comm may hold one.
 lock_stale_why() {
     local reason="$1" pid start line rest now_start
@@ -1213,7 +1219,9 @@ lock_stale_why() {
 # the lock does not name may sit that long in a clean tree. The process
 # table is not read. Any OTHER text, an empty one included (`git worktree
 # lock` with no reason is an act someone took after the add), is still
-# somebody's lock and is never judged.
+# somebody's lock — judged only when its whole text is `agent-run <id>`
+# and that run's record names this tree and says it closed
+# (`named_lock_released`, backlog dd89f9b1).
 OWNERLESS_LOCK="added with --lock"
 
 # The first ref that holds a commit — the one question the detached-HEAD
@@ -1309,7 +1317,7 @@ landed_by_content() {
 # --force — and the local branch outlives its checkout, so removing a
 # clean tree the record calls done costs at most a `git worktree add`.
 #
-# FAILS CLOSED. A read that errors, answers a shape with no `.data`, or
+# FAILS CLOSED. A read that errors, lacks a usable `.data` or `.total`, or
 # returns fewer rows than its `.total` (a limit is not a filter) is NO
 # landing, and the tree keeps its unpushed window, as it did before the
 # record was asked. The first such read ends the asking for the pass
@@ -1343,21 +1351,22 @@ meta_query() {
     jq -rn --arg k "$1" --arg v "$2" '{($k): $v} | tojson | @uri'
 }
 
-# Does a list reply hold its whole answer? A `.data` array, and every row
-# its `.total` counts.
+# The jobs API always reports a numeric total. A malformed count cannot
+# certify that this page includes every matching row (ff4165f0).
 page_is_whole() {
-    local count total
-    count=$(printf '%s' "$1" | jq '.data | if type == "array" then length else error("no .data") end' 2>/dev/null) || return 1
-    case ${count:-empty} in empty | *[!0-9]*) return 1 ;; esac
-    total=$(printf '%s' "$1" | jq '.total // empty' 2>/dev/null) || total=
-    case ${total:-empty} in empty | *[!0-9]*) total=$count ;; esac
-    [ "$total" -le "$count" ]
+    jq_doc_text "$1" || return 1
+    printf '%s' "$1" | jq -es '
+        length == 1 and (.[0] |
+            (.data | type == "array")
+            and (.total | type == "number" and . >= 0 and floor == .)
+            and (.total <= (.data | length)))
+    ' >/dev/null 2>&1
 }
 
 # Latch the record as unreadable for the rest of the pass, and say so.
 sor_unread() {
     case "$2" in
-        0) WT_SOR_UNREAD_REASON="$1 answered a shape this pass cannot read (no .data array, fewer rows than its .total, or no status)" ;;
+        0) WT_SOR_UNREAD_REASON="$1 answered a shape this pass cannot read (no .data array, invalid .total, fewer rows than its .total, or no status)" ;;
         3) WT_SOR_UNREAD_REASON="no system of record named (BOSS_JOBS_URL unset, infra/dev/sor-url absent)" ;;
         *) WT_SOR_UNREAD_REASON="$1 failed (curl exit $2)" ;;
     esac
@@ -1573,6 +1582,89 @@ harness_lock_released() {
         n=$((n + 1))
     done
     LOCK_RELEASED_WHY="its harness lock outlives its agent: every agent-run that gated from this worktree ($n) closed at least ${WORKTREE_GRACE_H}h ago"
+}
+
+# A LOCK THAT NAMES ITS RUN (backlog dd89f9b1; class 2 of c31c502d;
+# the record-driven release design 777016f1 decided). Builders lock
+# their trees with a lock of their own — `agent-run 73865e88`,
+# `agent-run-b749b770`, `agent-run <uuid>` — and until now any lock that
+# was neither the harness's shape nor git's ownerless sentence was a
+# human's, never judged. Measured 2026-11-25 14:40-15:05Z on the pod: 85
+# trees under /work/wt held 12.25 GiB behind such locks, none gated from
+# its path and none with a car on its branch, so neither join above
+# could reach them, while /work sat at 12.5 GB free against its 18 GB
+# floor and the pass removed 0.
+#
+# ONE EXPLICIT OWNERSHIP FORM, CONFIRMED BY THE RECORD. The first cut
+# read every 8-hex word in a lock's free text as an owner, and review
+# 9a19e3b5 refused it: a person's lock may CITE a closed packet while
+# asking that the checkout be kept (`keep this checkout: evidence for
+# agent-run X`), and a packet's status says nothing about who owns the
+# lock. So the lock's text says only WHO, in one form, and the record
+# says whether that owner held this tree and is done. RELEASED — judged
+# like no lock, every guard after it still running — only when ALL of:
+#   1. the WHOLE reason is `agent-run <id>` (a space or a hyphen; the
+#      8-hex short id or the whole uuid) and nothing else: a word more
+#      is a sentence somebody wrote, and a sentence is theirs, kept;
+#   2. git has been quiet in the tree for WORKTREE_MAX_AGE_H — read
+#      first, so a tree in use costs the record nothing; the lock names
+#      no process, so the ownerless lock's window is the one that fits;
+#   3. the id reads back as that packet (its id begins with the one the
+#      lock wrote), of kind `agent-run`, closed, with a `closed_at` at
+#      least WORKTREE_GRACE_H old;
+#   4. the run's OWN record names THIS tree: its `building` step's
+#      `worker_session.local_root` (`boss dispatch --started
+#      --local-root`) or the `gate_run.worktree` its gate stamped on
+#      `building` or `verdict` — the join `boss dispatch --report`
+#      releases a run's tree by (worktree_release.rs). A lock naming a
+#      run that never recorded this tree names no owner of it. Measured
+#      2026-11-26 on the pod: each of 4 sampled exact-form locks
+#      (73865e88, 2172dc85, 9f835852, 55fcc950) named a closed run whose
+#      record names exactly the locked path.
+# An id the record answers it does not hold (curl's 22: a 404, an
+# ambiguous prefix, an error the server chose to answer) keeps THIS tree
+# and darkens nothing else; any other failed read latches the pass like
+# every record read here. Any other lock stays somebody's, kept.
+# 0 released (LOCK_RELEASED_WHY says why), 1 kept, 2 unread (latched).
+NAMED_LOCK_SHAPE='^agent-run[ -]([0-9a-f]{8}(-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?)$'
+named_lock_released() {
+    local path="$1" reason="$2" now age_s grace_s last id reply rc status got kind closed_at closed_s
+    LOCK_RELEASED_WHY=""
+    [[ "$reason" =~ $NAMED_LOCK_SHAPE ]] || return 1
+    id=${BASH_REMATCH[1]}
+    now=$(date +%s); age_s=$((WORKTREE_MAX_AGE_H * 3600)); grace_s=$((WORKTREE_GRACE_H * 3600))
+    last=$(worktree_last_activity "$path")
+    [ $((now - last)) -ge "$age_s" ] || return 1
+    [ -z "$WT_SOR_UNREAD_REASON" ] || return 2
+    rc=0
+    reply=$(sor_read "/api/jobs/$id") || rc=$?
+    [ "$rc" != 22 ] || return 1
+    status=$(printf '%s' "$reply" | jq -r '.status // empty' 2>/dev/null) || status=
+    if [ "$rc" -ne 0 ] || [ -z "$status" ]; then
+        sor_unread "the read of agent-run $id, named by the lock on $path" "$rc"
+        return 2
+    fi
+    got=$(printf '%s' "$reply" | jq -r '.id // empty' 2>/dev/null) || got=
+    case "$got" in "$id"*) ;; *) return 1 ;; esac
+    kind=$(printf '%s' "$reply" | jq -r '.kind // empty' 2>/dev/null) || kind=
+    [ "$kind" = agent-run ] || return 1
+    [ "$status" = closed ] || return 1
+    closed_at=$(printf '%s' "$reply" | jq -r '.metadata.closed_at // empty' 2>/dev/null) || closed_at=
+    # `date -d ''` answers midnight, not an error: the empty case first.
+    [ -n "$closed_at" ] || return 1
+    closed_s=$(date -u -d "$closed_at" +%s 2>/dev/null) || return 1
+    case ${closed_s:-empty} in empty | *[!0-9]*) return 1 ;; esac
+    [ $((now - closed_s)) -ge "$grace_s" ] || return 1
+    # jq-1.6 answers `jq -e` over no document with 0 (backlog d96e38ab):
+    # ask whether there is one first, and a reply with none owns nothing.
+    jq_doc_text "$reply" || return 1
+    printf '%s' "$reply" | jq -e --arg p "${path%/}" '
+        [(.steps // [])[] | select(.spec_slug == "building" or .spec_slug == "verdict")
+         | (try .metadata.worker_session.local_root catch null),
+           (try .metadata.gate_run.worktree catch null)
+         | strings | rtrimstr("/")]
+        | any(.[]; . == $p)' >/dev/null 2>&1 || return 1
+    LOCK_RELEASED_WHY="its lock names agent-run ${id:0:8}, whose own record names this worktree as its tree, closed at least ${WORKTREE_GRACE_H}h ago, and git has been quiet in it ${WORKTREE_MAX_AGE_H}h"
 }
 
 worktree_target() { echo "$SCRATCH_MOUNT/target-$(basename "$1")"; }
@@ -2050,7 +2142,7 @@ reclaim_gone_worktrees() {
     # worktree.
     local first=1 path branch locked reason stale window_s why last idle_s idle_h dirty kb head held
     local landed_window_s floor_note unpushed how by_content by_record rc
-    local tree_landed_s tree_note ownerless admin
+    local tree_landed_s tree_note ownerless admin record_entry
     landed_window_s=$((WORKTREE_GRACE_H * 3600)); floor_note=""
     if [ "$under_floor" = 1 ]; then
         landed_window_s=$((LIVE_TARGET_MIN * 60)); floor_note=", under the /work floor"
@@ -2089,6 +2181,18 @@ reclaim_gone_worktrees() {
                 stale=$LOCK_RELEASED_WHY
                 if [ "$tree_landed_s" -lt $((WORKTREE_GRACE_H * 3600)) ]; then
                     tree_landed_s=$((WORKTREE_GRACE_H * 3600)); tree_note=""
+                fi
+                log "  $(basename "$path"): $stale — judged as an ordinary candidate"
+                WT_RELEASED_LOCKS=$((WT_RELEASED_LOCKS + 1))
+                WT_RELEASED_LOCK_NAMES="${WT_RELEASED_LOCK_NAMES:+$WT_RELEASED_LOCK_NAMES, }$(basename "$path")"
+            elif named_lock_released "$path" "$reason"; then
+                # Backlog dd89f9b1: the lock is `agent-run <id>`, and
+                # that run's own record names this tree and says it
+                # closed. It waits the unpushed window, floor or not, as
+                # a lock naming no owner does.
+                stale=$LOCK_RELEASED_WHY
+                if [ "$tree_landed_s" -lt $((WORKTREE_MAX_AGE_H * 3600)) ]; then
+                    tree_landed_s=$((WORKTREE_MAX_AGE_H * 3600)); tree_note=""
                 fi
                 log "  $(basename "$path"): $stale — judged as an ordinary candidate"
                 WT_RELEASED_LOCKS=$((WT_RELEASED_LOCKS + 1))
@@ -2217,7 +2321,17 @@ reclaim_gone_worktrees() {
         WT_REMOVED=$((WT_REMOVED + 1))
         WT_REMOVED_MIB=$((WT_REMOVED_MIB + ${kb:-0} / 1024))
         if [ "$by_content" = 1 ]; then WT_REMOVED_BY_CONTENT=$((WT_REMOVED_BY_CONTENT + 1)); fi
-        if [ "$by_record" = 1 ]; then WT_REMOVED_BY_RECORD=$((WT_REMOVED_BY_RECORD + 1)); fi
+        if [ "$by_record" = 1 ]; then
+            WT_REMOVED_BY_RECORD=$((WT_REMOVED_BY_RECORD + 1))
+            record_entry="$branch ($REC_HOW)"
+            # The branch survives the checkout. Keep whole names and reasons
+            # within the packet budget, and count entries sent only to the log.
+            if (( ${#WT_REMOVED_BY_RECORD_NAMES} + ${#record_entry} + 2 <= 2048 )); then
+                WT_REMOVED_BY_RECORD_NAMES="${WT_REMOVED_BY_RECORD_NAMES:+$WT_REMOVED_BY_RECORD_NAMES, }$record_entry"
+            else
+                WT_REMOVED_BY_RECORD_NAMES_OMITTED=$((WT_REMOVED_BY_RECORD_NAMES_OMITTED + 1))
+            fi
+        fi
         log "  removed worktree $path ($((${kb:-0} / 1024))MiB; $why, idle ${idle_h}h, clean)"
         remove_worktree_target "$path"
     done < <(
@@ -2232,7 +2346,7 @@ reclaim_gone_worktrees() {
     # read that failed keeps its pages, named in the latch (7c9715b6).
     if [ -n "$SUBMITTED_GATES" ]; then rm -rf -- "$SUBMITTED_DIR"; SUBMITTED_GATES=""; fi
 
-    log "worktree pass: removed $WT_REMOVED worktree(s) (${WT_REMOVED_MIB}MiB; $WT_REMOVED_BY_CONTENT of them landed by content, not by sha, and $WT_REMOVED_BY_RECORD landed on record) and $WT_TARGETS_REMOVED target(s) (${WT_TARGETS_MIB}MiB); kept $WT_KEPT_LIVE with an origin/ ref still in the checkout, $WT_KEPT_RECENT with git activity inside the window, $WT_KEPT_NO_LANDING unpushed with no landing on record, $WT_KEPT_SOR_UNREAD unpushed because the record could not be read, $WT_KEPT_DIRTY dirty, $WT_KEPT_UNREFERENCED with a head no ref holds, $WT_KEPT_LOCKED locked, $WT_KEPT_REFUSED refused by git; pruned $WT_PRUNED entries whose directory was gone; kept $WT_KEPT_UNSEEN entries outside the mounts this pass can see${WT_KEPT_UNSEEN_NAMES:+ ($WT_KEPT_UNSEEN_NAMES)}; judged $WT_STALE_LOCKS with a stale lock, $WT_OWNERLESS_LOCKS with a lock naming no owner and $WT_RELEASED_LOCKS with a harness lock whose runs are closed"
+    log "worktree pass: removed $WT_REMOVED worktree(s) (${WT_REMOVED_MIB}MiB; $WT_REMOVED_BY_CONTENT of them landed by content, not by sha, and $WT_REMOVED_BY_RECORD landed on record) and $WT_TARGETS_REMOVED target(s) (${WT_TARGETS_MIB}MiB); kept $WT_KEPT_LIVE with an origin/ ref still in the checkout, $WT_KEPT_RECENT with git activity inside the window, $WT_KEPT_NO_LANDING unpushed with no landing on record, $WT_KEPT_SOR_UNREAD unpushed because the record could not be read, $WT_KEPT_DIRTY dirty, $WT_KEPT_UNREFERENCED with a head no ref holds, $WT_KEPT_LOCKED locked, $WT_KEPT_REFUSED refused by git; pruned $WT_PRUNED entries whose directory was gone; kept $WT_KEPT_UNSEEN entries outside the mounts this pass can see${WT_KEPT_UNSEEN_NAMES:+ ($WT_KEPT_UNSEEN_NAMES)}; judged $WT_STALE_LOCKS with a stale lock, $WT_OWNERLESS_LOCKS with a lock naming no owner and $WT_RELEASED_LOCKS with a lock the record released (a harness lock whose runs are closed, or an agent-run lock whose run recorded the tree and closed)"
 }
 
 # ---------------------------------------------------------------------
@@ -2882,10 +2996,12 @@ hold_tools_tree() {
 # families artifact-lifecycle.toml names (the policy, versioned beside
 # it) by the reason it is retained, and MUTATES NOTHING it reads: policy
 # version 1 grants no action, and its loader refuses any key it does not
-# know. The only files it writes are the report, replaced atomically,
-# and a growth ring of one totals line per pass, 720 kept (30 days of
+# know. It writes the report, replaced atomically, a temporary SQLite
+# accounting index under TMPDIR, and a growth ring of one totals line per pass, 720 kept (30 days of
 # hourly passes: the measured window the item asks for). Measured on the
 # live pod 2026-10-18: 167,306 files, 16.4 GiB, a 13 s walk.
+# Normal return and Python exceptions remove the index; abrupt termination
+# may leave it. This inventory slice adds no cleanup or release authority.
 #
 # AFTER the reclaims, so the reading is of what they left, and BEFORE
 # the record, so a failed inventory is a problem the packet names: a
@@ -3477,6 +3593,8 @@ record_pass() {
             "worktrees_removed=$WT_REMOVED" "worktrees_removed_mib=$WT_REMOVED_MIB" \
             "worktrees_removed_by_content=$WT_REMOVED_BY_CONTENT" \
             "worktrees_removed_by_record=$WT_REMOVED_BY_RECORD" \
+            "worktrees_removed_by_record_names=$WT_REMOVED_BY_RECORD_NAMES" \
+            "worktrees_removed_by_record_names_omitted=$WT_REMOVED_BY_RECORD_NAMES_OMITTED" \
             "worktrees_kept_unpushed_no_landing=$WT_KEPT_NO_LANDING" \
             "worktrees_kept_unpushed_sor_unread=$WT_KEPT_SOR_UNREAD" "worktrees_sor_unread_reason=$WT_SOR_UNREAD_REASON" \
             "worktrees_kept_dirty=$WT_KEPT_DIRTY" "worktrees_kept_dirty_names=$WT_KEPT_DIRTY_NAMES" \

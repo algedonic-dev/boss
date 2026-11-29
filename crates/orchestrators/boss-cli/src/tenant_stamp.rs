@@ -229,15 +229,18 @@ impl PgStamps {
 #[async_trait]
 impl PublishedStamps for PgStamps {
     async fn published(&self) -> Result<Option<Published>> {
-        let first: Option<(String, DateTime<Utc>, String, String, Vec<String>, i32)> =
-            sqlx::query_as(
-                "SELECT tenant_id, published_at, published_by, boss_commit, took, writes \
-                 FROM tenant_publishes ORDER BY published_at, id LIMIT 1",
-            )
-            .fetch_optional(&self.0)
-            .await
-            .context("reading tenant_publishes")?;
-        let Some((tenant_id, published_at, published_by, boss_commit, took, writes)) = first else {
+        // A newer launcher may read a database before the nullable source column is added.
+        let first = sqlx::query_as(
+            "SELECT tenant_id, published_at, published_by, boss_commit, took, writes, \
+                    to_jsonb(stamp)->>'tenant_sha' \
+             FROM tenant_publishes AS stamp ORDER BY published_at, id LIMIT 1",
+        )
+        .fetch_optional(&self.0)
+        .await
+        .context("reading tenant_publishes")?;
+        let Some((tenant_id, published_at, published_by, boss_commit, took, writes, tenant_sha)) =
+            first
+        else {
             return Ok(None);
         };
         let (count, last_at): (i64, DateTime<Utc>) =
@@ -251,6 +254,7 @@ impl PublishedStamps for PgStamps {
                 published_at,
                 published_by,
                 boss_commit,
+                tenant_sha,
                 took,
                 writes,
             },
@@ -313,6 +317,7 @@ mod tests {
             ),
             published_by: "automation:tenant-seed".to_string(),
             boss_commit: "478231fb".to_string(),
+            tenant_sha: None,
             took: took.iter().map(|s| s.to_string()).collect(),
             writes: 12,
         }
@@ -322,6 +327,7 @@ mod tests {
         NewStamp {
             tenant_id: "acme".into(),
             boss_commit: "478231fb".into(),
+            tenant_sha: None,
             took: took.iter().map(|s| s.to_string()).collect(),
             writes: 12,
         }
@@ -385,13 +391,11 @@ mod tests {
             // the first written.
             s.seed(stamp("acme", "2026-09-19T08:00:00", &["agents"]))
                 .await;
-            s.seed(stamp("acme", "2026-09-18T19:00:00", &[])).await;
+            let mut first = stamp("acme", "2026-09-18T19:00:00", &[]);
+            first.tenant_sha = Some("1234567890abcdef1234567890abcdef12345678".into());
+            s.seed(first.clone()).await;
             let p = s.published().await.unwrap().unwrap();
-            assert_eq!(
-                p.first,
-                stamp("acme", "2026-09-18T19:00:00", &[]),
-                "{adapter}"
-            );
+            assert_eq!(p.first, first, "{adapter}");
             assert_eq!(p.count, 2, "{adapter}");
             assert_eq!(
                 p.last_at,

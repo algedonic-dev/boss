@@ -9,6 +9,7 @@
   import PageHeader from '@boss/web-kit/ui/PageHeader.svelte';
   import Section from '@boss/web-kit/ui/Section.svelte';
   import StatusChip from '@boss/web-kit/ui/StatusChip.svelte';
+  import { readCount } from './pluginUsage';
   import type { StepPluginSpec } from './stepPluginTypes';
   import type { WorkflowStatus } from '../../workflows/workflowTypes';
   import { href } from '../../router';
@@ -58,22 +59,22 @@
     actionError = null;
     try {
       if (verb === 'retire') {
-        let inFlight = 0;
+        let inFlight: number | null = null;
         try {
           const r = await fetch(
             `/api/jobs/step-plugins/${encodeURIComponent(pluginSlug)}/in-flight-count`,
           );
           if (r.ok) {
-            const json = (await r.json()) as { in_flight?: number };
-            inFlight = json.in_flight ?? 0;
+            inFlight = readCount(await r.json(), pluginSlug);
           }
         } catch {
-          // best-effort
+          // The confirmation still describes retirement when the count is unavailable.
         }
+        const impact = inFlight === null
+          ? `The in-flight Step count is unavailable. Any in-flight Steps will keep rendering the current bundle.`
+          : `${inFlight} in-flight Step${inFlight === 1 ? '' : 's'} will keep rendering the current bundle.`;
         const msg =
-          `Retire plugin "${pluginSlug}"?\n\n` +
-          `${inFlight} in-flight Step${inFlight === 1 ? '' : 's'} will keep ` +
-          `rendering the current bundle. No new Steps of this kind can be created.`;
+          `Retire plugin "${pluginSlug}"?\n\n${impact} No new Steps of this kind can be created.`;
         if (!window.confirm(msg)) {
           action = null;
           return;

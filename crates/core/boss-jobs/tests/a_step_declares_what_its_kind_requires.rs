@@ -86,6 +86,10 @@ fn the_rule_names_each_field_a_step_leaves_out() {
     // the 3df2dbd3 shape, one field worse.
     let mut bare = scope.clone();
     bare.title = "bare".into();
+    // The real scope step stamps `credential` from its Subject (backlog
+    // 8dab12d0); a default counts as declared, so `bare` drops it to
+    // stay the shape that names the field.
+    bare.metadata_defaults = serde_json::json!({});
     bare.fields = vec![boss_core::job::StepField {
         required: false,
         ..declared("credential")
@@ -106,8 +110,9 @@ fn the_rule_names_each_field_a_step_leaves_out() {
         vec![
             "rotate-a-credential / bare (kind credential-rotation): credential",
             "rotate-a-credential / bare (kind credential-rotation): reason",
-            "rotate-a-credential / bare (kind credential-rotation): locations",
-            "rotate-a-credential / bare (kind credential-rotation): consumers",
+            // `locations` and `consumers` are optional in the kind since
+            // backlog 8dab12d0 (the credentials row is their source), so
+            // a step that leaves them out is not named.
         ],
         "an optional copy counts as missing; the whole step is silent"
     );

@@ -525,6 +525,144 @@ terminal={outcome="done"}
     }
 }
 
+/// The words that open the seed's verdict when bundles did not seed
+/// after writes began. infra/oss-quickstart/init.sh quotes them to tell
+/// that verdict from a whole-run refusal that wrote nothing (review
+/// f1fe4d25 B1), so the test below holds both copies to this one.
+#[cfg(feature = "postgres")]
+const NOT_SEEDED_VERDICT: &str = "bundle(s) NOT SEEDED";
+
+/// Backlog 07ed1269: one refused bundle must not leave every LATER
+/// bundle unseeded behind it. The pools bundle is seeded first; a pool
+/// row edited without a version bump is a correct refusal, and until
+/// this car the binary returned on it, so every bundle after it was
+/// never published and the quickstart's init (which warns and carries
+/// on) came up with those rows missing. Now an independent bundle — the
+/// cadence rules here — is still seeded, and the run exits nonzero
+/// naming the refused one.
+///
+/// But NOT the bundles judged against the pools (review f1fe4d25 B2):
+/// the workflow bundle's step bill names `vcpu`, a NEW pool in
+/// the refused bundle, which `seed_bundle` withholds whole. Publishing
+/// the workflow anyway would admit a protocol whose every claim is
+/// refused (pools.rs, "the pools' `models` go live before a bill that
+/// reads them"), so it is withheld and named as withheld.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_pool_bundle_withholds_its_dependents_and_seeds_the_rest() {
+    let db = boss_testing::TestDb::new().await;
+    let actor = ActorId::Automation("platform-workflow-seed".into());
+    PgPools::new(db.pool.clone())
+        .publish_declared(
+            pool("fixture:refused", 1),
+            &actor,
+            DateTime::<Utc>::UNIX_EPOCH,
+        )
+        .await
+        .expect("the live v1 the bundle will disagree with");
+    let scratch = boss_testing::scratch_dir("seed-carries-on-past-a-refusal");
+    let workflow = scratch.join("workflow.toml");
+    boss_testing::write_file(
+        &workflow,
+        r#"
+[[workflow]]
+kind="billed-against-a-refused-pool"
+label="Billed against a refused pool"
+category="test"
+subject_kinds=["custom"]
+[[workflow.step]]
+title="start"
+kind="trigger"
+ready_when="true"
+resources={vcpu=1}
+[[workflow.step]]
+title="done"
+kind="outcome"
+ready_when="steps.start.done"
+terminal={outcome="done"}
+"#,
+    );
+    let pools = scratch.join("pools");
+    boss_testing::create_dir(&pools);
+    boss_testing::write_file(
+        &pools.join("fixture:refused.toml"),
+        "[[pool]]\nname='fixture:refused'\nversion=1\nstatus='active'\n\
+         unit='changed without a version'\nkind='flow'\ncapacity={state='unknown'}\n",
+    );
+    boss_testing::write_file(
+        &pools.join("vcpu.toml"),
+        "[[pool]]\nname='vcpu'\nversion=1\nstatus='active'\n\
+         unit='slot'\nkind='flow'\ncapacity={state='unknown'}\n",
+    );
+    let cadence = scratch.join("cadence");
+    boss_testing::create_dir(&cadence);
+    boss_testing::write_file(
+        &cadence.join("fixture-after-a-refusal.toml"),
+        "[[cadence_rule]]\nname='fixture-after-a-refusal'\nversion=1\nstatus='active'\n\
+         verb='run'\nbasis='clock'\nat_times=['06:05']\n",
+    );
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_boss-platform-workflow-seed"))
+        .env("BOSS_POSTGRES_URL", db.url())
+        .arg("--seed-path")
+        .arg(&workflow)
+        .arg("--pools-path")
+        .arg(&pools)
+        .arg("--cadence-path")
+        .arg(&cadence)
+        .output()
+        .await
+        .expect("actual seed executable");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    print!("{stdout}");
+    eprint!("{stderr}");
+    assert!(
+        !output.status.success(),
+        "a refused bundle is a failed seed: {stderr}"
+    );
+    assert!(
+        stderr.contains("fixture:refused") && stderr.contains("[pools]"),
+        "the verdict names the refused bundle and its row: {stderr}"
+    );
+    assert!(
+        stderr.contains("[workflows]") && stderr.contains("WITHHELD because [pools]"),
+        "the verdict names the workflow bundle as withheld, and why: {stderr}"
+    );
+    assert!(
+        stderr.contains(NOT_SEEDED_VERDICT),
+        "the verdict opens with the words init.sh quotes: {stderr}"
+    );
+    let init =
+        std::fs::read_to_string(boss_testing::repo_root().join("infra/oss-quickstart/init.sh"))
+            .expect("init.sh");
+    assert!(
+        init.contains(NOT_SEEDED_VERDICT),
+        "init.sh tells this verdict from a whole-run refusal by quoting its words"
+    );
+    let billed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM workflows \
+         WHERE kind='billed-against-a-refused-pool' AND status='active'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("workflow rows");
+    assert_eq!(
+        billed, 0,
+        "a bill naming a pool the refused bundle withheld is not published"
+    );
+    let carried_on: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM cadence_rules \
+         WHERE name='fixture-after-a-refusal' AND status='active'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("cadence rows");
+    assert_eq!(
+        carried_on, 1,
+        "a bundle not judged against the pools is still seeded after their refusal"
+    );
+}
+
 /// Factory taxonomy M3 (item 0a78f8f8): the seed judges a step's
 /// `role:<slug>` executor against the live Class registry before any
 /// publish — the employee ROLE codes, not departments or statuses that

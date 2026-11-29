@@ -70,7 +70,17 @@ struct Live {
     /// (backlog e14a472d): the node's disks may hold a dev-build
     /// worker's replica.
     longhorn_tag: bool,
+    /// `machine.install.diskSelector.model` beside the kernel name every
+    /// fixture's `install.disk` carries (design ae40927c, backlog
+    /// 25d682bd): the install disk chosen by what it is.
+    install_model: Option<&'static str>,
 }
+
+/// The model design ae40927c selects w-1's install disk by, exact: its
+/// two 1 TB NVMe disks are 1000204886016 bytes each, so only the model
+/// tells the Samsung system disk from the Kingston, and it matches
+/// exactly one disk (talos-get fb14b652, 2026-10-31T04:50Z).
+const W1_INSTALL_MODEL: &str = "Samsung SSD 980 PRO 1TB";
 
 /// The Longhorn tag every worker declares, as Talos prints the
 /// annotation: a JSON list in a single-quoted YAML string.
@@ -192,6 +202,10 @@ fn machine_section(live: &Live) -> String {
     s.push_str("        install:\n");
     s.push_str("            disk: /dev/nvme0n1\n");
     s.push_str("            wipe: false\n");
+    if let Some(model) = live.install_model {
+        s.push_str("            diskSelector:\n");
+        s.push_str(&format!("                model: {model}\n"));
+    }
     if live.seed_file_copies > 0 {
         s.push_str("        files:\n");
         for _ in 0..live.seed_file_copies {
@@ -317,6 +331,7 @@ fn w1_as_found() -> Live {
         gate_volume: None,
         scratch_volume: None,
         longhorn_tag: false,
+        install_model: None,
     }
 }
 
@@ -324,7 +339,8 @@ fn w1_as_found() -> Live {
 /// gate volume (52ea56ac), the image-GC pair (67e98635) and removed the
 /// doubled seed file entry. No /var/mnt/gate kubelet mount: review
 /// a79746c6 withdrew it. The Longhorn tag (e14a472d) is declared too,
-/// and the Kingston's scratch volume (46328c3a).
+/// the Kingston's scratch volume (46328c3a) and the install disk by
+/// model (25d682bd).
 fn w1_as_declared() -> Live {
     Live {
         seed_file_copies: 1,
@@ -332,6 +348,7 @@ fn w1_as_declared() -> Live {
         gate_volume: Some(GATE_SELECTOR),
         scratch_volume: Some(SCRATCH_SELECTOR),
         longhorn_tag: true,
+        install_model: Some(W1_INSTALL_MODEL),
         ..w1_as_found()
     }
 }
@@ -343,11 +360,12 @@ fn w1_as_declared() -> Live {
 fn w1_before_the_gc_pair() -> Live {
     Live {
         gate_volume: Some(GATE_SELECTOR),
-        // Not live on 2026-10-19 either — declared later, for e14a472d
-        // and 46328c3a — and set here so each case on this fixture
-        // isolates the GC pair.
+        // Not live on 2026-10-19 either — declared later, for e14a472d,
+        // 46328c3a and 25d682bd — and set here so each case on this
+        // fixture isolates the GC pair.
         scratch_volume: Some(SCRATCH_SELECTOR),
         longhorn_tag: true,
+        install_model: Some(W1_INSTALL_MODEL),
         ..w1_as_found()
     }
 }
@@ -454,8 +472,8 @@ fn w1_deduped_equals_the_declaration_and_exits_0() {
     );
     assert_eq!(
         lines_with(&out, "MATCH").len(),
-        8,
-        "file, the seed mount, the two GC keys, mirror, the Longhorn tag, the gate and scratch volumes:\n{t}"
+        9,
+        "file, the seed mount, the two GC keys, mirror, the Longhorn tag, the install model, the gate and scratch volumes:\n{t}"
     );
     assert!(
         t.contains("MATCH      UserVolumeConfig[gate]"),
@@ -479,7 +497,7 @@ fn the_stored_config_reads_like_the_resource_and_finds_the_gate_volume() {
     let out = run(&["w-1"], &raw_config(&w1_as_declared()), None, None);
     let t = text(&out);
     assert_eq!(code(&out), 0, "{t}");
-    assert_eq!(lines_with(&out, "MATCH").len(), 8, "{t}");
+    assert_eq!(lines_with(&out, "MATCH").len(), 9, "{t}");
     assert!(t.contains("MATCH      UserVolumeConfig[gate]"), "{t}");
     assert!(t.contains("MATCH      UserVolumeConfig[scratch]"), "{t}");
     assert!(t.contains("id=(raw)"), "says which document it read:\n{t}");
@@ -503,7 +521,7 @@ fn before_the_apply_the_gate_volume_reads_absent() {
             .any(|l| l.contains("UserVolumeConfig[gate]") && l.contains("500u * GB")),
         "ABSENT prints the declared document:\n{t}"
     );
-    assert_eq!(lines_with(&out, "MATCH").len(), 7, "{t}");
+    assert_eq!(lines_with(&out, "MATCH").len(), 8, "{t}");
     assert_eq!(code(&out), 1, "{t}");
 }
 
@@ -527,7 +545,7 @@ fn before_its_converge_the_scratch_volume_reads_absent_and_narrows_to_itself() {
             && absent[0].contains("KINGSTON SNV3S1000G"),
         "ABSENT prints the declared document:\n{t}"
     );
-    assert_eq!(lines_with(&out, "MATCH").len(), 7, "{t}");
+    assert_eq!(lines_with(&out, "MATCH").len(), 8, "{t}");
     assert_eq!(code(&out), 1, "{t}");
 
     let out = run(
@@ -875,6 +893,7 @@ fn absent_prints_only_the_declared_entries_absent_live_in_canonical_form() {
         "    extraMounts:\n      - destination: /var/local/gate-seed\n",
         "    extraConfig:\n      imageGCHighThresholdPercent: ",
         "  nodeAnnotations:\n    node.longhorn.io/default-node-tags: '[\"dev-build\"]'\n",
+        "  install:\n    diskSelector:\n      model: Samsung SSD 980 PRO 1TB\n",
         "\n---\napiVersion: v1alpha1\nkind: UserVolumeConfig\nname: gate\n",
         "\n---\napiVersion: v1alpha1\nkind: UserVolumeConfig\nname: scratch\n",
     ] {
@@ -909,7 +928,7 @@ fn absent_prints_only_the_declared_entries_absent_live_in_canonical_form() {
         None,
     );
     assert!(
-        lines_with(&narrowed, "MATCH").is_empty() && lines_with(&narrowed, "ABSENT").len() == 7,
+        lines_with(&narrowed, "MATCH").is_empty() && lines_with(&narrowed, "ABSENT").len() == 8,
         "read against the same node, every entry of the fragment is ABSENT: {}",
         text(&narrowed)
     );
@@ -1242,7 +1261,9 @@ fn only_read_classes_judges_the_declaration_alone_and_names_what_it_cannot_read(
     let t = text(&out);
     assert_eq!(code(&out), 3, "{t}");
     let unread = lines_with(&out, "UNREAD");
-    for want in ["machine.install", "machine.kubelet.image", "cluster"] {
+    // machine.install is walked into since its diskSelector became a
+    // class (backlog 25d682bd), so the kernel name is named by its key.
+    for want in ["machine.install.disk", "machine.kubelet.image", "cluster"] {
         assert!(
             unread.iter().any(|l| l.contains(&format!(" {want} "))),
             "names {want}:\n{t}"
@@ -2036,4 +2057,543 @@ fn only_read_classes_admits_the_longhorn_tag_annotation_and_no_other() {
         unread[0].contains(" machine.nodeAnnotations.node.longhorn.io/default-disks-config "),
         "{t}"
     );
+}
+
+/// THE INSTALL DISK IS A CONVERGED ENTRY (design ae40927c, backlog
+/// 25d682bd). w-1's install section names a kernel device, and its two
+/// 1 TB NVMe disks renumber like the forge's did on 2026-09-21, so a
+/// reinstall could take the gate's disk. The selector by model is a
+/// sixth class: ABSENT on w-1 as it runs (the kernel name alone), and
+/// narrowed to itself, so node-converge adds the selector and touches
+/// nothing live; MATCH once applied; and a selector naming another
+/// model is DRIFT naming both, never a match.
+#[test]
+fn w1s_install_selector_reads_absent_then_match_and_narrows_to_itself() {
+    let before = Live {
+        install_model: None,
+        ..w1_as_declared()
+    };
+    let out = run(&["w-1"], &live_yaml("10.20.0.14", &before), None, None);
+    let t = text(&out);
+    assert_eq!(code(&out), 1, "{t}");
+    let absent = lines_with(&out, "ABSENT");
+    assert_eq!(absent.len(), 1, "{t}");
+    assert!(
+        absent[0].contains("machine.install.diskSelector.model")
+            && absent[0].contains(W1_INSTALL_MODEL),
+        "ABSENT names the selector and its declared model:\n{t}"
+    );
+
+    let out = run(
+        &["--absent", "w-1"],
+        &live_yaml("10.20.0.14", &before),
+        None,
+        None,
+    );
+    let t = text(&out);
+    assert_eq!(code(&out), 0, "{t}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("machine:\n  install:\n    diskSelector:\n      model: {W1_INSTALL_MODEL}\n"),
+        "the narrowed patch is the selector alone — never the kernel name, wipe or image:\n{t}"
+    );
+
+    let out = run(
+        &["w-1"],
+        &live_yaml("10.20.0.14", &w1_as_declared()),
+        None,
+        None,
+    );
+    let t = text(&out);
+    assert_eq!(code(&out), 0, "{t}");
+    assert!(
+        t.contains("MATCH      machine.install.diskSelector.model"),
+        "{t}"
+    );
+
+    let kingston = Live {
+        install_model: Some("KINGSTON SNV3S1000G"),
+        ..w1_as_declared()
+    };
+    let out = run(&["w-1"], &live_yaml("10.20.0.14", &kingston), None, None);
+    let t = text(&out);
+    assert_eq!(code(&out), 1, "{t}");
+    let drift = lines_with(&out, "DRIFT");
+    assert_eq!(drift.len(), 1, "{t}");
+    assert!(
+        drift[0].contains(W1_INSTALL_MODEL) && drift[0].contains("KINGSTON SNV3S1000G"),
+        "both models printed:\n{t}"
+    );
+}
+
+/// ONE SELECTOR FIELD, EXACT (design ae40927c). Under
+/// machine.install.diskSelector a converge may write `model` alone:
+/// `size`, `type` and `busPath` match both of w-1's 1 TB NVMe disks or
+/// renumber, a serial or wwid is an identity the decision keeps out of
+/// the tree, and Talos matches `model` as a glob, so a model carrying a
+/// glob character could match a second disk. A model that matches
+/// nothing makes the install refuse rather than guess. The rest of the
+/// install section — the kernel name, wipe, the image — stays outside
+/// every class, so no converge writes it.
+#[test]
+fn only_read_classes_admits_an_install_selector_by_exact_model_alone() {
+    let dir = scratch("only-the-install-model");
+    std::fs::create_dir_all(&dir).unwrap();
+    let selector = |fields: &str| format!("machine:\n  install:\n    diskSelector:\n{fields}");
+    std::fs::write(
+        dir.join("ok.yaml"),
+        selector(&format!("      model: {W1_INSTALL_MODEL}\n")),
+    )
+    .unwrap();
+    let out = run(&["--only-read-classes", "ok"], "", Some(&dir), None);
+    assert_eq!(code(&out), 0, "{}", text(&out));
+
+    for (case, fields, unread) in [
+        (
+            "size",
+            "      model: SSDSC2BB480G7R\n      size: 480GB\n",
+            "machine.install.diskSelector.size",
+        ),
+        (
+            "type",
+            "      model: SSDSC2BB480G7R\n      type: ssd\n",
+            "machine.install.diskSelector.type",
+        ),
+        (
+            "bus",
+            "      busPath: /pci0000:00/0000:00:1d.0\n",
+            "machine.install.diskSelector.busPath",
+        ),
+        (
+            "serial",
+            "      serial: S5GXNX0R000000\n",
+            "machine.install.diskSelector.serial",
+        ),
+        (
+            "wwid",
+            "      wwid: eui.0000000000000001\n",
+            "machine.install.diskSelector.wwid",
+        ),
+    ] {
+        std::fs::write(dir.join(format!("{case}.yaml")), selector(fields)).unwrap();
+        let out = run(&["--only-read-classes", case], "", Some(&dir), None);
+        let t = text(&out);
+        assert_eq!(code(&out), 3, "{case}: {t}");
+        assert!(
+            lines_with(&out, "UNREAD")
+                .iter()
+                .any(|l| l.contains(&format!(" {unread} "))),
+            "{case} names {unread}:\n{t}"
+        );
+    }
+    for (case, model) in [
+        ("glob-star", "'Samsung SSD 980*'"),
+        ("glob-mark", "'Samsung SSD 98? PRO 1TB'"),
+        ("glob-class", "'[SK]*'"),
+    ] {
+        std::fs::write(
+            dir.join(format!("{case}.yaml")),
+            selector(&format!("      model: {model}\n")),
+        )
+        .unwrap();
+        let out = run(&["--only-read-classes", case], "", Some(&dir), None);
+        let t = text(&out);
+        assert_eq!(code(&out), 3, "{case}: {t}");
+        let refused = lines_with(&out, "REFUSED");
+        assert_eq!(refused.len(), 1, "{case}: {t}");
+        assert!(
+            refused[0].contains(" machine.install.diskSelector.model ")
+                && refused[0].contains("exact"),
+            "{case}: {t}"
+        );
+    }
+    // A selector with no model selects by nothing this door admits.
+    std::fs::write(
+        dir.join("none.yaml"),
+        "machine:\n  install:\n    diskSelector: x\n",
+    )
+    .unwrap();
+    let out = run(&["--only-read-classes", "none"], "", Some(&dir), None);
+    assert_eq!(code(&out), 3, "{}", text(&out));
+    // The install section's other keys are no class: the kernel name, a
+    // wipe and an image are UNREAD whatever selector stands beside them.
+    std::fs::write(
+        dir.join("disk.yaml"),
+        format!(
+            "machine:\n  install:\n    disk: /dev/nvme0n1\n    wipe: true\n    image: x\n    diskSelector:\n      model: {W1_INSTALL_MODEL}\n"
+        ),
+    )
+    .unwrap();
+    let out = run(&["--only-read-classes", "disk"], "", Some(&dir), None);
+    let t = text(&out);
+    assert_eq!(code(&out), 3, "{t}");
+    let unread = lines_with(&out, "UNREAD");
+    for want in [
+        "machine.install.disk",
+        "machine.install.wipe",
+        "machine.install.image",
+    ] {
+        assert!(
+            unread.iter().any(|l| l.contains(&format!(" {want} "))),
+            "names {want}:\n{t}"
+        );
+    }
+    assert_eq!(unread.len(), 3, "{t}");
+}
+
+/// EVERY NODE WITH A SECOND DISK DECLARES ITS INSTALL DISK BY MODEL
+/// (design ae40927c: "any node fitted with a second disk gets its install
+/// selector declared in the same car"). The estate registry is the
+/// source of truth for a node's drives (infra/estate/estate.toml), so a
+/// node it lists with more than one disk has a declaration whose
+/// machine.install.diskSelector names exactly one `model`, and that
+/// model is one of the node's declared drives and no other — two drives
+/// of one model would make the selector match both. w-1's is the model
+/// the design measured. A drive fitted later without a selector here
+/// fails this pin, naming the node.
+#[test]
+fn every_node_with_a_second_disk_declares_its_install_disk_by_model() {
+    let path = repo_root().join("infra/estate/estate.toml");
+    let estate: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let mut checked = Vec::new();
+    for n in estate["node"].as_array().expect("[[node]] tables") {
+        let Some(id) = n["id"].as_str() else { continue };
+        if !n["role"].as_str().is_some_and(|r| r.starts_with("talos-")) {
+            continue;
+        }
+        let models: Vec<&str> = n
+            .get("disks")
+            .and_then(|d| d.as_array())
+            .map(|d| d.iter().filter_map(|x| x["model"].as_str()).collect())
+            .unwrap_or_default();
+        if models.len() < 2 {
+            continue;
+        }
+        let body = std::fs::read_to_string(patches_dir().join(format!("{id}.yaml"))).unwrap();
+        let machine = body.split("\n---\n").next().unwrap_or_default();
+        let declared: Vec<&str> = machine
+            .split("\n  install:\n    diskSelector:\n")
+            .nth(1)
+            .map(|rest| {
+                rest.lines()
+                    .take_while(|l| l.starts_with("      "))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let model = match declared.as_slice() {
+            [one] => one.trim().strip_prefix("model: ").unwrap_or_else(|| {
+                panic!("{id}: the install selector names its model alone: {one:?}")
+            }),
+            _ => panic!(
+                "{id}: the estate registry lists {} drives ({models:?}), so {id}.yaml \
+                 declares machine.install.diskSelector with one model: {declared:?}",
+                models.len()
+            ),
+        };
+        assert_eq!(
+            models.iter().filter(|m| **m == model).count(),
+            1,
+            "{id}: the install model {model:?} is exactly one of its drives: {models:?}"
+        );
+        let out = run(&["--only-read-classes", id], "", None, None);
+        assert_eq!(code(&out), 0, "{id}: {}", text(&out));
+        checked.push((id.to_string(), model.to_string()));
+    }
+    // Control: a reader that found no multi-disk node would pass the loop.
+    assert!(
+        checked
+            .iter()
+            .any(|(id, model)| id == "w-1" && model == W1_INSTALL_MODEL),
+        "w-1 is a multi-disk node, selected by the decided model: {checked:?}"
+    );
+}
+
+/// A DECLARED NULL IS DECLARED (review 5948916a). `diskSelector:` with
+/// no value is a present key holding null, and the class door read it as
+/// a missing one: unread_paths stops at the class, the field check and
+/// the model check both saw None and returned nothing, so `--only-read-
+/// classes` admitted it, alone and beside an ordinary image-GC entry,
+/// though it names no exact model. node-converge treats that door as its
+/// authorization boundary, so a null selector rode the class contract
+/// "the exact model alone" while declaring no model at all. A present
+/// selector must be a mapping holding exactly a nonempty exact `model`;
+/// a declaration with no install section at all is still admitted, so a
+/// missing path and a present null are told apart.
+#[test]
+fn only_read_classes_refuses_a_present_install_selector_without_an_exact_model() {
+    let dir = scratch("install-selector-null");
+    std::fs::create_dir_all(&dir).unwrap();
+    const GC: &str = "  kubelet:\n    extraConfig:\n      imageGCHighThresholdPercent: 50\n";
+    let write =
+        |case: &str, body: String| std::fs::write(dir.join(format!("{case}.yaml")), body).unwrap();
+
+    // Controls: an ordinary GC entry alone, and beside the exact model.
+    write("gc", format!("machine:\n{GC}"));
+    write(
+        "exact-gc",
+        format!("machine:\n  install:\n    diskSelector:\n      model: {W1_INSTALL_MODEL}\n{GC}"),
+    );
+    for case in ["gc", "exact-gc"] {
+        let out = run(&["--only-read-classes", case], "", Some(&dir), None);
+        assert_eq!(code(&out), 0, "{case}: {}", text(&out));
+    }
+
+    // A null selector, alone and riding beside the admitted GC entry.
+    write(
+        "null",
+        "machine:\n  install:\n    diskSelector:\n".to_string(),
+    );
+    write(
+        "null-gc",
+        format!("machine:\n  install:\n    diskSelector:\n{GC}"),
+    );
+    for case in ["null", "null-gc"] {
+        let out = run(&["--only-read-classes", case], "", Some(&dir), None);
+        let t = text(&out);
+        assert_eq!(code(&out), 3, "{case}: {t}");
+        assert!(
+            lines_with(&out, "UNREAD")
+                .iter()
+                .any(|l| l.contains(" machine.install.diskSelector ") && l.contains("null")),
+            "{case} names the null selector:\n{t}"
+        );
+        assert!(
+            !t.contains("every declared entry is in a class this check reads"),
+            "{case}: {t}"
+        );
+    }
+
+    // A selector whose model is null or empty selects by nothing exact.
+    for (case, line) in [
+        ("model-null", "      model:\n"),
+        ("model-empty", "      model: ''\n"),
+    ] {
+        write(
+            case,
+            format!("machine:\n  install:\n    diskSelector:\n{line}{GC}"),
+        );
+        let out = run(&["--only-read-classes", case], "", Some(&dir), None);
+        let t = text(&out);
+        assert_eq!(code(&out), 3, "{case}: {t}");
+        assert!(
+            lines_with(&out, "REFUSED")
+                .iter()
+                .any(|l| l.contains(" machine.install.diskSelector.model ")),
+            "{case}: {t}"
+        );
+    }
+
+    // A selector of other fields and no model is refused for the missing
+    // model too, not only for the field it carries instead.
+    write(
+        "no-model",
+        "machine:\n  install:\n    diskSelector:\n      size: 1TB\n".to_string(),
+    );
+    let out = run(&["--only-read-classes", "no-model"], "", Some(&dir), None);
+    let t = text(&out);
+    assert_eq!(code(&out), 3, "{t}");
+    assert!(
+        lines_with(&out, "REFUSED")
+            .iter()
+            .any(|l| l.contains(" machine.install.diskSelector.model ")
+                && l.contains("declares no model")),
+        "{t}"
+    );
+}
+
+/// THE COMPARATOR READS A DECLARED NULL AS DECLARED (review 5948916a).
+/// compare_map turned the declared `diskSelector:` null into an empty
+/// map, so against a w-1 whose live selector names the Samsung and whose
+/// GC entry matches it printed the model UNDECLARED and summed up "every
+/// declared entry matches" with exit 0 — certifying a declared operation
+/// it had silently dropped. A declared null under a read class is no
+/// entry the read-back can prove: the comparison refuses (exit 2), in
+/// both the plain and the --absent mode. Control: the same live config
+/// against the exact model matches, so the refusal is the null's.
+#[test]
+fn a_declared_null_install_selector_is_refused_never_compared_as_absent() {
+    let dir = scratch("install-selector-null-compare");
+    std::fs::create_dir_all(&dir).unwrap();
+    const GC: &str = "  kubelet:\n    extraConfig:\n      imageGCHighThresholdPercent: 50\n      imageGCLowThresholdPercent: 40\n";
+    let live = Live {
+        hostname: Some("w-1"),
+        image_gc: Some((50, 40)),
+        install_model: Some(W1_INSTALL_MODEL),
+        ..Live::default()
+    };
+    let live = live_yaml("10.20.0.14", &live);
+
+    std::fs::write(
+        dir.join("w-1.yaml"),
+        format!("machine:\n  install:\n    diskSelector:\n      model: {W1_INSTALL_MODEL}\n{GC}"),
+    )
+    .unwrap();
+    let out = run(&["w-1"], &live, Some(&dir), None);
+    let t = text(&out);
+    assert_eq!(code(&out), 0, "control: {t}");
+    assert_eq!(lines_with(&out, "MATCH").len(), 3, "control: {t}");
+
+    std::fs::write(
+        dir.join("w-1.yaml"),
+        format!("machine:\n  install:\n    diskSelector:\n{GC}"),
+    )
+    .unwrap();
+    for args in [&["w-1"][..], &["--absent", "w-1"][..]] {
+        let out = run(args, &live, Some(&dir), None);
+        let t = text(&out);
+        assert_eq!(code(&out), 2, "{args:?}: {t}");
+        assert!(
+            t.contains("cannot compare") && t.contains("machine.install.diskSelector"),
+            "{args:?} names the null selector:\n{t}"
+        );
+        assert!(
+            !t.contains("every declared entry matches")
+                && lines_with(&out, "UNDECLARED").is_empty(),
+            "{args:?}: never a clean verdict beside the dropped selector:\n{t}"
+        );
+    }
+}
+
+/// A RETAINED LIVE SELECTOR FIELD IS DRIFT, NEVER A MATCH (review
+/// d97c162a, finding 1). Talos selects the install disk by EVERY field
+/// its diskSelector carries, so a live `size: 2TB` beside the declared
+/// model changes which disk an install takes. compare_map read that
+/// extra field UNDECLARED, which is no failure, and against the exact
+/// model summed up "every declared entry matches" with exit 0: a proof
+/// of the model field, not of the selector the node would install by.
+/// When the declaration carries the selector, a live field it does not
+/// name is DRIFT — a hard finding, so node-converge's narrow() refuses
+/// it and the live selector is left as found for an explicit repair.
+/// Controls: the exact model alone matches (exit 0), and a declaration
+/// that carries no install selector still reads the same live fields
+/// UNDECLARED, so the hard verdict is the declared selector's alone.
+#[test]
+fn review_d97c162a_an_extra_live_install_selector_field_is_drift_never_a_match() {
+    let dir = scratch("install-selector-extra-live-field");
+    std::fs::create_dir_all(&dir).unwrap();
+    const GC: &str = "  kubelet:\n    extraConfig:\n      imageGCHighThresholdPercent: 50\n      imageGCLowThresholdPercent: 40\n";
+    let model_line = format!("                model: {W1_INSTALL_MODEL}\n");
+    // w-1's live selector with its model line replaced by `fields`.
+    let live = |fields: &str| -> String {
+        let exact = live_yaml(
+            "10.20.0.14",
+            &Live {
+                hostname: Some("w-1"),
+                image_gc: Some((50, 40)),
+                install_model: Some(W1_INSTALL_MODEL),
+                ..Live::default()
+            },
+        );
+        assert_eq!(exact.matches(&model_line).count(), 2, "{exact}");
+        exact.replace(&model_line, fields)
+    };
+    let with_size = format!("{model_line}                size: 2TB\n");
+    let size_only = "                size: 2TB\n";
+
+    std::fs::write(
+        dir.join("w-1.yaml"),
+        format!("machine:\n  install:\n    diskSelector:\n      model: {W1_INSTALL_MODEL}\n{GC}"),
+    )
+    .unwrap();
+
+    // Control: the exact model alone.
+    let out = run(&["w-1"], &live(&model_line), Some(&dir), None);
+    let t = text(&out);
+    assert_eq!(code(&out), 0, "control: {t}");
+    assert_eq!(lines_with(&out, "MATCH").len(), 3, "control: {t}");
+    assert!(lines_with(&out, "DRIFT").is_empty(), "control: {t}");
+
+    // The declared model, matching, beside a live size.
+    let out = run(&["w-1"], &live(&with_size), Some(&dir), None);
+    let t = text(&out);
+    assert_eq!(
+        code(&out),
+        1,
+        "an extra live selector field fails the read-back:\n{t}"
+    );
+    let drift = lines_with(&out, "DRIFT");
+    assert_eq!(drift.len(), 1, "{t}");
+    assert!(
+        drift[0].contains(" machine.install.diskSelector.size ") && drift[0].contains("2TB"),
+        "the DRIFT names the extra field and its live value:\n{t}"
+    );
+    assert!(
+        t.contains("MATCH      machine.install.diskSelector.model"),
+        "the model itself still reads MATCH:\n{t}"
+    );
+    assert!(
+        lines_with(&out, "UNDECLARED").is_empty() && !t.contains("every declared entry matches"),
+        "never UNDECLARED, never a clean verdict:\n{t}"
+    );
+
+    // The model not live at all, a size in its place: ABSENT and DRIFT.
+    let out = run(&["w-1"], &live(size_only), Some(&dir), None);
+    let t = text(&out);
+    assert_eq!(code(&out), 1, "{t}");
+    assert_eq!(lines_with(&out, "ABSENT").len(), 1, "{t}");
+    let drift = lines_with(&out, "DRIFT");
+    assert_eq!(drift.len(), 1, "{t}");
+    assert!(
+        drift[0].contains(" machine.install.diskSelector.size "),
+        "{t}"
+    );
+
+    // Control: a declaration with no install selector reads the same
+    // live fields UNDECLARED and passes.
+    std::fs::write(dir.join("w-1.yaml"), format!("machine:\n{GC}")).unwrap();
+    let out = run(&["w-1"], &live(&with_size), Some(&dir), None);
+    let t = text(&out);
+    assert_eq!(code(&out), 0, "control: {t}");
+    assert_eq!(lines_with(&out, "UNDECLARED").len(), 2, "control: {t}");
+    assert!(lines_with(&out, "DRIFT").is_empty(), "control: {t}");
+}
+
+#[test]
+fn an_add_only_patch_refuses_a_retained_install_selector_criterion() {
+    let dir = scratch("install-selector-patch-drift");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("w-3.yaml"),
+        "machine:\n  install:\n    diskSelector:\n      model: SSDSC2BB480G7R\n  kubelet:\n    extraConfig:\n      imageGCHighThresholdPercent: 50\n",
+    )
+    .unwrap();
+    let base = "machine:\n  network:\n    hostname: w-3\n";
+    let selector = "  install:\n    diskSelector:\n";
+    let model = "      model: SSDSC2BB480G7R\n";
+    let wwid = "      wwid: synthetic-hardware-identifier\n";
+
+    for fields in [wwid.to_owned(), format!("{model}{wwid}")] {
+        let live = format!("{base}{selector}{fields}");
+        let plain = run(&["w-3"], &live, Some(&dir), None);
+        assert_eq!(code(&plain), 1, "{}", text(&plain));
+        assert!(
+            text(&plain).contains("DRIFT      machine.install.diskSelector.wwid"),
+            "{}",
+            text(&plain)
+        );
+
+        let patch = run(&["--absent", "w-3"], &live, Some(&dir), None);
+        assert_eq!(code(&patch), 2, "{}", text(&patch));
+        assert!(patch.stdout.is_empty(), "{}", text(&patch));
+        let refusal = String::from_utf8_lossy(&patch.stderr);
+        assert!(
+            refusal.contains("machine.install.diskSelector"),
+            "{refusal}"
+        );
+        assert!(
+            !refusal.contains("synthetic-hardware-identifier"),
+            "{refusal}"
+        );
+    }
+
+    let patch = run(&["--absent", "w-3"], base, Some(&dir), None);
+    assert_eq!(code(&patch), 0, "{}", text(&patch));
+    assert!(String::from_utf8_lossy(&patch.stdout).contains(model.trim()));
+
+    let live = format!("{base}{selector}{model}");
+    let patch = run(&["--absent", "w-3"], &live, Some(&dir), None);
+    assert_eq!(code(&patch), 0, "{}", text(&patch));
+    let patch = String::from_utf8_lossy(&patch.stdout);
+    assert!(patch.contains("imageGCHighThresholdPercent: 50"), "{patch}");
+    assert!(!patch.contains("diskSelector"), "{patch}");
 }

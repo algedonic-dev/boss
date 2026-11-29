@@ -118,6 +118,7 @@
 use boss_core::calendar::Cadence;
 use boss_dispatcher::rules::helpers_inventory::PUBLISH_JOB_KIND;
 use boss_dispatcher::rules::registry::RawRule;
+use boss_expr::{Expr, UnaryOp, Value};
 
 /// The handler that opens a packet from a schedule. A clock rule whose
 /// `do` names anything else is not declaring that a packet of some
@@ -244,19 +245,27 @@ pub fn cadence_interval_minutes(c: Cadence) -> Option<i64> {
     })
 }
 
-/// A rule arg / guard argument that is a plain double-quoted string
-/// literal, unwrapped. Anything else (an identifier, a payload
-/// reference, a comparison) is `None` — it is computed per firing and
-/// has no fixed value this module may pretend to know.
+/// A rule arg that is a plain string literal, as the dispatcher reads
+/// it: through boss-expr's own parser, escapes decoded. Anything else
+/// (an identifier, a payload reference, a comparison, source that does
+/// not parse) is `None` — it is computed per firing and has no fixed
+/// value this module may pretend to know.
+///
+/// Until review 2cc8b1cd (2026-11-22) this stripped the quotes and
+/// decoded nothing, so `"line\nnext"` read as a backslash and an `n`
+/// where the clock fires a newline. The sweep only compared those
+/// values; `boss job early` FILES them, and a packet filed from the
+/// approximation differs from the one the rule files.
 pub fn string_literal(src: &str) -> Option<String> {
-    let t = src.trim();
-    let inner = t.strip_prefix('"')?.strip_suffix('"')?;
-    // A second quote inside would mean a concatenation or an escape this
-    // parser does not handle; refusing is the fail-closed answer.
-    if inner.contains('"') {
-        return None;
+    literal_of(&boss_expr::parse(src).ok()?)
+}
+
+/// The string a parsed expression is, when it is only a string literal.
+fn literal_of(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Literal(Value::String(s)) => Some(s.clone()),
+        _ => None,
     }
-    Some(inner.to_string())
 }
 
 /// Read one rule's `when` as the question it asks about open packets.
@@ -264,28 +273,37 @@ pub fn string_literal(src: &str) -> Option<String> {
 /// Knows exactly the two shipped dedup shapes, and says so when it does
 /// not know a third: `Guard::Unreadable` is a finding's worth of
 /// information, not a shrug.
+///
+/// The guard is parsed by the dispatcher's own parser, so a literal
+/// argument holding a comma or an escape is read as the clock reads it
+/// (review 2cc8b1cd), not split or kept raw by a text match.
 pub fn parse_guard(when: &str) -> Guard {
     let source = when.trim().to_string();
-    let Some(call) = source.strip_prefix("NOT ") else {
+    let Ok(Expr::UnaryOp(UnaryOp::Not, call)) = boss_expr::parse(&source) else {
         return Guard::Unreadable(source);
     };
-    if let Some([kind, subject]) = call_args(call.trim(), "open_job_exists").as_deref() {
-        return Guard::OpenPacket {
+    let Expr::FunctionCall(name, args) = *call else {
+        return Guard::Unreadable(source);
+    };
+    // `None` unless every argument is a plain string literal.
+    let Some(args) = args.iter().map(literal_of).collect::<Option<Vec<_>>>() else {
+        return Guard::Unreadable(source);
+    };
+    match (name.as_str(), args.as_slice()) {
+        ("open_job_exists", [kind, subject]) => Guard::OpenPacket {
             kind: kind.clone(),
             subject: subject.clone(),
             source,
-        };
-    }
-    // The publish helper's own question: one mirror, one open publish
-    // packet — keyed on the packet's SUBJECT, over a fixed kind.
-    if let Some([subject]) = call_args(call.trim(), "open_publish_exists").as_deref() {
-        return Guard::OpenPacket {
+        },
+        // The publish helper's own question: one mirror, one open publish
+        // packet — keyed on the packet's SUBJECT, over a fixed kind.
+        ("open_publish_exists", [subject]) => Guard::OpenPacket {
             kind: PUBLISH_JOB_KIND.to_string(),
             subject: subject.clone(),
             source,
-        };
+        },
+        _ => Guard::Unreadable(source),
     }
-    Guard::Unreadable(source)
 }
 
 /// What an author must do about a guard [`parse_guard`] could not read
@@ -318,17 +336,6 @@ pub fn unreadable_guard_repair(rule: &str, guard: &str) -> String {
          day — or stop presenting a literal identity the roster reads as a declaration.\n  \
          Weakening the sweep is not a third repair (backlog fbcac8b4)."
     )
-}
-
-/// `name("a", "b")` → `["a", "b"]`, and `None` unless every argument is
-/// a plain string literal.
-fn call_args(src: &str, name: &str) -> Option<Vec<String>> {
-    let inner = src
-        .strip_prefix(name)?
-        .trim_start()
-        .strip_prefix('(')?
-        .strip_suffix(')')?;
-    inner.split(',').map(string_literal).collect()
 }
 
 /// THE derivation: the cadences the enforced rules declare, plus every
@@ -734,5 +741,38 @@ mod tests {
         assert_eq!(string_literal(r#"  "a"  "#), Some("a".to_string()));
         assert_eq!(string_literal("path"), None);
         assert_eq!(string_literal(r#""a" + "b""#), None);
+    }
+
+    /// A literal reads as the dispatcher's parser decodes it, escapes
+    /// and all — the value the rule fires, not its source text (review
+    /// 2cc8b1cd on `boss job early`, which files from this reading).
+    #[test]
+    fn a_literal_reads_with_the_dsls_own_escapes() {
+        assert_eq!(string_literal(r#""line\nnext""#), Some("line\nnext".into()));
+        assert_eq!(string_literal(r#""a\"b""#), Some("a\"b".into()));
+        assert_eq!(
+            string_literal(r#""github\-mirror""#),
+            Some("github-mirror".into())
+        );
+        assert_eq!(string_literal(r#""unterminated"#), None);
+    }
+
+    /// The guard is read as the dispatcher parses it, so a literal
+    /// holding a comma or an escape asks the question the clock asks.
+    #[test]
+    fn a_guard_literal_reads_with_the_dsls_own_parse() {
+        assert_eq!(
+            parse_guard(r#"NOT open_job_exists("a, b", "mirror\-x")"#),
+            Guard::OpenPacket {
+                kind: "a, b".into(),
+                subject: "mirror-x".into(),
+                source: r#"NOT open_job_exists("a, b", "mirror\-x")"#.into(),
+            }
+        );
+        assert_eq!(
+            parse_guard(r#"NOT open_job_exists("a", "b") AND x"#),
+            Guard::Unreadable(r#"NOT open_job_exists("a", "b") AND x"#.into()),
+            "a compound guard is not the one question"
+        );
     }
 }

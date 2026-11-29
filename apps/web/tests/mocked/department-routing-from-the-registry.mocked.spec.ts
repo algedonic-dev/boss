@@ -73,12 +73,12 @@ test('a page owned by a department this instance does not have is not found, wit
   await expect(page.getByText('Sales is not a department on this instance')).toBeVisible();
   await expect(page.locator('code', { hasText: '/watchlist' })).toBeVisible();
   const back = page.getByRole('link', { name: 'Back to Home' });
-  await expect(back).toHaveAttribute('href', '/');
+  await expect(back).toHaveAttribute('href', '/me');
   // Never the module-off notice, and never the watchlist.
   await expect(page.getByText('Not enabled for this tenant')).toHaveCount(0);
   await expect(page.getByText('Churn watchlist')).toHaveCount(0);
   // No department is shown as the reader's place: the bar stands at the
-  // company root, where the door leads.
+  // company root. The explicit Home door leads to the person's /me.
   await expect(page.locator('.perspective-tabs [aria-current="page"]')).toHaveAttribute('data-trail-stop', 'company');
 });
 

@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import {
   DECIDED_STATION,
   FALLBACK_HEADER,
@@ -30,14 +31,14 @@ function packet(over: Partial<QueuePacket>): QueuePacket {
 describe('pageHeader', () => {
   test('renders the header the station row declares', () => {
     const lens: StationLens = {
-      eyebrow: 'IT · Design review',
-      title: 'Design review',
-      subtitle: 'Open questions and ADRs',
+      eyebrow: 'Design station',
+      title: 'Decided designs',
+      subtitle: 'Designs being folded or settled',
     };
     expect(pageHeader(lens)).toEqual({
-      eyebrow: 'IT · Design review',
-      title: 'Design review',
-      subtitle: 'Open questions and ADRs',
+      eyebrow: 'Design station',
+      title: 'Decided designs',
+      subtitle: 'Designs being folded or settled',
     });
   });
 
@@ -47,9 +48,20 @@ describe('pageHeader', () => {
     expect(pageHeader(null)).toEqual(FALLBACK_HEADER);
   });
 
-  test('the fallback names the IT department, not the retired System Model', () => {
-    // /system became /it on 2026-08-31; the /it/kb twin is 839a7f0f.
-    expect(FALLBACK_HEADER.eyebrow).toBe('IT · Design review');
+  test('the fallback names the Design station and describes the queue', () => {
+    expect(pageHeader(undefined)).toEqual({
+      eyebrow: 'Design station',
+      title: 'Design review',
+      subtitle: 'Design documents waiting for review',
+    });
+  });
+
+  test.each(['design-review', 'design-decided'])('%s names the same station in its lens', (name) => {
+    const file = new URL(`../../../../../infra/platform/stations/${name}.toml`, import.meta.url);
+    const { station } = Bun.TOML.parse(readFileSync(file, 'utf8')) as {
+      station: ReadonlyArray<{ lens: StationLens }>;
+    };
+    expect(station.map(({ lens }) => pageHeader(lens).eyebrow)).toEqual(['Design station']);
   });
 
   test('a blank title is treated as undeclared, not as an empty heading', () => {

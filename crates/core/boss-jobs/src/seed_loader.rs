@@ -424,6 +424,78 @@ pub fn parse_workflows(
     Ok(specs)
 }
 
+/// The declaration at one side of a platform workflow change. `owner`
+/// is the station named in that source, before any registry resolution.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AuthoredWorkflowVersion {
+    pub path: String,
+    pub kind: String,
+    pub owner: String,
+    pub content_sha256: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct AuthoredWorkflowChange {
+    pub before: Option<AuthoredWorkflowVersion>,
+    pub after: Option<AuthoredWorkflowVersion>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AuthoredWorkflowScopeError {
+    #[error("parsing {0}: expected a platform workflow kind file")]
+    InvalidPath(String),
+    #[error("parsing {0}: expected one workflow matching the file's kind")]
+    KindMismatch(String),
+    #[error("parsing {0}: workflow has no explicit owner station")]
+    InvalidOwner(String),
+    #[error("parsing platform workflow scope: no changed workflow declaration")]
+    NoChange,
+    #[error(transparent)]
+    InvalidDeclaration(#[from] SeedLoaderError),
+}
+
+/// Read the declarations on either side of one verified platform workflow
+/// diff entry (design 52b65a31). The caller supplies the path and exact text
+/// from the frozen base and head. An absent side means the diff established
+/// an addition or removal. Unreadable source must remain unknown upstream.
+/// This evidence needs the repository, commit and publication checks before
+/// it can be used for readiness. In particular, an old declaration carries
+/// its old owner even when the active registry has a different owner today.
+pub fn platform_workflow_scope(
+    before: Option<(&str, &str)>,
+    after: Option<(&str, &str)>,
+) -> Result<AuthoredWorkflowChange, AuthoredWorkflowScopeError> {
+    let read = |(path, text): (&str, &str)| {
+        use sha2::{Digest, Sha256};
+
+        let expected = path
+            .strip_prefix("infra/platform/workflows/")
+            .and_then(|name| name.strip_suffix(".toml"))
+            .filter(|name| !name.is_empty() && !name.contains('/'))
+            .ok_or_else(|| AuthoredWorkflowScopeError::InvalidPath(path.into()))?;
+        let specs = parse_workflows(text, "platform", path)?;
+        let spec = match specs.as_slice() {
+            [spec] if spec.kind == expected => spec,
+            _ => return Err(AuthoredWorkflowScopeError::KindMismatch(path.into())),
+        };
+        let owner = crate::station_tree::protocol_owner(spec)
+            .filter(|owner| !owner.is_empty() && owner.trim() == *owner)
+            .ok_or_else(|| AuthoredWorkflowScopeError::InvalidOwner(path.into()))?;
+        Ok(AuthoredWorkflowVersion {
+            path: path.into(),
+            kind: spec.kind.clone(),
+            owner: owner.into(),
+            content_sha256: hex::encode(Sha256::digest(text.as_bytes())),
+        })
+    };
+    let before = before.map(read).transpose()?;
+    let after = after.map(read).transpose()?;
+    if before == after {
+        return Err(AuthoredWorkflowScopeError::NoChange);
+    }
+    Ok(AuthoredWorkflowChange { before, after })
+}
+
 fn workflow_toml_to_spec(
     toml: WorkflowToml,
     default_owner: &str,
@@ -562,7 +634,8 @@ struct StationToml {
     edges: Vec<String>,
     /// The station tree (T2 of design 4b27a65a, backlog 3f58c823): the
     /// row's stable id, the id of the station it stands in, its mode,
-    /// seats, machines and what it holds from its parent. The seed judges
+    /// seats and what it holds from its parent (its machines are the automation
+    /// rows that name it, backlog 096a4354). The seed judges
     /// the tree they make across the bundle before any publish
     /// ([`crate::station_tree::validate_station_tree`]).
     #[serde(default)]
@@ -573,8 +646,6 @@ struct StationToml {
     mode: Option<crate::stations::StationMode>,
     #[serde(default)]
     capacity: Option<i32>,
-    #[serde(default)]
-    machines: Vec<String>,
     #[serde(default)]
     allocation: std::collections::BTreeMap<String, crate::resources::Quantity>,
     /// The most it borrows of each pool from its parent (backlog 30c1efe8),
@@ -745,7 +816,6 @@ fn station_toml_to_spec(toml: StationToml, source: &str) -> Result<StationSpec, 
         parent: toml.parent,
         mode: toml.mode,
         capacity: toml.capacity,
-        machines: toml.machines,
         allocation: toml.allocation,
         borrow_limit: toml.borrow_limit,
         line: toml.line,
@@ -1047,6 +1117,10 @@ struct DeliveryPolicyToml {
     gate_queue_owner: String,
     #[serde(default)]
     channels: serde_json::Value,
+    #[serde(default = "crate::delivery::default_car_gate_age_bound_mins")]
+    car_gate_age_bound_mins: i32,
+    #[serde(default = "crate::delivery::default_held_review_bound")]
+    held_review_bound: i32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1144,6 +1218,8 @@ fn delivery_policy_toml_to_spec(
             ci_host_floor_gb: toml.ci_host_floor_gb,
             gate_queue_owner: toml.gate_queue_owner,
             channels: toml.channels,
+            car_gate_age_bound_mins: toml.car_gate_age_bound_mins,
+            held_review_bound: toml.held_review_bound,
         },
         // Not a declaration — see `station_toml_to_spec`.
         created_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
@@ -1896,6 +1972,59 @@ title_template = "Open"
             e.contains("pair.toml") && e.contains("exactly one [[workflow]]"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn platform_workflow_scope_retains_both_authored_owners_and_content_identities() {
+        let before = viable_row("former").replace(
+            "subject_kinds = [\"custom\"]",
+            "subject_kinds = [\"custom\"]\nmetadata = { owner = \"engineering\" }",
+        );
+        let after = viable_row("successor").replace(
+            "subject_kinds = [\"custom\"]",
+            "subject_kinds = [\"custom\"]\nmetadata = { owner = \"operations\" }",
+        );
+        let scope = platform_workflow_scope(
+            Some(("infra/platform/workflows/former.toml", &before)),
+            Some(("infra/platform/workflows/successor.toml", &after)),
+        )
+        .unwrap();
+        let former = scope.before.unwrap();
+        let successor = scope.after.unwrap();
+        assert_eq!(
+            (former.kind.as_str(), former.owner.as_str()),
+            ("former", "engineering")
+        );
+        assert_eq!(
+            (successor.kind.as_str(), successor.owner.as_str()),
+            ("successor", "operations")
+        );
+        assert_ne!(former.content_sha256, successor.content_sha256);
+        assert_eq!(former.path, "infra/platform/workflows/former.toml");
+
+        let old = ("infra/platform/workflows/former.toml", before.as_str());
+        let new = ("infra/platform/workflows/successor.toml", after.as_str());
+        assert_eq!(
+            platform_workflow_scope(Some(old), None).unwrap().before,
+            Some(former)
+        );
+        assert_eq!(
+            platform_workflow_scope(None, Some(new)).unwrap().after,
+            Some(successor)
+        );
+        assert!(platform_workflow_scope(Some(old), Some(old)).is_err());
+    }
+
+    #[test]
+    fn platform_workflow_scope_leaves_legacy_and_conflicting_declarations_unknown() {
+        let path = "infra/platform/workflows/former.toml";
+        let legacy = viable_row("former");
+        let conflict = viable_row("successor");
+        let missing = platform_workflow_scope(Some((path, &legacy)), None).unwrap_err();
+        assert!(missing.to_string().contains("no explicit owner station"));
+        let mismatch = platform_workflow_scope(Some((path, &conflict)), None).unwrap_err();
+        assert!(mismatch.to_string().contains("matching the file's kind"));
+        assert!(platform_workflow_scope(None, None).is_err());
     }
 
     /// A bundle directory with no kind files is a wrong path, not an

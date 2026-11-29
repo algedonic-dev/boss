@@ -2304,6 +2304,502 @@ fn an_unparseable_created_at_plans_nothing_and_the_watch_reads_it_so() {
 }
 
 // ---------------------------------------------------------------------------
+// The CI image's RECIPE stamps (backlog 0f51be18). Since 2026-10-18
+// (backlog 399ee6c3) CI tags `boss-ci:<stamp>`, sha256 of the recipe
+// (infra/forge/boss-ci/Dockerfile + required-tools.txt) — 64 hex, which the
+// sha keep rule called "not a sha" and kept forever with its layers. The
+// recipe changed about seven times in two months, and nothing collected a
+// retired one.
+// ---------------------------------------------------------------------------
+
+/// sha256(Dockerfile + required-tools.txt) of a recipe directory, the
+/// way locomotive.sh, build.sh and the Dockerfile itself compute it.
+fn recipe_stamp(dir: &std::path::Path) -> String {
+    let out = Command::new("sh")
+        .args([
+            "-c",
+            r#"cat "$1/Dockerfile" "$1/required-tools.txt" | sha256sum | cut -d' ' -f1"#,
+            "_",
+        ])
+        .arg(dir)
+        .output()
+        .expect("sha256sum runs");
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert_eq!(s.len(), 64, "not a stamp: {s:?}");
+    s
+}
+
+/// A third registry page of boss-ci RECIPE stamps, and a recipe directory
+/// whose stamp is main's. Returns (recipe dir, main's stamp, retired
+/// stamps that must go, recent stamps that must stay).
+///
+///   main's recipe, 40 days old              keep: the current recipe
+///   c0ffee.. 2 h                             keep: newest (and fresh)
+///   b2b2.. 2 days, c3c3.. 3 days             keep: among the newest 3
+///   d4d4.. 6 days                            DELETE: retired recipe
+///   e5e5.. 10 days, child ci-retired         DELETE: tag and its child
+fn with_recipe_stamps(c: &Case) -> (PathBuf, String, Vec<String>, Vec<String>) {
+    let recipe = c.stub.join("recipe");
+    std::fs::create_dir_all(&recipe).unwrap();
+    write_file(&recipe.join("Dockerfile"), "FROM scratch\n");
+    write_file(&recipe.join("required-tools.txt"), "bash\njq\n");
+    let main = recipe_stamp(&recipe);
+    let fresh = "c0ffee".repeat(11)[..64].to_string();
+    let (b, cc, d, e) = (
+        "b2".repeat(32),
+        "c3".repeat(32),
+        "d4".repeat(32),
+        "e5".repeat(32),
+    );
+    let mut id = 5000u64;
+    let mut next = || {
+        id += 1;
+        id
+    };
+    let page3 = serde_json::json!([
+        version(next(), "boss-ci", &main, &hours_ago(40 * 24)),
+        version(next(), "boss-ci", &fresh, &hours_ago(2)),
+        version(next(), "boss-ci", &b, &hours_ago(2 * 24)),
+        version(next(), "boss-ci", &cc, &hours_ago(3 * 24)),
+        version(next(), "boss-ci", &d, &hours_ago(6 * 24)),
+        version(next(), "boss-ci", &e, &hours_ago(10 * 24)),
+        version(
+            next(),
+            "boss-ci",
+            &digest("ci-retired"),
+            &hours_ago(10 * 24)
+        ),
+    ]);
+    write_file(&c.stub.join("page-3.json"), &page3.to_string());
+    write_file(&c.stub.join("total"), "32");
+    let retired = digest("ci-retired")
+        .trim_start_matches("sha256:")
+        .to_string();
+    for s in [&main, &fresh, &b, &cc, &d] {
+        write_file(&c.stub.join(format!("index-boss-ci-{s}.json")), &index(&[]));
+    }
+    write_file(
+        &c.stub.join(format!("index-boss-ci-{e}.json")),
+        &index(&[&retired]),
+    );
+    (recipe, main.clone(), vec![d, e], vec![main, fresh, b, cc])
+}
+
+/// A stamp no live recipe names goes; main's recipe and the newest three
+/// stay, whatever their age, and so does anything under 24 h.
+#[test]
+fn a_retired_recipe_stamp_is_pruned_and_the_live_recipes_are_kept() {
+    if !has("jq") || !has("sha256sum") {
+        return;
+    }
+    let c = Case::new("recipe-stamps");
+    let (recipe, main, retired, kept) = with_recipe_stamps(&c);
+    let (rc, out) = c.run_env(
+        &["--for-real"],
+        &[("BOSS_PRUNE_CI_RECIPE_DIR", recipe.display().to_string())],
+    );
+    assert_eq!(rc, 0, "{out}");
+    let deleted = c.deleted();
+    for s in &retired {
+        assert!(
+            deleted.contains(&format!("boss-ci {s}")),
+            "the retired recipe {s} was not deleted: {deleted:?}\n{out}"
+        );
+        assert!(
+            out.contains(&format!("DELETED boss-ci:{s} — a retired CI recipe")),
+            "the line does not say why {s} went:\n{out}"
+        );
+    }
+    assert!(
+        deleted.contains(&format!("boss-ci {}", digest("ci-retired"))),
+        "the retired recipe's child was not deleted: {deleted:?}"
+    );
+    for s in &kept {
+        assert!(
+            !deleted.contains(&format!("boss-ci {s}")),
+            "{s} is main's recipe or one of the newest three, and was deleted: {deleted:?}\n{out}"
+        );
+    }
+    // rust1.96 is still a name, not a recipe, and stays.
+    assert!(
+        !deleted.iter().any(|d| d.ends_with(" rust1.96")),
+        "{deleted:?}"
+    );
+    let r = c.record(&out);
+    assert_eq!(r["keep"]["ci_recipe"], main.as_str(), "{r}");
+    assert_eq!(r["keep"]["ci_recipes_newest"], 3, "{r}");
+    assert_eq!(r["packages"]["boss-ci"]["deleted"], 5, "{r}");
+    contains_all(
+        &out,
+        &[&format!("keep: recipe: {main}")],
+        "the keep set states main's recipe",
+    );
+}
+
+/// Main's recipe is a half of the keep set: when its files cannot be read
+/// it cannot be derived, and that is a refusal that deletes nothing —
+/// never a run that treats every stamp as retired.
+#[test]
+fn an_underivable_ci_recipe_is_a_refusal() {
+    if !has("jq") || !has("sha256sum") {
+        return;
+    }
+    let c = Case::new("recipe-missing");
+    let (recipe, ..) = with_recipe_stamps(&c);
+    std::fs::remove_file(recipe.join("required-tools.txt")).unwrap();
+    let (rc, out) = c.run_env(
+        &["--for-real"],
+        &[("BOSS_PRUNE_CI_RECIPE_DIR", recipe.display().to_string())],
+    );
+    assert_eq!(rc, 2, "{out}");
+    contains_all(&out, &["recipe", "Nothing was deleted"], "refusal");
+    assert!(c.deleted().is_empty(), "{:?}", c.deleted());
+}
+
+/// A recipe file that passes `-r` and still cannot be READ (a directory
+/// named Dockerfile) used to hash cat's partial output: sha256sum printed
+/// a well-shaped stamp of the wrong bytes, the run named it main's recipe,
+/// and deleted main's real one as retired (review run 18d6f27e, P1). The
+/// read's exit status is the verdict, not the shape of what it printed.
+#[test]
+fn a_recipe_file_that_cannot_be_read_is_a_refusal_not_a_partial_stamp() {
+    if !has("jq") || !has("sha256sum") {
+        return;
+    }
+    let c = Case::new("recipe-read-error");
+    let (recipe, ..) = with_recipe_stamps(&c);
+    std::fs::remove_file(recipe.join("Dockerfile")).unwrap();
+    std::fs::create_dir(recipe.join("Dockerfile")).unwrap();
+    let (rc, out) = c.run_env(
+        &["--for-real"],
+        &[("BOSS_PRUNE_CI_RECIPE_DIR", recipe.display().to_string())],
+    );
+    assert_eq!(rc, 2, "a failed read must refuse: {out}");
+    contains_all(&out, &["recipe", "Nothing was deleted"], "refusal");
+    assert!(
+        c.deleted().is_empty(),
+        "a DELETE after an unreadable recipe: {:?}\n{out}",
+        c.deleted()
+    );
+}
+
+/// The live keep is a keep for recipe stamps too: a cluster template still
+/// naming an older recipe — outside main's and the newest three — keeps that
+/// tag and, through it, its children. Newest-three and freshness add keeps;
+/// they never replace the live one (review run 18d6f27e, P1).
+#[test]
+fn a_recipe_stamp_the_cluster_runs_is_kept_with_its_children() {
+    if !has("jq") || !has("sha256sum") {
+        return;
+    }
+    let c = Case::new("recipe-live-old");
+    let (recipe, _, retired, _) = with_recipe_stamps(&c);
+    let live = &retired[1]; // e5.., ten days old, with the ci-retired child
+    let path = c.stub.join("cluster.json");
+    let mut cluster: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    cluster["items"][4]["spec"]["template"]["spec"]["containers"][0]["image"] =
+        serde_json::json!(format!("10.20.0.15:3000/david/boss-ci:{live}"));
+    write_file(&path, &cluster.to_string());
+    let (rc, out) = c.run_env(
+        &["--for-real"],
+        &[("BOSS_PRUNE_CI_RECIPE_DIR", recipe.display().to_string())],
+    );
+    assert_eq!(rc, 0, "{out}");
+    let deleted = c.deleted();
+    assert!(
+        !deleted.contains(&format!("boss-ci {live}")),
+        "the recipe the cluster runs was deleted: {deleted:?}\n{out}"
+    );
+    assert!(
+        !deleted.contains(&format!("boss-ci {}", digest("ci-retired"))),
+        "the live recipe's child was deleted: {deleted:?}\n{out}"
+    );
+    assert!(
+        deleted.contains(&format!("boss-ci {}", retired[0])),
+        "the other retired recipe must still go: {deleted:?}\n{out}"
+    );
+}
+
+/// The boss-dev Deployment's image, replaced: the fixture's one boss-ci
+/// workload, so a test can make it name its image another way.
+fn set_dev_image(c: &Case, image: &str) {
+    let path = c.stub.join("cluster.json");
+    let mut cluster: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    cluster["items"][4]["spec"]["template"]["spec"]["containers"][0]["image"] =
+        serde_json::json!(image);
+    write_file(&path, &cluster.to_string());
+}
+
+/// sha256 of a file's exact bytes: a manifest's digest is that of the
+/// bytes the registry serves, which is what the stub serves for a tag.
+fn file_digest(path: &std::path::Path) -> String {
+    let out = Command::new("sha256sum")
+        .arg(path)
+        .output()
+        .expect("sha256sum runs");
+    let s = String::from_utf8_lossy(&out.stdout);
+    format!("sha256:{}", s.split_whitespace().next().unwrap_or(""))
+}
+
+/// A cluster template may name its image by DIGEST, and the digest may be
+/// an index's child. The live keep matched only `name:tag`, and the
+/// positive control split `boss-ci@sha256:<d>` at its first colon into a
+/// package called `boss-ci@sha256` and skipped it, so the retired recipe
+/// went and its child — the manifest the cluster runs — went with it:
+/// `DELETED boss-ci:sha256:6369… — child of a deleted tag` (review run
+/// 2f85eb79, P1). A digest the cluster names is a keep, and so is the tag
+/// whose index holds it, whatever that tag's own rule says.
+#[test]
+fn a_live_recipe_manifest_named_by_digest_is_not_deleted() {
+    if !has("jq") || !has("sha256sum") {
+        return;
+    }
+    let c = Case::new("recipe-live-digest");
+    let (recipe, _, retired, _) = with_recipe_stamps(&c);
+    set_dev_image(
+        &c,
+        &format!("10.20.0.15:3000/david/boss-ci@{}", digest("ci-retired")),
+    );
+    let (rc, out) = c.run_env(
+        &["--for-real"],
+        &[("BOSS_PRUNE_CI_RECIPE_DIR", recipe.display().to_string())],
+    );
+    assert_eq!(rc, 0, "{out}");
+    let deleted = c.deleted();
+    assert!(
+        !deleted.contains(&format!("boss-ci {}", digest("ci-retired"))),
+        "the manifest the cluster runs by digest was deleted: {deleted:?}\n{out}"
+    );
+    assert!(
+        !deleted.contains(&format!("boss-ci {}", retired[1])),
+        "the tag whose index holds the live digest was deleted: {deleted:?}\n{out}"
+    );
+    assert!(
+        deleted.contains(&format!("boss-ci {}", retired[0])),
+        "a digest keep is not a refusal: the other retired recipe must still go: {deleted:?}\n{out}"
+    );
+}
+
+/// The digest may be the INDEX's own — the tag's manifest — in either
+/// spelling a template can carry it: bare, or after a tag the pull then
+/// ignores. The tag stays, and through it its children.
+#[test]
+fn a_live_index_named_by_digest_keeps_its_tag_and_children() {
+    if !has("jq") || !has("sha256sum") {
+        return;
+    }
+    for (i, with_tag) in [false, true].into_iter().enumerate() {
+        let c = Case::new(&format!("recipe-live-index-digest-{i}"));
+        let (recipe, _, retired, _) = with_recipe_stamps(&c);
+        let tag = &retired[1];
+        let idx = file_digest(&c.stub.join(format!("index-boss-ci-{tag}.json")));
+        let image = if with_tag {
+            format!("10.20.0.15:3000/david/boss-ci:{tag}@{idx}")
+        } else {
+            format!("10.20.0.15:3000/david/boss-ci@{idx}")
+        };
+        set_dev_image(&c, &image);
+        let (rc, out) = c.run_env(
+            &["--for-real"],
+            &[("BOSS_PRUNE_CI_RECIPE_DIR", recipe.display().to_string())],
+        );
+        assert_eq!(rc, 0, "{image}: {out}");
+        let deleted = c.deleted();
+        assert!(
+            !deleted.contains(&format!("boss-ci {tag}")),
+            "{image}: the tag the cluster runs by digest was deleted: {deleted:?}\n{out}"
+        );
+        assert!(
+            !deleted.contains(&format!("boss-ci {}", digest("ci-retired"))),
+            "{image}: the live index's child was deleted: {deleted:?}\n{out}"
+        );
+        assert!(
+            deleted.contains(&format!("boss-ci {}", retired[0])),
+            "{image}: the other retired recipe must still go: {deleted:?}\n{out}"
+        );
+    }
+}
+
+/// A digest the registry does not show — no tag's index, no child, no
+/// listed version — or one this cannot read as a digest is a keep that
+/// cannot be placed, so nothing is judged: a refusal before any DELETE,
+/// never a reference silently skipped.
+#[test]
+fn a_live_digest_the_registry_does_not_hold_is_a_refusal() {
+    if !has("jq") || !has("sha256sum") {
+        return;
+    }
+    let unknown = format!("sha256:{}", "ab".repeat(32));
+    for (i, image) in [
+        format!("10.20.0.15:3000/david/boss-ci@{unknown}"),
+        "10.20.0.15:3000/david/boss-ci@sha256:not-a-digest".to_string(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let c = Case::new(&format!("recipe-live-digest-unknown-{i}"));
+        let (recipe, ..) = with_recipe_stamps(&c);
+        set_dev_image(&c, image);
+        let (rc, out) = c.run_env(
+            &["--for-real"],
+            &[("BOSS_PRUNE_CI_RECIPE_DIR", recipe.display().to_string())],
+        );
+        assert_eq!(rc, 2, "{image}: {out}");
+        contains_all(
+            &out,
+            &[
+                "REFUSED — keep tag(s) not in the listing: boss-ci@sha256:",
+                "(live, by digest:",
+                "Nothing was deleted",
+            ],
+            image,
+        );
+        assert!(
+            c.deleted().is_empty(),
+            "{image}: a DELETE beside a live digest it could not place: {:?}\n{out}",
+            c.deleted()
+        );
+    }
+}
+
+/// `awk` and `grep` in front of the real ones, failing — the way either
+/// fails on a file it cannot read, exit 2 and a line on stderr — on a
+/// read of the one keep input `STUB_FAIL_READ` names, and otherwise
+/// running the real tool unchanged.
+fn failing_reads(c: &Case) {
+    for tool in ["awk", "grep"] {
+        let out = Command::new("sh")
+            .args(["-c", &format!("command -v {tool}")])
+            .output()
+            .expect("sh runs");
+        let real = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert!(real.starts_with('/'), "no real {tool} on PATH: {real:?}");
+        write_exec(
+            &c.bin.join(tool),
+            &format!(
+                r#"#!/usr/bin/env bash
+if [ -n "${{STUB_FAIL_READ:-}}" ]; then
+    for a in "$@"; do
+        case "$a" in */"$STUB_FAIL_READ") echo "{tool}: read error on $a (Input/output error)" >&2; exit 2 ;; esac
+    done
+fi
+exec {real} "$@"
+"#
+            ),
+        );
+    }
+}
+
+/// A keep lookup that FAILED is not one that found nothing (review run
+/// 4144673d, CHANGES on 9039acff). The live-digest lookup and the exact
+/// live recipe check read their inputs with awk under `set -uo pipefail`,
+/// where a command substitution's status is unchecked and an `if awk`
+/// has no error arm: a read that failed answered "not live", and an old
+/// recipe the cluster still runs fell through to `retired` and was
+/// deleted with its children. Each keep input a classification reads is
+/// judged three ways now — found, not found, failed — and the third is a
+/// refusal before any DELETE.
+///
+/// The controls run the same fixture through the same shims with every
+/// read succeeding: one where the cluster runs the old recipe (kept), and
+/// the EMPTY successful lookup, where it runs none (deleted as retired) —
+/// so the refusal is the failure's, not the shim's or the fixture's.
+#[test]
+fn a_failed_keep_lookup_is_a_refusal_not_an_empty_keep() {
+    if !has("jq") || !has("sha256sum") {
+        return;
+    }
+    let run = |c: &Case, recipe: &std::path::Path, fail: &str| {
+        let mut env = vec![("BOSS_PRUNE_CI_RECIPE_DIR", recipe.display().to_string())];
+        if !fail.is_empty() {
+            env.push(("STUB_FAIL_READ", fail.to_string()));
+        }
+        c.run_env(&["--for-real"], &env)
+    };
+
+    // Control: the lookup succeeds and finds the live recipe — kept.
+    let c = Case::new("keep-read-control-live");
+    let (recipe, _, retired, _) = with_recipe_stamps(&c);
+    let live = retired[1].clone(); // e5.., ten days old, outside the newest three
+    set_dev_image(&c, &format!("10.20.0.15:3000/david/boss-ci:{live}"));
+    failing_reads(&c);
+    let (rc, out) = run(&c, &recipe, "");
+    assert_eq!(rc, 0, "control (live): {out}");
+    let deleted = c.deleted();
+    assert!(
+        !deleted.contains(&format!("boss-ci {live}")),
+        "control (live): the recipe the cluster runs was deleted: {deleted:?}\n{out}"
+    );
+    assert!(
+        deleted.contains(&format!("boss-ci {}", retired[0])),
+        "control (live): the other retired recipe must still go: {deleted:?}\n{out}"
+    );
+
+    // Control: the lookup succeeds and finds NOTHING — the empty keep, and
+    // the same old recipe is retired.
+    let c = Case::new("keep-read-control-empty");
+    let (recipe, _, retired, _) = with_recipe_stamps(&c);
+    failing_reads(&c);
+    let (rc, out) = run(&c, &recipe, "");
+    assert_eq!(rc, 0, "control (empty): {out}");
+    assert!(
+        c.deleted().contains(&format!("boss-ci {}", retired[1])),
+        "control (empty): an old recipe no one runs is retired: {:?}\n{out}",
+        c.deleted()
+    );
+
+    // The same live recipe, with one keep input failing to read.
+    for (i, input) in ["live-refs.tsv", "keys.tsv", "recipes-newest.txt"]
+        .into_iter()
+        .enumerate()
+    {
+        let c = Case::new(&format!("keep-read-fails-{i}"));
+        let (recipe, _, retired, _) = with_recipe_stamps(&c);
+        set_dev_image(&c, &format!("10.20.0.15:3000/david/boss-ci:{}", retired[1]));
+        failing_reads(&c);
+        let (rc, out) = run(&c, &recipe, input);
+        assert_eq!(rc, 2, "{input}: a failed keep read must refuse: {out}");
+        let refused = out
+            .lines()
+            .find(|l| l.contains("REFUSED"))
+            .unwrap_or_else(|| panic!("{input}: no REFUSED line:\n{out}"));
+        assert!(
+            refused.contains("keep lookup") && refused.contains(input),
+            "{input}: the refusal must name the keep lookup and its input: {refused}"
+        );
+        contains_all(&out, &["Nothing was deleted"], input);
+        assert!(
+            c.deleted().is_empty(),
+            "{input}: a DELETE after a failed keep read: {:?}\n{out}",
+            c.deleted()
+        );
+    }
+}
+
+/// §9a: with no seam the recipe is the tree's own infra/forge/boss-ci, and
+/// its stamp is the one locomotive.sh recomputes and CI tags the image by.
+#[test]
+fn the_recipe_kept_is_the_trees_own_stamp() {
+    if !has("jq") || !has("sha256sum") {
+        return;
+    }
+    let c = Case::new("recipe-tree");
+    let (rc, out) = c.run(&["--dry-run"]);
+    assert_eq!(rc, 0, "{out}");
+    let want = recipe_stamp(&repo_root().join("infra/forge/boss-ci"));
+    assert_eq!(c.record(&out)["keep"]["ci_recipe"], want.as_str(), "{out}");
+    let loco = std::fs::read_to_string(repo_root().join("infra/forge/locomotive.sh")).unwrap();
+    assert!(
+        loco.contains(
+            "cat infra/forge/boss-ci/Dockerfile infra/forge/boss-ci/required-tools.txt | sha256sum"
+        ),
+        "locomotive.sh no longer hashes the recipe this way; the prune's keep rule must follow it"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // The verb file and the §9a facts.
 // ---------------------------------------------------------------------------
 

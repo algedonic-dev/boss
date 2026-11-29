@@ -45,6 +45,13 @@
 //! Operator tier only: this is a WRITE. (No door here trusts a
 //! headerless caller since e84de48e, 2026-09-25.)
 //!
+//! `POST /api/credentials/{id}/retire` (backlog eb88a82a) is the third
+//! write: `{reason}` in, `retired_at` and one `credential.retired` fact
+//! out, operator tier only. The row stays; the read doors carry its
+//! `retired_at`; `boss tenant export` writes no retired row into a seed;
+//! and the batch door keeps a declared retired id retired, naming it in
+//! `kept_retired`.
+//!
 //! ONE KIND OF ROW IS NOT DUMB: a runner credential's phases
 //! (`ops-runner-credential`) pass the broker-stage door first
 //! ([`super::broker_stage`], design 6e28ed42) — a verified workload
@@ -112,6 +119,7 @@ pub fn router(state: CredentialsApiState) -> Router {
         .route("/api/credentials", get(list))
         .route("/api/credentials/batch", post(publish))
         .route("/api/credentials/{id}", get(get_one))
+        .route("/api/credentials/{id}/retire", post(retire))
         .merge(delivery_routes())
         .route(
             "/api/credentials/{id}/rotation/{phase}",
@@ -283,6 +291,69 @@ async fn publish(
         .await
     {
         Ok(out) => Json(out).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+/// What `POST /api/credentials/{id}/retire` takes: why nothing reads
+/// the credential any more, and nothing else — an unknown key is
+/// refused by the extractor, so no value can ride in under any name.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetireBody {
+    reason: String,
+}
+
+/// The retire door (backlog eb88a82a). Until it existed a retirement
+/// could only be a migration rewriting `notes` (20260930234959), which
+/// emitted no event and left `boss tenant export` nothing to filter on.
+/// Operator tier only, the batch door's own check (`is_trusted`): an
+/// auditor reads the registry and retires nothing. The body is ONE
+/// bounded, non-empty `reason`, judged before the port is called, so a
+/// refused request writes nothing; the port stamps `retired_at` and
+/// records one `credential.retired` in one transaction, and answers a
+/// row already retired with `recorded: false` and no second fact. 200,
+/// not 202: the row the answer carries IS the write's result.
+async fn retire(
+    State(state): State<Arc<CredentialsApiState>>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<String>,
+    body: Result<Json<RetireBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if !is_trusted(&user) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    // The rejection's text quotes the offending JSON, which for an
+    // unknown key is exactly the text that must not be echoed.
+    let Ok(Json(body)) = body else {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "the retire body is {\"reason\": \"why nothing reads it\"} and nothing else",
+        )
+            .into_response();
+    };
+    let reason = body.reason.trim();
+    if reason.is_empty() || reason.chars().count() > super::types::RETIRE_REASON_MAX {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "a retirement needs a reason of 1 to {} characters",
+                super::types::RETIRE_REASON_MAX
+            ),
+        )
+            .into_response();
+    }
+    let Some(actor) = user.ambient_actor() else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let stamp = boss_core::publisher::EventStamp::new("jobs", actor);
+    match state.registry.retire(&id, reason, &stamp).await {
+        Ok(done) => Json(serde_json::json!({
+            "recorded": done.recorded,
+            "kind": super::types::CREDENTIAL_RETIRED,
+            "row": done.row,
+        }))
+        .into_response(),
         Err(e) => err_response(e),
     }
 }
@@ -481,6 +552,10 @@ async fn stage_judgement(
 mod stage_tests;
 
 #[cfg(test)]
+#[path = "http/tests/retire.rs"]
+mod retire_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::credentials::{CredentialRow, InMemoryCredentials};
@@ -503,6 +578,7 @@ mod tests {
             rotation_policy: "on-demand".into(),
             rotated_at: None,
             notes: "the row knows where the value lives, never what it is".into(),
+            retired_at: None,
         }
     }
 

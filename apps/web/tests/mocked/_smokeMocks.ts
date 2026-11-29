@@ -13,6 +13,7 @@
 
 import type { Page, Route } from '@playwright/test';
 import { CRAWL_VENDOR } from '../fixtures/vendor';
+import { assignmentPage } from './_assignmentPage';
 
 // The crawl's product rows (50ab513c) went with /ux/products in step 1
 // of design 01fa5bdf.
@@ -268,6 +269,7 @@ export const YARD_ROUTES = /\/api\/yard\/routes(\?|$)/;
 export const YARD_MOVES = /\/api\/yard\/moves(\?|$)/;
 export const YARD_MOVES_STREAM = /\/api\/yard\/moves\/stream(\?|$)/;
 export const WORKFLOW_DETAIL = /\/api\/workflows\/[^/]+$/;
+const WORKFLOW_SPEND = /\/api\/agent-runs\/cost(?:\?|$)/;
 export const DISPATCHER_RULES = /\/api\/dispatcher\/rules$/;
 export const GATEWAY_PERF = /\/api\/gateway\/perf$/;
 export const MARKETING_ASSET_DETAIL = /\/api\/catalog\/marketing-assets\/[^/]+$/;
@@ -417,6 +419,12 @@ export const STATION_QUEUE = /\/api\/stations\/[^/]+\/queue$/;
 export const DESIGN_STATION_QUEUES = /\/api\/stations\/design-(review|decided)\/queue$/;
 export const LEDGER_STATEMENTS =
   /\/api\/ledger\/(income-statement|balance-sheet|cash-flow|trial-balance|deferred-revenue-runoff|tax-liability)(\?|$)/;
+/// The Financial accounts tab's one read (design 02894662): an object,
+/// `{ as_of, data }`, never a bare list — under the `[]` catch-all the
+/// tab would paint its failure line, which is right for a broken ledger
+/// and wrong for the empty leg.
+export const LEDGER_FINANCIAL_ACCOUNTS = /\/api\/ledger\/financial-accounts$/;
+export const EMPTY_FINANCIAL_ACCOUNTS = { as_of: '2026-09-03T12:00:00Z', data: [] } as const;
 export const EMPTY_COMMERCE_SUMMARY = {
   revenue_ttm: [], total_revenue_ttm_cents: 0, total_cogs_ttm_cents: 0,
   total_gross_margin_ttm_cents: 0, ar_aging: [], total_outstanding_cents: 0,
@@ -536,8 +544,9 @@ export const AUDIT_STATS = {
 } as const;
 export const OBJECT_ENDPOINTS: ReadonlyArray<RegExp> = [
   JOBS_LIVE, JOBS_SUMMARY, JOBS_ASSIGNMENTS, YARD_STATUS, YARD_REGIONS, YARD_FLOW, YARD_BORDERS, YARD_ROUTES, YARD_MOVES, YARD_MOVES_STREAM, WORKFLOW_DETAIL, DISPATCHER_RULES, GATEWAY_PERF,
+  WORKFLOW_SPEND,
   MARKETING_ASSET_DETAIL, VIEW_RESULTS, VIEW_SOURCES, SHIPMENT_DETAIL, EMPLOYEE_DETAIL, EVENTS_STATS, RISK_SCORES, EVENTS_STREAM,
-  COMMERCE_SUMMARY, AP_AGING, LEDGER_STATEMENTS, ASSETS_SUMMARY,
+  COMMERCE_SUMMARY, AP_AGING, LEDGER_STATEMENTS, LEDGER_FINANCIAL_ACCOUNTS, ASSETS_SUMMARY,
   STATIONS_LOAD, STATIONS_FLOW, QUEUE_AGE, DESIGN_STATION_QUEUES,
   // The tree floor /it draws (R3, backlog 23a4b4d7): `{ data }` and the
   // claims object, never a bare list.
@@ -712,10 +721,11 @@ export async function installApiFloor(page: Page): Promise<void> {
     total_rows: 0, table_bytes: 0, oldest_at: null, newest_at: null,
     rows_last_24h: 0, rows_last_7d: 0, per_day: [], top_kinds: [],
   }));
-  await page.route(JOBS_ASSIGNMENTS, (r) => json(r, { data: [], total: 0 }));
+  await page.route(JOBS_ASSIGNMENTS, (r) => json(r, assignmentPage(r.request().url(), [], EMP)));
   await page.route(COMMERCE_SUMMARY, (r) => json(r, EMPTY_COMMERCE_SUMMARY));
   await page.route(AP_AGING, (r) => json(r, EMPTY_AP_AGING));
   await page.route(LEDGER_STATEMENTS, (r) => json(r, emptyLedgerStatement(r.request().url())));
+  await page.route(LEDGER_FINANCIAL_ACCOUNTS, (r) => json(r, EMPTY_FINANCIAL_ACCOUNTS));
   await page.route(ASSETS_SUMMARY, (r) => json(r, EMPTY_ASSETS_SUMMARY));
   // The paged list reads, an empty page each (see PAGED_ENDPOINTS). GET
   // only: a POST to a collection path (an invoice create) is a write the
@@ -741,6 +751,15 @@ export async function installApiFloor(page: Page): Promise<void> {
   for (const detail of [WORKFLOW_DETAIL, MARKETING_ASSET_DETAIL, SHIPMENT_DETAIL, VIEW_RESULTS, PERSON_DETAIL]) {
     await page.route(detail, (r) => json(r, 'not found', 404));
   }
+  await page.route(WORKFLOW_SPEND, (r) => {
+    const query = new URL(r.request().url()).searchParams;
+    return json(r, {
+      workflow_kind: query.get('workflow_kind'),
+      since: query.get('since'),
+      summary: { runs: 0 },
+      protocols: { by_protocol: [] },
+    });
+  });
   // The Views composer's sources (an object; see VIEW_SOURCES).
   await page.route(VIEW_SOURCES, (r) => json(r, VIEW_SOURCES_FIXTURE));
 }

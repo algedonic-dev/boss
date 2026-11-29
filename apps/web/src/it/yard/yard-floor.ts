@@ -1048,7 +1048,7 @@ export function scene(yard: YardState, status: YardStatus | null, nowMs: number,
   // alarm is a held car nothing draws at all.
   const heldCars = status?.held_cars ?? [];
   const heldCarIds = new Set(heldCars.map(h => h.id));
-  const parkedSince = new Map((status?.dock ?? []).map(d => [d.id, d.parked_since]));
+  const dockRows = new Map((status?.dock ?? []).map(d => [d.id, d]));
   let dockSlot = 0;
   yard.dock.forEach(c => {
     // A held car is drawn below from the server's lane, whether or not
@@ -1060,9 +1060,11 @@ export function scene(yard: YardState, status: YardStatus | null, nowMs: number,
     // already paints and names the count (2bb0d014). Lamp stays ok — it
     // can still board; the stripe is the invitation to look first.
     const struck = (c.redTrains ?? 0) >= 1;
+    const row = dockRows.get(c.id);
     place({
       id: c.id,
       ...base(c),
+      title: row?.title || c.title,
       station: 'dock',
       slot: dockSlot,
       trainId: null,
@@ -1071,7 +1073,7 @@ export function scene(yard: YardState, status: YardStatus | null, nowMs: number,
       status:
         (c.skipReason ? `parked · held: ${c.skipReason}` : 'parked · gated green, waiting to board') +
         redTrainsSuffix(c.redTrains),
-      since: parkedSince.get(c.id) ?? null,
+      since: row?.parked_since ?? null,
     });
     dockSlot += 1;
   });
@@ -1083,7 +1085,7 @@ export function scene(yard: YardState, status: YardStatus | null, nowMs: number,
     place({
       id: h.id,
       tag: tagOf(h.branch ?? ''),
-      title: fromDock?.title ?? h.title,
+      title: h.title || fromDock?.title || '',
       branch: h.branch ?? '',
       head: fromDock?.head ?? null,
       kind: fromDock?.kind ?? 'ship-a-change',

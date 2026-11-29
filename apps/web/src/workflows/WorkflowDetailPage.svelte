@@ -9,6 +9,7 @@
   import PageHeader from '@boss/web-kit/ui/PageHeader.svelte';
   import Section from '@boss/web-kit/ui/Section.svelte';
   import StatusChip from '@boss/web-kit/ui/StatusChip.svelte';
+  import WorkflowSpend from './WorkflowSpend.svelte';
   import type { WorkflowSpec, StepSpec } from './workflowTypes';
   import { href, navigate } from '../router';
   import StepDag from '../jobs/StepDag.svelte';
@@ -486,6 +487,9 @@
             </tbody>
           </table>
       </Section>
+      {#key spec.kind}
+        <WorkflowSpend workflowKind={spec.kind} />
+      {/key}
     </div>
   </div>
 {/if}

@@ -70,6 +70,9 @@ boss_testing::adapters_agree! {
         a_latched_poll_cannot_erase_a_witness_at_the_cursor,
         a_mixed_class_summary_round_trips_and_clears_without_erasing_permanent_keys,
         the_sweep_keeps_what_is_owed_and_ages_out_the_rest,
+        the_latest_reading_is_the_newest_observation_and_none_before_any,
+        a_latest_on_no_sensor_is_refused_not_none,
+        a_gauges_readings_are_swept_by_age_alone,
     }
 }
 
@@ -90,6 +93,16 @@ fn polled(id: &str) -> SensorInput {
         subject_kind: "custom".into(),
         enabled: true,
         selector: None,
+    }
+}
+
+/// A gauge (`GAUGE_SOURCES`, design 02894662): polled, opens nothing.
+fn gauge(id: &str) -> SensorInput {
+    SensorInput {
+        source: "stripe-balance".into(),
+        opens: String::new(),
+        subject_kind: String::new(),
+        ..polled(id)
     }
 }
 
@@ -1081,4 +1094,79 @@ async fn the_sweep_keeps_what_is_owed_and_ages_out_the_rest<S: Sensors>(s: &S, a
         .await
         .expect("window site");
     assert_eq!(site.arrived, 1, "{adapter}: view-edge stays");
+}
+
+/// The gauge's reader (design 02894662): the one reading observed
+/// LATEST, whole — a projection's input, not a count — and `None` for a
+/// declared sensor that has read nothing yet. A tie on the instant is
+/// broken by the external id in byte order, the later one winning, so
+/// both adapters name the same row.
+async fn the_latest_reading_is_the_newest_observation_and_none_before_any<S: Sensors>(
+    s: &S,
+    adapter: &str,
+) {
+    declare(s, &[gauge("suite-g"), polled("suite-a")]).await;
+    assert_eq!(
+        s.latest("suite-g").await.expect("latest"),
+        None,
+        "{adapter}"
+    );
+    s.record(
+        "suite-g",
+        &[
+            reading("balance@b", at(10, 0)),
+            reading("balance@c", at(9, 0)),
+            reading("balance@a", at(10, 0)),
+        ],
+    )
+    .await
+    .expect("record g");
+    s.record("suite-a", &[reading("ch_later", at(11, 0))])
+        .await
+        .expect("record a");
+    assert_eq!(
+        s.latest("suite-g").await.expect("latest"),
+        Some(Reading {
+            sensor_id: "suite-g".into(),
+            external_id: "balance@b".into(),
+            observed_at: at(10, 0),
+            payload: serde_json::json!({ "id": "balance@b" }),
+            packet_id: None,
+        }),
+        "{adapter}: the newest of THIS sensor, the byte-later id on a tie"
+    );
+}
+
+/// A latest read of a sensor the registry does not hold is named, never
+/// `None` — "no reading yet" and "no such sensor" are different answers.
+async fn a_latest_on_no_sensor_is_refused_not_none<S: Sensors>(s: &S, adapter: &str) {
+    let err = s.latest("suite-none").await.expect_err("latest on nothing");
+    assert!(
+        matches!(err, SensorsError::UnknownSensor(ref id) if id == "suite-none"),
+        "{adapter}: {err}"
+    );
+}
+
+/// A gauge's reading owes no packet, so the sweep takes it by age alone,
+/// as it takes a push-only one.
+async fn a_gauges_readings_are_swept_by_age_alone<S: Sensors>(s: &S, adapter: &str) {
+    declare(s, &[gauge("suite-g")]).await;
+    s.record(
+        "suite-g",
+        &[
+            reading("balance@old", at(7, 0)),
+            reading("balance@new", at(9, 0)),
+        ],
+    )
+    .await
+    .expect("record g");
+    assert_eq!(s.sweep(at(8, 0)).await.expect("sweep"), 1, "{adapter}");
+    assert_eq!(
+        s.latest("suite-g")
+            .await
+            .expect("latest")
+            .map(|r| r.external_id),
+        Some("balance@new".to_string()),
+        "{adapter}"
+    );
 }

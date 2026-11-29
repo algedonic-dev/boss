@@ -49,6 +49,11 @@
 # dispatcher's own mount holds — a gate's tally refuses a reader value
 # — and with no such token the revoke holds.
 #
+# THE SUBJECT IS THE CREDENTIAL (version 2, backlog fb38a691). Version 1
+# also matched a scope step naming it in `credential`, a field any writer
+# may edit until the step completes, so a rotation of another credential
+# could be pointed at this one.
+#
 # `advance_rule` names this credential's clock rule, for the note every
 # deferral leaves on the packet.
 [[rule]]
@@ -65,8 +70,9 @@ the gates read it as, the registry row, the drain window. It adds no
 routing: it advances the very packet that fired it and spawns nothing.
 Self-issued, by the machine token's handler (design b35c22b4).
 """
+version = 2
 on_event = "step.done.credential-rotation"
-when = 'subject_id = "boss-probe-reader" OR metadata.credential = "boss-probe-reader"'
+when = 'subject_id = "boss-probe-reader"'
 [[rule.do]]
 handler = "credential.rotate.self-issued"
 args = { secret_namespace = "\"boss\"", secret_name = "\"boss-probe-reader\"", credential_id = "\"boss-probe-reader\"", gate_slots = "\"reader\"", advance_rule = "\"broker-advances-the-probe-reader-rotation\"", drain_minutes = "\"1440\"" }

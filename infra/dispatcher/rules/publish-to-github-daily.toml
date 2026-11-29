@@ -34,9 +34,18 @@ rather than derived.)
 # declared subject. Schedule rules evaluate `when` with the same
 # helper resolver as event rules since the same migration's car; a
 # guard that cannot evaluate skips ONLY that rule for the day, loudly.
-version = 2
+#
+# Version 3 (backlog 66304b06): the guard above is a READ apart from the
+# write, and `boss job early` files this rule's packet on demand, so the
+# read alone could let both admit. `if_no_open_subject = true` has the
+# jobs API admit this packet under its open-subject fence — the one
+# `boss job early` files through — and an occupied subject is this
+# firing suppressed, as the guard would have suppressed it. The guard
+# stays: it is the cheap answer on the ordinary day, and the
+# cadence-silence sweep reads it (cadence_roster::parse_guard).
+version = 3
 when = 'NOT open_publish_exists("github-mirror")'
 schedule = { cadence = "daily", anchor_date = "2026-08-15" }
 [[rule.do]]
 handler = "jobs.spawn"
-args = { kind = "\"publish-to-github\"", subject_kind = "\"custom\"", subject = "\"github-mirror\"", title = "\"Publish to the public GitHub mirror\"", "metadata.target" = "\"origin/main\"", "metadata.area" = "\"platform\"" }
+args = { kind = "\"publish-to-github\"", subject_kind = "\"custom\"", subject = "\"github-mirror\"", title = "\"Publish to the public GitHub mirror\"", "metadata.target" = "\"origin/main\"", "metadata.area" = "\"platform\"", if_no_open_subject = "true" }

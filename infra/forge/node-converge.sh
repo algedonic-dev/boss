@@ -99,6 +99,10 @@
 #     NODE_ANNOTATION_KEYS, backlog e14a472d): Talos writes any annotation
 #     it is given onto the Node, and Longhorn's default-disks-config
 #     annotation would CREATE disks wherever it names.
+#   * ONLY THE EXACT MODEL under install (check-declared.sh's
+#     INSTALL_SELECTOR_KEYS and INSTALL_MODEL, backlog 25d682bd): the
+#     install disk named by what it is, never the kernel name, wipe or
+#     image, and no glob, so it matches one disk or none.
 #   * SOMETHING TO DO. A dry run that changes nothing is refused — so an
 #     applied plan re-renders to a refusal: at most once.
 #

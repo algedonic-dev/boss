@@ -17,6 +17,14 @@ _spec.loader.exec_module(bounded)
 UUID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 NAME = r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
 CREATION_TO_START_SECONDS = 5
+# The fixed instances and the node each stack is declared on. A copy of
+# infra/cluster/instances.toml's stack_node rows, held equal to them by
+# the_stack_memory_reader_targets_the_nodes_the_instances_declare: the
+# playground moved w-1 -> w-3 (backlog 2b7c78f8) and a stale target here
+# reads `unavailable` on every run instead of erroring. STACK_NODES is the
+# identity bound — a stack Pod found on any other node is refused.
+STACK_INSTANCES = (('boss', 'cp-3'), ('boss-playground', 'w-3'))
+STACK_NODES = ('cp-1', 'cp-2', 'cp-3', 'w-1', 'w-3')
 
 
 def instant(value):
@@ -97,7 +105,7 @@ def identity(deployment, pods, replica):
     ruid, rkind, rname, parent = fields(replica, 4)
     if (label != 'boss' or replicas != '1' or not generation.isdecimal()
             or kind != 'ReplicaSet' or (ruid, rkind, rname, parent) != (owner_uid, 'Deployment', 'boss', duid)
-            or phase != 'Running' or deletion or node not in ('cp-1', 'cp-2', 'cp-3', 'w-1')
+            or phase != 'Running' or deletion or node not in STACK_NODES
             or not all(re.fullmatch(UUID, v) for v in (duid, uid, owner_uid))
             or not all(re.fullmatch(NAME, v) for v in (name, owner))
             or not re.fullmatch(r'containerd://[0-9a-f]{64}', container)
@@ -199,7 +207,7 @@ def main(recorder_factory=bounded.Recorder):
         if not kubectl:
             raise ValueError('existing native door unavailable')
         instances = {namespace: collect(recorder, kubectl, namespace, target)
-                     for namespace, target in (('boss', 'cp-3'), ('boss-playground', 'w-1'))}
+                     for namespace, target in STACK_INSTANCES}
         result = {'schema': 1, 'claim': 'stack-memory-observation-only',
                   'state': 'observed' if all(v['state'] == 'observed' for v in instances.values()) else 'unavailable',
                   'instances': instances, 'readings': recorder.rows,

@@ -168,6 +168,9 @@ const QUERY: &[(&str, &str)] = &[
     ),
     ("/api/agent-runs/profiles", "since=2020-01-01T00:00:00Z"),
     ("/api/surface-opens/rollup", "since=2020-01-01T00:00:00Z"),
+    // The board-lock alarm's bounded history window: `limit` is required,
+    // so a bare GET is refused by the extractor (30590b0d).
+    ("/api/cadence/rules/{name}/firings", "limit=3"),
 ];
 
 /// A station the queue route can find, so it reaches its check rather

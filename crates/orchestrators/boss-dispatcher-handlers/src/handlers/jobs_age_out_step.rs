@@ -97,6 +97,37 @@
 //! — by hand, or by `boss gate` reusing an open packet — still serves
 //! lineage and landing, and proves no progress. See `born_linked`.
 //!
+//! ## A step that never opened (backlog 130ecb26)
+//!
+//! `while_open = "<slug>"` judges a packet by THAT step being open and
+//! completes `step` from wherever it stands, pending included. The case
+//! it exists for: a printed dispatch whose `briefed` completion was
+//! refused after the prompt went out (e381689d, deba68e8) sits at
+//! `briefed` READY with `building` PENDING, so the building clock —
+//! which judges an OPEN `building` — never reaches it, and nothing else
+//! did either. The rule aims `step` at the run's `died` terminal: an
+//! `aborted` outcome, which the server completes from any open state
+//! (fd0f92ae), whereas `building` behind an open `briefed` is refused as
+//! completed out of order. The measurement carries `while_open`, naming
+//! the step the packet was stuck at.
+//!
+//! THE JUDGEMENT HOLDS AT THE FLIP, NOT AT THE READ (the review of car
+//! 3cf75d5b, reviewer run 64f7d624). The step judged and the step
+//! written are different rows, so the listing's snapshot of `briefed`
+//! licenses nothing by the time the flip lands: an executor that
+//! completes `briefed` and starts `building` in between leaves `died`
+//! exactly as read, and the server aborts from any state. So the flip
+//! names the watched step's id in `boss_jobs::while_open::HEADER`, and
+//! the jobs API lands it only while that step is still open, under the
+//! write's own lock. Refused, the run is left alone and the evidence
+//! already merged onto the pending terminal is put back as it was read:
+//! it describes a death that did not happen. Each key is put back only
+//! while it still reads as the clock wrote it, judged at the merge
+//! door's row lock (`x-boss-expect-metadata`, cd1f68c6), so a value
+//! another writer landed in between is theirs and stays (reviewer run
+//! 8daca533). A record `post_to` would post before that flip, so the
+//! two are refused together.
+//!
 //! ## The record an ending posts (backlog b5a3a174)
 //!
 //! A run aged out as `unreported` shipped its work and cost something,
@@ -125,7 +156,10 @@
 //! packet this one aged out. A tick that dies between two packets
 //! leaves the second for the next tick. Nothing is ever written twice.
 
-use super::common::{api_client, complete_read_step, get_json, open_jobs_of_kind, rows_or_refuse};
+use super::common::{
+    Judged, api_client, complete_read_step, complete_read_step_while_open, get_json,
+    open_jobs_of_kind, rows_or_refuse, write_json_expecting,
+};
 use super::jobs_complete_linked_step::{is_open, is_unset, step_by_slug, template_arg};
 use super::jobs_complete_step_from_record::{Post, job_holds, post_body, post_record};
 use async_trait::async_trait;
@@ -558,6 +592,30 @@ pub(crate) fn last_moved(
         .or_else(|| metadata("opened_at"))
 }
 
+/// The step this firing would complete on `job`, when the packet is
+/// one it judges at all: `step` itself open — or, when the rule names
+/// `while_open`, THAT step open and `step` not yet done (pending
+/// included), which is a run stuck before the step the clock usually
+/// watches ever opened (backlog 130ecb26). One definition, read by the
+/// linked-progress prefilter and by the loop that writes, so the two
+/// cannot disagree about which packets are candidates.
+fn judged_step<'a>(
+    job: &'a serde_json::Value,
+    step: &str,
+    while_open: Option<&str>,
+) -> Option<&'a serde_json::Value> {
+    let target = step_by_slug(job, step)?;
+    match while_open {
+        None => is_open(target).then_some(target),
+        Some(open) => (step_by_slug(job, open).is_some_and(is_open)
+            && matches!(
+                target.get("status").and_then(|v| v.as_str()),
+                Some("pending" | "ready" | "active")
+            ))
+        .then_some(target),
+    }
+}
+
 /// Hours of silence, or `None` when the packet's age cannot be read.
 pub(crate) fn silent_hours(
     job: &serde_json::Value,
@@ -611,6 +669,10 @@ impl Handler for JobsAgeOutStep {
             Some(Value::String(s)) if !s.is_empty() => Some(s.as_str()),
             _ => None,
         };
+        // THE STEP THAT NEVER OPENED (backlog 130ecb26; see the module
+        // doc): the packet is judged by this step being open, and `step`
+        // is completed from wherever it stands.
+        let while_open = text("while_open");
         // THE RECORD THE ENDING POSTS (b5a3a174 — see the module doc):
         // built from the rule's own args, because a packet aged out for
         // want of a record stored none.
@@ -622,6 +684,17 @@ impl Handler for JobsAgeOutStep {
             fill: template_arg(args, "post_fill", &ctx.rule_name).unwrap_or_default(),
         });
         let post_at_key = text("post_at_key");
+        // A record is posted BEFORE the flip, to an insert-once door; a
+        // flip judged on another step may then be refused, and the record
+        // would stand for an ending that never happened. So the two are
+        // not authored together (the review of car 3cf75d5b).
+        if while_open.is_some() && post.is_some() {
+            return Err(HandlerError::Permanent(
+                "jobs.age_out_step: `while_open` does not carry `post_to` — the record would be \
+                 posted before a flip that may be refused"
+                    .into(),
+            ));
+        }
 
         // The tick's own instant. Absent on a daily firing, which is a
         // rule-authoring error this handler cannot make good by
@@ -643,7 +716,7 @@ impl Handler for JobsAgeOutStep {
         // A failed/partial read is not absence. Read before any writes
         // so an unavailable linked roster cannot produce a false death.
         let judged = |source: &&serde_json::Value| {
-            step_by_slug(source, step_slug).is_some_and(is_open)
+            judged_step(source, step_slug, while_open).is_some()
                 && silent_hours(source, since_key, now).is_some_and(|hours| hours >= bound)
         };
         let linked = match &linked_progress {
@@ -669,7 +742,7 @@ impl Handler for JobsAgeOutStep {
         }
         for job in &candidates {
             let job_id = job.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let Some(step) = step_by_slug(job, step_slug).filter(|s| is_open(s)) else {
+            let Some(step) = judged_step(job, step_slug, while_open) else {
                 continue;
             };
             // A packet already holding the record this step stands for
@@ -712,6 +785,19 @@ impl Handler for JobsAgeOutStep {
             let Some(step_id) = step.get("id").and_then(|v| v.as_str()) else {
                 continue;
             };
+            // The id of the step this packet was judged by, when that is
+            // not `step` — the flip names it, and lands only while it is
+            // still open (the review of car 3cf75d5b; see the module doc).
+            let watched = match while_open {
+                None => None,
+                Some(open) => match step_by_slug(job, open)
+                    .and_then(|s| s.get("id"))
+                    .and_then(|v| v.as_str())
+                {
+                    Some(id) => Some(id),
+                    None => continue,
+                },
+            };
             let existing = step.get("metadata").and_then(|m| m.as_object());
             // The template's vocabulary, ABSENT keys only: a value a
             // person wrote on the step is their record.
@@ -727,6 +813,9 @@ impl Handler for JobsAgeOutStep {
                 "at": now.to_rfc3339(),
                 "rule": ctx.rule_name,
             });
+            if let Some(open) = while_open {
+                evidence["while_open"] = json!(open);
+            }
             // THE RECORD, BEFORE THE COMPLETION — the landing handler's
             // order and its reason: the door is insert-once, so a tick
             // that dies after the post re-posts harmlessly, while a
@@ -763,16 +852,88 @@ impl Handler for JobsAgeOutStep {
             // read (backlog e5cec272): a died run's `building` holds a
             // robots slot since agent-run v11, and a bare status PUT is
             // refused the exit, so the slot waited out its lease.
-            complete_read_step(
-                &self.client,
-                self.base(),
-                job_id,
-                step_id,
-                step,
-                fields,
-                &ctx.rule_name,
-            )
-            .await?;
+            match watched {
+                None => {
+                    complete_read_step(
+                        &self.client,
+                        self.base(),
+                        job_id,
+                        step_id,
+                        step,
+                        fields,
+                        &ctx.rule_name,
+                    )
+                    .await?
+                }
+                Some(watched) => {
+                    // What the clock merges, kept: the take-back below is
+                    // judged on it.
+                    let wrote = fields.clone();
+                    let judged = complete_read_step_while_open(
+                        &self.client,
+                        self.base(),
+                        job_id,
+                        step_id,
+                        step,
+                        fields,
+                        watched,
+                        &ctx.rule_name,
+                    )
+                    .await?;
+                    if judged == Judged::Moved {
+                        // THE RUN MOVED ON BETWEEN THE READ AND THE FLIP:
+                        // nothing ended it, and the evidence merged onto
+                        // the still-pending terminal describes a death that
+                        // did not happen, so it is taken back.
+                        //
+                        // ONLY WHAT THE CLOCK WROTE (reviewer run 8daca533):
+                        // a take-back built from the listing and sent as a
+                        // plain merge set a key back over a NEWER writer's
+                        // value landed since the clock's merge, and answered
+                        // Ok. So each key is retracted on its own, judged at
+                        // the merge door's row lock on still reading as the
+                        // clock wrote it (`x-boss-expect-metadata`,
+                        // cd1f68c6): a key another writer replaced is
+                        // theirs and is left, and the step race says so.
+                        let url =
+                            format!("{}/api/jobs/{job_id}/steps/{step_id}/metadata", self.base());
+                        for (key, value) in wrote {
+                            let was = existing
+                                .and_then(|m| m.get(&key))
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Null);
+                            let back = json!({ key.clone(): was });
+                            let expect = serde_json::Map::from_iter([(key.clone(), value)]);
+                            let taken = write_json_expecting(
+                                &self.client,
+                                reqwest::Method::PATCH,
+                                &url,
+                                &back,
+                                &expect,
+                                &ctx.rule_name,
+                            )
+                            .await?;
+                            if taken == Judged::Moved {
+                                tracing::info!(
+                                    rule = %ctx.rule_name,
+                                    packet = %job_id,
+                                    "`{key}` on `{step_slug}` was rewritten by another writer \
+                                     since the clock merged it — left as that writer set it"
+                                );
+                            }
+                        }
+                        tracing::info!(
+                            rule = %ctx.rule_name,
+                            packet = %job_id,
+                            "`{}` was no longer open at the flip — the packet moved on since it \
+                             was read; not aged out, and the evidence is taken back off \
+                             `{step_slug}`",
+                            while_open.unwrap_or_default()
+                        );
+                        continue;
+                    }
+                }
+            }
             tracing::info!(
                 rule = %ctx.rule_name,
                 packet = %job_id,
@@ -921,6 +1082,7 @@ mod tests {
                 "/api/jobs/{id}/steps/{step_id}",
                 axum::routing::put(
                     move |Path((id, step_id)): Path<(String, String)>,
+                          headers: axum::http::HeaderMap,
                           Json(body): Json<serde_json::Value>| {
                         let puts = put_log.clone();
                         let by_id = put_jobs.clone();
@@ -930,6 +1092,53 @@ mod tests {
                                 super::super::listing_stub::end_state_step_put(&id, &step_id, &body)
                             {
                                 return refused;
+                            }
+                            // The watched step, judged at the write as the
+                            // jobs API judges it (backlog 130ecb26): not
+                            // open on this packet, nothing is written.
+                            if let Some(watched) = headers
+                                .get(boss_jobs::while_open::HEADER)
+                                .and_then(|v| v.to_str().ok())
+                            {
+                                let status = by_id
+                                    .lock()
+                                    .unwrap()
+                                    .get(&id)
+                                    .and_then(|j| j["steps"].as_array().cloned())
+                                    .into_iter()
+                                    .flatten()
+                                    .find(|s| s["id"] == json!(watched))
+                                    .and_then(|s| s["status"].as_str().map(str::to_string))
+                                    .unwrap_or_else(|| "absent".into());
+                                if !matches!(status.as_str(), "pending" | "ready" | "active") {
+                                    // ANOTHER WRITER'S EVIDENCE LANDS AT THE
+                                    // REFUSAL (reviewer run 8daca533): a
+                                    // fixture marked so has a newer `aged_out`
+                                    // installed on the pending terminal the
+                                    // moment its death is refused.
+                                    let mut live = by_id.lock().unwrap();
+                                    if let Some(job) = live.get_mut(&id)
+                                        && let Some(newer) = job.get(TEST_NEWER_EVIDENCE).cloned()
+                                    {
+                                        for s in job["steps"].as_array_mut().into_iter().flatten() {
+                                            if s["id"] == json!(step_id) {
+                                                s["metadata"]["aged_out"] = newer.clone();
+                                            }
+                                        }
+                                        puts.lock().unwrap().push((
+                                            "NEW-EVIDENCE".into(),
+                                            id.clone(),
+                                            newer,
+                                        ));
+                                    }
+                                    return (
+                                        axum::http::StatusCode::CONFLICT,
+                                        Json(boss_jobs::while_open::refusal_body(
+                                            &step_id, watched, &status,
+                                        )),
+                                    )
+                                        .into_response();
+                                }
                             }
                             puts.lock()
                                 .unwrap()
@@ -955,16 +1164,51 @@ mod tests {
                 "/api/jobs/{id}/steps/{step_id}/metadata",
                 axum::routing::patch(
                     move |Path((id, step_id)): Path<(String, String)>,
+                          headers: axum::http::HeaderMap,
                           Json(body): Json<serde_json::Value>| {
                         let puts = merge_log.clone();
                         let by_id = merge_jobs.clone();
                         async move {
+                            // The writer's judgement, as the merge door judges
+                            // it (backlog cd1f68c6): a row that no longer
+                            // reads so is the step race, and nothing lands.
+                            if let Some(raw) =
+                                headers.get(boss_jobs::step_metadata_write::EXPECT_HEADER)
+                            {
+                                let expect = boss_jobs::step_metadata_write::expectation_from_header(
+                                    raw.as_bytes(),
+                                )
+                                .unwrap_or_default();
+                                let stored = by_id
+                                    .lock()
+                                    .unwrap()
+                                    .get(&id)
+                                    .and_then(|j| j["steps"].as_array().cloned())
+                                    .into_iter()
+                                    .flatten()
+                                    .find(|s| s["id"] == json!(step_id))
+                                    .map(|s| s["metadata"].clone())
+                                    .unwrap_or_default();
+                                if !boss_jobs::step_metadata_write::metadata_still_reads(
+                                    &stored, &expect,
+                                ) {
+                                    return (
+                                        axum::http::StatusCode::CONFLICT,
+                                        Json(json!({
+                                            "error": boss_jobs::step_metadata_write::STEP_CHANGED_ERROR,
+                                            "code": boss_jobs::step_metadata_write::STEP_CHANGED_CODE,
+                                        })),
+                                    )
+                                        .into_response();
+                                }
+                            }
                             puts.lock().unwrap().push((
                                 id.clone(),
                                 format!("{step_id}/metadata"),
                                 body.clone(),
                             ));
-                            if let Some(job) = by_id.lock().unwrap().get_mut(&id)
+                            let mut live = by_id.lock().unwrap();
+                            if let Some(job) = live.get_mut(&id)
                                 && let Some(steps) =
                                     job.get_mut("steps").and_then(|s| s.as_array_mut())
                             {
@@ -973,13 +1217,43 @@ mod tests {
                                         && let (Some(stored), Some(sent)) =
                                             (step["metadata"].as_object_mut(), body.as_object())
                                     {
+                                        // A key sent as null is deleted (e39a9d2a).
                                         for (k, v) in sent {
-                                            stored.insert(k.clone(), v.clone());
+                                            if v.is_null() {
+                                                stored.remove(k);
+                                            } else {
+                                                stored.insert(k.clone(), v.clone());
+                                            }
                                         }
                                     }
                                 }
                             }
-                            Json(json!({ "ok": true }))
+                            // THE EXECUTOR MOVES ON BETWEEN THE CLOCK'S
+                            // EVIDENCE AND ITS FLIP (reviewer run 64f7d624):
+                            // a fixture marked so has `briefed` completed and
+                            // `building` started the moment the first merge
+                            // lands, and the log says so in order.
+                            if let Some(job) = live.get_mut(&id)
+                                && job
+                                    .get(TEST_ADVANCE_ON_MERGE)
+                                    .and_then(serde_json::Value::as_bool)
+                                    == Some(true)
+                            {
+                                job[TEST_ADVANCE_ON_MERGE] = json!(false);
+                                for s in job["steps"].as_array_mut().into_iter().flatten() {
+                                    match s["spec_slug"].as_str() {
+                                        Some("briefed") => s["status"] = json!("completed"),
+                                        Some("building") => s["status"] = json!("active"),
+                                        _ => {}
+                                    }
+                                }
+                                puts.lock().unwrap().push((
+                                    "ADVANCED".into(),
+                                    id.clone(),
+                                    json!({ "briefed": "completed", "building": "active" }),
+                                ));
+                            }
+                            Json(json!({ "ok": true })).into_response()
                         }
                     },
                 ),
@@ -1037,6 +1311,273 @@ mod tests {
             .await
             .expect("the next tick runs");
         assert_eq!(puts.lock().unwrap().len(), 2, "nothing is written twice");
+    }
+
+    /// A run whose prompt was printed and whose `briefed` never
+    /// completed (backlog 130ecb26): `briefed` READY, `building` PENDING
+    /// behind it, the `died` terminal PENDING behind that. Only `claimed`
+    /// has moved, at `claimed_at`.
+    fn unbriefed(id: &str, claimed_at: &str) -> serde_json::Value {
+        json!({
+            "id": id,
+            "kind": "agent-run",
+            "title": format!("run {id}"),
+            "status": "open",
+            "metadata": { "packet": "p", "step": "build" },
+            "steps": [
+                { "id": format!("{id}-claimed"), "spec_slug": "claimed", "status": "completed",
+                  "completed_at": claimed_at, "metadata": {} },
+                { "id": format!("{id}-briefed"), "spec_slug": "briefed", "status": "ready",
+                  "metadata": {} },
+                { "id": format!("{id}-building"), "spec_slug": "building", "status": "pending",
+                  "metadata": { "authority_role": "platform-admin" } },
+                { "id": format!("{id}-died"), "spec_slug": "died", "kind": "outcome",
+                  "status": "pending", "metadata": { "outcome_kind": "aborted" } },
+            ],
+        })
+    }
+
+    /// The briefed clock's args: the building clock's shape, aimed at
+    /// the `died` terminal while `briefed` is still open.
+    fn briefed_args() -> Vec<(String, Value)> {
+        vec![
+            ("kind".to_string(), Value::String("agent-run".into())),
+            ("step".to_string(), Value::String("died".into())),
+            ("while_open".to_string(), Value::String("briefed".into())),
+            ("hours".to_string(), Value::String("4".into())),
+            (
+                "done_metadata".to_string(),
+                Value::String(r#"{"result": "died"}"#.into()),
+            ),
+        ]
+    }
+
+    /// THE HALF-OPEN RUN NOTHING AGED (backlog 130ecb26). A printed
+    /// dispatch whose `briefed` was refused after the prompt went out
+    /// sits at briefed READY with `building` PENDING, and the building
+    /// clock passes it by: its step is not open. Named `while_open`, the
+    /// same handler judges the packet by `briefed` instead and ends it
+    /// on its `died` terminal — `result = died` and the measurement
+    /// naming the open step it was stuck at, which is what the reclaim
+    /// reads to free the work step two hours later. A run claimed an
+    /// hour ago is left alone, a run already building is not this
+    /// rule's, and a second tick writes nothing more.
+    #[tokio::test]
+    async fn a_run_left_at_briefed_with_building_pending_dies_on_its_terminal() {
+        let mut building = run(AGELESS, Some("2026-09-18T10:00:00Z"), None);
+        building["steps"][2]["status"] = json!("active");
+        let (base, puts) = mock_jobs(vec![
+            unbriefed(SILENT, "2026-09-18T10:00:00Z"),
+            unbriefed(FRESH, "2026-09-18T14:00:00Z"),
+            building,
+        ])
+        .await;
+        let h = JobsAgeOutStep::with_client(crate::handlers::common::api_client(), &base);
+
+        // The gap as it stands: the building clock reaches none of them
+        // but the run that is actually building.
+        h.invoke(&args(), &ctx(tick("2026-09-18T15:00:00Z")))
+            .await
+            .expect("the building tick runs");
+        let by_building: Vec<String> = puts
+            .lock()
+            .unwrap()
+            .drain(..)
+            .map(|(job, ..)| job)
+            .collect();
+        assert!(
+            by_building.iter().all(|j| j == AGELESS),
+            "the building clock never touches a run whose building never opened: {by_building:?}"
+        );
+
+        h.invoke(&briefed_args(), &ctx(tick("2026-09-18T15:00:00Z")))
+            .await
+            .expect("the briefed tick runs");
+        let written = puts.lock().unwrap().clone();
+        assert_eq!(
+            written.len(),
+            2,
+            "exactly one terminal completed — the merge, then the flip: {written:?}"
+        );
+        let (job, step, body) = &written[0];
+        assert_eq!(job, SILENT);
+        assert_eq!(step, &format!("{SILENT}-died/metadata"));
+        assert_eq!(body["result"], "died");
+        assert_eq!(body["aged_out"]["silent_hours"], 5.0);
+        assert_eq!(body["aged_out"]["bound_hours"], 4.0);
+        assert_eq!(
+            body["aged_out"]["while_open"], "briefed",
+            "the evidence names the step the run was stuck at"
+        );
+        assert_eq!(written[1].1, format!("{SILENT}-died"));
+        assert_eq!(written[1].2, json!({ "status": "completed" }));
+
+        h.invoke(&briefed_args(), &ctx(tick("2026-09-18T16:00:00Z")))
+            .await
+            .expect("the next tick runs");
+        assert_eq!(puts.lock().unwrap().len(), 2, "nothing is written twice");
+    }
+
+    /// A record posted before a flip that may be refused would stand for
+    /// an ending that never happened, so `while_open` refuses `post_to`
+    /// before reading or writing anything.
+    #[tokio::test]
+    async fn a_watched_flip_does_not_post_a_record_first() {
+        let (base, puts) = mock_jobs(vec![unbriefed(SILENT, "2026-09-18T10:00:00Z")]).await;
+        let h = JobsAgeOutStep::with_client(crate::handlers::common::api_client(), &base);
+        let mut a = briefed_args();
+        a.push((
+            "post_to".to_string(),
+            Value::String("/api/agent-runs".into()),
+        ));
+        let err = h
+            .invoke(&a, &ctx(tick("2026-09-18T15:00:00Z")))
+            .await
+            .expect_err("refused as authored");
+        assert!(
+            matches!(err, HandlerError::Permanent(ref m) if m.contains("while_open")),
+            "{err:?}"
+        );
+        assert!(puts.lock().unwrap().is_empty(), "nothing is written");
+    }
+
+    /// THE RUN THAT STARTED BETWEEN THE READ AND THE FLIP IS NOT ABORTED
+    /// (reviewer run 64f7d624's counterexample on car 3cf75d5b, backlog
+    /// 130ecb26). The clock lists a five-hour-old run at briefed READY /
+    /// building PENDING, with the full linked-gate guard and no gate.
+    /// The moment its death evidence lands on `died`, the executor
+    /// completes `briefed` and starts `building`. `died` is a DIFFERENT
+    /// step from the one judged, and the jobs API completes an aborted
+    /// terminal from any open state, so only a flip judged on `briefed`
+    /// AT THE WRITE can refuse — the mock judges the header exactly as
+    /// the jobs API does. The death is refused, the evidence the clock
+    /// merged is taken back off the pending terminal (it describes a
+    /// death that did not happen), the firing does not fail, and the
+    /// next tick leaves the working run alone.
+    #[tokio::test]
+    async fn a_briefed_run_that_started_before_the_death_flip_is_not_aborted() {
+        let mut stuck = unbriefed(SILENT, "2026-09-18T10:00:00Z");
+        stuck[TEST_ADVANCE_ON_MERGE] = json!(true);
+        let (base, puts) = mock_jobs(vec![stuck]).await;
+        let h = JobsAgeOutStep::with_client(crate::handlers::common::api_client(), &base);
+        let mut a = briefed_args();
+        a.extend(
+            linked_guard_args()
+                .into_iter()
+                .filter(|(k, _)| k == "unless_linked_job_proves_progress"),
+        );
+        let mut c = ctx(tick("2026-09-18T15:00:00Z"));
+        c.rule_name = "agent-run-dies-when-briefed-never-finishes".into();
+        h.invoke(&a, &c)
+            .await
+            .expect("a refused death does not fail the firing");
+
+        let written = puts.lock().unwrap().clone();
+        let at = |pred: &dyn Fn(&(String, String, serde_json::Value)) -> bool| {
+            written.iter().position(pred)
+        };
+        let evidence = at(&|(j, s, b)| {
+            j == SILENT && s == &format!("{SILENT}-died/metadata") && b["result"] == "died"
+        })
+        .unwrap_or_else(|| panic!("the clock merged its evidence first: {written:?}"));
+        let advanced = at(&|(j, ..)| j == "ADVANCED")
+            .unwrap_or_else(|| panic!("the interleave happened: {written:?}"));
+        assert!(evidence < advanced, "{written:?}");
+        assert!(
+            !written.iter().any(|(j, s, b)| j == SILENT
+                && s == &format!("{SILENT}-died")
+                && b["status"] == "completed"),
+            "briefed completed and building started after the evidence merge but before the \
+             flip: the death must not land on a run that is working: {written:?}"
+        );
+        for key in ["result", "aged_out"] {
+            let retracted = at(&|(j, s, b)| {
+                j == SILENT
+                    && s == &format!("{SILENT}-died/metadata")
+                    && b.get(key) == Some(&serde_json::Value::Null)
+            })
+            .unwrap_or_else(|| panic!("the refused death's `{key}` is taken back: {written:?}"));
+            assert!(advanced < retracted, "{written:?}");
+        }
+
+        let before = written.len();
+        h.invoke(&a, &ctx(tick("2026-09-18T16:00:00Z")))
+            .await
+            .expect("the next tick runs");
+        assert_eq!(
+            puts.lock().unwrap().len(),
+            before,
+            "a run whose briefed completed is not this clock's: {:?}",
+            puts.lock().unwrap()
+        );
+    }
+
+    /// THE TAKE-BACK RETRACTS ONLY WHAT THE CLOCK WROTE (reviewer run
+    /// 8daca533 on car 3cf75d5b, its counterexample
+    /// `reviewer_refused_death_keeps_newer_terminal_evidence`). The same
+    /// interleave as above — evidence merged, the executor moves on, the
+    /// death refused — and at the refusal ANOTHER writer installs its own
+    /// `aged_out` on the still-pending terminal. A take-back built from
+    /// the listing snapshot set `aged_out` back to null over it and
+    /// returned Ok: the newer writer's evidence was erased by a write
+    /// that succeeded. Each key is now taken back only while it still
+    /// reads as the clock wrote it (the merge door's expect judgement,
+    /// cd1f68c6), so the newer `aged_out` stays and the clock's own
+    /// `result` — untouched by anyone else — is still taken back.
+    #[tokio::test]
+    async fn a_refused_death_keeps_a_newer_writers_terminal_evidence() {
+        let newer = json!({ "rule": "newer-operator-evidence" });
+        let mut stuck = unbriefed(SILENT, "2026-09-18T10:00:00Z");
+        stuck[TEST_ADVANCE_ON_MERGE] = json!(true);
+        stuck[TEST_NEWER_EVIDENCE] = newer.clone();
+        let (base, puts) = mock_jobs(vec![stuck]).await;
+        let h = JobsAgeOutStep::with_client(crate::handlers::common::api_client(), &base);
+        h.invoke(&briefed_args(), &ctx(tick("2026-09-18T15:00:00Z")))
+            .await
+            .expect("a refused death does not fail the firing");
+
+        let written = puts.lock().unwrap().clone();
+        let newer_at = written
+            .iter()
+            .position(|(j, ..)| j == "NEW-EVIDENCE")
+            .unwrap_or_else(|| panic!("the other writer wrote at the refusal: {written:?}"));
+        assert!(
+            !written[newer_at..].iter().any(|(j, s, b)| j == SILENT
+                && s == &format!("{SILENT}-died/metadata")
+                && b.get("aged_out").is_some()),
+            "no take-back of `aged_out` lands after a newer writer replaced it: {written:?}"
+        );
+
+        let listed: serde_json::Value = serde_json::from_str(
+            &reqwest::get(format!("{base}/api/jobs?kind=agent-run"))
+                .await
+                .expect("the mock lists")
+                .text()
+                .await
+                .expect("a body"),
+        )
+        .expect("json");
+        let steps = listed["data"][0]["steps"].clone();
+        let died = steps
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|s| s["spec_slug"] == "died")
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(
+            died["metadata"]["aged_out"], newer,
+            "the newer writer's evidence stands: {died}"
+        );
+        assert!(
+            died["metadata"].get("result").is_none(),
+            "the clock's own `result`, which nobody else wrote, is still taken back: {died}"
+        );
+        assert_eq!(died["status"], "pending", "the death did not land: {died}");
+        assert_eq!(
+            died["metadata"]["outcome_kind"], "aborted",
+            "a key the clock never wrote is untouched: {died}"
+        );
     }
 
     /// A died run that HOLDS a resource claim exits it: the flip names
@@ -1426,6 +1967,15 @@ mod tests {
     /// The fixture key `mock_jobs` answers a packet's history from, in
     /// place of a birth with the metadata the fixture holds now.
     const TEST_HISTORY: &str = "_test_history";
+
+    /// The fixture key that has `mock_jobs` complete `briefed` and start
+    /// `building` once, the moment the first step merge lands — the
+    /// executor moving on between the clock's read and its flip.
+    const TEST_ADVANCE_ON_MERGE: &str = "_test_advance_on_merge";
+    /// A fixture key: the value a DIFFERENT writer installs as the pending
+    /// terminal's `aged_out` the moment the watched flip is refused
+    /// (reviewer run 8daca533's interleave on car 3cf75d5b).
+    const TEST_NEWER_EVIDENCE: &str = "_test_newer_evidence";
 
     /// `GET /api/jobs/{id}/events` as the jobs API answers it: oldest
     /// first, opening on the packet's birth with `born_with` as the

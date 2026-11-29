@@ -233,6 +233,7 @@ const ALERT_ACTOR: &str = "automation:inventory";
 /// no operator tier needed.
 fn low_stock_alert(
     client: &boss_core::machine_token::Client,
+    messages_url: &str,
     part_sku: &str,
     body: &str,
 ) -> reqwest::RequestBuilder {
@@ -257,7 +258,10 @@ fn low_stock_alert(
         "department": null,
     });
     client
-        .post("http://127.0.0.1:7200/api/messages/send")
+        .post(format!(
+            "{}/api/messages/send",
+            messages_url.trim_end_matches('/')
+        ))
         .header("x-boss-user", user.to_string())
         .json(&msg)
 }
@@ -265,6 +269,19 @@ fn low_stock_alert(
 #[cfg(test)]
 mod low_stock_alert_tests {
     use super::*;
+
+    #[test]
+    fn the_alert_uses_the_configured_endpoint() {
+        let client =
+            boss_core::machine_token::Client::unstamped(reqwest::Client::builder()).unwrap();
+        let req = low_stock_alert(&client, "http://messages.invalid:7320/", "P-1", "b")
+            .build()
+            .expect("the request builds");
+        assert_eq!(
+            req.url().as_str(),
+            "http://messages.invalid:7320/api/messages/send"
+        );
+    }
 
     #[test]
     fn the_alert_is_signed_as_the_sender_it_claims() {
@@ -275,7 +292,7 @@ mod low_stock_alert_tests {
             ))),
         )
         .unwrap();
-        let req = low_stock_alert(&client, "P-1", "b")
+        let req = low_stock_alert(&client, &boss_ports::url("messages"), "P-1", "b")
             .build()
             .expect("the request builds");
         let user: boss_policy_client::User = serde_json::from_str(
@@ -302,9 +319,11 @@ mod low_stock_alert_tests {
 /// Send a low-stock system signal to the warehouse manager's inbox, on
 /// a client that stamps the machine token and follows no redirect.
 async fn send_low_stock_alert(part_sku: &str, body: &str) -> Result<(), String> {
+    let messages_url =
+        std::env::var("BOSS_MESSAGES_URL").unwrap_or_else(|_| boss_ports::url("messages"));
     let client = boss_core::machine_token::Client::build(reqwest::Client::builder())
         .map_err(|e| e.to_string())?;
-    let resp = low_stock_alert(&client, part_sku, body)
+    let resp = low_stock_alert(&client, &messages_url, part_sku, body)
         .send()
         .await
         .map_err(|e| e.to_string())?;

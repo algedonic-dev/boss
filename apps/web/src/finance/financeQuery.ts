@@ -19,6 +19,9 @@
 /** The page's tabs, as data: FinancePage draws this list and the read
  *  below accepts exactly these ids, so the two cannot disagree. */
 export const FINANCE_TABS = [
+  // Money held outside BOSS — the live Stripe balance (design 02894662,
+  // backlog e955e8e9). First in order; a bare /finance stays Overview.
+  { id: 'accounts', label: 'Financial accounts' },
   { id: 'overview', label: 'Overview' },
   { id: 'invoices', label: 'Invoices' },
   { id: 'approvals', label: 'PO Approvals' },

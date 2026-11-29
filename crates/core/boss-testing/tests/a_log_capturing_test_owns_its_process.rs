@@ -22,9 +22,16 @@
 //!
 //! Two rules, pinned across every crate:
 //!
-//!   1. `subscriber::set_default` appears in no Rust source at all —
-//!      there is no test binary in which a thread-scoped subscriber is
-//!      not a coin.
+//!   1. A thread-scoped install — `set_default` or `with_default`,
+//!      through `subscriber::` or `dispatcher::` — appears in ONE file,
+//!      `boss_testing::log_capture`, which pins a second dispatcher
+//!      before it installs, so a callsite a sibling thread registers
+//!      first is cached as "ask every time" and not as "never" (its
+//!      module doc carries the mechanism and the test that fails without
+//!      it). Anywhere else a thread-scoped subscriber is a coin.
+//!      `with_default` is `set_default` with a guard, and four captures
+//!      used it while this rule named only `set_default` (backlog
+//!      8a2b216a gap 3; a934e9a0 is the flake one of them made).
 //!   2. `set_global_default` appears only in a file under `tests/`
 //!      that declares exactly one test.
 //!      For boss-testing, integration_packaging also pins that file to
@@ -74,9 +81,85 @@ fn test_count(text: &str) -> usize {
         .count()
 }
 
-/// Built in halves so this file's own text is not an instance.
-const THREAD_SCOPED: &str = concat!("subscriber::", "set_default");
+/// Built in halves so this file's own text is not an instance. Every
+/// spelling of a thread-scoped install: `tracing::subscriber` and
+/// `tracing::dispatcher` each carry both.
+const THREAD_SCOPED: [&str; 4] = [
+    concat!("subscriber::", "set_default"),
+    concat!("subscriber::", "with_default"),
+    concat!("dispatcher::", "set_default"),
+    concat!("dispatcher::", "with_default"),
+];
 const PROCESS_SCOPED: &str = concat!("set_global", "_default");
+/// The one file a thread-scoped install may sit in: it pins a second
+/// dispatcher before it installs (rule 1).
+const ONE_CAPTURE: &str = "crates/core/boss-testing/src/log_capture.rs";
+
+/// What `text`, at `rel` below the repo root, breaks of the two rules.
+fn offenders_in(rel: &str, text: &str) -> Vec<String> {
+    let mut offenders = Vec::new();
+    for (n, line) in code_lines(text) {
+        if let Some(call) = THREAD_SCOPED.iter().find(|c| line.contains(*c))
+            && rel != ONE_CAPTURE
+        {
+            offenders.push(format!(
+                "{rel}:{n}: `{call}` scopes the subscriber to one thread while the \
+                 callsite cache is per-process; a sibling test empties the capture 1 run \
+                 in 25 — capture through `boss_testing::log_capture::capture`"
+            ));
+        }
+    }
+    if code_lines(text).any(|(_, l)| l.contains(PROCESS_SCOPED)) {
+        let in_tests = rel.contains("/tests/");
+        let tests = test_count(text);
+        if !in_tests || tests != 1 {
+            offenders.push(format!(
+                "{rel}: `{PROCESS_SCOPED}` in a file that is {} — a \
+                 captured log is deterministic only when the capturing test \
+                 is the sole test in its own `tests/*.rs` binary",
+                if in_tests {
+                    format!("under tests/ but declares {tests} tests")
+                } else {
+                    "not a tests/*.rs binary".to_string()
+                }
+            ));
+        }
+    }
+    offenders
+}
+
+/// Backlog 8a2b216a gap 3: `with_default` is `set_default` with a
+/// guard, and it passed a rule that named only `set_default`.
+#[test]
+fn every_thread_scoped_install_is_refused_outside_the_one_capture() {
+    for call in THREAD_SCOPED {
+        let text = format!("fn warnings_of() {{\n    tracing::{call}(sub, f);\n}}\n");
+        let refused = offenders_in("crates/core/boss-core/src/machine_token.rs", &text);
+        assert_eq!(refused.len(), 1, "{call}: {refused:?}");
+        assert!(refused[0].contains(":2:"), "{refused:?}");
+        assert!(
+            offenders_in(ONE_CAPTURE, &text).is_empty(),
+            "{call}: the one capture is the definition"
+        );
+        let prose = format!("//! a doc naming tracing::{call}\nfn f() {{}}\n");
+        assert!(offenders_in("crates/x/src/lib.rs", &prose).is_empty());
+    }
+}
+
+/// The one capture still pins the second dispatcher it is exempt for;
+/// a copy without it would be the coin this rule refuses.
+#[test]
+fn the_one_capture_pins_a_second_dispatcher() {
+    let text = std::fs::read_to_string(repo_root().join(ONE_CAPTURE))
+        .unwrap_or_else(|e| panic!("{ONE_CAPTURE}: {e}"));
+    for needed in ["Dispatch::new(", "NoSubscriber"] {
+        assert!(
+            code_lines(&text).any(|(_, l)| l.contains(needed)),
+            "{ONE_CAPTURE} no longer spells `{needed}`: it must pin a second dispatcher \
+             before it installs a thread-scoped one"
+        );
+    }
+}
 
 #[test]
 fn the_count_reads_attributes_and_not_prose() {
@@ -99,33 +182,13 @@ fn a_tracing_capture_is_global_and_alone_in_its_binary() {
     files.sort();
     let mut offenders = Vec::new();
     for f in &files {
-        let rel = f.strip_prefix(&root).unwrap().to_string_lossy().to_string();
+        let rel = f
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
         let text = std::fs::read_to_string(f).unwrap_or_default();
-        for (n, line) in code_lines(&text) {
-            if line.contains(THREAD_SCOPED) {
-                offenders.push(format!(
-                    "{rel}:{n}: `{THREAD_SCOPED}` scopes the subscriber to one \
-                     thread while the callsite cache is per-process; a sibling \
-                     test empties the capture 1 run in 25"
-                ));
-            }
-        }
-        if code_lines(&text).any(|(_, l)| l.contains(PROCESS_SCOPED)) {
-            let in_tests = rel.contains("/tests/");
-            let tests = test_count(&text);
-            if !in_tests || tests != 1 {
-                offenders.push(format!(
-                    "{rel}: `{PROCESS_SCOPED}` in a file that is {} — a \
-                     captured log is deterministic only when the capturing test \
-                     is the sole test in its own `tests/*.rs` binary",
-                    if in_tests {
-                        format!("under tests/ but declares {tests} tests")
-                    } else {
-                        "not a tests/*.rs binary".to_string()
-                    }
-                ));
-            }
-        }
+        offenders.extend(offenders_in(&rel, &text));
     }
     assert!(
         offenders.is_empty(),

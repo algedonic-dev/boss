@@ -49,6 +49,16 @@
 //! (409). The sweep deletes a push-only reading by age alone, since no
 //! stamp will ever come.
 //!
+//! **A third kind: the gauge** ([`GAUGE_SOURCES`]: `stripe-balance`,
+//! design 02894662, backlog e955e8e9). Polled like `stripe` — on its
+//! cadence, with its credential — but a reading is the STATE of
+//! something at the poll, not an event, so it opens no packet: the
+//! row declares no `opens` and no `subject_kind`, the poll records and
+//! marks and opens nothing, and the sweep deletes its readings by age
+//! as it does a push-only source's. Its reader is a projection of the
+//! newest reading — `GET /api/sensors/{id}/readings/latest`, which
+//! boss-ledger's Financial accounts view takes.
+//!
 //! Hexagonal like `surface_opens`: types + port + in-memory adapter +
 //! Pg adapter + HTTP door, plus the one TOML loader `boss tenant check`
 //! and `boss tenant publish` share ([`seed::load_sensors_toml`]).
@@ -68,8 +78,8 @@ pub use port::{Sensors, SensorsError, sweep_retention};
 pub use postgres::PgSensors;
 pub use seed::load_sensors_toml;
 pub use types::{
-    BatchOutcome, CursorWitness, MAX_POLL_REFUSALS, NewReading, PUSH_ONLY_SOURCES,
+    BatchOutcome, CursorWitness, GAUGE_SOURCES, MAX_POLL_REFUSALS, NewReading, PUSH_ONLY_SOURCES,
     PollRefusalClasses, PollRefusals, PollStamp, READINGS_HTTP_BODY_LIMIT_BYTES, RETENTION_DAYS,
-    Reading, ReadingsWindow, RefusalLimit, RefusedMessage, SensorInput, SensorRow, Sweep,
-    is_push_only, sensor_actor, validate_sensor,
+    Reading, ReadingsWindow, RefusalLimit, RefusedMessage, SensorInput, SensorRow, Sweep, is_gauge,
+    is_push_only, owes_no_packet, sensor_actor, validate_sensor,
 };

@@ -222,6 +222,16 @@ PVC = projection(('.metadata.namespace', '.metadata.name', '.metadata.uid', '.st
 PV = projection(('.metadata.name', '.metadata.uid', '.spec.claimRef.namespace', '.spec.claimRef.name',
                  '.spec.claimRef.uid', '.spec.csi.driver', '.spec.csi.volumeHandle'))
 VOLUME = projection(('.metadata.name', '.metadata.uid', '.status.kubernetesStatus.pvName'))
+POD_RESOURCES = projection(('.metadata.namespace', '.metadata.name', '.metadata.uid', '.metadata.resourceVersion',
+                            '.spec.nodeName', '.status.containerStatuses[?(@.name=="postgres")].containerID',
+                            '.status.containerStatuses[?(@.name=="postgres")].restartCount', '.status.qosClass',
+                            '.spec.priorityClassName', '.spec.priority',
+                            '.spec.containers[?(@.name=="postgres")].resources.requests.cpu',
+                            '.spec.containers[?(@.name=="postgres")].resources.requests.memory',
+                            '.spec.containers[?(@.name=="postgres")].resources.limits.cpu',
+                            '.spec.containers[?(@.name=="postgres")].resources.limits.memory'))
+NODE_RESOURCES = projection(('.metadata.name', '.metadata.uid', '.metadata.resourceVersion',
+                             '.status.allocatable.cpu', '.status.allocatable.memory'))
 SQL = Path(__file__).with_name('jobs-database-observation.sql').read_text()
 # Read once, and only when the observation reports pg_stat_statements
 # present: its view errors unless the library is preloaded (891e48c9).
@@ -229,8 +239,10 @@ STATEMENTS_SQL = Path(__file__).with_name('jobs-database-statements.sql').read_t
 STATEMENTS_LIMIT = 10
 SOURCE_FILES = ('jobs-database-observation.sql', 'jobs-database-statements.sql',
                 'jobs-database-statement-wal.sql', 'read-jobs-database.sh')
-# Twenty roster reads, the statements read, and the attachment.
-READ_LIMIT = 22
+# Twenty original reads, four resource projections, two independent memory
+# samples, the optional statements read, and the attachment. Time/byte ceilings
+# remain those of the existing managed door; exhaustion is unavailable.
+READ_LIMIT = 28
 STATEMENT_SQL = Path(__file__).with_name('jobs-database-statement-wal.sql').read_text()
 # One existing bounded native exec, fixed SQL only. Optional failure never
 # discards the successful primary channel; its original stderr remains native.
@@ -293,6 +305,107 @@ printf 'IO_PRESSURE\\n'; cat /sys/fs/cgroup/io.pressure
 '''
 
 
+MEMORY_READ = '''set -eu
+printf 'BOOT\\n'; cat /proc/sys/kernel/random/boot_id
+printf 'CGROUP\\n'; stat -c '%d %i' /sys/fs/cgroup
+printf 'CURRENT\\n'; cat /sys/fs/cgroup/memory.current
+printf 'MAX\\n'; cat /sys/fs/cgroup/memory.max
+printf 'PEAK\\n'; if test -r /sys/fs/cgroup/memory.peak; then cat /sys/fs/cgroup/memory.peak; else printf 'UNKNOWN\\n'; fi
+printf 'STAT\\n'; cat /sys/fs/cgroup/memory.stat
+'''
+
+
+def memory_sample(raw):
+    """Cgroup-v2 accounting, without inferring process RSS or a peak window.
+
+    Kernel interface: https://docs.kernel.org/admin-guide/cgroup-v2.html
+    Stat counters overlap and include event counts; only named byte counters
+    are projected. The complete native stream remains in the restricted record.
+    """
+    sections = {}
+    current = None
+    names = {'BOOT', 'CGROUP', 'CURRENT', 'MAX', 'PEAK', 'STAT'}
+    if len(raw.encode('utf-8')) > 64 * 1024:
+        raise ValueError('native memory sample exceeds its bound')
+    for line in raw.splitlines():
+        if line in names:
+            if line in sections:
+                raise ValueError('duplicate native memory section')
+            current = line
+            sections[current] = []
+        elif current is None:
+            raise ValueError('native memory section missing')
+        else:
+            sections[current].append(line)
+    if set(sections) != names or any(len(sections[name]) != 1 for name in names - {'STAT'}):
+        raise ValueError('native memory section unread or ambiguous')
+    scalar = {name: sections[name][0] for name in names - {'STAT'}}
+    if (not re.fullmatch(UUID, scalar['BOOT'])
+            or not re.fullmatch(r'[0-9]+ [0-9]+', scalar['CGROUP'])
+            or not re.fullmatch(r'[0-9]+', scalar['CURRENT'])
+            or not re.fullmatch(r'(?:max|[0-9]+)', scalar['MAX'])
+            or not re.fullmatch(r'(?:UNKNOWN|[0-9]+)', scalar['PEAK'])):
+        raise ValueError('native memory scalar unread')
+    counters = {}
+    for line in sections['STAT']:
+        fields = line.split()
+        if (len(fields) != 2 or not re.fullmatch(r'[a-z][a-z0-9_]*', fields[0])
+                or not re.fullmatch(r'[0-9]+', fields[1]) or fields[0] in counters):
+            raise ValueError('native memory stat unread or duplicated')
+        counters[fields[0]] = fields[1]
+    if not {'anon', 'file'} <= counters.keys():
+        raise ValueError('native memory byte counters unread')
+    byte_keys = {'anon', 'file', 'kernel', 'kernel_stack', 'pagetables', 'sock',
+                 'shmem', 'file_mapped', 'file_dirty', 'file_writeback', 'slab'}
+    return {'boot_id': scalar['BOOT'], 'cgroup_identity': scalar['CGROUP'],
+            'current_bytes': scalar['CURRENT'],
+            'meaning': 'point cgroup accounting, including descendants; not process RSS or a safe memory budget',
+            'limit': {'state': 'unlimited'} if scalar['MAX'] == 'max' else
+                     {'state': 'bounded', 'bytes': scalar['MAX']},
+            'peak': {'state': 'unavailable', 'window': 'unknown'} if scalar['PEAK'] == 'UNKNOWN' else
+                    {'state': 'observed', 'bytes': scalar['PEAK'], 'window': 'unknown'},
+            'limit_scope': 'this cgroup memory.max; ancestor restrictions are not measured',
+            'stat_meaning': 'named kernel byte counters overlap; anon is not process RSS and counters are not added',
+            'stat_bytes': {key: value for key, value in counters.items() if key in byte_keys}}
+
+
+def memory_resources(pod_raw, node_raw, bound):
+    def fields(raw, count):
+        lines = raw.splitlines()
+        if len(lines) != 1 or len(lines[0]) > 4096:
+            raise ValueError('resource projection missing or ambiguous')
+        values = lines[0].split('\t')
+        if len(values) != count:
+            raise ValueError('resource projection field count differs')
+        return values
+    pod = fields(pod_raw, 14)
+    node = fields(node_raw, 5)
+    if (not isinstance(bound, dict)
+            or tuple(pod[index] for index in (0, 1, 2, 4, 5, 6)) !=
+               (bound['namespace'], bound['pod'], bound['pod_uid'], bound['node'],
+                bound['container_id'], str(bound['restarts']))
+            or node[0] != bound['node'] or not re.fullmatch(UUID, node[1])
+            or not re.fullmatch(r'[0-9]+', pod[3]) or not re.fullmatch(r'[0-9]+', node[2])
+            or pod[7] not in ('Guaranteed', 'Burstable', 'BestEffort')
+            or (pod[8] and not native_name(pod[8])) or not re.fullmatch(r'-?[0-9]+', pod[9])):
+        raise ValueError('resource projection does not bind the native primary')
+    # Keep Kubernetes quantities verbatim: these are configuration, not an
+    # allocation measurement or a guessed conversion/subtraction budget.
+    quantity = r'[+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+|[numkKMGTPE]|[KMGTPE]i)?'
+    for value in [*pod[10:], *node[3:]]:
+        if value and (len(value) > 128 or not re.fullmatch(quantity, value)):
+            raise ValueError('native resource quantity unread')
+    if not all(node[3:]):
+        raise ValueError('node allocatable unavailable')
+    return {'pod_uid': pod[2], 'pod_resource_version': pod[3],
+            'qos_class': pod[7], 'priority_class': pod[8] or None, 'priority': pod[9],
+            'requests': {'cpu': pod[10] or None, 'memory': pod[11] or None},
+            'limits': {'cpu': pod[12] or None, 'memory': pod[13] or None},
+            'node': {'name': node[0], 'uid': node[1], 'resource_version': node[2],
+                     'allocatable_cpu': node[3], 'allocatable_memory': node[4]},
+            'meaning': 'declared resources and node allocatable quantities; absent limit is not a measured safe amount'}
+
+
 def io_sample(raw):
     sections = {}
     current = None
@@ -322,7 +435,8 @@ def io_sample(raw):
 
 
 def collect(recorder, kubectl, sleep=time.sleep):
-    result = {'state': 'unavailable', 'claim': 'database-observation-only', 'samples': []}
+    result = {'state': 'unavailable', 'claim': 'database-observation-only', 'samples': [],
+              'memory': {'state': 'unavailable', 'why': 'native memory bracket unread'}}
     def read(label, argv):
         # One scalar can cross this limit; it is retained but never parsed.
         # This keeps the raw record plus its derivation within one native upload.
@@ -367,6 +481,12 @@ def collect(recorder, kubectl, sleep=time.sleep):
         service = bounded.one_json(call(prefix + '.service', ['get', 'service', 'postgres', '-n', 'boss', '-o', 'json']))
         endpoints = bounded.one_json(call(prefix + '.endpoints', ['get', 'endpoints', 'postgres', '-n', 'boss', '-o', 'json']))
         return bind_target(observed['target'], service, endpoints, bound)
+    def resources(prefix, bound):
+        if not isinstance(bound, dict) or not native_name(bound.get('node', '')):
+            raise ValueError('resource primary identity unavailable')
+        pod = call(prefix + '.pod-resources', ['get', 'pod', 'postgres-0', '-n', 'boss', '-o', POD_RESOURCES])
+        node = call(prefix + '.node-resources', ['get', 'node', bound['node'], '-o', NODE_RESOURCES])
+        return memory_resources(pod, node, bound)
     try:
         # A stalled API or unready endpoint must not blind the independent
         # PostgreSQL and mount observations (d9b39685, review30f88223 F1).
@@ -374,6 +494,7 @@ def collect(recorder, kubectl, sleep=time.sleep):
         result['process_before'] = attempt('before.target', lambda: target('before'))
         result['before'] = attempt('before.identity', lambda: identify('before'))
         result['target_binding_before'] = attempt('before.binding', lambda: binding('before', result['process_before'], result['before']))
+        result['resources_before'] = attempt('before.resources', lambda: resources('before', result['before']))
         declared = attempt('serving.target', lambda: declared_target(result['process_before']['target']))
         database = declared['database'] if declared else 'postgres'
         result['serving_database'] = declared['database'] if declared else None
@@ -412,7 +533,8 @@ def collect(recorder, kubectl, sleep=time.sleep):
                 return value
             sql = attempt(prefix + '.sql', sql_read)
             io = attempt(prefix + '.io', lambda: io_sample(read(prefix + '.io', [*native, 'sh', '-c', IO_READ])))
-            result['samples'].append({'sql': sql, 'io': io, 'monotonic': recorder.clock()})
+            memory = attempt(prefix + '.memory', lambda: memory_sample(read(prefix + '.memory', [*native, 'sh', '-c', MEMORY_READ])))
+            result['samples'].append({'sql': sql, 'io': io, 'memory': memory, 'monotonic': recorder.clock()})
         # Which statements spill (891e48c9): cumulative, so one read after
         # the samples, inside the same before/after lifetime bracket.
         last = result['samples'][-1]['sql']
@@ -432,6 +554,7 @@ def collect(recorder, kubectl, sleep=time.sleep):
             if statements is not None:
                 result['temp_statements'] = statements
         result['after'] = attempt('after.identity', lambda: identify('after'))
+        result['resources_after'] = attempt('after.resources', lambda: resources('after', result['after']))
         result['process_after'] = attempt('after.target', lambda: target('after'))
         if result['after'] and result['process_after']:
             result['target_binding_after'] = attempt('after.binding', lambda: binding('after', result['process_after'], result['after']))
@@ -439,6 +562,35 @@ def collect(recorder, kubectl, sleep=time.sleep):
                     and result['process_before'] is not None and (result['target_binding_after'] != result['target_binding_before'] or any(
                     result['process_before'][key] != result['process_after'][key] for key in ('build_commit', 'process_id', 'target')))):
                 errors.append('serving process, pool target or service endpoint lifetime changed')
+        def memory_bracket():
+            before, after = result.get('resources_before'), result.get('resources_after')
+            samples = [sample.get('memory') for sample in result['samples']]
+            if (result['before'] is None or result['before'] != result['after']
+                    or result.get('target_binding_before') is None
+                    or result.get('target_binding_before') != result.get('target_binding_after')
+                    or result['process_before'] is None or result['process_after'] is None
+                    or any(result['process_before'][key] != result['process_after'][key]
+                           for key in ('build_commit', 'process_id', 'target'))
+                    or before is None or after is None or any(value is None for value in samples)):
+                raise ValueError('memory primary/resource/sample bracket unavailable or changed')
+            def facts(value):
+                return {**{key: item for key, item in value.items() if key != 'pod_resource_version'},
+                        'node': {key: item for key, item in value['node'].items() if key != 'resource_version'}}
+            if facts(before) != facts(after):
+                raise ValueError('memory resource configuration or node lifetime changed')
+            for key in ('boot_id', 'cgroup_identity'):
+                if samples[0][key] != samples[1][key]:
+                    raise ValueError('memory cgroup lifetime changed')
+                for sample in result['samples']:
+                    if sample['io'] is not None and sample['io'][key] != samples[0][key]:
+                        raise ValueError('memory and IO cgroup lifetimes disagree')
+            bounded.observation_bounds(recorder.rows)
+            return {'state': 'observed', 'samples': samples, 'resources': before,
+                    'resources_after': after, 'window': 'two native point samples; peak coverage unknown',
+                    'acceptance': 'no safe resource amount, protection, workload window, latency or spill acceptance established'}
+        memory = attempt('memory', memory_bracket)
+        if memory is not None:
+            result['memory'] = memory
         accounting = attempt('io_accounting', lambda: io_delta(result['before'], result['after'], result['samples'][0]['io'], result['samples'][1]['io']))
         if accounting is not None:
             result['io_accounting'] = accounting

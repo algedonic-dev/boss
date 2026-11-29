@@ -40,8 +40,8 @@
 //! gate runs it whatever its scope (`tree_wide_pins` in infra/gate.sh).
 
 use boss_testing::{
-    CRATE_PIN_TEST_PATTERN, TREE_WIDE_FILE_PATTERN, TREE_WIDE_TEST_PATTERN, repo_root,
-    tree_wide_pattern,
+    CRATE_PIN_FILE_PATTERN, CRATE_PIN_TEST_PATTERN, TREE_WIDE_FILE_PATTERN, TREE_WIDE_TEST_PATTERN,
+    repo_root, tree_wide_pattern,
 };
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use std::path::{Path, PathBuf};
@@ -176,6 +176,160 @@ fn text(out: &Output) -> String {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     )
+}
+
+/// Exercise the real libtest CLI: module filters are substrings, whereas
+/// `--exact` accepts full test names. No cargo stub invents those semantics.
+fn native_group_run(members: &[&str], grouping: &str, fault: &str) -> Output {
+    let fault_tag: String = fault.chars().filter(char::is_ascii_alphanumeric).collect();
+    let tree = Tree::with(
+        &format!("native-module-{grouping}-{}-{fault_tag}", members.join("-")),
+        &[],
+        "",
+    );
+    let source = tree.dir.join("native.rs");
+    boss_testing::write_file(
+        &source,
+        "mod root_tree_sh { #[test] fn first() {} #[test] fn second() {} }\n\
+         mod gcp_root_tree_sh { #[test] fn guarded() {} }\n",
+    );
+    let binary = tree.dir.join("native");
+    let built = Command::new("rustc")
+        .args(["--test", "--edition=2024"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .expect("compile bounded native libtest fixture");
+    assert!(built.status.success(), "{}", text(&built));
+    let (list_fault, run) = if fault == "drop-result" {
+        (
+            ":",
+            format!(
+                "set -o pipefail\n'{}' \"$@\" | sed '/^test root_tree_sh::first \\.\\.\\. ok$/d'\n",
+                binary.display()
+            ),
+        )
+    } else {
+        (fault, format!("exec '{}' \"$@\"\n", binary.display()))
+    };
+    boss_testing::write_exec(
+        &tree.dir.join("bin/cargo"),
+        &format!(
+            "#!/usr/bin/env bash\n\
+             case \" $* \" in *' --no-run '*) exit 0 ;; esac\n\
+             while [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done\n\
+             [ $# -eq 0 ] || shift\n\
+             case \" $* \" in *' --list '*) {list_fault}\nexec '{}' \"$@\" ;; esac\n{run}",
+            binary.display(),
+        ),
+    );
+    let gate = std::fs::read_to_string(repo_root().join("infra/gate.sh")).expect("read gate");
+    let runner = gate
+        .split("tree_wide_unreported() {")
+        .nth(1)
+        .expect("coverage function")
+        .split("# The refusal above,")
+        .next()
+        .expect("runner end");
+    let records = members
+        .iter()
+        .map(|member| format!("'fixture test:group {member}'"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let script = tree.dir.join("run.sh");
+    boss_testing::write_file(
+        &script,
+        &format!(
+            "#!/usr/bin/env bash\nset -uo pipefail\n\
+             tree_wide_unreported() {{{runner}\nrun_declared_pins 'reader test' {grouping} {records}\n"
+        ),
+    );
+    Command::new("bash")
+        .arg(script)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                tree.dir.join("bin").display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("CARGO_BUILD_JOBS", "1")
+        .output()
+        .expect("run the declared-pin runner with native libtest")
+}
+
+#[test]
+fn grouped_readers_select_exact_modules_with_native_libtest() {
+    let out = native_group_run(&["root_tree_sh"], "module", ":");
+    let rendered = text(&out);
+    assert!(out.status.success(), "{rendered}");
+    assert!(
+        rendered.contains("test root_tree_sh::first ... ok"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("test root_tree_sh::second ... ok"),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("test gcp_root_tree_sh::guarded ... ok"),
+        "an unrelated suffix module ran: {rendered}"
+    );
+
+    for (members, grouping) in [
+        (vec!["gcp_root_tree_sh"], "module"),
+        (vec!["root_tree_sh", "gcp_root_tree_sh"], "module"),
+        (vec!["group"], "module"),
+        (vec!["root_tree_sh"], "whole"),
+    ] {
+        let out = native_group_run(&members, grouping, ":");
+        assert!(out.status.success(), "{}", text(&out));
+        assert!(
+            text(&out).contains("test gcp_root_tree_sh::guarded ... ok"),
+            "explicit selection and whole binaries retain the guarded test: {}",
+            text(&out)
+        );
+    }
+}
+
+#[test]
+fn grouped_readers_refuse_failed_empty_or_missing_native_inventory() {
+    for fault in [
+        "exit 23",
+        "exit 0",
+        "echo 'unread native inventory'; exit 0",
+    ] {
+        let out = native_group_run(&["root_tree_sh"], "module", fault);
+        assert!(
+            !out.status.success(),
+            "inventory refusal must fail: {}",
+            text(&out)
+        );
+        assert!(
+            !text(&out).contains("test root_tree_sh::first ... ok"),
+            "an unread inventory must run no selected test: {}",
+            text(&out)
+        );
+    }
+    let out = native_group_run(&["absent_module"], "module", ":");
+    assert!(
+        !out.status.success(),
+        "a selected module with no tests tested nothing: {}",
+        text(&out)
+    );
+    let out = native_group_run(&["root_tree_sh"], "module", "drop-result");
+    assert!(
+        !out.status.success(),
+        "one passing sibling cannot cover a missing test result: {}",
+        text(&out)
+    );
+    assert!(
+        text(&out).contains("not seen passing: root_tree_sh::first"),
+        "name the individual missing result: {}",
+        text(&out)
+    );
 }
 
 /// THE DEFECT. `--lint` runs the declared pin, by the gate's own
@@ -463,6 +617,549 @@ fn a_failing_crate_pin_fails_the_preflight_by_name() {
     );
 }
 
+// ---------------------------------------------------------------------
+// READER TESTS, A tests/ CRATE PIN, AND THE WEB UNIT SUITE (backlog 136d6b5b)
+// ---------------------------------------------------------------------
+//
+// Three reds on 2026-11-20 after a clean `--lint`: estate.test.ts read a
+// workflow row's terminals (gate b9239f53) and `--lint` ran no web test;
+// a boss-dispatcher-handlers lib test read infra/dev/factory-loop.sh
+// (6cca2a8f) and `--lint` compiled it and never ran it; and
+// a_test_that_signals_a_child_starts_it_with_default_signals walked
+// boss-testing's tests/ (c879eef5), which the crate-pin scan never read.
+// So `--lint` now runs the tests that read a changed file, a tests/ file
+// declared `//! crate pin`, and apps/web's unit suite on every tree.
+
+/// What a test reads `<path>` with: the `.join(` idiom the index counts.
+fn reads(path: &str) -> String {
+    format!("std::fs::read_to_string(boss_testing::repo_root().join(\"{path}\"))")
+}
+
+/// Crate `fixture` with `lib` as src/lib.rs and `tests` under tests/,
+/// committed on `main` beside infra/x.sh and infra/y.sh; then a `car`
+/// branch whose one commit changes `changed`.
+fn reader_tree(tag: &str, lib: &str, tests: &[(&str, String)], changed: &str) -> Tree {
+    let tree = Tree::with(tag, &[], CRATE_PIN_PASSES);
+    let krate = tree.tree.join("crates/core/fixture");
+    boss_testing::create_dir(&krate.join("src"));
+    boss_testing::create_dir(&krate.join("tests"));
+    boss_testing::write_file(&krate.join("Cargo.toml"), "[package]\nname = \"fixture\"\n");
+    boss_testing::write_file(&krate.join("src/lib.rs"), lib);
+    for (name, body) in tests {
+        let file = krate.join(format!("tests/{name}.rs"));
+        if let Some(parent) = file.parent() {
+            boss_testing::create_dir(parent);
+        }
+        boss_testing::write_file(&file, body);
+    }
+    for script in ["infra/x.sh", "infra/y.sh"] {
+        boss_testing::write_file(&tree.tree.join(script), "#!/usr/bin/env bash\nexit 0\n");
+    }
+    commit_all(&tree.tree, "a crate whose tests read infra/x.sh");
+    run_git(&tree.tree, &["checkout", "-q", "-b", "car"]);
+    let path = tree.tree.join(changed);
+    let before = std::fs::read_to_string(&path).unwrap_or_default();
+    boss_testing::write_file(&path, &format!("{before}// the car's change\n"));
+    commit_all(&tree.tree, "the car changes one file");
+    tree
+}
+
+/// THE DEFECT (gate 6cca2a8f). A src/ test that reads a changed file is
+/// run by `--lint`, as a filter on the binary that owns it — and the
+/// test beside it is not. THE CONTROL: the same tree with another file
+/// changed runs neither.
+#[test]
+fn lint_runs_a_src_test_that_reads_a_changed_file_and_only_then() {
+    let lib = format!(
+        "#[cfg(test)]\nmod tests {{\n    #[test]\n    fn reads_the_script() {{\n        let _ = {};\n    }}\n\n    \
+         #[test]\n    fn reads_nothing() {{}}\n}}\n",
+        reads("infra/x.sh")
+    );
+    let tree = reader_tree("reader-runs", &lib, &[], "infra/x.sh");
+    let out = tree.run("--lint");
+    let log = tree.cargo_log();
+    let t = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{log}\n{t}");
+    assert!(
+        log.lines()
+            .any(|l| l == "test -p fixture --lib --all-features -- reads_the_script"),
+        "--lint must run the test that reads infra/x.sh, by name, on the binary that owns it; \
+         cargo was asked:\n{log}\n{t}"
+    );
+    assert!(
+        !log.contains("reads_nothing"),
+        "only the reader runs: {log}"
+    );
+    assert!(
+        t.lines()
+            .any(|l| l == "pre-flight: 1 reader test(s) of the changed files: reads_the_script"),
+        "the pre-flight names the readers it runs:\n{t}"
+    );
+    assert!(t.contains("reader test run 1/1"), "{t}");
+
+    let control = reader_tree("reader-control", &lib, &[], "infra/y.sh");
+    let out = control.run("--lint");
+    let log = control.cargo_log();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(
+        !log.contains("reads_the_script"),
+        "no test reads infra/y.sh, so no reader runs; cargo was asked:\n{log}"
+    );
+}
+
+/// THE DATABASE GUARD carries over to the derived set. A reader that
+/// names a test database is NAMED and not run — in src/ by its own body,
+/// or by a database test its name is a substring of (a `cargo test`
+/// filter would run that one too), and in tests/ by its file — because
+/// on the dev pod 127.0.0.1 may be production. The clean readers run.
+#[test]
+fn a_reader_that_names_a_test_database_is_named_and_not_run() {
+    let lib = format!(
+        "#[cfg(test)]\nmod tests {{\n    #[test]\n    fn script_reader() {{\n        let _ = {r};\n    }}\n\n    \
+         #[tokio::test]\n    async fn database_reader() {{\n        let _db = {DB}::new();\n        let _ = {r};\n    }}\n\n    \
+         #[test]\n    fn sibling() {{\n        let _ = {r};\n    }}\n\n    \
+         #[test]\n    fn sibling_on_a_database() {{\n        let _db = {DB}::new();\n    }}\n}}\n",
+        r = reads("infra/x.sh")
+    );
+    let tests = [
+        (
+            "clean_reader",
+            "#[test]\nfn t() {\n    let _ = std::fs::read_to_string(\"infra/x.sh\");\n}\n"
+                .to_string(),
+        ),
+        (
+            "db_reader",
+            format!(
+                "#[test]\nfn t() {{\n    let _db = {DB}::new();\n    let _ = std::fs::read_to_string(\"infra/x.sh\");\n}}\n"
+            ),
+        ),
+    ];
+    let tree = reader_tree("reader-db", &lib, &tests, "infra/x.sh");
+    let out = tree.run("--lint");
+    let log = tree.cargo_log();
+    let t = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{log}\n{t}");
+    assert!(
+        log.lines()
+            .any(|l| l == "test -p fixture --lib --all-features -- script_reader"),
+        "the clean src/ reader runs:\n{log}"
+    );
+    assert!(
+        log.lines()
+            .any(|l| l == "test -p fixture --test clean_reader --all-features"),
+        "the clean tests/ reader runs as its whole target:\n{log}"
+    );
+    for held in ["database_reader", "sibling", "db_reader"] {
+        assert!(
+            !log.contains(held),
+            "{held} names a test database (or shares a filter with one), so --lint must not \
+             run it; cargo was asked:\n{log}"
+        );
+    }
+    let named = t
+        .lines()
+        .find(|l| l.starts_with("pre-flight: reader test(s) of the changed files NOT run here"))
+        .unwrap_or_else(|| panic!("the held readers are named, never dropped in silence:\n{t}"));
+    for held in ["database_reader", "sibling", "db_reader"] {
+        assert!(
+            named.contains(held),
+            "{held} is named as still the gate's: {named}"
+        );
+    }
+}
+
+/// THE HOLD READS THE MODULE TREE THE BINARY COMPILES (review 21afdc6d
+/// of car 96257580). The first form read a tests/ reader's `mod x;` as
+/// tests/x.rs or tests/x/** only, so a reader whose
+/// `#[path = "support/db.rs"] mod helper;` opened a test database ran as
+/// clean. A database opened through a `#[path]` module, through a
+/// `#[path]` two modules down, or through one inside an inline
+/// `mod x { … }` block is held as one opened in the file itself; a
+/// module whose file this map cannot find is held too, by name, because
+/// a module it did not read is one it cannot call clean. THE CONTROL: a
+/// `#[path]` module that opens nothing still runs.
+#[test]
+fn a_reader_whose_path_module_opens_a_test_database_is_named_and_not_run() {
+    let read = "    let _ = std::fs::read_to_string(\"infra/x.sh\");\n";
+    let opens = format!("pub fn open() {{\n    let _db = {DB}::new();\n}}\n");
+    let tests = [
+        (
+            "path_reader",
+            format!(
+                "#[path = \"support/db.rs\"]\nmod helper;\n\n#[test]\nfn t() {{\n    helper::open();\n{read}}}\n"
+            ),
+        ),
+        ("support/db", opens.clone()),
+        (
+            "nested_reader",
+            format!("mod deep;\n\n#[test]\nfn t() {{\n    deep::db::open();\n{read}}}\n"),
+        ),
+        (
+            "deep/mod",
+            "#[path = \"../support/db.rs\"]\npub mod db;\n".to_string(),
+        ),
+        (
+            "inline_reader",
+            format!(
+                "mod inline {{\n    #[path = \"db.rs\"]\n    pub mod db;\n}}\n\n#[test]\nfn t() {{\n    inline::db::open();\n{read}}}\n"
+            ),
+        ),
+        ("inline/db", opens),
+        (
+            "unread_reader",
+            format!(
+                "#[path = \"support/missing.rs\"]\nmod gone;\n\n#[test]\nfn t() {{\n{read}}}\n"
+            ),
+        ),
+        (
+            "path_clean",
+            format!(
+                "#[path = \"support/clean.rs\"]\nmod helper;\n\n#[test]\nfn t() {{\n    helper::f();\n{read}}}\n"
+            ),
+        ),
+        ("support/clean", "pub fn f() {}\n".to_string()),
+    ];
+    let tree = reader_tree(
+        "reader-path-module",
+        "pub fn f() {}\n",
+        &tests,
+        "infra/x.sh",
+    );
+    let out = tree.run("--lint");
+    let log = tree.cargo_log();
+    let t = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{log}\n{t}");
+    assert!(
+        log.lines()
+            .any(|l| l == "test -p fixture --test path_clean --all-features"),
+        "a #[path] module that opens nothing does not hold its reader:\n{log}\n{t}"
+    );
+    for held in [
+        "path_reader",
+        "nested_reader",
+        "inline_reader",
+        "unread_reader",
+    ] {
+        assert!(
+            !log.contains(held),
+            "{held} compiles in a module that opens a test database, or one this map cannot \
+             read, so --lint must not run it; cargo was asked:\n{log}\n{t}"
+        );
+    }
+    let named = t
+        .lines()
+        .find(|l| l.starts_with("pre-flight: reader test(s) of the changed files NOT run here"))
+        .unwrap_or_else(|| panic!("the held readers are named, never dropped in silence:\n{t}"));
+    for held in ["path_reader", "nested_reader", "inline_reader"] {
+        assert!(
+            named.contains(held),
+            "{held} is named as still the gate's: {named}"
+        );
+    }
+    let unread = t
+        .lines()
+        .find(|l| {
+            l.starts_with("pre-flight: reader test(s) whose module tree this map cannot read")
+        })
+        .unwrap_or_else(|| panic!("a module this map cannot read holds its reader, by name:\n{t}"));
+    assert!(
+        unread.contains("unread_reader") && unread.contains("tests/support/missing.rs"),
+        "the unread reader and the module it declares are named: {unread}"
+    );
+}
+
+/// THE HOLD IS READ AS CODE, NOT AS TEXT (gate a5e9a782). The first
+/// form held any reader whose text held the word, and so held gate_sh.rs
+/// — the main reader of infra/gate.sh — because its doc comments and
+/// its assert messages talk about the database; `--lint` passed and the
+/// gate went red on it. A reader that only MENTIONS the database — in a
+/// comment, a string, a string continued over a line, a raw string, a
+/// block comment, after a `'"'` char literal that must not open a
+/// string — runs, in tests/ and in src/. THE CONTROL: the reader beside
+/// it that opens one in code is still held.
+#[test]
+fn a_reader_that_only_mentions_a_test_database_runs() {
+    let lib = format!(
+        "#[cfg(test)]\nmod tests {{\n    #[test]\n    fn mentions_in_a_string() {{\n        \
+         let _ = \"{DB}::new() is not called here\";\n        let _ = {r};\n    }}\n}}\n",
+        r = reads("infra/x.sh")
+    );
+    let mentions = format!(
+        r##"//! It names {DB} in prose, the way gate_sh.rs does.
+
+/// `{DB}::new` is how a database test opens one; this one does not.
+#[test]
+fn t() {{
+    let quote = '"'; let said = "{DB}::new()";
+    let message = "constructs no {DB} — the \
+                   {DB}::new() continuation";
+    let raw = r#"let _db = {DB}::new(); "quoted" boss_testing::test_db::x"#;
+    /* {DB}::new() in a block comment */
+    let _ = (quote, said, message, raw);
+    let _ = std::fs::read_to_string("infra/x.sh");
+}}
+"##
+    );
+    let opens = format!(
+        "/// The control: this one opens a database in code.\n#[test]\nfn t() {{\n    \
+         let _db = {DB}::new();\n    let _ = std::fs::read_to_string(\"infra/x.sh\");\n}}\n"
+    );
+    let tests = [("mentions", mentions), ("opens", opens)];
+    let tree = reader_tree("reader-mentions", &lib, &tests, "infra/x.sh");
+    let out = tree.run("--lint");
+    let log = tree.cargo_log();
+    let t = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{log}\n{t}");
+    assert!(
+        log.lines()
+            .any(|l| l == "test -p fixture --test mentions --all-features"),
+        "a tests/ reader that only names the database in prose and strings runs, as \
+         gate_sh.rs must; cargo was asked:\n{log}\n{t}"
+    );
+    assert!(
+        log.lines()
+            .any(|l| l == "test -p fixture --lib --all-features -- mentions_in_a_string"),
+        "a src/ reader that names the database in a string runs:\n{log}\n{t}"
+    );
+    assert!(
+        !log.contains("--test opens"),
+        "the control opens a database in code, so it is not run:\n{log}"
+    );
+    let named = t
+        .lines()
+        .find(|l| l.starts_with("pre-flight: reader test(s) of the changed files NOT run here"))
+        .unwrap_or_else(|| panic!("the control is named as still the gate's:\n{t}"));
+    assert!(named.contains("opens"), "{named}");
+    assert!(
+        !named.contains("mentions"),
+        "a mention is not a database: {named}"
+    );
+}
+
+/// CASE 3 (gate c879eef5). A tests/ file declared `//! crate pin` runs
+/// whole when the tree implies its crate, and not otherwise; the plain
+/// tests/ file beside it does not.
+#[test]
+fn a_tests_file_crate_pin_runs_when_its_crate_is_implied() {
+    let tests = [
+        (
+            "walks_its_tests",
+            "//! crate pin — it walks this crate's tests/\n#[test]\nfn t() {}\n".to_string(),
+        ),
+        ("plain", "#[test]\nfn t() {}\n".to_string()),
+    ];
+    let lib = "pub fn f() {}\n";
+    let tree = reader_tree(
+        "crate-pin-file",
+        lib,
+        &tests,
+        "crates/core/fixture/src/lib.rs",
+    );
+    let out = tree.run("--lint");
+    let log = tree.cargo_log();
+    let t = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{log}\n{t}");
+    assert!(
+        log.lines()
+            .any(|l| l == "test -p fixture --test walks_its_tests --all-features"),
+        "the declared tests/ crate pin runs as its whole target:\n{log}\n{t}"
+    );
+    assert!(!log.contains("--test plain"), "{log}");
+    assert!(
+        t.lines()
+            .any(|l| l.starts_with("pre-flight: 1 crate pin(s) in fixture: walks_its_tests")),
+        "{t}"
+    );
+
+    let control = reader_tree("crate-pin-file-control", lib, &tests, "infra/y.sh");
+    let out = control.run("--lint");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(
+        !control.cargo_log().contains("walks_its_tests"),
+        "fixture is not implied, so its crate pin does not run:\n{}",
+        control.cargo_log()
+    );
+}
+
+/// A `cargo` that records its argv (`Tree::with`), builds nothing, and
+/// runs every test invocation on a REAL libtest binary compiled beside it,
+/// `native-<the --test target>`, with everything after ` -- `. So `--list`
+/// answers the binary's own inventory and `--exact` its own selection, the
+/// protocol run_declared_pins speaks since backlog 6d6f438b: a stub that
+/// imitated substring filters answered neither (review 8b15dbd5).
+const NATIVE_TARGETS: &str = "[ \"$1\" = test ] || exit 0\n\
+     case \" $* \" in *' --no-run '*) exit 0 ;; esac\n\
+     target=''\n\
+     while [ $# -gt 0 ] && [ \"$1\" != -- ]; do [ \"$1\" = --test ] && target=\"$2\"; shift; done\n\
+     [ $# -eq 0 ] || shift\n\
+     exec \"$(dirname \"$0\")/../native-$target\" \"$@\"\n";
+
+/// Compile `source` as the libtest binary NATIVE_TARGETS runs for the
+/// Cargo test target `target`.
+fn native_target(tree: &Tree, target: &str, source: &str) {
+    let file = tree.dir.join(format!("native-{target}.rs"));
+    boss_testing::write_file(&file, source);
+    let built = Command::new("rustc")
+        .args(["--test", "--edition=2024"])
+        .arg(&file)
+        .arg("-o")
+        .arg(tree.dir.join(format!("native-{target}")))
+        .output()
+        .expect("compile a native libtest target");
+    assert!(built.status.success(), "{}", text(&built));
+}
+
+/// A HYPHENATED PIN FILE IS SELECTED BY ITS MODULE NAME (backlog
+/// 27167d0f, review 818be8e1). A tests/ file grouped into a boss-testing
+/// binary runs as the tests of that binary under its module, and Rust
+/// names the module of `no-session-paths-proof.rs` `no_session_paths_proof`
+/// (tests/groups/protocols_2.rs). The prefix was built from the file stem
+/// as written, `no-session-paths-proof::`, which no test name carries: the
+/// pin was refused on every tree that implied boss-testing, and its tests
+/// never ran. Two controls ride with it: the plain test grouped beside the
+/// pin stays out, and a hyphenated pin that IS its own target still runs
+/// whole, because a Cargo target name keeps its hyphens.
+#[test]
+fn a_hyphenated_crate_pin_runs_under_its_rust_module_name() {
+    let tree = Tree::with("crate-pin-hyphen", &[], NATIVE_TARGETS);
+    native_target(
+        &tree,
+        "group",
+        "mod a_hyphenated_pin { #[test] fn t() {} }\nmod a_plain_test { #[test] fn t() {} }\n",
+    );
+    native_target(&tree, "a-whole-pin", "#[test]\nfn t() {}\n");
+    let krate = tree.tree.join("crates/core/boss-testing");
+    boss_testing::create_dir(&krate.join("src"));
+    boss_testing::create_dir(&krate.join("tests/groups"));
+    boss_testing::write_file(
+        &krate.join("Cargo.toml"),
+        "[package]\nname=\"boss-testing\"\nautotests=false\n\
+         [[test]]\nname=\"group\"\npath=\"tests/groups/group.rs\"\n\
+         [[test]]\nname=\"a-whole-pin\"\n",
+    );
+    boss_testing::write_file(&krate.join("src/lib.rs"), "pub fn f() {}\n");
+    for pin in ["a-hyphenated-pin", "a-whole-pin"] {
+        boss_testing::write_file(
+            &krate.join(format!("tests/{pin}.rs")),
+            "//! crate pin — it walks this crate's tests/\n#[test]\nfn t() {}\n",
+        );
+    }
+    boss_testing::write_file(
+        &krate.join("tests/groups/group.rs"),
+        "#[path = \"../a-hyphenated-pin.rs\"]\nmod a_hyphenated_pin;\n\
+         #[path = \"../a_plain_test.rs\"]\nmod a_plain_test;\n",
+    );
+    commit_all(
+        &tree.tree,
+        "a hyphenated crate pin grouped beside a plain test, and one of its own",
+    );
+    run_git(&tree.tree, &["checkout", "-q", "-b", "car"]);
+    boss_testing::write_file(
+        &krate.join("src/lib.rs"),
+        "// the car's change\npub fn f() {}\n",
+    );
+    commit_all(&tree.tree, "the car changes boss-testing");
+    let out = tree.run("--lint");
+    let log = tree.cargo_log();
+    let t = text(&out);
+    assert!(
+        t.contains("test a_hyphenated_pin::t ... ok"),
+        "the pin's test is found under its RUST module name, `-` read as `_`, and runs:\n{log}\n{t}"
+    );
+    assert!(
+        !t.contains("test a_plain_test::t ... ok"),
+        "the selection keeps the undeclared test beside the pin out:\n{log}\n{t}"
+    );
+    assert!(
+        log.lines()
+            .any(|l| l == "test -p boss-testing --test a-whole-pin --all-features")
+            && t.contains("test t ... ok"),
+        "a hyphenated pin that IS its target runs as the whole binary:\n{log}\n{t}"
+    );
+    assert!(
+        log.lines().any(|l| l
+            == "test -p boss-testing --test group --all-features -- --exact a_hyphenated_pin::t"),
+        "cargo was asked for the native name, exactly; it was asked:\n{log}\n{t}"
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "both pins pass, so the pre-flight is clean:\n{log}\n{t}"
+    );
+}
+
+/// A tree with apps/web/package.json and NO node_modules, and a `bun`
+/// that logs `<dir> <argv>` to `bun.log` and exits 1 for an install
+/// when `install_fails`.
+fn web_tree(tag: &str, install_fails: bool) -> (Tree, PathBuf) {
+    let tree = Tree::with(tag, &[], "");
+    boss_testing::create_dir(&tree.tree.join("apps/web"));
+    boss_testing::write_file(&tree.tree.join("apps/web/package.json"), "{}\n");
+    boss_testing::write_file(
+        &tree.tree.join(".gitignore"),
+        "scratch/\napps/web/node_modules/\n",
+    );
+    commit_all(&tree.tree, "a web app");
+    let bun_log = tree.dir.join("bun.log");
+    let fail = if install_fails {
+        "[ \"$1\" = install ] && exit 1\n"
+    } else {
+        ""
+    };
+    boss_testing::write_exec(
+        &tree.dir.join("bin/bun"),
+        &format!(
+            "#!/usr/bin/env bash\necho \"${{PWD##*/tree/}} $*\" >> '{}'\n{fail}exit 0\n",
+            bun_log.display()
+        ),
+    );
+    (tree, bun_log)
+}
+
+/// THE WEB HALF (gate b9239f53), ON A COLD WORKER (backlog cc02d175).
+/// `--lint` runs apps/web's unit suite on every tree, after the gate's
+/// own frozen install — so a fresh build worker, which has no
+/// node_modules, passes its FIRST pre-flight instead of failing it at the
+/// end and paying for a second (~36 min a builder, run 7a5fd426). An
+/// install that fails is still a failed check, and no test runs after it.
+#[test]
+fn lint_installs_then_runs_the_web_unit_suite() {
+    let (tree, bun_log) = web_tree("web-unit", false);
+    let out = tree.run("--lint");
+    let t = text(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "a tree with no node_modules installs them and passes:\n{t}"
+    );
+    let ran = std::fs::read_to_string(&bun_log).unwrap_or_default();
+    let lines: Vec<&str> = ran.lines().collect();
+    let install = lines
+        .iter()
+        .position(|l| *l == "apps/web install --frozen-lockfile");
+    let unit = lines.iter().position(|l| *l == "apps/web run test:unit");
+    assert!(
+        matches!((install, unit), (Some(i), Some(u)) if i < u),
+        "--lint runs the gate's frozen install, then its `web unit` command, in apps/web; \
+         bun was asked:\n{ran}\n{t}"
+    );
+
+    let (failing, bun_log) = web_tree("web-unit-install-fails", true);
+    let out = failing.run("--lint");
+    let t = text(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "a failed install is a failed check, never a skip:\n{t}"
+    );
+    assert!(t.contains("GATE FAIL: web unit"), "{t}");
+    let ran = std::fs::read_to_string(&bun_log).unwrap_or_default();
+    assert!(
+        !ran.contains("test:unit"),
+        "no unit test runs over a failed install; bun was asked:\n{ran}"
+    );
+}
+
 /// Two more declared pins, for the width tests below.
 const PASSING: &str = "crates/core/boss-testing/tests/passing_pin.rs";
 const FAILING: &str = "crates/core/boss-testing/tests/failing_pin.rs";
@@ -590,6 +1287,9 @@ struct Scan {
     /// Of those, the ones declared `// crate pin` (backlog e2d091f7):
     /// `--lint` runs them too, for the crates the tree implies.
     crate_pins: usize,
+    /// Declared `//! crate pin` tests/ files (backlog 136d6b5b), counted
+    /// in `file_pins` too: the same whole binary, run the same way.
+    crate_pin_files: usize,
     offenders: Vec<String>,
 }
 
@@ -607,15 +1307,24 @@ fn scan(root: &Path) -> Scan {
     let file_marker = gate_marker(TREE_WIDE_FILE_PATTERN);
     let test_marker = gate_marker(TREE_WIDE_TEST_PATTERN);
     let crate_marker = gate_marker(CRATE_PIN_TEST_PATTERN);
+    let crate_file_marker = gate_marker(CRATE_PIN_FILE_PATTERN);
     let rel = |p: &Path| p.strip_prefix(root).unwrap_or(p).display().to_string();
     let mut scan = Scan::default();
     for tier in read_dirs(&root.join("crates")) {
         for krate in read_dirs(&tier) {
-            // `crates/*/*/tests/*.rs`: the top level only, as the gate globs.
-            for pin in rs_files(&krate.join("tests"), false)
-                .into_iter()
-                .filter(|f| read(f).lines().any(|l| file_marker.is_match(l)))
-            {
+            // `crates/*/*/tests/*.rs`: the top level only, as the gate
+            // globs — a tree-wide pin, or a whole-file crate pin
+            // (backlog 136d6b5b), which `--lint` runs the same way.
+            let mut pins = Vec::new();
+            for f in rs_files(&krate.join("tests"), false) {
+                let body = read(&f);
+                let crate_pin = body.lines().any(|l| crate_file_marker.is_match(l));
+                scan.crate_pin_files += usize::from(crate_pin);
+                if crate_pin || body.lines().any(|l| file_marker.is_match(l)) {
+                    pins.push(f);
+                }
+            }
+            for pin in pins {
                 scan.file_pins += 1;
                 match module_tree(&pin) {
                     Ok(files) => scan.offenders.extend(
@@ -974,10 +1683,11 @@ fn a_database_opened_by_a_crate_pin_is_named() {
 fn no_tree_wide_pin_opens_a_test_database() {
     let scan = scan(&repo_root());
     assert!(
-        scan.file_pins > 0 && scan.src_pins > 0 && scan.crate_pins > 0,
-        "read {} tests/ and {} src/ pins, {} of them crate pins — a scan that found none of \
-         a kind scanned nothing there, and that is not a pass",
+        scan.file_pins > 0 && scan.src_pins > 0 && scan.crate_pins > 0 && scan.crate_pin_files > 0,
+        "read {} tests/ pins ({} of them crate pins) and {} src/ pins ({} of them crate pins) \
+         — a scan that found none of a kind scanned nothing there, and that is not a pass",
         scan.file_pins,
+        scan.crate_pin_files,
         scan.src_pins,
         scan.crate_pins
     );

@@ -256,6 +256,11 @@ spec:
           # included, so this pulls the way the gate container's boss-ci
           # does. Pinned by infra/lint/the-build-pulls-only-mirrored-bases.sh.
           image: 10.20.0.15:3000/david/postgres:16
+          # Declared, not left to the default (backlog dafb35b4): the
+          # default is IfNotPresent only while the tag is neither absent
+          # nor `latest`, and a warm node must start this sidecar with the
+          # registry dark. The tag itself is backlog 35a0de38's.
+          imagePullPolicy: IfNotPresent
           restartPolicy: Always
           # UID 999 IS WHERE THIS PROCESS ENDS UP ANYWAY, so start there.
           #
@@ -398,15 +403,48 @@ spec:
         # so the pod holds the gate's reservation until it ends, helper
         # included - the helper's small request releases nothing.
         - name: gate
-          image: 10.20.0.15:3000/david/boss-ci:rust1.96
-          # Always, not the default IfNotPresent: :rust1.96 is a mutable
-          # tag, and a node that cached an older build keeps serving it —
-          # the stale-runner-cache split that redded the browser-bake
-          # keystone (6aa603ef), here for the gate-runner. Always makes
-          # the gate pull the current baked image (chromium + system deps
-          # at /opt/ms-playwright); layers are cached, so only changed
-          # ones transfer.
-          imagePullPolicy: Always
+          image: 10.20.0.15:3000/david/boss-ci@sha256:d86ad87d99624909d2939d6537120ab2d1f0fcdb79bc201d57c927944135f99a
+          # THE LINE RIGHT AFTER THE NAME, and nowhere else: three readers
+          # take the gate's image from exactly here — the consist Job
+          # (boss-cli train/consist_job.rs, compiled in), the gate-volume
+          # proof (infra/forge/prove-gate-volume.sh fills the proof Job's
+          # image placeholder from it at apply; not spelled here, because
+          # `boss gate` refuses any dollar-GATE token in this file it does
+          # not fill itself), and the forge converge's
+          # agent-image publisher (infra/agent/image-witness.py
+          # source_inputs, which builds the agent image FROM it). A
+          # comment between the name and this line stops the last two.
+          #
+          # BY DIGEST, PULLED ONLY WHEN THE NODE LACKS IT (backlog
+          # dafb35b4). This was boss-ci:rust1.96 pulled Always: the tag
+          # is rebuilt in place, and a node that cached an older build
+          # kept serving it (6aa603ef), so every gate asked the forge
+          # registry first — and a dark registry stopped every gate, on
+          # nodes already holding the image. A digest is the cure for
+          # the stale cache that needs no registry: a node holding it
+          # holds exactly this build. The consist Job runs this same line
+          # (boss-cli train/consist_job.rs reads it, compiled in), and
+          # seed-refresh below repeats it; gate_runner_manifests.rs holds
+          # all three to one digest and refuses a tag or `Always`.
+          #
+          # WHERE THE DIGEST CAME FROM, so the next reader can re-read it
+          # rather than trust it. 2026-11-20 14:5xZ, origin/main b6d8f175:
+          # the forge registry served this digest for BOTH
+          # boss-ci:00a3985a473f6a2fed6bd3b42ec890a15c4d0e9e23d9d19436b6fe5653ba253d
+          # (the recipe stamp, sha256 of infra/forge/boss-ci/Dockerfile +
+          # required-tools.txt at that head) and boss-ci:rust1.96, and all
+          # 272 boss-ci containers live in boss-dev had resolved it.
+          #
+          # A RECIPE CHANGE NOW MOVES THIS LINE BY A CAR. The train's
+          # build-image pushes boss-ci:<new stamp>; gates keep this build
+          # until a car pins the new digest, read the same way. Nothing
+          # in the gate can see the registry, so no test here can hold
+          # the digest to the stamp without deadlocking the recipe car
+          # itself (backlog 35a0de38 weighs the launcher-resolves
+          # alternative). The tag-held stamp keeps the pinned build from
+          # being pruned: prune-registry-versions.sh keeps every tag that
+          # is not a 7-40 hex sha.
+          imagePullPolicy: IfNotPresent
           command: ["bash", "/repo-script/run.sh"]
           env:
             - {name: GATE_BRANCH, value: "$GATE_BRANCH"}
@@ -713,9 +751,9 @@ spec:
         # `seed_maintenance` on the closed gate-run: housekeeping that went
         # wrong is stated there and is never a second verdict.
         - name: seed-refresh
-          image: 10.20.0.15:3000/david/boss-ci:rust1.96
+          image: 10.20.0.15:3000/david/boss-ci@sha256:d86ad87d99624909d2939d6537120ab2d1f0fcdb79bc201d57c927944135f99a
           # The image the gate just ran in, already on this node (the
-          # gate pulled it with Always): IfNotPresent cannot strand the
+          # same digest, above): IfNotPresent cannot strand the
           # housekeeping on a registry that stopped answering mid-gate,
           # which would hold the bay to activeDeadlineSeconds. boss-ci
           # carries every tool the refresh used inside the gate (flock,

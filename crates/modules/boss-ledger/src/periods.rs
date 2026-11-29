@@ -90,7 +90,7 @@ pub async fn lock_period(
         .map_err(|e| LedgerError::Storage(e.to_string()))?;
 
     let existing: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT status, locked_checksum FROM gl_periods WHERE id = $1")
+        sqlx::query_as("SELECT status, locked_checksum FROM gl_periods WHERE id = $1 FOR UPDATE")
             .bind(period_id)
             .fetch_optional(&mut *tx)
             .await
@@ -159,11 +159,12 @@ pub async fn lock_period(
     Ok(checksum)
 }
 
-/// Unlock a period: clear the lock fields, set status back to 'open'.
-/// Operator-tier action; the HTTP layer is where auth gating happens.
+/// Compare the exact approved lock while holding its row lock. A stale
+/// approval cannot unlock a later lock, even with the same checksum.
 pub async fn unlock_period(
     pool: &PgPool,
     period_id: Uuid,
+    reviewed: &crate::reopening::ReviewedReopening,
     stamp: &boss_core::publisher::EventStamp,
     actor_id: &str,
 ) -> Result<(), LedgerError> {
@@ -171,6 +172,30 @@ pub async fn unlock_period(
         .begin()
         .await
         .map_err(|e| LedgerError::Storage(e.to_string()))?;
+    let request = &reviewed.request;
+    let current: Option<(
+        String,
+        String,
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT kind, status, locked_at, locked_checksum FROM gl_periods WHERE id = $1 FOR UPDATE",
+    )
+    .bind(period_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| LedgerError::Storage(e.to_string()))?;
+    if reviewed.period != period_id
+        || !matches!(current, Some((ref kind, ref status, Some(at), Some(ref checksum)))
+        if kind == "month" && status == "locked" && at == request.locked_at && checksum == &request.locked_checksum)
+    {
+        return Err(LedgerError::InvalidPayload {
+            kind: "ledger-period-reopen".into(),
+            reason:
+                "only the exact approved locked month may reopen; year reopening remains refused"
+                    .into(),
+        });
+    }
     let result = sqlx::query(
         "UPDATE gl_periods SET \
             status = 'open', \
@@ -200,6 +225,13 @@ pub async fn unlock_period(
             "period_id": period_id,
             "actor_id": actor_id,
             "unlocked_at": stamp.timestamp,
+            "reason": request.reason,
+            "approval_job": request.approval_job,
+            "approvals": { request.approval_job.to_string(): "approved" },
+            "approval_step": request.approval_step,
+            "approver": reviewed.approver,
+            "locked_at": request.locked_at,
+            "locked_checksum": request.locked_checksum,
         }),
     )
     .await?;

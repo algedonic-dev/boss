@@ -1,6 +1,7 @@
 //! Entry — the phases, the conductor's lock, and `run`.
 
 use super::*;
+use boss_jobs::board_decision::CONDUCTOR_LOCK_HELD_PREFIX;
 
 /// Which slice of the conductor to run. `Run` is the timer entry
 /// (reconcile + board); the others are the standalone verbs the
@@ -83,8 +84,7 @@ pub(crate) fn loop_work(phase: &Phase) -> &'static [Work] {
 /// abandon a request nobody else will pick up?
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Contended {
-    /// The holder is doing this very work right now: reconcile and
-    /// board are the standing loop, and a standalone preflight has
+    /// Reconcile and board have standing retries, and a standalone preflight has
     /// nothing further to prove while the locomotive is demonstrably
     /// pulling. Nothing was abandoned — so a phase that left AT ONCE
     /// leaves at 0. (A starvable phase that spent its whole budget
@@ -160,12 +160,14 @@ pub(crate) fn contended(phase: &Phase) -> Contended {
 //     nineteen refreshes in a row on a clear track ran no pass on
 //     2026-10-20 13:26-14:02Z (backlog d846e0c8). The same starvation
 //     as the reconcile's, so the same cure, bounded inside its own
-//     two-minute window. A board never waits behind it: a board that
-//     finds a refresh holding the lock leaves and re-fires a minute on.
-//   - BOARD and PREFLIGHT do not wait. A board must never queue behind a
-//     reconcile that is deploying (job 9c5871fa: 30+ minutes), and it
-//     does not need to — its firing records boarded-nothing, which
-//     releases the queue-depth cooldown, and the next tick re-fires.
+//     two-minute window.
+//   - BOARD also waits one bounded REFRESH_LOCK_WAIT turn (30590b0d).
+//     A refresh that ran 123–133s every two minutes starved boards for
+//     about ninety minutes. On timeout it records HELD with the holder's
+//     identity and exits nonzero; the independent cadence alarm watches
+//     consecutive lock refusals. It never waits out a 30-minute deploy.
+//   - PREFLIGHT does not wait: it can prove nothing while another
+//     conductor is already doing work.
 //
 // The two alternatives were weighed and rejected. Serializing board and
 // reconcile into one cadence slot (`boss train run` already does
@@ -195,6 +197,17 @@ pub(crate) const CONDUCTOR_LOCK_WAIT: Duration = Duration::from_secs(120);
 /// whole turn has left long before its next two-minute window, which the
 /// tests read from the rule's own bundle.
 pub(crate) const REFRESH_LOCK_WAIT: Duration = Duration::from_secs(60);
+
+/// Refresh yields between completed operations, never by cancelling a
+/// mutation in flight. One lock turn bounds the work it starts (30590b0d).
+pub(crate) fn refresh_turn_remaining(deadline: Option<tokio::time::Instant>) -> Result<()> {
+    if deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
+        bail!(
+            "REFRESH YIELDED — its lock turn elapsed; no further dock work started, remaining cars wait for the next pass"
+        );
+    }
+    Ok(())
+}
 
 /// How often the waiter retries. The hold it waits out is seconds long,
 /// so a one-second poll wins within a second of the lock being freed.
@@ -229,13 +242,12 @@ pub(crate) fn lock_wait_budget(phase: &Phase) -> Duration {
         // Starvable the same way: it fires on the same wall second as
         // the minute board, which wins and holds the lock for its
         // judgement (backlog d846e0c8). Its turn is bounded inside its
-        // own window, and a board never waits behind it.
-        Phase::Refresh => REFRESH_LOCK_WAIT,
-        // A board has its own retry one tick later, and must not queue
-        // behind a long reconcile. Preflight proves nothing a running
+        // own window. Boarding needs the same bounded turn (30590b0d).
+        Phase::Refresh | Phase::Board => REFRESH_LOCK_WAIT,
+        // Preflight proves nothing a running
         // conductor has not already proved. A cancel is an operator
         // standing at the prompt, who can see the line and re-run.
-        Phase::Preflight | Phase::Board | Phase::Cancel { .. } => Duration::ZERO,
+        Phase::Preflight | Phase::Cancel { .. } => Duration::ZERO,
     }
 }
 
@@ -323,6 +335,15 @@ pub(crate) async fn take_the_lock(lock: &File, budget: Duration) -> std::io::Res
 // Entry
 // ---------------------------------------------------------------------------
 
+fn open_conductor_lock(path: &Path) -> std::io::Result<File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
 pub async fn run(phase: Phase, dry: bool, now: DateTime<Utc>) -> Result<()> {
     let cfg = Config::from_env(dry);
     // The forge adapter is built before anything else — the python
@@ -331,7 +352,9 @@ pub async fn run(phase: Phase, dry: bool, now: DateTime<Utc>) -> Result<()> {
     // that needed it.
     let forge = make_forge(&cfg)?;
     fs::create_dir_all(&cfg.home)?;
-    let lock = File::create(Path::new(&cfg.home).join("lock"))?;
+    let lock_path = Path::new(&cfg.home).join("lock");
+    // Opening a waiter must not truncate the holder's identity (30590b0d).
+    let mut lock = open_conductor_lock(&lock_path)?;
     // A held lock means a conductor run is active right now. A phase with
     // its own retry leaves at once; a starvable one waits its bounded
     // turn — see "THE CONDUCTOR'S LOCK" above.
@@ -344,6 +367,22 @@ pub async fn run(phase: Phase, dry: bool, now: DateTime<Utc>) -> Result<()> {
         // greps for goes out first, for every phase. A phase that
         // abandoned a request then says WHAT it abandoned.
         log(lock_contended_line(waited));
+        if matches!(phase, Phase::Board | Phase::Run) {
+            let holder = fs::read_to_string(&lock_path)
+                .unwrap_or_else(|e| format!("holder identity unread: {e}"));
+            let reason = format!(
+                "{CONDUCTOR_LOCK_HELD_PREFIX} {} (waited {}s; no board ran)",
+                if holder.trim().is_empty() {
+                    "holder identity unavailable"
+                } else {
+                    holder.trim()
+                },
+                waited.as_secs()
+            );
+            log(&reason);
+            record_board_decision(&BoardDecision::Held { reason });
+            std::process::exit(LOCK_CONTENDED_EXIT);
+        }
         match contended(&phase) {
             Contended::Covered => {
                 if budget > Duration::ZERO {
@@ -351,8 +390,7 @@ pub async fn run(phase: Phase, dry: bool, now: DateTime<Utc>) -> Result<()> {
                     // must not record this as rc=0.
                     std::process::exit(LOCK_CONTENDED_EXIT);
                 }
-                // Leaving at once finished the job: the holder is doing
-                // this very work.
+                // Only a non-waiting phase reaches this branch.
                 return Ok(());
             }
             // But an operator's cancel is nobody else's work. Say what
@@ -366,6 +404,23 @@ pub async fn run(phase: Phase, dry: bool, now: DateTime<Utc>) -> Result<()> {
             }
         }
     }
+    use std::io::{Seek, Write};
+    let phase_name = match &phase {
+        Phase::Preflight => "preflight",
+        Phase::Reconcile => "reconcile",
+        Phase::Board => "board",
+        Phase::Run => "run",
+        Phase::Refresh => "refresh",
+        Phase::Cancel { .. } => "cancel",
+    };
+    lock.set_len(0)?;
+    lock.rewind()?;
+    writeln!(
+        &mut lock,
+        "{}",
+        json!({"phase":phase_name,"pid":std::process::id(),"started_at":now})
+    )?;
+    lock.sync_data()?;
     let problems = preflight(&cfg)?;
     if !problems.is_empty() {
         for p in &problems {
@@ -616,6 +671,65 @@ mod tests {
         holder.try_lock().unwrap();
         let waiter = File::create(&path).unwrap();
         (holder, waiter)
+    }
+
+    #[test]
+    fn a_waiter_preserves_the_lock_holders_identity() {
+        let path = boss_testing::scratch_dir("conductor-holder-identity").join("lock");
+        let mut holder = open_conductor_lock(&path).unwrap();
+        holder.try_lock().unwrap();
+        use std::io::Write;
+        holder.write_all(b"refresh pid 42").unwrap();
+        let waiter = open_conductor_lock(&path).unwrap();
+        assert!(matches!(waiter.try_lock(), Err(TryLockError::WouldBlock)));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "refresh pid 42");
+        holder.unlock().unwrap();
+        waiter.try_lock().unwrap();
+        waiter.unlock().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refresh_stops_starting_work_after_its_lock_turn() {
+        let deadline = tokio::time::Instant::now() + REFRESH_LOCK_WAIT;
+        assert!(refresh_turn_remaining(Some(deadline)).is_ok());
+        tokio::time::advance(REFRESH_LOCK_WAIT).await;
+        assert!(
+            refresh_turn_remaining(Some(deadline))
+                .unwrap_err()
+                .to_string()
+                .contains("REFRESH YIELDED")
+        );
+        assert!(
+            refresh_turn_remaining(None).is_ok(),
+            "boarding has no refresh cutoff"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_board_waits_for_a_refresh_and_times_out_at_its_bound() {
+        let (holder, waiter) = a_held_conductor_lock("board-refresh-contention");
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            holder.unlock().unwrap();
+        });
+        assert_eq!(
+            take_the_lock(&waiter, lock_wait_budget(&Phase::Board))
+                .await
+                .unwrap(),
+            LockTurn::Taken,
+            "a board must wait out a short refresh instead of leaving idle"
+        );
+        release.await.unwrap();
+        waiter.unlock().unwrap();
+        let (holder, waiter) = a_held_conductor_lock("board-contention-bound");
+        let LockTurn::Contended(waited) = take_the_lock(&waiter, lock_wait_budget(&Phase::Board))
+            .await
+            .unwrap()
+        else {
+            panic!("a continuously held lock was taken");
+        };
+        assert!(waited >= REFRESH_LOCK_WAIT && waited <= REFRESH_LOCK_WAIT + LOCK_POLL);
+        holder.unlock().unwrap();
     }
 
     /// THE DEFECT, measured 2026-10-20 13:26-14:02Z in the conductor's

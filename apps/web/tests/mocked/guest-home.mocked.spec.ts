@@ -1,4 +1,6 @@
-// A visitor at `/` gets the front door, not somebody else's dashboard.
+// A visitor's Home at /me gets the front door, not an employee board.
+// The company root at / is its station, including for a guest: no
+// persona exception in the router (backlog 474e2c1c).
 //
 // The regression this pins is what David actually saw: a guest session
 // resolves, so My Day renders — and for someone with no assignments
@@ -11,6 +13,8 @@
 // the feedback track reports what is real rather than what flatters.
 
 import { expect, test, type Page, type Route } from './_test';
+import { STATIONS_TREE } from './_smokeMocks';
+import { nameOf, stationList, treeRead } from '../fixtures/station-tree';
 
 const FEEDBACK = [
   // Nobody has picked this one up yet.
@@ -57,9 +61,9 @@ async function guestSession(page: Page): Promise<void> {
     json(r, { data: FEEDBACK, total: FEEDBACK.length }));
 }
 
-test('a guest lands on the brewery front door, not on My Day', async ({ page }) => {
+test('a guest Home keeps the brewery front door, not empty employee panels', async ({ page }) => {
   await guestSession(page);
-  await page.goto('/');
+  await page.goto('/me');
 
   await expect(page.getByText('Welcome to Algedonic Ales')).toBeVisible();
   // The employee board's own words. If any of these come back, a
@@ -71,7 +75,7 @@ test('a guest lands on the brewery front door, not on My Day', async ({ page }) 
 
 test('the feedback track reports what is real, not what flatters', async ({ page }) => {
   await guestSession(page);
-  await page.goto('/');
+  await page.goto('/me');
 
   const track = page.locator('.guest-track');
   await expect(track).toBeVisible();
@@ -94,3 +98,41 @@ test('the feedback track reports what is real, not what flatters', async ({ page
   // The one we turned down is counted in the footer, never on the track.
   await expect(track.getByText('/ux/jobs')).toHaveCount(0);
 });
+
+test('a guest at / sees the registry company station, with a working personal Home link', async ({ page }) => {
+  await guestSession(page);
+  await page.route(STATIONS_TREE, (r) => {
+    const under = new URL(r.request().url()).searchParams.get('under');
+    return r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(under === null ? stationList() : treeRead(nameOf(under))) });
+  });
+  await page.goto('/');
+  await expect(page.locator('[data-station-page="company"]')).toBeVisible();
+  await expect(page.locator('[data-page-failed]')).toHaveCount(0);
+  await expect(page.locator('[data-trail-stop="company"]')).toHaveAttribute('aria-current', 'page');
+  await expect(page.getByText('Nothing in your personal queue')).toHaveCount(0);
+  await expect(page.getByText("Nothing waiting on your role's queue")).toHaveCount(0);
+  const home = page.locator('[data-trail-home]');
+  await expect(home).toHaveAttribute('href', '/me');
+  await home.click();
+  await expect(page).toHaveURL(/\/me$/);
+  await expect(page.getByText('Welcome to Algedonic Ales')).toBeVisible();
+});
+
+for (const response of [
+  { name: 'empty', status: 200, body: { data: [], total: 0 }, why: 'the station rows name no single root' },
+  { name: 'denied', status: 403, body: {}, why: 'GET /api/stations answered 403' },
+  { name: 'unavailable', status: 503, body: {}, why: 'GET /api/stations answered 503' },
+]) {
+  test(`a guest root with a ${response.name} registry discloses it and keeps Home usable`, async ({ page }) => {
+    await guestSession(page);
+    await page.route(STATIONS_TREE, (r) => r.fulfill({ status: response.status, contentType: 'application/json', body: JSON.stringify(response.body) }));
+    await page.goto('/');
+    await expect(page.locator('[data-not-found-why]')).toContainText(response.why);
+    await expect(page.locator('[data-station-page]')).toHaveCount(0);
+    await expect(page.getByText('Nothing in your personal queue')).toHaveCount(0);
+    const home = page.locator('[data-trail-home]');
+    await expect(home).toHaveAttribute('href', '/me');
+    await home.click();
+    await expect(page.getByText('Welcome to Algedonic Ales')).toBeVisible();
+  });
+}

@@ -105,15 +105,27 @@ async fn every_bundled_policy_is_publishable_at_its_declared_version() {
     // v12 (item 0a78f8f8): the gate capacity is no longer policy — it
     // is the `gates` station's bays — so the row carries none. The
     // queued packet still belongs to the resident supervisor, not to a
-    // waiter (v10).
+    // waiter (v10). v13 (backlog 7c2ad89b) declares the car gates' age
+    // bound: past two hours in line, a car gate goes before the dock.
+    // v14 (backlog 8d35c4e2) re-pins the Dockerfile guard and changes no
+    // column read here; it is v14 because v13 was already live with the
+    // old guard (review 8284af23), and the seed refuses a changed row at
+    // an occupied version. v15 (backlog 5c58d393, S2) re-pins the same
+    // guard for the Dockerfile's harness-roster COPY and changes no
+    // column read here; live was v14 and versions/15 null when read
+    // (2026-11-24 00:43:58Z), so v15 is the next unoccupied version.
+    // v16 (backlog 544984e5) declares the held-review bound: at ten cars
+    // held for review, an owed review outranks urgent builds at dispatch.
     assert_eq!(
         (
             served.version,
             served.ci_host_floor_gb,
             served.consist_budget_secs,
-            served.gate_queue_owner.as_str()
+            served.gate_queue_owner.as_str(),
+            served.car_gate_age_bound_mins,
+            served.held_review_bound
         ),
-        (12, 40, 120, "resident"),
+        (16, 40, 120, "resident", 120, 10),
         "the row the conductor reads is the row the bundle declares"
     );
 }

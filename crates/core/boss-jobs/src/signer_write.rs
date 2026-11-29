@@ -1,23 +1,24 @@
 //! The owning metadata transaction retains the verified signer through its
 //! actual write boundary. HTTP prechecks alone cannot cover a blocked SQL write.
 use crate::port::{JobsError, StepVersion};
-use boss_core::{actor::ActorId, publisher::EventStamp, session_claims::VerifiedSession};
+use boss_core::{actor::ActorId, gateway_verifier::VerifiedGatewaySession, publisher::EventStamp};
 
 #[derive(Clone)]
 pub struct SignerWriteGuard {
-    session: VerifiedSession,
+    session: VerifiedGatewaySession,
     version: StepVersion,
     actor: ActorId,
     job: boss_core::job::Job,
 }
 impl SignerWriteGuard {
     pub(crate) fn new(
-        session: VerifiedSession,
+        session: VerifiedGatewaySession,
         version: StepVersion,
         job: boss_core::job::Job,
     ) -> Result<Self, JobsError> {
         let actor: ActorId = session
-            .policy_id()
+            .claims()
+            .policy_id
             .parse()
             .map_err(|_| JobsError::Storage("signer identity malformed".into()))?;
         if !actor.is_human() {

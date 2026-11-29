@@ -46,6 +46,10 @@ impl Sensors for ObservedSensors {
         self.reads.fetch_add(1, Ordering::SeqCst);
         self.inner.window(id, since, until).await
     }
+    async fn latest(&self, id: &str) -> Result<Option<Reading>, SensorsError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.latest(id).await
+    }
     async fn publish(&self, t: &str, s: &[SensorInput]) -> Result<BatchOutcome, SensorsError> {
         self.inner.publish(t, s).await
     }

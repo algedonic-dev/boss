@@ -60,6 +60,14 @@ pub trait Sensors: Send + Sync {
         until: DateTime<Utc>,
     ) -> Result<ReadingsWindow, SensorsError>;
 
+    /// The one reading of `sensor_id` observed latest, whole — the
+    /// input a gauge's projection reads (design 02894662: the Finance
+    /// station's balance is the newest `stripe-balance` reading). A tie
+    /// on `observed_at` goes to the byte-later external id. `None` for
+    /// a declared sensor with no reading yet; an undeclared one is
+    /// `UnknownSensor`, never `None`.
+    async fn latest(&self, sensor_id: &str) -> Result<Option<Reading>, SensorsError>;
+
     /// Stamp the packet opened for one reading. Stamping twice with
     /// the same id is a no-op; the first stamp wins (a reading has one
     /// packet).
@@ -77,7 +85,9 @@ pub trait Sensors: Send + Sync {
 
     /// Delete every reading observed before `before` that has its
     /// packet — a reading still owed one is evidence of work not yet
-    /// opened and is kept whatever its age. Returns how many.
+    /// opened and is kept whatever its age — and every one of a source
+    /// whose readings owe none (`owes_no_packet`: push-only and gauge)
+    /// by age alone. Returns how many.
     async fn sweep(&self, before: DateTime<Utc>) -> Result<u64, SensorsError>;
 }
 

@@ -69,7 +69,8 @@ pub(super) async fn yard_status<R: JobsRepository + 'static, B: EventBus + 'stat
     // conductor last ran, whoever's packets they moved. The IT map
     // withholds both below a full scope (the borders' machine firings,
     // 0964ba80); this read handed them to the same caller one door over.
-    let firings = if matches!(scope, crate::port::JobScope::All) {
+    let whole = matches!(scope, crate::port::JobScope::All);
+    let firings = if whole {
         Firings::Read
     } else {
         Firings::Withheld
@@ -88,11 +89,35 @@ pub(super) async fn yard_status<R: JobsRepository + 'static, B: EventBus + 'stat
     // The held cars carry what their release rests on, judged by the
     // release door's own rule (backlog ed8e5c85).
     let status = with_release_decisions(&state, &user, status).await;
-    Json(with_gate_run_window(
-        with_dock_source(with_conductor(with_now(status, now), health), dock_reading),
-        gate_runs_truncated,
+    Json(with_read_scope(
+        with_gate_run_window(
+            with_dock_source(with_conductor(with_now(status, now), health), dock_reading),
+            gate_runs_truncated,
+        ),
+        whole,
     ))
     .into_response()
+}
+
+/// Which slice of the record every lane above was read from, stated on
+/// the payload (`yard::READ_SCOPE_KEY`; review ab677408 of car 7b37efdf).
+/// `whole` is the SAME translated-scope decision that reads or withholds
+/// the firings, so the two cannot disagree. A scoped caller's dock is
+/// still `dock_source: station` — the row WAS read — and without this
+/// marker its `held_cars` read as the yard's whole held pile to `boss
+/// dispatch`'s urgent-first door, which judged the bound against a slice.
+fn with_read_scope(mut v: serde_json::Value, whole: bool) -> serde_json::Value {
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert(
+            yard::READ_SCOPE_KEY.to_string(),
+            serde_json::json!(if whole {
+                yard::READ_SCOPE_ALL
+            } else {
+                yard::READ_SCOPE_SCOPED
+            }),
+        );
+    }
+    v
 }
 
 /// What one pass over the yard's rows read: the assembled status with
@@ -686,7 +711,7 @@ async fn converge_window<R: JobsRepository + 'static, B: EventBus + 'static>(
 /// Attach all original ordered steps to an already selected population.
 /// Selection, scope and page bounds belong to the callers; the batch port
 /// only replaces their per-packet storage round trips (d9b39685).
-async fn rows_with_steps<R: JobsRepository>(
+pub(super) async fn rows_with_steps<R: JobsRepository>(
     jobs: &R,
     rows: Vec<boss_core::job::Job>,
 ) -> Result<Vec<(boss_core::job::Job, Vec<boss_core::job::Step>)>, crate::JobsError> {

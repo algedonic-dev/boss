@@ -157,6 +157,9 @@ pub(crate) struct DeliveryPolicy {
     pub(crate) skip_reason_file_budget: usize,
     pub(crate) blip_cause_budget: usize,
     pub(crate) ci_host_floor_gb: i64,
+    /// Minutes a car gate waits in line before it goes before the dock's
+    /// re-gates (backlog 7c2ad89b); a waiting train still goes first.
+    pub(crate) car_gate_age_bound_mins: i64,
     pub(crate) gate_queue_resident: bool,
     /// A registry version may authorize a lighter evidence path. Fallbacks
     /// deliberately carry no such authority.
@@ -176,6 +179,9 @@ impl DeliveryPolicy {
             skip_reason_file_budget: COMPILED_SKIP_REASON_FILE_BUDGET,
             blip_cause_budget: COMPILED_BLIP_CAUSE_BUDGET,
             ci_host_floor_gb: COMPILED_CI_HOST_FLOOR_GB,
+            // The registry's own default, one constant with the column's
+            // DEFAULT rather than a third copy (CLAUDE.md §9a).
+            car_gate_age_bound_mins: boss_jobs::delivery::DEFAULT_CAR_GATE_AGE_BOUND_MINS as i64,
             // The bundle's owner since v10 (backlog e1943ef0), held equal
             // by `the_bundle_equals_the_compiled_fallback`. Informational
             // here: `boss gate` reads the owner from the registry only and
@@ -225,6 +231,10 @@ pub(crate) fn parse(row: DeliveryPolicyRow) -> Result<DeliveryPolicy> {
         )?,
         blip_cause_budget: positive_usize("blip_cause_budget", row.blip_cause_budget)?,
         ci_host_floor_gb: positive_i64("ci_host_floor_gb", row.ci_host_floor_gb)?,
+        car_gate_age_bound_mins: positive_i64(
+            "car_gate_age_bound_mins",
+            row.car_gate_age_bound_mins,
+        )?,
         gate_queue_resident: boss_jobs::delivery::resident_gate_queue(&row.gate_queue_owner)
             .map_err(anyhow::Error::msg)?,
         channels: row.channels,
@@ -362,6 +372,12 @@ mod tests {
              a FULL gate build that now runs in-cluster"
         );
         assert_eq!(
+            p.car_gate_age_bound_mins, 120,
+            "policy v13 (backlog 7c2ad89b, 2026-11-18): car gate 476673fa waited over two \
+             hours behind dock re-gates; the bound is also the bay line's front-tier age, \
+             which 64d960e7 measured at two hours"
+        );
+        assert_eq!(
             p.version, NO_VERSION,
             "the compiled fallback is not a registry version and must never \
              be pinned on a train as if it were"
@@ -383,6 +399,8 @@ mod tests {
             blip_cause_budget: 40,
             ci_host_floor_gb: 120,
             gate_queue_owner: boss_jobs::delivery::legacy_gate_queue_owner(),
+            car_gate_age_bound_mins: 45,
+            held_review_bound: boss_jobs::delivery::DEFAULT_HELD_REVIEW_BOUND,
             channels: serde_json::Value::Null,
         }
     }
@@ -410,6 +428,20 @@ mod tests {
         assert_eq!(p.skip_reason_file_budget, 50);
         assert_eq!(p.blip_cause_budget, 40);
         assert_eq!(p.ci_host_floor_gb, 120);
+        assert_eq!(p.car_gate_age_bound_mins, 45);
+    }
+
+    /// A zero bound would put every car gate before the dock the moment
+    /// it queued — the dock's place gone by accident (backlog 7c2ad89b).
+    #[test]
+    fn a_non_positive_car_gate_age_bound_is_refused() {
+        let mut r = row();
+        r.car_gate_age_bound_mins = 0;
+        let e = parse(r).expect_err("zero is not a bound");
+        assert!(
+            format!("{e}").contains("car_gate_age_bound_mins"),
+            "the complaint names the field: {e}"
+        );
     }
 
     #[test]

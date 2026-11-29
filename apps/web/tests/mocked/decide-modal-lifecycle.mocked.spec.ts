@@ -13,6 +13,7 @@
 
 import { expect, test, type Page, type Route } from './_test';
 import { servePeopleRows } from './_smokeMocks';
+import { assignmentPage } from './_assignmentPage';
 
 const EMP = { id: 'emp-david', name: 'David', email: 'd@a', role: 'platform-admin',
   department: 'it', hire_date: '2023-01-01', status: 'active', location: 'loc-hq',
@@ -57,7 +58,7 @@ async function mocks(page: Page, w: ReturnType<typeof world>) {
     action: 'Inspect and authorize', after: 'The authorized delivery can proceed', evidence: 'current-step',
   } }) } : {};
   await page.route(/\/api\/jobs\/assignments/, (r) =>
-    json(r, { data: w.completed ? [] : [{ ...row(), step: { ...row().step, metadata: metadata() } }] }));
+    json(r, assignmentPage(r.request().url(), w.completed ? [] : [{ ...row(), step: { ...row().step, metadata: metadata() } }])));
   await page.route(new RegExp(`/api/jobs/${JOB_ID}$`), (r) => {
     if (w.jobGetFailures > 0) {
       w.jobGetFailures -= 1;
@@ -79,7 +80,7 @@ async function mocks(page: Page, w: ReturnType<typeof world>) {
 test('a declared human ask keeps the packet and step titles in My Day and the modal', async ({ page }) => {
   const w = world(); w.human = true;
   await mocks(page, w);
-  await page.goto('/');
+  await page.goto('/me');
   await expect(page.getByRole('heading', { name: 'Authorize this exact receiver' })).toBeVisible();
   await expect(page.getByText('Your passkey authorizes this receiver only')).toBeVisible();
   await expect(page.getByText('Feedback on /ux/jobs', { exact: true })).toBeVisible();
@@ -100,7 +101,7 @@ test('a declared human ask keeps the packet and step titles in My Day and the mo
 test('a human request without presentation keeps the legacy packet card and real modal titles', async ({ page }) => {
   const w = world(); w.human = true; w.legacy = true;
   await mocks(page, w);
-  await page.goto('/');
+  await page.goto('/me');
   const card = page.locator('.myday-verdict-row .packet');
   await expect(card).toContainText('Feedback on /ux/jobs');
   await expect(card).toContainText('Decide the design');
@@ -116,7 +117,7 @@ test('a human request without presentation keeps the legacy packet card and real
 test('a decide whose reload blips does not poison the modal, and the row still leaves', async ({ page }) => {
   const w = world();
   await mocks(page, w);
-  await page.goto('/');
+  await page.goto('/me');
 
   // The verdict row is waiting, with its Decide affordance.
   await page.getByRole('button', { name: 'Decide' }).click();
@@ -142,7 +143,7 @@ test('a decide whose reload blips does not poison the modal, and the row still l
 test('a decide whose reload lands keeps the quiet path: no note, no error, row gone', async ({ page }) => {
   const w = world();
   await mocks(page, w);
-  await page.goto('/');
+  await page.goto('/me');
 
   await page.getByRole('button', { name: 'Decide' }).click();
   const modal = page.locator('.dm');
@@ -166,7 +167,7 @@ test('a modal that cannot load at all still says so', async ({ page }) => {
   // surface was the bug.
   const w = world();
   await mocks(page, w);
-  await page.goto('/');
+  await page.goto('/me');
 
   w.jobGetFailures = 99;
   await page.getByRole('button', { name: 'Decide' }).click();

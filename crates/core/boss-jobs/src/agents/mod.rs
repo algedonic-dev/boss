@@ -68,10 +68,12 @@ pub mod port;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 pub mod seed;
+pub mod tier_approval;
 pub mod types;
 
 pub use automations::{
-    AUTOMATION_DECLARED, AutomationActor, AutomationsSeedOutcome, RecordedTier,
+    AUTOMATION_DECLARED, AUTOMATION_PLACED, AUTOMATION_TIER_RECORDED, AUTOMATION_TIER_REVOKED,
+    AutomationActor, AutomationsSeedOutcome, RecordedTier, TierRecord, TierRevoke,
     reresolve_recorded_reader, resolve_recorded_reader,
 };
 pub use door::{

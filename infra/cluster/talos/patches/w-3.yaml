@@ -33,6 +33,17 @@ machine:
       10.20.0.15:3000:
         endpoints:
           - http://10.20.0.15:3000
+  # THE INSTALL DISK, BY WHAT IT IS (backlog 25d682bd, design ae40927c:
+  # every node fitted with a second disk declares its install selector).
+  # This node holds four drives, and kernel names renumber when one is
+  # added (the forge, 2026-09-21), so the install disk is named by its
+  # exact model, the SATA SSD it was installed on (estate.toml), which no
+  # other drive here shares. A disk matching nothing makes the install
+  # refuse rather than guess. It reads ABSENT until node-converge applies
+  # it, narrowed to this one key.
+  install:
+    diskSelector:
+      model: SSDSC2BB480G7R
 ---
 # THE TWO MICRONS — design 3c475a19 section 2 (placement), backlog
 # 4d1caddb. w-3 carries two Micron 7400 PRO 960 GB drives in PCIe

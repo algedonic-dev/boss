@@ -93,6 +93,21 @@
     return out;
   });
 
+  // A successful re-gate records its summary beside its receipt while
+  // the packet title and completed scope keep their original wording.
+  const regateSummary = $derived.by(() => {
+    if (job?.kind !== 'ship-a-change') return null;
+    const summary = job.metadata?.regate_summary;
+    const receipt = job.metadata?.regate_receipt;
+    if (typeof summary !== 'string' || !summary.trim() || typeof receipt !== 'string') return null;
+    try {
+      const parsed = JSON.parse(receipt) as { verdict?: unknown } | null;
+      return parsed?.verdict === 'green' ? summary : null;
+    } catch {
+      return null;
+    }
+  });
+
   // Every other job-level metadata key — the operator annotations
   // written through PATCH /api/jobs/{id}/metadata (plan_of_action,
   // eta_utc, needs_david, decided_*, …). They were readable only
@@ -108,7 +123,8 @@
         .filter((e) => e.source_kind === j.kind)
         .map((e) => e.field_path),
     );
-    return jobAnnotations(j.metadata, linkFields);
+    return jobAnnotations(j.metadata, linkFields)
+      .filter((a) => a.key !== 'regate_summary' || regateSummary === null);
   });
 
   // Two paths:
@@ -339,6 +355,11 @@
       <ArrivalReport job={j} />
       <GateTimes jobId={j.id} open={j.status === 'open'} metadata={j.metadata} />
       <FileTheRequest jobId={j.id} metadata={j.metadata} />
+      {#if regateSummary !== null}
+        <Section title="Re-gate summary" wide>
+          <p class="jd-ann-prose">{@render linked(regateSummary)}</p>
+        </Section>
+      {/if}
       {#if annotations.length > 0}
         <!-- The packet's own annotations, first after an arrival report:
              an alarm plan (owner, plan, ETA, what needs David) is the

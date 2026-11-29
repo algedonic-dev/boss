@@ -104,7 +104,8 @@ impl Command {
 
     pub fn apply(&self, job: &Job) -> Result<Job, crate::port::JobsError> {
         let mut metadata = job.metadata.as_object().cloned().unwrap_or_default();
-        for (key, value) in &self.patch {
+        let effective = crate::rescope::effective_patch(&job.kind, &job.metadata, &self.patch);
+        for (key, value) in effective.iter() {
             if value.is_null() {
                 metadata.remove(key);
             } else {

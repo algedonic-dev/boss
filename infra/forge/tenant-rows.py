@@ -5,6 +5,7 @@ by row rather than line by line.
     tenant-rows.py report TREE LIVE READ TAKEN
     tenant-rows.py status TREE LIVE READ
     tenant-rows.py read-files TREE READ
+    tenant-rows.py export TREE LIVE READ
 
 TREE is the tenant directory publish-tenant.sh publishes, LIVE a copy of
 it that `boss tenant export` has rewritten from the instance. Both read
@@ -217,14 +218,13 @@ def files_of(root):
     return found
 
 
-def rows_of(doc, top):
-    """{row identity: [line]} for a file, both sides at once. A file's
+def rows_of(docs, top):
+    """{row identity: [line]} for a file, all sides at once. A file's
     rows are its top-level lists of tables (`[[table]]`, or a JSON file's
     bare array); everything else in it is one row named by its table."""
-    tree, live = doc
-    out = ({}, {})
+    out = tuple({} for _ in docs)
     tables = set()
-    for side in (tree, live):
+    for side in docs:
         if isinstance(side, list):
             tables.add(top)
         elif isinstance(side, dict):
@@ -239,7 +239,7 @@ def rows_of(doc, top):
         return []
 
     for name in sorted(tables):
-        sides = [table(tree, name), table(live, name)]
+        sides = [table(doc, name) for doc in docs]
         if name == "grants":
             sides = [expanded_grants(rows) for rows in sides]
             namer = grant_identity
@@ -253,7 +253,7 @@ def rows_of(doc, top):
                 out[i][ident] = body
     # The rest of a dict-shaped file (tenant.toml's [meta], [modules]) is
     # one row per top-level key.
-    for i, side in enumerate((tree, live)):
+    for i, side in enumerate(docs):
         if isinstance(side, dict):
             for key, value in side.items():
                 if key in tables:
@@ -300,7 +300,7 @@ def state(tree, live, ident, declared_only=True):
     return "same" if want == have else "differs"
 
 
-def compared_lines(tree, live, declared_only):
+def compared_lines(tree, live, declared_only, *, previously_declared=()):
     # Keep clears until BOTH sides are known (review 90fa8afe F2).
     # A list the export omits is empty, but a live table member occupies
     # its container even though its flattened path is a descendant.
@@ -320,8 +320,54 @@ def compared_lines(tree, live, declared_only):
     # must name the full live contents the take overwrites (F1), not
     # silently discard a field or an extra nested member.
     if declared_only:
+        tree_paths.update(path(line) for line in previously_declared)
         have = {line for line in have if path(line) in tree_paths}
     return want, have
+
+
+def three_way_rows(base, repo, live, top):
+    """Classify differing rows in three parsed versions of one registry.
+
+    Q2 of design 77e36e73: repo-only changes and conflicts keep the repo
+    value. Include all three values as field lines for a later plan to
+    explain the decision. None as the base means no publish base is
+    known; pass an empty document for a known base without this file.
+    Inputs must have the shape returned by load(), including its
+    per-file adjustments. A repo-only removal has no repo value and a
+    later plan must handle it separately from a publish take.
+    The caller still has to establish ownership and a successful live
+    read before it can act on any result.
+    """
+    def same(left, right, *, declared_only=False, previously_declared=()):
+        if left is None or right is None:
+            return left is right
+        want, have = compared_lines(left, right, declared_only,
+                                    previously_declared=previously_declared)
+        return want == have
+
+    bases, repos, lives = rows_of(tuple(map(normal, (base, repo, live))), top)
+    changes = {}
+    for ident in sorted(repos.keys() | lives.keys()):
+        before, declared, observed = bases.get(ident), repos.get(ident), lives.get(ident)
+        # Match publisher convergence for instance defaults. Keep fields
+        # removed from the repo visible when the base declared them.
+        if same(declared, observed, declared_only=True, previously_declared=before or ()):
+            continue
+        if base is None:
+            kind = "ambiguous"
+        elif same(before, observed, declared_only=True):
+            kind = "repo-only"
+        elif same(before, declared):
+            kind = "live-only"
+        else:
+            kind = "conflict"
+        changes[ident] = {
+            "kind": kind,
+            "base": sorted(before) if before is not None else None,
+            "repo": sorted(declared) if declared is not None else None,
+            "live": sorted(observed) if observed is not None else None,
+        }
+    return changes
 
 
 def read_files(tree_root, read):
@@ -379,6 +425,124 @@ def status(tree_root, live_root, read):
                 print(f"{rel}\t{ident}\t{s}")
 
 
+NAMED = 20
+
+
+def unchanged_platform_location_ids(declared, live, seeded, example_inventory):
+    """Q1 comparison for use once the export has a trusted seeded reference.
+
+    The inputs are positively read location lists and the complete result
+    of example-reference-rows.sh seeds. An example ID is never suppressed
+    here, even if it also occurs in the seeded reference. Nothing in this
+    comparison can authorize adoption of a file.
+    """
+    example_ids = example_inventory.get("locations") if isinstance(example_inventory, dict) else None
+    if not isinstance(example_ids, list) or not example_ids or not all(
+        isinstance(ident, str) and ident.strip() for ident in example_ids
+    ):
+        raise ValueError("the example reference inventory has no complete location ID set")
+
+    def locations(rows):
+        if not isinstance(rows, list):
+            raise ValueError("expected a location row list")
+        values = {}
+        for row in rows:
+            ident = row.get("id") if isinstance(row, dict) else None
+            if not isinstance(ident, str) or not ident.strip() or ident in values:
+                raise ValueError("missing or duplicate location identity")
+            # Compare the full value. The publish convergence reader may
+            # disregard extra live fields, which could be a tenant edit here.
+            values[ident] = canonical(normal(row))
+        return values
+
+    tree_rows, live_rows, seed_rows = map(locations, (declared, live, seeded))
+    candidates = (live_rows.keys() & seed_rows.keys()) - tree_rows.keys() - set(example_ids)
+    return sorted(
+        ident for ident in candidates
+        if live_rows[ident] == seed_rows[ident]
+    )
+
+
+def named(idents):
+    """At most NAMED identities, then a count: a record bounded by the
+    number of rows is never written whole (builder rule 21.1)."""
+    shown = ", ".join(idents[:NAMED])
+    rest = len(idents) - NAMED
+    return f"{shown}, and {rest} more" if rest > 0 else shown
+
+
+def export(tree_root, live_root, read):
+    """One line per READ file whose rows differ in either direction,
+    `<adopt|held>\\t<file>\\t<what differs>`, sorted by file. Nothing
+    printed is an instance that agrees with the tree row by row.
+
+    THE SAME JUDGEMENT AS THE PUBLISH PLAN (design 77e36e73 decision 4):
+    a declared row is the same live exactly when `status` would say so,
+    so an export and a publish plan never disagree about whether a row
+    differs. On top of that, a live row the tree does not declare is a
+    difference here — it is what the export exists to bring back.
+
+    `held` keeps the tree's file and names every reason it cannot take
+    the export's bytes. `adopt` would name a file (its live spelling)
+    export-tenant.sh takes the export's bytes for — and today no file
+    can be adopted, because a difference of any kind needs an input this
+    tree does not have (review ab386e53 on car 4739d541, which found the
+    first cut adopting the platform's own default locations and
+    overwriting a row the repo had moved on since the publish):
+
+    - an UNDECLARED live row may be the platform's, not the tenant's —
+      loc-hq, loc-field-default and loc-remote-default are seeded on
+      every instance. Q1 of design 77e36e73 drops an unchanged baseline
+      row, with the baseline set derived from the source
+      example-reference-rows.sh reads; that filter is car (b) of the
+      design, so ownership is unknown here and the file is held.
+    - a declared row that DIFFERS live may be the repo's edit since the
+      last publish, not the instance's. Q2 keeps the repo row unless the
+      tenant main sha of the last publish proves only the instance
+      moved; the publish stamp records no such sha yet (car a), so the
+      row is ambiguous and the file is held — the machine never replaces
+      a line a person wrote.
+    - a declared row the instance does not hold: a publish would INSERT
+      it, so the repo is ahead there, and the rewrite would delete it.
+    - classes declared in TOML, which the export renders as JSON beside
+      them: adopting would leave two files for one registry.
+
+    Cars (a) and (b) give this judge its two inputs, each with its own
+    fixture, and only then can a file be adopted; the accepted car order
+    puts them before the verb, and this slice stays inert until then."""
+    read = read_files(tree_root, read)
+    toml_classes = toml_classes_input(tree_root)
+    for rel, tree, live in compare(tree_root, live_root):
+        if rel not in read:
+            continue
+        states = {i: state(tree, live, i) for i in sorted(tree)}
+        differ = [i for i, s in states.items() if s == "differs"]
+        absent = [i for i, s in states.items() if s == "absent"]
+        undeclared = sorted(set(live) - set(tree))
+        if not (differ or absent or undeclared):
+            continue
+        live_rel = "seeds/classes.json" if toml_classes and rel == "seeds/classes.toml" else rel
+        why = []
+        if absent:
+            why.append(f"declares {len(absent)} row(s) the instance does not hold "
+                       f"({named(absent)}) — a publish inserts them, so the repo is ahead "
+                       f"there and the export's rewrite would delete them")
+        if differ:
+            why.append(f"{len(differ)} declared row(s) differ live ({named(differ)}) — "
+                       f"no publish base is recorded (design 77e36e73 car a), so the "
+                       f"repo's edit cannot be told from the instance's, and the repo "
+                       f"row is kept")
+        if undeclared:
+            why.append(f"{len(undeclared)} live row(s) the tree does not declare "
+                       f"({named(undeclared)}) — the platform-baseline filter (car b) "
+                       f"is not built, so a platform default cannot be told from a "
+                       f"tenant row")
+        if live_rel != rel:
+            why.append(f"the tree declares these rows in {rel} and the export renders "
+                       f"{live_rel} — adopting it would leave two files for one registry")
+        print(f"held\t{rel}\t{'; '.join(why)}; not exported")
+
+
 def files(csv):
     return {f for f in csv.split(",") if f}
 
@@ -393,7 +557,11 @@ def main(argv):
     if len(argv) == 5 and argv[1] == "status":
         status(argv[2], argv[3], files(argv[4]))
         return 0
+    if len(argv) == 5 and argv[1] == "export":
+        export(argv[2], argv[3], files(argv[4]))
+        return 0
     print("usage: tenant-rows.py report TREE LIVE READ TAKEN | status TREE LIVE READ "
+          "| export TREE LIVE READ "
           "(READ and TAKEN: comma-joined tenant-relative files)", file=sys.stderr)
     return 2
 

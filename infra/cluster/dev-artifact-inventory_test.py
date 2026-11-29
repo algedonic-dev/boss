@@ -7,6 +7,7 @@ facts rather than whatever the host happens to be running. One test
 reads the real kernel's table for its own open descriptor.
 """
 import fcntl
+import base64
 import gzip
 import hashlib
 import importlib.util
@@ -171,6 +172,12 @@ def fixture_root():
     return Path(tempfile.mkdtemp(prefix=f"artifact-inventory-{os.getuid()}-{os.getpid()}-", dir=base))
 
 
+def disk_sample(free_blocks):
+    """A complete statvfs input; shared gate disk activity is not fixture data."""
+    return os.statvfs_result((4096, 4096, 268435456, free_blocks, free_blocks,
+                             1000000, 999999, 999999, 0, 255))
+
+
 def plant(path, data, age_s):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
@@ -265,14 +272,16 @@ class PolicyTests(unittest.TestCase):
         policy = inv.load_policy(HERE / "artifact-lifecycle.toml")
         self.assertEqual(policy["version"], 2)
         names = [f["name"] for f in policy["families"]]
-        self.assertEqual(names, ["codex-scratch", "codex-session-runs", "codex-sessions", "claude-projects"])
+        self.assertEqual(names, ["codex-scratch", "codex-session-runs", "codex-sessions", "claude-projects",
+                                 "controller-receipts", "controller-receipt-archives"])
         for f in policy["families"]:
             self.assertTrue(f["reader_evidence"].strip(), f["name"])
             self.assertTrue(f["owner"].strip(), f["name"])
             self.assertIsNone(f.get("action"), f["name"])
         joined = {f["name"]: f.get("completion") for f in policy["families"]}
         self.assertEqual(joined, {"codex-scratch": "agent-run", "codex-session-runs": "agent-run",
-                                  "codex-sessions": None, "claude-projects": None})
+                                  "codex-sessions": None, "claude-projects": None,
+                                  "controller-receipts": None, "controller-receipt-archives": None})
 
     def test_an_action_key_is_refused_because_version_one_grants_none(self):
         self.refused(POLICY.replace('reader = "plain-path"', 'reader = "plain-path"\narchive = true'),
@@ -514,9 +523,46 @@ class InventoryTests(unittest.TestCase):
         plant(self.scratch / "run-a/a.json", b"a" * 10, 9 * DAY)
         plant(self.sessions / "s/t.jsonl", b"t" * 10, 9 * DAY)
         proc = fake_proc(self.root)
-        first, second = self.run_inventory(proc), self.run_inventory(proc)
-        first.pop("mount"), second.pop("mount")
+        # 71bea6c2, repeated by gate38f51d29: free disk is an input too.
+        # Dropping mount left its live reading in retention.says, so an
+        # unrelated writer could break equality. Fix the sample, then
+        # compare the WHOLE report, including both representations.
+        with patch.object(inv.os, "statvfs", return_value=disk_sample(129189806)):
+            first, second = self.run_inventory(proc), self.run_inventory(proc)
         self.assertEqual(json.dumps(first, sort_keys=True), json.dumps(second, sort_keys=True))
+
+    def test_changed_disk_samples_change_both_measurement_and_retention_without_mutation(self):
+        plant(self.scratch / "run-a/a.json", b"a" * 10, 9 * DAY)
+        plant(self.sessions / "s/t.jsonl", b"t" * 10, 9 * DAY)
+        proc = fake_proc(self.root)
+        before = tree_state(self.root)
+        with patch.object(inv.os, "statvfs", side_effect=[disk_sample(129189806),
+                                                         disk_sample(129187185)]):
+            first, second = self.run_inventory(proc), self.run_inventory(proc)
+        self.assertEqual(first["mount"]["free_bytes"], 129189806 * 4096)
+        self.assertEqual(second["mount"]["free_bytes"], 129187185 * 4096)
+        self.assertIn("492.82 GiB free", first["retention"]["says"])
+        self.assertIn("492.81 GiB free", second["retention"]["says"])
+        self.assertNotEqual(first["retention"]["says"], second["retention"]["says"])
+        self.assertEqual(first["families"], second["families"])
+        self.assertEqual(first["totals"], second["totals"])
+        self.assertFalse(first["mutated"])
+        self.assertFalse(second["mutated"])
+        self.assertEqual(before, tree_state(self.root))
+
+    def test_a_denied_disk_sample_remains_unread_and_does_not_claim_the_reserve_is_met(self):
+        proc = fake_proc(self.root)
+        before = tree_state(self.root)
+        with patch.object(inv.os, "statvfs", side_effect=PermissionError(13, "Permission denied")):
+            report = self.run_inventory(proc)
+        self.assertEqual(report["mount"]["unread"], "Permission denied")
+        self.assertNotIn("free_bytes", report["mount"])
+        self.assertIsNone(report["retention"]["met"])
+        self.assertIsNone(report["retention"]["shortfall_bytes"])
+        self.assertIn("unread (Permission denied), so its reserve cannot be judged",
+                      report["retention"]["says"])
+        self.assertFalse(report["mutated"])
+        self.assertEqual(before, tree_state(self.root))
 
     def test_the_real_kernel_names_this_process_as_the_writer(self):
         live = plant(self.scratch / "run-a/live.log", b"l" * 10, 9 * DAY)
@@ -1986,6 +2032,35 @@ class RecordReaderTests(unittest.TestCase):
         self.assertIn("-H @/hdr/file", sent)
         self.assertIn("http://sor.test:7900/api/jobs/0000aaaa", sent)
 
+    def test_the_reader_bounds_a_response_before_decoding_it(self):
+        self.curl.write_text("#!/usr/bin/python3\nimport sys\nsys.stdout.write('{\"x\":\"' + 'x' * (5 << 20) + '\"}\\n200')\n")
+        with patch.object(inv, "RESPONSE_BYTES", 4 << 20, create=True), \
+                patch.object(inv.json, "loads", side_effect=AssertionError("oversized response decoded")):
+            code, body = inv.curl_reader(str(self.curl), "http://fixture", "fixture")("/large")
+        self.assertIsNone(body)
+        self.assertIn("response exceeds 4194304 bytes", str(code))
+
+    def test_open_records_reads_a_production_sized_page_through_the_shared_reader(self):
+        # Review cc09f6bf B1: the actual requested 200-row page was 6,195,500
+        # bytes. The private controller document bound is not a page bound.
+        rows = [{"id": str(uuid.UUID(int=n + 1)), "metadata": {"evidence": "x" * 31000}}
+                for n in range(200)]
+        page = self.root / "page.json"
+        page.write_text(json.dumps({"total": len(rows), "data": rows}))
+        self.assertGreater(page.stat().st_size, 6195500)
+        self.curl.write_text(f"#!/bin/sh\ncat '{page}'\nprintf '\\n200'\n")
+        read = inv.curl_reader(str(self.curl), "http://fixture", "fixture")
+        actual, why = inv.read_open_records(read)
+        self.assertIsNone(why)
+        self.assertEqual(actual, rows)
+
+    def test_open_records_names_an_oversized_response_instead_of_no_answer(self):
+        self.curl.write_text("#!/usr/bin/python3\nimport sys\nsys.stdout.write('x' * 4097)\n")
+        with patch.object(inv, "RESPONSE_BYTES", 4096, create=True):
+            rows, why = inv.read_open_records(inv.curl_reader(str(self.curl), "http://fixture", "fixture"))
+        self.assertIsNone(rows)
+        self.assertIn("response exceeds 4096 bytes", why)
+
 
 class MainTests(unittest.TestCase):
     def setUp(self):
@@ -2031,6 +2106,330 @@ class MainTests(unittest.TestCase):
         code, said = self.main()
         self.assertEqual(code, 73)
         self.assertIn("latest.json", said)
+
+
+class ControllerReceiptInventoryTests(unittest.TestCase):
+    def setUp(self):
+        self.root = fixture_root()
+        self.work = self.root / "work"
+        self.store = self.work / "home/.config/boss/workers"
+        self.store.mkdir(parents=True, mode=0o700)
+        self.store.chmod(0o700)
+        self.proc = fake_proc(self.root)
+        self.policy = inv.load_policy(HERE / "artifact-lifecycle.toml")
+
+    def put(self, name, body):
+        path = self.store / name
+        path.write_bytes(json.dumps(body).encode() if not isinstance(body, bytes) else body)
+        path.chmod(0o600)
+        return path
+
+    def execute(self, record=None, **extra):
+        return inv.run_inventory(self.policy, self.work, self.proc, NOW, 0,
+                                 record=record, **extra)
+
+    def seed_run(self, number=100):
+        run = str(uuid.UUID(int=number))
+        session = "dev-build-" + f"{number:016x}"
+        native = {"job": session, "job_uid": str(uuid.UUID(int=number + 1)),
+                  "pod": session + "-abcde", "pod_uid": str(uuid.UUID(int=number + 2)),
+                  "source_head": "a" * 40, "volume_uid": str(uuid.UUID(int=number + 3)),
+                  "container_id": "containerd://fixture"}
+        binding = {"schema": 1, "run": run, "session": session, "source_head": "a" * 40,
+                   "local_root": "/work/wt/agent-fixture", "native": native}
+        self.put("run-worker-" + run + ".json", binding)
+        self.put(session + ".run-owner.json", {k: binding[k] for k in ["run", "session", "local_root"]})
+        return binding
+
+    def receipt(self, binding, native=None, phase="observed", identifier="b" * 32):
+        suffix = ".started.json" if phase == "started" else ".json"
+        return self.put(binding["session"] + ".exec-" + identifier + suffix,
+                        {"run": binding["run"], "id": identifier,
+                         "session": native or binding["native"], "completion": phase,
+                         "exit": 0, "stdout_base64": "", "stderr_base64": "", "controller": {}})
+
+    def records(self, *bindings, incident=None, change=None):
+        known = {b["run"]: b for b in bindings}
+        self.calls = []
+
+        def read(path):
+            self.calls.append(path)
+            if path.startswith("/api/jobs?"):
+                query = parse_qs(urlparse(path).query)
+                rows = [incident] if incident else []
+                offset, limit = int(query["offset"][0]), int(query["limit"][0])
+                return 200, {"total": len(rows), "data": rows[offset:offset + limit]}
+            run = path.rsplit("/", 1)[-1]
+            if run not in known:
+                return 404, {}
+            body = {"id": run, "kind": "agent-run", "status": "closed",
+                    "metadata": {"worker_session": known[run]},
+                    "steps": [{"spec_slug": "reported", "status": "completed"}]}
+            return 200, change(body) if change else body
+        return read
+
+    def joined(self, report, run):
+        return next((u for u in family(report, "controller-receipts")["units"]
+                     if u.get("join", {}).get("run") == run), None)
+
+    def test_tree_policy_accounts_the_omitted_flat_store_without_granting_action(self):
+        artifact = self.put("unknown.json", b'{"not":"ownership evidence"}')
+        before = tree_state(self.work)
+        report = self.execute(act=True)
+        self.assertEqual(report["totals"]["logical_bytes"], artifact.stat().st_size,
+                         "the controller store's bytes are absent from the inventory")
+        row = family(report, "controller-receipts")
+        self.assertEqual(row["inventory_join"], "controller-receipts")
+        self.assertEqual(row["reader"], "unmeasured")
+        self.assertIsNone(row["action"])
+        self.assertFalse(report["mutated"])
+        self.assertEqual(report["candidate_bytes"], 0)
+        self.assertEqual(before, tree_state(self.work))
+
+    def test_receipt_inventory_joins_cannot_be_given_any_action_or_budget(self):
+        text = (HERE / "artifact-lifecycle.toml").read_text()
+        self.assertIn('inventory_join = "controller-receipts"', text)
+        for extra in ['action = "archive"\narchive_budget_mb = 1\n',
+                      'archive_budget_mb = 1\n', 'archive_store = "filestore"\n']:
+            with self.subTest(extra=extra):
+                with self.assertRaisesRegex(inv.PolicyError, "inventory.only"):
+                    inv.load_policy(write_policy(self.root, text + extra))
+
+    def test_exact_binding_and_registered_run_affiliate_once_without_qualifying_a_reader(self):
+        binding = self.seed_run()
+        self.receipt(binding)
+        before = tree_state(self.work)
+        report = self.execute(self.records(binding), act=True)
+        unit = self.joined(report, binding["run"])
+        self.assertEqual(unit["join"]["record"]["id"], binding["run"])
+        self.assertEqual(unit["primary_reasons"], {"reader-unqualified": 3})
+        self.assertEqual(self.calls.count("/api/jobs/" + binding["run"]), 1)
+        self.assertEqual(report["candidate_bytes"], 0)
+        self.assertFalse(report["mutated"])
+        self.assertEqual(before, tree_state(self.work))
+
+    def test_controller_join_cannot_spend_the_existing_completion_joins_budget(self):
+        binding = self.seed_run()
+        self.receipt(binding)
+        scratch = self.work / "home/.codex/scratch/window/run-0000aaaa/evidence.json"
+        plant(scratch, b"x" * 8192, 9 * DAY)
+        controller_record = self.records(binding)
+
+        def read(path):
+            if path == "/api/jobs/0000aaaa":
+                return 200, {"id": "0000aaaa-fixture", "kind": "agent-run", "status": "closed",
+                             "steps": [{"spec_slug": "reported", "status": "completed"}]}
+            return controller_record(path)
+
+        before = tree_state(self.work)
+        for budget in (1, 2):
+            with self.subTest(budget=budget):
+                report = self.execute(read, max_reads=budget)
+                unit = next(u for u in family(report, "codex-scratch")["units"]
+                            if u["unit"] == "window/run-0000aaaa")
+                self.assertEqual(unit["join"]["reason"], "candidate")
+                self.assertEqual(report["record_reads"], budget)
+                controller = family(report, "controller-receipts")
+                self.assertEqual(controller["controller_owner_reads"], {
+                    "budget": budget - 1, "attempted": budget - 1,
+                    "unattempted_bindings": 2 - budget})
+                if budget == 1:
+                    self.assertIsNone(self.joined(report, binding["run"]),
+                                      "the exhausted controller join must retain unknown ownership")
+                else:
+                    self.assertIsNotNone(self.joined(report, binding["run"]),
+                                         "a remaining read must still qualify the controller binding")
+                self.assertFalse(report["mutated"])
+                self.assertEqual(before, tree_state(self.work))
+
+    def test_denied_controller_reads_are_attempts_not_established_ownership(self):
+        binding = self.seed_run()
+        self.receipt(binding)
+        before = tree_state(self.work)
+        calls = []
+
+        def denied(path):
+            calls.append(path)
+            return 403, {"error": "fixture denial"}
+
+        report = self.execute(denied, max_reads=1)
+        self.assertEqual(calls, ["/api/jobs/" + binding["run"]])
+        self.assertIsNone(self.joined(report, binding["run"]))
+        self.assertEqual(family(report, "controller-receipts")["controller_owner_reads"], {
+            "budget": 1, "attempted": 1, "unattempted_bindings": 0})
+        self.assertEqual(report["candidate_bytes"], 0)
+        self.assertFalse(report["mutated"])
+        self.assertEqual(before, tree_state(self.work))
+
+    def test_full_run_and_native_ids_must_match_not_a_filename_or_closed_parent(self):
+        binding = self.seed_run()
+        wrong = dict(binding["native"], job_uid=str(uuid.UUID(int=999)))
+        receipt = self.receipt(binding, native=wrong)
+        report = self.execute(self.records(binding))
+        self.assertEqual(self.joined(report, binding["run"])["files"], 2)
+        unknown = next(u for u in family(report, "controller-receipts")["units"]
+                       if u["unit"] == "unknown")
+        self.assertEqual(unknown["logical_bytes"], receipt.stat().st_size)
+        for change in [lambda j: dict(j, id=j["id"] + "0"),
+                       lambda j: dict(j, metadata={}),
+                       lambda j: dict(j, metadata={"worker_session": dict(binding, run=str(uuid.UUID(int=999)))})]:
+            with self.subTest(change=change):
+                result = self.execute(self.records(binding, change=change))
+                self.assertFalse(any(u.get("join", {}).get("run") == binding["run"]
+                                     for u in family(result, "controller-receipts")["units"]))
+
+    def test_unfinished_execution_and_exact_open_incident_stay_protected(self):
+        binding = self.seed_run()
+        self.receipt(binding, phase="started")
+        incident = {"id": str(uuid.UUID(int=900)), "metadata": {"agent_run": binding["run"]}}
+        report = self.execute(self.records(binding, incident=incident))
+        unit = self.joined(report, binding["run"])
+        self.assertEqual(unit["join"]["reason"], "referenced-by-open-record")
+        self.assertEqual(unit["join"]["referenced_by"], [incident["id"]])
+        self.assertGreater(unit["execution_outcomes"].get("unknown", 0), 0)
+        self.assertEqual(report["candidate_bytes"], 0)
+
+    def test_large_flat_directory_streams_and_samples_never_drop_bytes(self):
+        for i in range(1500):
+            self.put(f"unknown-{i}.json", b"x")
+        listing = inv.listing
+
+        def no_whole_store_list(path):
+            self.assertNotEqual(os.fspath(path), os.fspath(self.store),
+                                "a flat receipt directory must not be materialized or sorted")
+            return listing(path)
+
+        with patch.object(inv, "listing", side_effect=no_whole_store_list):
+            report = self.execute(unit_limit=1)
+        row = family(report, "controller-receipts")
+        self.assertEqual((row["files"], row["logical_bytes"]), (1500, 1500))
+        self.assertEqual(sum(u["allocated_bytes"] for u in row["units"])
+                         + row["units_omitted"]["allocated_bytes"], row["allocated_bytes"])
+        self.assertLessEqual(len(row["samples"]), inv.SAMPLE)
+
+    def test_malformed_native_identity_and_schema_never_establish_ownership(self):
+        binding = self.seed_run()
+        for change in ({"volume_uid": []}, {"container_id": {}}, {"pod": binding["session"] + "-" + "x" * 300}):
+            with self.subTest(change=change):
+                malformed = dict(binding, native=dict(binding["native"], **change))
+                self.put("run-worker-" + binding["run"] + ".json", malformed)
+                self.assertIsNone(self.joined(self.execute(self.records(binding)), binding["run"]))
+        self.put("run-worker-" + binding["run"] + ".json", dict(binding, schema=True))
+        self.assertIsNone(self.joined(self.execute(self.records(binding)), binding["run"]))
+
+    def test_duplicate_json_keys_are_unknown_even_when_last_value_matches(self):
+        binding = self.seed_run()
+        raw = json.dumps(binding)
+        self.put("run-worker-" + binding["run"] + ".json", ('{"schema":2,' + raw[1:]).encode())
+        self.assertIsNone(self.joined(self.execute(self.records(binding)), binding["run"]))
+
+    def test_read_failure_and_unknown_run_status_are_not_trusted_joins(self):
+        binding = self.seed_run()
+        def failed(_path):
+            raise OSError("fixture transport interruption")
+        report = self.execute(failed)
+        self.assertIsNone(self.joined(report, binding["run"]))
+        report = self.execute(self.records(binding, change=lambda b: dict(b, status="invented")))
+        self.assertIsNone(self.joined(report, binding["run"]))
+
+    def test_accounting_exhaustion_is_incomplete_without_an_action(self):
+        self.put("unknown.json", b"still retained")
+        before = tree_state(self.work)
+        with patch.object(inv.AccountingIndex, "add", side_effect=inv.AccountingError("fixture full")):
+            report = self.execute(act=True)
+        self.assertFalse(report["accounting_complete"])
+        self.assertEqual(family(report, "controller-receipts")["status"], "incomplete")
+        self.assertFalse(report["mutated"])
+        self.assertEqual(before, tree_state(self.work))
+
+    def test_open_incident_may_name_the_verified_native_session_path(self):
+        binding = self.seed_run()
+        incident = {"id": str(uuid.UUID(int=711)), "metadata": {
+            "evidence": "/workers/" + binding["session"] + ".exec-" + "a" * 32 + ".json"}}
+        unit = self.joined(self.execute(self.records(binding, incident=incident)), binding["run"])
+        self.assertEqual(unit["join"]["reason"], "referenced-by-open-record")
+        self.assertEqual(unit["join"]["referenced_by"], [incident["id"]])
+
+    def test_cached_binding_and_owner_are_revalidated_before_affiliating_receipts(self):
+        binding = self.seed_run()
+        self.receipt(binding)
+        paths = inv.controller_paths
+        for target in ("run-worker-" + binding["run"] + ".json", binding["session"] + ".run-owner.json"):
+            with self.subTest(target=target):
+                def changed(*args, **kwargs):
+                    os.chmod(self.store / target, 0o640)
+                    yield from paths(*args, **kwargs)
+                with patch.object(inv, "controller_paths", side_effect=changed):
+                    report = self.execute(self.records(binding))
+                self.assertIsNone(self.joined(report, binding["run"]))
+                os.chmod(self.store / target, 0o600)
+
+    def test_replaced_root_path_cannot_be_claimed_as_a_complete_snapshot(self):
+        self.put("unknown.json", b"old root")
+        paths = inv.controller_paths
+        def replaced(*args, **kwargs):
+            yield from paths(*args, **kwargs)
+            self.store.rename(self.store.with_name("retained-old-root"))
+            self.store.mkdir(mode=0o700)
+        with patch.object(inv, "controller_paths", side_effect=replaced):
+            report = self.execute()
+        self.assertFalse(report["accounting_complete"])
+        self.assertFalse(family(report, "controller-receipts")["scan_complete"])
+
+    def test_observation_decode_is_strict_and_valid_native_identity_still_joins(self):
+        binding = self.seed_run()
+        native = binding["native"]
+        payload = json.dumps({"kind": "Job", "metadata": {"name": native["job"], "uid": native["job_uid"]}})
+        name = binding["session"] + ".observation-" + "c" * 32 + ".json"
+        def observation(raw, exit=0):
+            self.put(name, {"completion": "observed", "exit": exit,
+                           "argv": ["get", "job", native["job"], "-o", "json"],
+                           "stdout_base64": base64.b64encode(raw.encode()).decode(), "stderr_base64": ""})
+        observation(payload)
+        self.assertEqual(self.joined(self.execute(self.records(binding)), binding["run"])["files"], 3)
+        for malformed, exit in (('{"kind":"Wrong",' + payload[1:], 0),
+                                ('{"nonfinite":NaN,' + payload[1:], 0), (payload, False)):
+            with self.subTest(payload=malformed, exit=exit):
+                observation(malformed, exit)
+                report = self.execute(self.records(binding))
+                self.assertEqual(self.joined(report, binding["run"])["files"], 2)
+                self.assertEqual(next(u for u in family(report, "controller-receipts")["units"]
+                                      if u["unit"] == "unknown")["files"], 1)
+
+    def test_changed_ancestor_path_with_same_root_fd_withdraws_every_trusted_association(self):
+        binding = self.seed_run()
+        self.receipt(binding)
+        observed_bytes = sum(p.stat().st_size for p in self.store.iterdir())
+        paths = inv.controller_paths
+        def replaced_ancestor(*args, **kwargs):
+            yield from paths(*args, **kwargs)
+            home = self.work / "home"
+            saved = self.work / "retained-original-home"
+            home.rename(saved)
+            home.symlink_to(saved, target_is_directory=True)
+        with patch.object(inv, "controller_paths", side_effect=replaced_ancestor):
+            report = self.execute(self.records(binding))
+        row = family(report, "controller-receipts")
+        self.assertFalse(report["accounting_complete"])
+        self.assertEqual(row["status"], "incomplete")
+        self.assertEqual(row["logical_bytes"], observed_bytes)
+        self.assertEqual(len(row["units"]), 1)
+        self.assertTrue(all(u["unit"] == "unknown" and "join" not in u for u in row["units"]))
+        self.assertFalse(report["mutated"])
+
+    def test_hardlinks_across_originals_and_opaque_archives_allocate_once(self):
+        original = self.put("unknown.json", os.urandom(8192))
+        archives = self.work / "home/.config/boss/workers-archive"
+        archives.mkdir(mode=0o700)
+        os.link(original, archives / "opaque.tar.gz")
+        before = tree_state(self.work)
+        with patch.object(inv.gzip, "GzipFile", side_effect=AssertionError("opaque archive decoded")):
+            report = self.execute(act=True)
+        self.assertEqual(report["totals"]["logical_bytes"], 16384)
+        self.assertEqual(report["totals"]["allocated_bytes"], original.stat().st_blocks * 512)
+        self.assertEqual(report["candidate_bytes"], 0)
+        self.assertFalse(report["mutated"])
+        self.assertEqual(before, tree_state(self.work))
 
 
 if __name__ == "__main__":

@@ -17,7 +17,6 @@ struct UnresponsiveHistory;
 impl boss_jobs::claims_console::ClaimsHistory for UnresponsiveHistory {
     async fn read(
         &self,
-        _: Option<i64>,
         _: i64,
         _: chrono::DateTime<chrono::Utc>,
     ) -> Result<boss_jobs::claims_console::ClaimsReading, boss_jobs::claims_console::ClaimsError>
@@ -365,7 +364,6 @@ struct FixedClaims(Vec<Option<&'static str>>);
 impl boss_jobs::claims_console::ClaimsHistory for FixedClaims {
     async fn read(
         &self,
-        _: Option<i64>,
         window_hours: i64,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<boss_jobs::claims_console::ClaimsReading, boss_jobs::claims_console::ClaimsError>

@@ -11,6 +11,7 @@
 
 import { expect, test, type Page, type Route } from './_test';
 import { servePeopleRows } from './_smokeMocks';
+import { assignmentPage } from './_assignmentPage';
 
 const EMP = { id: 'emp-david', name: 'David', email: 'd@a', role: 'platform-admin',
   department: 'it', hire_date: '2023-01-01', status: 'active', location: 'loc-hq',
@@ -35,20 +36,18 @@ async function mocks(page: Page) {
   await page.route(/\/api\/session$/, (r) =>
     json(r, { username: 'david', employee_id: 'emp-david', role: 'platform-admin' }));
   await page.route(/\/api\/jobs\/assignments/, (r) =>
-    json(r, {
-      data: [
+    json(r, assignmentPage(r.request().url(), [
         mine('struck', { red_trains: 1 }),
         mine('twice', { red_trains: 2 }),
         // A clean car, and a row from a server that predates the field.
         mine('clean', { red_trains: 0 }),
         mine('older', {}),
-      ],
-    }));
+      ])));
 }
 
 test('a struck car in the personal queue wears the yard\'s strike sentence', async ({ page }) => {
   await mocks(page);
-  await page.goto('/');
+  await page.goto('/me');
 
   await expect(page.getByText('Car struck')).toBeVisible();
   await expect(page.getByText('1 red train behind it')).toHaveCount(1);

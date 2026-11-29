@@ -52,6 +52,7 @@ boss_testing::adapters_agree! {
     cases {
         kind,
         step_completed_since,
+        unassigned_ready_step,
         kind_prefix,
         kind_prefix_is_literal_text,
         kinds,
@@ -67,10 +68,13 @@ boss_testing::adapters_agree! {
         subject_id,
         waiting_on,
         metadata_contains,
+        a_non_object_metadata_filter_is_refused,
         metadata_has,
         scope,
         partition,
         a_page_is_a_window_and_the_total_is_the_world,
+        a_negative_page_limit_is_refused,
+        a_negative_page_offset_is_refused,
     }
 }
 
@@ -78,24 +82,25 @@ boss_testing::adapters_agree! {
 /// named — and each name points at the case that covers it.
 const _: fn(JobFilter) = |filter| {
     let JobFilter {
-        step_completed_since: _, // case `step_completed_since`
-        kind: _,                 // case `kind`
-        kind_prefix: _,          // cases `kind_prefix`, `kind_prefix_is_literal_text`
-        kinds: _,                // case `kinds`
-        excluded_kinds: _,       // case `excluded_kinds`
-        oldest_first: _,         // case `oldest_first`
-        department: _,           // case `department`
-        status: _,               // case `status`
-        closed_since: _,         // case `closed_since`
-        terminal: _,             // cases `terminal`, `terminal_inside_the_window`
-        priority: _,             // case `priority`
-        owner_id: _,             // case `owner_id`
-        subject_id: _,           // case `subject_id`
-        waiting_on: _,           // case `waiting_on`
-        metadata_contains: _,    // case `metadata_contains`
-        metadata_has: _,         // case `metadata_has`
-        scope: _,                // case `scope`
-        partition: _,            // case `partition`
+        step_completed_since: _,  // case `step_completed_since`
+        unassigned_ready_step: _, // case `unassigned_ready_step`
+        kind: _,                  // case `kind`
+        kind_prefix: _,           // cases `kind_prefix`, `kind_prefix_is_literal_text`
+        kinds: _,                 // case `kinds`
+        excluded_kinds: _,        // case `excluded_kinds`
+        oldest_first: _,          // case `oldest_first`
+        department: _,            // case `department`
+        status: _,                // case `status`
+        closed_since: _,          // case `closed_since`
+        terminal: _,              // cases `terminal`, `terminal_inside_the_window`
+        priority: _,              // case `priority`
+        owner_id: _,              // case `owner_id`
+        subject_id: _,            // case `subject_id`
+        waiting_on: _,            // case `waiting_on`
+        metadata_contains: _,     // case `metadata_contains`
+        metadata_has: _,          // case `metadata_has`
+        scope: _,                 // case `scope`
+        partition: _,             // case `partition`
     } = filter;
 };
 
@@ -340,6 +345,53 @@ async fn kind_prefix<R: JobsRepository>(repo: &R, adapter: &str) {
         ..Default::default()
     };
     narrows(repo, adapter, filter, &["field-a", "field-b", "field-trip"]).await;
+}
+
+async fn unassigned_ready_step<R: JobsRepository>(repo: &R, adapter: &str) {
+    use boss_core::job::{Step, StepStatus};
+
+    for (n, age, slug, status, assignee) in [
+        (1, 0, "triage", StepStatus::Active, Some("agent-1")),
+        (2, 1, "triage", StepStatus::Ready, Some("agent-2")),
+        (3, 2, "build", StepStatus::Ready, None),
+        (4, 3, "triage", StepStatus::Ready, None),
+        (6, 4, "triage", StepStatus::Ready, None),
+        (5, 4, "triage", StepStatus::Ready, None),
+    ] {
+        let mut job = packet(&format!("packet-{n}"));
+        job.id = JobId::from_uuid(Uuid::from_u128(n));
+        let admitted = instant(age);
+        job.opened_at = Some(admitted);
+        if n == 4 {
+            job.owner_id = "outside-scope".into();
+        }
+        repo.create_job_at(&job, admitted, &[]).await.unwrap();
+        let mut step = Step::new(job.id, "task", "Step display title", 0);
+        step.spec_slug = Some(slug.into());
+        step.status = status;
+        step.assignee_id = assignee.map(str::to_owned);
+        repo.add_step_at(&step, admitted, &[]).await.unwrap();
+    }
+    let filter = JobFilter {
+        kind: Some("backlog-item".into()),
+        status: Some(JobStatus::Open),
+        scope: JobScope::OwnerIs("emp-a".into()),
+        oldest_first: true,
+        unassigned_ready_step: Some("triage".into()),
+        ..Default::default()
+    };
+    for (offset, expected) in [(0, vec!["packet-5"]), (1, vec!["packet-6"]), (2, vec![])] {
+        let (rows, total) = repo.list_jobs(&filter, 1, offset).await.unwrap();
+        assert_eq!(
+            total, 2,
+            "{adapter}: total applies the step predicate and scope"
+        );
+        let titles: Vec<_> = rows.iter().map(|job| job.title.as_str()).collect();
+        assert_eq!(
+            titles, expected,
+            "{adapter}: order and page at offset {offset}"
+        );
+    }
 }
 
 /// A prefix is text, not a pattern: `_` and `%` match only themselves.
@@ -644,6 +696,30 @@ async fn metadata_contains<R: JobsRepository>(repo: &R, adapter: &str) {
     narrows(repo, adapter, filter, &["finding"]).await;
 }
 
+async fn a_non_object_metadata_filter_is_refused<R: JobsRepository>(repo: &R, adapter: &str) {
+    for value in [
+        serde_json::json!(null),
+        serde_json::json!(true),
+        serde_json::json!(7),
+        serde_json::json!("fast"),
+        serde_json::json!(["fast"]),
+    ] {
+        let filter = JobFilter {
+            metadata_contains: Some(value.clone()),
+            ..Default::default()
+        };
+        let error = repo
+            .list_jobs(&filter, 100, 0)
+            .await
+            .expect_err("metadata_contains must refuse a non-object");
+        assert_eq!(
+            error.to_string(),
+            "storage failure: metadata_contains must be a JSON object",
+            "{adapter}: {value}"
+        );
+    }
+}
+
 async fn metadata_has<R: JobsRepository>(repo: &R, adapter: &str) {
     seed_world(repo).await;
     let filter = JobFilter {
@@ -732,6 +808,10 @@ async fn a_page_is_a_window_and_the_total_is_the_world<R: JobsRepository>(repo: 
     assert_eq!(titles(all), order, "{adapter}: the order");
     assert_eq!(total, 6, "{adapter}");
 
+    let (rows, total) = repo.list_jobs(&everything, 0, 0).await.expect("zero limit");
+    assert!(rows.is_empty(), "{adapter}: a zero limit draws no rows");
+    assert_eq!(total, 6, "{adapter}: a zero limit still counts the world");
+
     let mut walked = Vec::new();
     for offset in [0, 2, 4] {
         let (page, total) = repo.list_jobs(&everything, 2, offset).await.expect("list");
@@ -758,4 +838,18 @@ async fn a_page_is_a_window_and_the_total_is_the_world<R: JobsRepository>(repo: 
     assert_eq!(total, 3, "{adapter}: the filtered total");
     let (page, _) = repo.list_jobs(&trains, 1, 2).await.expect("list");
     assert_eq!(titles(page), ["oldest-day"], "{adapter}");
+}
+
+async fn a_negative_page_limit_is_refused<R: JobsRepository>(repo: &R, adapter: &str) {
+    assert!(
+        repo.list_jobs(&JobFilter::default(), -1, 0).await.is_err(),
+        "{adapter}: a negative limit must fail"
+    );
+}
+
+async fn a_negative_page_offset_is_refused<R: JobsRepository>(repo: &R, adapter: &str) {
+    assert!(
+        repo.list_jobs(&JobFilter::default(), 1, -1).await.is_err(),
+        "{adapter}: a negative offset must fail"
+    );
 }

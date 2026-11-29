@@ -34,7 +34,22 @@
 # Classes read for UNDECLARED: machine.files under /var/local, every
 # machine.kubelet.extraMounts entry, machine.kubelet.extraConfig imageGC*
 # keys, every machine.registries.mirrors host, every UserVolumeConfig,
-# every machine.nodeAnnotations key.
+# every machine.nodeAnnotations key, every machine.install.diskSelector
+# field.
+#
+# THE INSTALL DISK (backlog 25d682bd, design ae40927c, 2026-10-31). A
+# node with a second disk declares its install disk by what it is,
+# machine.install.diskSelector.model, because a kernel name renumbers
+# (the forge, 2026-09-21) and w-1's two 1 TB NVMe disks are one size, so
+# a reinstall after a flip would wipe the gate's disk. It is the one
+# install key a converge may write: `model` alone (INSTALL_SELECTOR_KEYS),
+# an exact string with no glob character (INSTALL_MODEL), so it matches
+# one disk or none, and none makes the install refuse rather than guess.
+# The kernel name, wipe and image stay outside every class. A declared
+# selector is judged WHOLE (review d97c162a): Talos selects by every
+# field it carries, so a live field the declaration does not name (a
+# retained `size`) is DRIFT, never UNDECLARED, and node-converge leaves
+# the selector as found rather than add the model beside it.
 #
 # USER VOLUMES (backlog 52ea56ac, 2026-09-30). A declaration is ONE
 # machine fragment plus any number of `kind: UserVolumeConfig`
@@ -73,7 +88,10 @@
 #         class this check reads or outside EXTRA_CONFIG_KEYS or
 #         NODE_ANNOTATION_KEYS, each
 #         printed as UNREAD, or a user volume whose diskSelector is not in
-#         the allowlist grammar (SELECTOR_TERM), printed as REFUSED;
+#         the allowlist grammar (SELECTOR_TERM), printed as REFUSED, or an
+#         install selector field outside INSTALL_SELECTOR_KEYS or a
+#         selector declared null (UNREAD), or a model that is missing or
+#         not exact (INSTALL_MODEL, REFUSED);
 #       4 (--absent only) no declared entry is ABSENT live, so there is
 #         no narrowed patch; stdout is empty;
 #      78 python3 is not on this box.
@@ -148,7 +166,7 @@ fi
 # then reads its effect back through this check, so an entry the check
 # cannot read is an effect nobody could prove; the verb refuses it
 # before anything is applied. The classes are READ_CLASSES below, the
-# same five the comparison walks — one definition, not two lists.
+# same six the comparison walks — one definition, not two lists.
 mode=compare
 if [ "${1:-}" = "--only-read-classes" ]; then
     mode=classes
@@ -666,6 +684,18 @@ def get(d, *path):
     return d
 
 
+def present(d, *path):
+    """Whether every key on `path` is in `d`, whatever the value at its
+    end: `get` answers None for a missing key and a declared null alike,
+    and a declared `diskSelector:` with no value read as absence passed
+    the exact-model door and was compared as nothing (review 5948916a)."""
+    for p in path:
+        if not isinstance(d, dict) or p not in d:
+            return False
+        d = d[p]
+    return True
+
+
 # ---- the comparison ------------------------------------------------------
 
 def show(v):
@@ -749,9 +779,22 @@ def compare_list(name, dec, live, key, undeclared_when):
             say("UNDECLARED", f"{name}[{k}]  live, no declaration names it: {show(it)}")
 
 
-def compare_map(name, dec, live, undeclared_when):
+def compare_map(name, dec, live, undeclared_when, whole=False):
+    """`whole`: the declared map is ONE value, judged entire. A live key
+    the declaration does not name is DRIFT, not UNDECLARED, whenever the
+    declaration carries the map at all (review d97c162a, finding 1):
+    Talos selects the install disk by every field its diskSelector holds,
+    so a live `size` beside the declared model changes the disk an
+    install takes, and read UNDECLARED it passed as "every declared
+    entry matches". An add-only patch cannot remove that key."""
     path = name.split(".")
-    dec_map = get(dec, *path) or {}
+    dec_map = get(dec, *path)
+    if dec_map is None and present(dec, *path):
+        # A declared null is a declared operation, not an empty class:
+        # read as {} it vanished, a live entry read UNDECLARED and the
+        # summary said every declared entry matches (review 5948916a).
+        raise Unsupported(f"{name} is declared null — a key with no value declares nothing the read-back can prove")
+    dec_map = dec_map or {}
     live_map = get(live, *path) or {}
     if not isinstance(dec_map, dict) or not isinstance(live_map, dict):
         raise Unsupported(f"{name} is not a mapping")
@@ -765,8 +808,20 @@ def compare_map(name, dec, live, undeclared_when):
         else:
             say("MATCH", label)
     for k, v in live_map.items():
-        if k not in dec_map and undeclared_when(k):
-            label = f"{name}.{k}" if not isinstance(v, dict) else f"{name}[{k}]"
+        if k in dec_map:
+            continue
+        label = f"{name}.{k}" if not isinstance(v, dict) else f"{name}[{k}]"
+        if whole and dec_map:
+            # A narrowed patch adds fields, so emitting the missing
+            # model would leave the live selector's extra criterion
+            # beside it (w-3, 0cb49cfc). Keep normal DRIFT diagnostics.
+            if mode == "absent":
+                raise Unsupported(f"{name} has an undeclared live criterion that an add-only patch cannot remove")
+            # Leaving it live is the point: node-converge's narrow()
+            # refuses any DRIFT, so the selector stays as found for an
+            # explicit repair rather than gaining the model beside it.
+            say("DRIFT", f"{label}  live, the declared {name} does not name it: {show(v)} — every field is a selection criterion, so the disk it selects is not the declared one's")
+        elif undeclared_when(k):
             say("UNDECLARED", f"{label}  live, no declaration names it: {show(v)}")
 
 
@@ -839,7 +894,7 @@ if _fault:
     print(f"check-declared: {declared_path} is not in canonical form — {_fault}. A declaration is held to the one block form this reader re-emits from what it parsed, so nothing it might misread reaches a node (review a7fa61ec)", file=sys.stderr)
     sys.exit(2)
 
-# The classes this check reads — the five the comparison below walks, and
+# The classes this check reads — the six the comparison below walks, and
 # the only entries whose presence live it can prove.
 READ_CLASSES = (
     "machine.files",
@@ -847,8 +902,9 @@ READ_CLASSES = (
     "machine.kubelet.extraConfig",
     "machine.registries.mirrors",
     "machine.nodeAnnotations",
+    "machine.install.diskSelector",
 )
-FILES, MOUNTS, EXTRA_CONFIG, MIRRORS, NODE_ANNOTATIONS = READ_CLASSES
+FILES, MOUNTS, EXTRA_CONFIG, MIRRORS, NODE_ANNOTATIONS, INSTALL_SELECTOR = READ_CLASSES
 
 
 def unread_paths(d, path=()):
@@ -906,6 +962,53 @@ def unmanaged_node_annotations(d):
     if not isinstance(na, dict):
         return [f"{NODE_ANNOTATIONS} (a {type(na).__name__}, not a mapping of annotation keys)"]
     return [f"{NODE_ANNOTATIONS}.{k}" for k in na if str(k) not in NODE_ANNOTATION_KEYS]
+
+
+# The install selector fields a declaration may carry (design ae40927c,
+# backlog 25d682bd): `model` alone. `size`, `type` and `busPath` are
+# Talos selector fields too, and each is refused here: w-1's two NVMe
+# disks are both 1000204886016 bytes and both nvme, so a size or type
+# matches both and Talos takes the first; a bus path moves with a slot. A
+# serial or wwid is an identity the decision keeps out of this field.
+INSTALL_SELECTOR_KEYS = ("model",)
+# Talos matches `model` as a glob, so a model is EXACT only when it holds
+# no glob character: letters, digits, space, `_`, `.` and `-`, starting
+# and ending on a letter or digit. Every model the estate registry
+# declares fits; a drive that needs another character is a reviewed edit
+# here, never a looser pattern.
+INSTALL_MODEL = re.compile(r"[A-Za-z0-9]([A-Za-z0-9 _.-]*[A-Za-z0-9])?")
+
+
+def unmanaged_install_selector(d):
+    # PRESENCE, not value (review 5948916a): a missing selector is no
+    # entry, but `diskSelector:` with no value is a declared null, and
+    # read as absence it passed this door naming no model at all.
+    if not present(d, *INSTALL_SELECTOR.split(".")):
+        return []
+    sel = get(d, *INSTALL_SELECTOR.split("."))
+    if not isinstance(sel, dict):
+        kind = "null" if sel is None else f"a {type(sel).__name__}"
+        return [f"{INSTALL_SELECTOR} ({kind}, not a mapping of selector fields)"]
+    return [f"{INSTALL_SELECTOR}.{k}" for k in sel if str(k) not in INSTALL_SELECTOR_KEYS]
+
+
+def inexact_install_model(d):
+    """(label, why) when the declared install model could match a disk
+    other than the one it names, or a present selector names none."""
+    sel = get(d, *INSTALL_SELECTOR.split("."))
+    if not isinstance(sel, dict):
+        return []
+    if "model" not in sel:
+        # Every other field is UNREAD above; the missing model is said
+        # too, so a selector is refused for what it lacks, not only for
+        # what it carries instead (review 5948916a).
+        return [(f"{INSTALL_SELECTOR}.model",
+                 "the selector declares no model: an install disk is selected by its exact model alone")]
+    m = sel["model"]
+    if isinstance(m, str) and INSTALL_MODEL.fullmatch(m):
+        return []
+    return [(f"{INSTALL_SELECTOR}.model",
+             f"{show(m)} is not an exact model: Talos matches it as a glob, so only letters, digits, space, _, . and - are admitted")]
 
 
 # THE SELECTOR GRAMMAR a converge may apply — an ALLOWLIST (review
@@ -970,12 +1073,15 @@ if mode == "classes":
         print(f"UNREAD     {p}  declared, outside the kubelet keys a declaration may carry ({', '.join(EXTRA_CONFIG_KEYS)})")
     for p in unmanaged_node_annotations(dec):
         print(f"UNREAD     {p}  declared, outside the node annotations a declaration may carry ({', '.join(NODE_ANNOTATION_KEYS)})")
+    for p in unmanaged_install_selector(dec):
+        print(f"UNREAD     {p}  declared, outside the install selector fields a declaration may carry ({', '.join(INSTALL_SELECTOR_KEYS)})")
     for p in unread_paths(dec):
         print(f"UNREAD     {p}  declared, in no class this check reads ({', '.join(READ_CLASSES)})")
-    for label, why in unsafe_volumes(dec_volumes):
+    for label, why in unsafe_volumes(dec_volumes) + inexact_install_model(dec):
         print(f"REFUSED    {label}  {why}")
-    unread = (unmanaged_extra_config(dec) + unmanaged_node_annotations(dec) + unread_paths(dec)
-              + [label for label, _ in unsafe_volumes(dec_volumes)])
+    unread = (unmanaged_extra_config(dec) + unmanaged_node_annotations(dec)
+              + unmanaged_install_selector(dec) + unread_paths(dec)
+              + [label for label, _ in unsafe_volumes(dec_volumes) + inexact_install_model(dec)])
     if unread:
         print(f"check-declared: {node}: {len(unread)} declared entr{'y' if len(unread) == 1 else 'ies'} a converge may not apply")
         sys.exit(3)
@@ -1018,6 +1124,7 @@ try:
     compare_map(EXTRA_CONFIG, dec, live, lambda k: str(k).startswith("imageGC"))
     compare_map(MIRRORS, dec, live, lambda _h: True)
     compare_map(NODE_ANNOTATIONS, dec, live, lambda _k: True)
+    compare_map(INSTALL_SELECTOR, dec, live, lambda _k: True, whole=True)
     compare_user_volumes(dec_volumes, live_siblings)
 except Unsupported as e:
     print(f"check-declared: cannot compare: {e}", file=sys.stderr)

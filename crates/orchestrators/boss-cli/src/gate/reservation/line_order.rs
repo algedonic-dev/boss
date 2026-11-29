@@ -10,15 +10,21 @@
 //! standard first gates accepted at 13:30:16 and 14:24:02, launching at
 //! 15:07:54 rather than into the gate that freed at 14:52:13.
 //!
-//! What stands AHEAD of this line is unchanged and is not decided here:
-//! a waiting train's claim and the dock's re-gate claims (`admits`,
-//! `trains_waiting`, `dock_waiting`), and main's full gate still yields
-//! to every queued car (`boss_jobs::full_gate_on_main`). This module
-//! orders the requests BEHIND those claims:
+//! The supervisor counts waiting trains and an overdue full main gate
+//! ahead of this line (design 11a51786). Dock claims also go ahead
+//! unless a request has waited past the delivery policy's
+//! `car_gate_age_bound_mins` ([`dock_ahead_of`]) (backlog 7c2ad89b). The
+//! dock's own re-gate is a request in this line since backlog 09530543,
+//! so one order holds it and a builder's gate, and main's overdue gate
+//! goes before both; a claim is residue of an older conductor. This
+//! module orders the requests BEHIND the claims:
 //!
 //!  1. urgent (or emergency) work — the item the gate answers, the car
 //!     it carries, or the gate-run itself — and anything that has waited
-//!     past [`AGE_CAP_SECS`], so a first gate can never starve;
+//!     past that same bound ([`past_the_bound`]), so a first gate can
+//!     never starve. ONE bound, not two: an aged request that passes the
+//!     dock must also lead the line, or a fresher request sorted before
+//!     it holds the bay the dock yielded to it;
 //!  2. a car already released at the dock, whose next stop is a train
 //!     (`train::parked_ready`: parked, review open, no hold);
 //!  3. everything else — first gates and cars still under review — by
@@ -28,17 +34,51 @@
 //! then packet id.
 use serde_json::Value;
 
-/// How long a request may wait before it joins the front tier whatever
-/// it is. The measured worst wait on 2026-11-19 was 82 min, inside a
-/// burst; two hours is past any burst that day yet short of a starving
-/// gate, and a cap is what makes the priority tiers safe to have at all.
-pub(crate) const AGE_CAP_SECS: i64 = 2 * 3600;
+/// A CAR'S PLACE HAS AN AGE BOUND, AND PAST IT THE DOCK YIELDS (backlog
+/// 7c2ad89b). The dock's re-gates stood ahead of every builder place
+/// (`DOCK_WAITING`), and nothing aged that order: with three bays and a
+/// train an hour, each landing refilled the front with fresh claims, so
+/// on 2026-11-18 car gate 476673fa (UI step 1, urgent) waited 17:07Z to
+/// about 19:20Z while dock re-gates 7f975f95, fab4448d, 449fd504,
+/// 34e3087a and e32bdd1e took bays ahead of it, and its re-gate 8df30bcc
+/// (queued 20:16Z) was passed again by eca08a28 (20:22Z) and e6180ce3
+/// (20:34Z). The bound is the delivery policy's
+/// `car_gate_age_bound_mins` — data, a version bump to change. It is
+/// also the age at which a request joins the front tier ([`standing`]):
+/// until this car that was a separate two-hour `AGE_CAP_SECS` (64d960e7),
+/// and two ages for one "starving" let a request past the bound skip the
+/// dock while still sorting behind fresher urgent work. A place taken at
+/// `taken` that has waited at least the bound is past it; a waiting train
+/// still goes first, because `admits` counts trains for every requester.
+pub(crate) fn past_the_bound(
+    taken: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+    bound_mins: i64,
+) -> bool {
+    now - taken >= chrono::Duration::minutes(bound_mins)
+}
+
+/// PURE: the dock claims standing ahead of a request accepted at
+/// `taken` — every one of them until it has waited past the bound, none
+/// after ([`past_the_bound`]).
+pub(crate) fn dock_ahead_of(
+    dock: usize,
+    taken: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+    bound_mins: i64,
+) -> usize {
+    if past_the_bound(taken, now, bound_mins) {
+        0
+    } else {
+        dock
+    }
+}
 
 /// The tier a request stands in. Ordered: the derive compares in
 /// declaration order, so `Front` sorts first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Tier {
-    /// Urgent or emergency work, or a request past [`AGE_CAP_SECS`].
+    /// Urgent or emergency work, or a request past the age bound.
     Front,
     /// A car released at the dock: its next stop is a train.
     Released,
@@ -93,13 +133,15 @@ fn short(id: &str) -> &str {
 /// PURE: where one request stands. `ranks` maps an item id to its drain
 /// rank (`top_board::priority_rank`: 0 emergency, 1 urgent, 2 otherwise);
 /// an item missing from it ranks standard, because ordering decides who
-/// goes first, never who goes.
+/// goes first, never who goes. `bound_mins` is the policy's car gate age
+/// bound ([`past_the_bound`]).
 pub(crate) fn standing(
     gate: &Value,
     cars: &[Value],
     ranks: &std::collections::HashMap<String, u8>,
     accepted_at: chrono::DateTime<chrono::Utc>,
     now: chrono::DateTime<chrono::Utc>,
+    bound_mins: i64,
 ) -> Standing {
     let car = car_of(gate, cars);
     let pressing = |rank: u8| (rank < 2).then_some(rank);
@@ -134,15 +176,15 @@ pub(crate) fn standing(
             why: format!("{}: {said}", pressing_word(rank)),
         };
     }
-    let waited = (now - accepted_at).num_seconds();
-    if waited > AGE_CAP_SECS {
+    if past_the_bound(accepted_at, now, bound_mins) {
+        let waited = (now - accepted_at).num_seconds();
         return Standing {
             tier: Tier::Front,
             why: format!(
-                "waiting {} h {:02} min, past the {} h age cap: promoted so no gate starves",
+                "waiting {} h {:02} min, past the {bound_mins}-minute age bound: \
+                 promoted so no gate starves, and the dock's re-gates wait behind it",
                 waited / 3600,
                 (waited % 3600) / 60,
-                AGE_CAP_SECS / 3600
             ),
         };
     }
@@ -163,29 +205,6 @@ pub(crate) fn standing(
             why: "a first gate, by age".into(),
         },
     }
-}
-
-/// The ordering key: tier, then original acceptance, then packet id.
-pub(crate) type Key<'a> = (Tier, chrono::DateTime<chrono::Utc>, &'a str);
-
-/// PURE: how many legacy places stand before `key` in the gate line:
-/// every place in a tier before it, and within its own tier the very
-/// comparison a legacy waiter makes (`places_taken_before`, backlog
-/// b56bfc29), so the two owners still agree about a same-tier pair. A
-/// legacy waiter reads its own line by arrival alone; it is a reader the
-/// resident cutover is retiring, and it is not reordered here.
-pub(crate) fn legacy_ahead(
-    legacy: &[(Tier, chrono::DateTime<chrono::Utc>, String)],
-    key: Key<'_>,
-) -> usize {
-    let (tier, at, id) = key;
-    let before = legacy.iter().filter(|(t, _, _)| *t < tier).count();
-    let same: Vec<(chrono::DateTime<chrono::Utc>, String)> = legacy
-        .iter()
-        .filter(|(t, _, _)| *t == tier)
-        .map(|(_, when, packet)| (*when, packet.clone()))
-        .collect();
-    before + crate::gate::places_taken_before(&same, at, id)
 }
 
 /// PURE: the sentence a waiting request carries on its packet.
@@ -257,7 +276,7 @@ mod tests {
             .iter()
             .map(|(id, when)| {
                 let row = gates.iter().find(|g| g["id"] == *id).unwrap();
-                let s = standing(row, cars, ranks, at(when), now);
+                let s = standing(row, cars, ranks, at(when), now, BOUND);
                 (s.tier, at(when), id.to_string())
             })
             .collect();
@@ -316,6 +335,7 @@ mod tests {
             &ranks,
             at("2026-11-19T14:37:31Z"),
             at("2026-11-19T14:52:13Z"),
+            BOUND,
         );
         assert_eq!(urgent.tier, Tier::Front);
         assert!(urgent.why.contains("urgent"), "{}", urgent.why);
@@ -368,16 +388,18 @@ mod tests {
             &ranks,
             at("2026-11-19T16:05:00Z"),
             at("2026-11-19T16:10:00Z"),
+            BOUND,
         );
         assert_eq!(s.tier, Tier::Released);
         assert!(s.why.contains("next stop is a train"), "{}", s.why);
     }
 
-    /// FAIR: a first gate past the age cap joins the front tier and, being
-    /// older, goes before a fresher urgent one; one minute short of the
-    /// cap it does not.
+    /// FAIR: a first gate past the age bound joins the front tier and,
+    /// being older, goes before a fresher urgent one; one minute short of
+    /// the bound it does not. (The two hours were `AGE_CAP_SECS` until the
+    /// cap became the policy's one bound, backlog 7c2ad89b.)
     #[test]
-    fn a_first_gate_past_two_hours_is_promoted_ahead_of_fresher_urgent_work() {
+    fn a_first_gate_past_the_bound_is_promoted_ahead_of_fresher_urgent_work() {
         let gates = vec![
             gate("old", "fix/old", ("park_backlog_item", "plain")),
             gate("urgent", "fix/urgent", ("park_backlog_item", "hot")),
@@ -401,9 +423,11 @@ mod tests {
             &ranks,
             at("2026-11-19T10:00:00Z"),
             at("2026-11-19T12:00:01Z"),
+            BOUND,
         );
         assert_eq!(aged.tier, Tier::Front);
-        assert!(aged.why.contains("2 h"), "{}", aged.why);
+        assert!(aged.why.contains("2 h 00 min"), "{}", aged.why);
+        assert!(aged.why.contains("120-minute age bound"), "{}", aged.why);
     }
 
     /// An unread item is standard, never urgent; a gate-run or car marked
@@ -414,34 +438,21 @@ mod tests {
         let then = at("2026-11-19T11:50:00Z");
         let unread = gate("u", "fix/u", ("park_backlog_item", "never-read"));
         assert_eq!(
-            standing(&unread, &[], &HashMap::new(), then, now).tier,
+            standing(&unread, &[], &HashMap::new(), then, now, BOUND).tier,
             Tier::Arrival
         );
         let mut own = gate("o", "fix/o", ("park_backlog_item", "never-read"));
         own["priority"] = json!("urgent");
         assert_eq!(
-            standing(&own, &[], &HashMap::new(), then, now).tier,
+            standing(&own, &[], &HashMap::new(), then, now, BOUND).tier,
             Tier::Front
         );
         let mut hot_car = car("fix/c", "never-read", "active", json!({"hold": "review"}));
         hot_car["priority"] = json!("emergency");
         let bare = json!({"id": "c", "priority": "standard", "metadata": {"branch": "fix/c"}});
-        let s = standing(&bare, &[hot_car], &HashMap::new(), then, now);
+        let s = standing(&bare, &[hot_car], &HashMap::new(), then, now, BOUND);
         assert_eq!(s.tier, Tier::Front);
         assert!(s.why.contains("emergency"), "{}", s.why);
-    }
-
-    /// Legacy places count ahead only when they would sort ahead: an
-    /// urgent resident counts no older standard legacy place.
-    #[test]
-    fn a_legacy_place_counts_ahead_only_when_it_sorts_ahead() {
-        let legacy = vec![
-            (Tier::Arrival, at("2026-11-19T13:00:00Z"), "l1".to_string()),
-            (Tier::Arrival, at("2026-11-19T15:00:00Z"), "l2".to_string()),
-        ];
-        let when = at("2026-11-19T14:00:00Z");
-        assert_eq!(legacy_ahead(&legacy, (Tier::Front, when, "r")), 0);
-        assert_eq!(legacy_ahead(&legacy, (Tier::Arrival, when, "r")), 1);
     }
 
     /// The packet says where it stands and what stands before it.
@@ -462,6 +473,145 @@ mod tests {
         assert_eq!(
             place_text(5, 2, 0, 2, "x"),
             "position 5: behind 2 train gates and 2 gates ahead in line; x"
+        );
+    }
+
+    /// The delivery policy's `car_gate_age_bound_mins` as it ships (v13,
+    /// and the compiled fallback): two hours.
+    const BOUND: i64 = boss_jobs::delivery::DEFAULT_CAR_GATE_AGE_BOUND_MINS as i64;
+
+    /// BACKLOG 7c2ad89b, MEASURED 2026-11-18: car gate 476673fa queued at
+    /// 17:07Z and was still unlaunched near 19:20Z while dock re-gates took
+    /// every bay that freed, and its re-gate 8df30bcc (20:16Z) was passed
+    /// again by dock re-gates at 20:22Z and 20:34Z. Three bays, two busy,
+    /// one dock claim, the two-hour bound: the car that has waited past it
+    /// takes the free bay; a car inside the bound still yields to the dock;
+    /// a waiting train still goes before both.
+    #[test]
+    fn a_car_gate_past_its_bound_goes_before_the_dock_and_behind_a_train() {
+        use crate::gate::{Requester, admits};
+        let dock = 1;
+        let starved = at("2026-11-18T17:07:00Z");
+        let fresh = at("2026-11-18T19:00:00Z");
+        let now = at("2026-11-18T19:20:00Z");
+        let ahead = |taken, trains: usize| trains + dock_ahead_of(dock, taken, now, BOUND);
+        assert!(
+            admits(2, ahead(starved, 0), 3, Requester::Car),
+            "2h13m in line: the free bay is the car's, not the dock's"
+        );
+        assert!(
+            !admits(2, ahead(fresh, 0), 3, Requester::Car),
+            "20 minutes in line: the dock still goes first"
+        );
+        assert!(
+            !admits(2, ahead(starved, 1), 3, Requester::Car),
+            "a waiting train goes before even a starved car"
+        );
+        assert!(
+            past_the_bound(at("2026-11-18T17:20:00Z"), now, BOUND),
+            "the bound is inclusive: exactly two hours have waited past it"
+        );
+    }
+
+    /// BACKLOG 09530543, MEASURED 2026-11-29: seven released cars had each
+    /// missed three or four trains, three of three bays running and eight
+    /// gate-runs queued, because the dock filed a re-gate only into a bay
+    /// no queued gate was owed. In the line it stands as any request does:
+    /// ahead of a fresher or older first gate inside the bound, behind
+    /// urgent work and behind a gate past the bound (7c2ad89b, the inverse
+    /// starvation), and past the bound itself it leads in its turn — so
+    /// neither can starve the other.
+    #[test]
+    fn a_dock_re_gate_stands_in_the_line_and_ages_to_its_front() {
+        let dock = json!({"id": "regate", "priority": "standard",
+            "metadata": {"branch": "feat/stale", "park_summary": "the car",
+                "dock_regate": {"car": "car-feat/stale", "main": "m"}}});
+        let gates = vec![
+            gate("starved", "fix/starved", ("park_backlog_item", "i1")),
+            gate("first", "fix/first", ("park_backlog_item", "i2")),
+            gate("urgent", "fix/urgent", ("park_backlog_item", "hot")),
+            dock,
+        ];
+        let cars = vec![car("feat/stale", "i3", "ready", json!({}))];
+        let ranks = HashMap::from([("hot".to_string(), 1)]);
+        let accepted = [
+            ("starved", "2026-11-28T23:15:00Z"),
+            ("first", "2026-11-29T01:00:00Z"),
+            ("regate", "2026-11-29T01:05:00Z"),
+            ("urgent", "2026-11-29T01:10:00Z"),
+        ];
+        assert_eq!(
+            ordered(&accepted, &gates, &cars, &ranks, "2026-11-29T01:52:00Z"),
+            vec!["starved", "urgent", "regate", "first"]
+        );
+        // The same line, two hours after the re-gate took its place: the
+        // places past the bound go in the order they were taken, and a
+        // fresher urgent gate goes behind them.
+        let later = [
+            accepted[0],
+            accepted[1],
+            accepted[2],
+            ("urgent", "2026-11-29T03:00:00Z"),
+        ];
+        assert_eq!(
+            ordered(&later, &gates, &cars, &ranks, "2026-11-29T03:06:00Z"),
+            vec!["starved", "first", "regate", "urgent"]
+        );
+        let s = standing(
+            &gates[3],
+            &cars,
+            &HashMap::new(),
+            at("2026-11-29T01:05:00Z"),
+            at("2026-11-29T01:52:00Z"),
+            BOUND,
+        );
+        assert_eq!(s.tier, Tier::Released, "{}", s.why);
+        // A waiting train still goes before it.
+        use crate::gate::{Requester, admits};
+        assert!(!admits(2, 1, 3, Requester::Car));
+    }
+
+    /// BACKLOG 7c2ad89b IN THE TIERED LINE (64d960e7). Car gate 476673fa
+    /// queued at 17:07Z on 2026-11-18 and was still waiting past 19:10Z
+    /// while dock re-gates took every bay that freed. Past the bound it
+    /// counts no dock claim; so it must also stand at the FRONT of the
+    /// line, or a fresher urgent request sorted before it would hold the
+    /// bay the dock yielded to the starved one. Three bays, two busy, one
+    /// dock claim: the starved gate leads and takes the free bay, the
+    /// urgent one still yields to the dock, and a waiting train goes
+    /// before all of them.
+    #[test]
+    fn a_request_past_the_bound_leads_the_line_and_alone_passes_the_dock() {
+        use crate::gate::{Requester, admits};
+        let gates = vec![
+            gate("476673fa", "fix/starved", ("park_backlog_item", "plain")),
+            gate("urgent", "fix/urgent", ("park_backlog_item", "hot")),
+        ];
+        let ranks = HashMap::from([("plain".to_string(), 2), ("hot".to_string(), 1)]);
+        let accepted = [
+            ("476673fa", "2026-11-18T17:07:00Z"),
+            ("urgent", "2026-11-18T18:12:00Z"),
+        ];
+        let now = "2026-11-18T19:10:00Z";
+        assert_eq!(
+            ordered(&accepted, &gates, &[], &ranks, now),
+            vec!["476673fa", "urgent"],
+            "2h03m in line, past the bound: it leads even fresher urgent work"
+        );
+        let dock = 1;
+        let ahead =
+            |when: &str, trains: usize| trains + dock_ahead_of(dock, at(when), at(now), BOUND);
+        assert!(
+            admits(2, ahead(accepted[0].1, 0), 3, Requester::Car),
+            "past the bound: the free bay is the starved gate's, not the dock's"
+        );
+        assert!(
+            !admits(2, ahead(accepted[1].1, 0), 3, Requester::Car),
+            "inside the bound, urgent or not: the dock still goes first"
+        );
+        assert!(
+            !admits(2, ahead(accepted[0].1, 1), 3, Requester::Car),
+            "a waiting train goes before even a starved gate"
         );
     }
 }

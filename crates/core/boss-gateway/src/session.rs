@@ -69,6 +69,7 @@ pub struct Session {
     /// Employees who report directly to this session's user. Captured
     /// alongside territory; same staleness bound.
     pub direct_report_ids: Vec<String>,
+    client: Option<String>,
 }
 
 /// The two tiers a session can carry.
@@ -100,6 +101,7 @@ impl Session {
             department: self.department.clone(),
             territory_account_ids: self.territory_account_ids.clone(),
             direct_report_ids: self.direct_report_ids.clone(),
+            client: self.client.clone(),
         }
     }
     fn from_wire(wire: SessionWire) -> Self {
@@ -113,6 +115,7 @@ impl Session {
             department: wire.department,
             territory_account_ids: wire.territory_account_ids,
             direct_report_ids: wire.direct_report_ids,
+            client: wire.client,
         }
     }
     pub fn new(username: impl Into<String>, ttl_seconds: u64) -> Self {
@@ -126,6 +129,7 @@ impl Session {
             department: None,
             territory_account_ids: Vec::new(),
             direct_report_ids: Vec::new(),
+            client: None,
         }
     }
 
@@ -187,6 +191,20 @@ impl Session {
         self.elevated_at
     }
 
+    pub fn native_client(&self) -> Option<&str> {
+        self.client.as_deref()
+    }
+
+    /// Copy an already verified browser session, never grant a tier.
+    /// The native handoff verifies its ceremony proof before calling.
+    pub(crate) fn for_native(&self, client: &str, at: u64) -> Self {
+        Self {
+            expiry: self.expiry.min(at.saturating_add(DEFAULT_TTL_SECONDS)),
+            client: Some(client.to_string()),
+            ..self.clone()
+        }
+    }
+
     /// THE ONE WRITER OF THE OPERATOR TIER: this session, elevated by an
     /// assertion verified at `asserted_at`, its expiry unchanged. Crate-
     /// private, and its one caller is `crate::elevation::elevate`, which
@@ -213,7 +231,10 @@ impl Session {
 
     /// Verify signature and expiry, returning the decoded session.
     pub fn decode(cookie_value: &str, key: &[u8]) -> Result<Self, SessionError> {
-        boss_core::session_claims::verify(cookie_value, key, now())
+        Self::decode_at(cookie_value, key, now())
+    }
+    pub(crate) fn decode_at(cookie_value: &str, key: &[u8], at: u64) -> Result<Self, SessionError> {
+        boss_core::session_claims::verify(cookie_value, key, at)
             .map(|verified| Self::from_wire(verified.claims().clone()))
     }
 }
@@ -243,6 +264,53 @@ fn now() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn gateway_verifier_projects_verified_claims() {
+        use axum::{body::Body, http::Request};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let mut fixture = Session::new("fixture-user", 3600);
+        fixture.employee_id = Some("fixture-employee".into());
+        fixture.role = Some("fixture-role".into());
+        fixture.access_tier = "operator".into();
+        fixture.department = Some("fixture-department".into());
+        fixture.territory_account_ids = vec!["fixture-account".into()];
+        fixture.direct_report_ids = vec!["fixture-report".into()];
+        fixture.client = Some("fixture-native".into());
+        let response = crate::session_verifier::router(KEY.to_vec().into())
+            .oneshot(
+                Request::post(crate::session_verifier::VERIFY_PATH)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "kind": "session",
+                            "value": fixture.encode(KEY),
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let claims: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            claims,
+            serde_json::json!({
+                "policy_id": "fixture-employee",
+                "role": "fixture-role",
+                "access_tier": "user",
+                "department": "fixture-department",
+                "territory_account_ids": ["fixture-account"],
+                "direct_report_ids": ["fixture-report"],
+                "expiry": fixture.expiry,
+                "native_client": "fixture-native",
+            }),
+        );
+    }
+
     use super::*;
 
     const KEY: &[u8; 32] = b"test-key-0123456789abcdef0123456";

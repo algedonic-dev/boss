@@ -23,6 +23,8 @@
 //!   regex. It lives here because this crate already holds the tests
 //!   that read the repository AS AN ARTEFACT (`gate_sh.rs`,
 //!   `codebase_metrics_sh.rs`) rather than any service's behaviour.
+//! - `log_capture`, the one way a test inside a many-test binary reads
+//!   what `tracing` logged (backlog 8a2b216a gap 3)
 //! - `reexec`, the one way a test re-runs its own binary as a child and
 //!   bounds only the child's work, never its start (backlog 7e30ddb0)
 //! - `path_stub`, the one spelling of a stub bin directory first on
@@ -40,6 +42,7 @@ pub mod feed;
 pub mod git;
 pub mod kubectl_secret_stub;
 pub mod leaked_policy;
+pub mod log_capture;
 pub mod ops_runner_stub;
 pub mod passkey;
 pub mod path_stub;
@@ -70,7 +73,7 @@ pub use signals::with_default_signals;
 #[cfg(feature = "postgres")]
 pub use test_db::TestDb;
 pub use tree::{
-    CRATE_PIN_TEST_PATTERN, LINT_LIB_DIRS, TREE_WIDE_FILE_PATTERN, TREE_WIDE_TEST_PATTERN,
-    copy_gate_sh, copy_lint_libs, dispatcher_rules_dir, repo_root, tree_match, tree_wide_pattern,
-    tunnel_ingress_summary,
+    CRATE_PIN_FILE_PATTERN, CRATE_PIN_TEST_PATTERN, LINT_LIB_DIRS, TREE_WIDE_FILE_PATTERN,
+    TREE_WIDE_TEST_PATTERN, copy_gate_sh, copy_lint_libs, dispatcher_rules_dir, repo_root,
+    tree_match, tree_wide_pattern, tunnel_ingress_summary,
 };

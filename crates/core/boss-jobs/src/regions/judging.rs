@@ -206,6 +206,8 @@ pub(super) fn region(
         waiting: None,
         // Set by the one region with judged members ([`Region::judged`]).
         judged: None,
+        // Set by the one region that sets alarms apart ([`Region::alarms`]).
+        alarms: None,
         bound: bound.map(|(b, _)| b),
         bound_kind: bound.map(|(_, k)| k),
         unit: unit.to_string(),

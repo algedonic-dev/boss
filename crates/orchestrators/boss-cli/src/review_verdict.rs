@@ -526,11 +526,19 @@ pub(crate) async fn record_in(
     // The builder ACTOR, from any run of its own (backlog 8e97a4ec):
     // told here, before anything is recorded, by the predicate the
     // release door and the conductor ask of the same run.
-    read_builder_actor(wire, &packet)
-        .await
-        .context("boss review: REFUSED — the car's builder actor could not be read")?
+    let builder = read_builder_actor(wire, &packet).await;
+    let read_error = builder.as_ref().err().map(|error| format!("{error:#}"));
+    let identity = boss_jobs::car_release::review_identity_diagnostic(
+        &packet,
+        Some(&run_packet),
+        builder
+            .as_ref()
+            .map_err(|_| read_error.as_deref().unwrap_or("identity read unavailable")),
+    );
+    builder
+        .with_context(|| format!("boss review: REFUSED — the car's builder actor could not be read; identity evidence: {identity}"))?
         .independent(&run_packet)
-        .map_err(|why| anyhow!("boss review: REFUSED — {why}"))?;
+        .map_err(|why| anyhow!("boss review: REFUSED — {why}; identity evidence: {identity}"))?;
     let branch = branch_of(&packet)?;
     let head = forge(&format!("refs/heads/{branch}"))?;
     let executor = read_executor_eligibility(wire, &run_packet, &packet, &head).await.context("boss review: FORMAL executor eligibility refused; advisory findings remain reportable on the run")?;

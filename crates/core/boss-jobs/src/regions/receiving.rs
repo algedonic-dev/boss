@@ -4,14 +4,15 @@
 //! pinned against the TypeScript.
 
 use super::*;
+use crate::alarm_items::is_alarm_item;
 use crate::channels::{LaneBasis, lane_of};
 
 /// The delivery pipeline's kinds — a packet of these is a car in
-/// transit or the machinery moving it, never a request, so the
-/// receiving yard leaves them to the train yard. `receiving.ts::
+/// transit or the machinery moving it, so the receiving yard leaves
+/// these packets to the train yard and shop floor (f766dacc). `receiving.ts::
 /// PIPELINE_KINDS`, ported; the test `the_pipeline_kinds_match_the_
 /// receiving_yard` holds the two equal.
-pub const PIPELINE_KINDS: [&str; 9] = [
+pub const PIPELINE_KINDS: [&str; 10] = [
     "pr-train",
     "gate-run",
     "ship-a-change",
@@ -21,6 +22,7 @@ pub const PIPELINE_KINDS: [&str; 9] = [
     "repair-a-train",
     "publish-request",
     "regenerate-deployment",
+    "agent-run",
 ];
 
 /// The receiving yard's age bands, in days from `opened_on`: triage
@@ -55,6 +57,14 @@ pub fn inbound_kinds(workflows: &[WorkflowSpec]) -> Vec<String> {
 /// yard's own bands decide the state: any
 /// packet older than [`STALE_DAYS`] is troubled, older than
 /// [`AGING_DAYS`] attention. The trend is inbound arrivals per day.
+///
+/// ALARMS APART (backlog 40cbb7ec, design 47c74967 D3): a backlog item an
+/// alarm rule filed ([`is_alarm_item`]) is in none of those figures — the
+/// count, the bands, the trend and the KPIs all read the backlog. It is
+/// [`Region::alarms`] and the `alarms` measure, so a firing watch never
+/// reads as the backlog growing and is never dropped either. The stuck
+/// block and the border out of here still hold every packet: an alarm
+/// nobody has taken in is stuck like any other.
 pub(super) fn receiving(inputs: &RegionInputs<'_>, w: &Windows) -> Region {
     const UNIT: &str = "packets standing";
     let Some(inbound) = inputs.inbound else {
@@ -78,12 +88,24 @@ pub(super) fn receiving(inputs: &RegionInputs<'_>, w: &Windows) -> Region {
             vec![measure("oldest untriaged", None, "days")],
         );
     };
-    let (cur, prev) = count_split(w, inbound.iter().filter_map(|(j, _)| opened_at(j)));
+    let arrived = |alarm: bool| {
+        count_split(
+            w,
+            inbound
+                .iter()
+                .filter(|(j, _)| is_alarm_item(j) == alarm)
+                .filter_map(|(j, _)| opened_at(j)),
+        )
+    };
+    let (cur, prev) = arrived(false);
     let trend = rate_trend("inbound", w, cur, prev);
     let today = inputs.now.date_naive();
     // THE PARTITION (design 62de32ae decision 4): standing here means not
     // yet taken in, and held by no region of its own.
-    let open: Vec<&Job> = receiving_standing(inputs).unwrap_or_default();
+    let (alarms, open): (Vec<&Job>, Vec<&Job>) = receiving_standing(inputs)
+        .unwrap_or_default()
+        .into_iter()
+        .partition(|j| is_alarm_item(j));
     let oldest_day = open.iter().map(|j| j.opened_on).min();
     let oldest = oldest_day.map_or(0, |d| (today - d).num_days());
     let n = open.len();
@@ -143,8 +165,44 @@ pub(super) fn receiving(inputs: &RegionInputs<'_>, w: &Windows) -> Region {
     ]
     .into_iter()
     .chain(origin_measures(&open))
+    .chain(std::iter::once(alarms_measure(
+        &alarms,
+        today,
+        arrived(true).0,
+        w,
+    )))
     .collect();
-    region("receiving", Some(n), None, UNIT, settled, trend, kpi)
+    Region {
+        alarms: Some(alarms.len()),
+        ..region("receiving", Some(n), None, UNIT, settled, trend, kpi)
+    }
+}
+
+/// THE ALARMS SAID APART: how many stand, how old the oldest is, and how
+/// many the window filed — the arrivals the trend leaves out, so the two
+/// rates can be added by a reader who wants every packet. None standing
+/// is said, with the arrivals all the same.
+fn alarms_measure(
+    standing: &[&Job],
+    today: chrono::NaiveDate,
+    arrived: usize,
+    w: &Windows,
+) -> Measure {
+    const NAME: &str = "alarms";
+    let filed = format!("{arrived} filed in {}h", w.hours);
+    let text = match standing.iter().map(|j| j.opened_on).min() {
+        Some(oldest) => format!(
+            "{} apart from the backlog, the oldest {}, {filed}",
+            plural(standing.len(), "alarm", "alarms"),
+            plural(
+                usize::try_from((today - oldest).num_days()).unwrap_or(0),
+                "day",
+                "days"
+            ),
+        ),
+        None => format!("no alarm standing, {filed}"),
+    };
+    measure_said(NAME, count_value(standing.len()), NAME, text)
 }
 
 /// The kind whose standing items are grouped by where they came from:
@@ -330,8 +388,8 @@ mod tests {
         ));
         let r = by_name(&out, "receiving");
         // Primary two, then the by-source and by-area sentences
-        // (backlog 9b473d4a).
-        assert_eq!(r.kpi.len(), 4, "{:?}", r.kpi);
+        // (backlog 9b473d4a), then the alarms set apart (40cbb7ec).
+        assert_eq!(r.kpi.len(), 5, "{:?}", r.kpi);
         let share = &r.kpi[1];
         assert_eq!(share.name, "channel unrecorded");
         assert_eq!(share.unit, "%");
@@ -454,6 +512,100 @@ mod tests {
             by_source.text,
             "untriaged items by source: no backlog item standing"
         );
+    }
+
+    /// ALARMS ARE NOT BACKLOG (design 47c74967 D3, backlog 40cbb7ec): an
+    /// item an alarm rule filed stands here and is in none of the backlog
+    /// figures — not the count, the age bands, the inbound rate, the lane
+    /// share or the sources. It is the region's own figure, and the two
+    /// together are what the partition places here.
+    #[test]
+    fn receiving_counts_alarm_filed_items_apart_from_the_backlog() {
+        let day = |m, d| chrono::NaiveDate::from_ymd_opt(2026, m, d).unwrap();
+        let alarm = |title: &str, opened: chrono::NaiveDate, at: &str| {
+            let mut j = job(
+                "backlog-item",
+                title,
+                JobStatus::Open,
+                json!({
+                    "opened_by": "automation:rule:estate-alarm-on-comparison",
+                    "input_channel": "telemetry/monitoring",
+                    "area": "estate",
+                    "opened_at": at,
+                }),
+            );
+            j.opened_on = opened;
+            j
+        };
+        // An alarm's title from an agent: backlog, because the filing
+        // rule decides and the title never does.
+        let found = job(
+            "backlog-item",
+            "ESTATE ALARM: named by hand",
+            JobStatus::Open,
+            json!({
+                "opened_by": "agent-claude",
+                "input_channel": "discovery-while-working",
+                "source": { "kind": "car", "branch": "fix/a" },
+                "area": "jobs",
+                "opened_at": "2026-09-19T09:00:00Z",
+            }),
+        );
+        let inbound = untaken(vec![
+            alarm("ESTATE ALARM: a", day(8, 20), "2026-08-20T09:00:00Z"),
+            alarm("a quiet title", day(9, 19), "2026-09-19T08:00:00Z"),
+            found.clone(),
+        ]);
+        let status = empty_status();
+        let i = inputs(&status, &[], &[], &[], &[], Some(&inbound), Some(&[]));
+        let out = regions(&i);
+        let r = by_name(&out, "receiving");
+        assert_eq!((r.count, r.alarms), (Some(1), Some(2)));
+        let placed = members(&i)
+            .into_iter()
+            .find(|(name, _)| *name == "receiving")
+            .and_then(|(_, ids)| ids)
+            .map(|ids| ids.len());
+        assert_eq!(placed, Some(3), "an alarm still stands in receiving");
+        // Thirty days old, and the bands judge the backlog alone.
+        assert_eq!(r.state, RegionState::Clear, "{}", r.why);
+        assert_eq!(r.kpi[0].text, "oldest untriaged 0 days");
+        assert_eq!(r.trend.current, Some(1.0), "one item arrived, not two");
+        assert_eq!(r.kpi[1].text, "channel unrecorded 0% (0 of 1 standing)");
+        assert_eq!(
+            r.kpi[2].text,
+            "1 item from 1 car; 0 items with no recorded source"
+        );
+        assert!(r.kpi[3].text.starts_with("1 item in 1 area"), "{:?}", r.kpi);
+        let said = r.kpi.last().unwrap();
+        assert_eq!((said.name.as_str(), said.value), ("alarms", Some(2.0)));
+        assert_eq!(
+            said.text,
+            "2 alarms apart from the backlog, the oldest 30 days, 1 filed in 24h"
+        );
+        assert_eq!(serde_json::to_value(r).unwrap()["alarms"], 2);
+
+        // None standing is a reading of zero; an unread yard has none.
+        let inbound = untaken(vec![found]);
+        let out = regions(&inputs(
+            &status,
+            &[],
+            &[],
+            &[],
+            &[],
+            Some(&inbound),
+            Some(&[]),
+        ));
+        let r = by_name(&out, "receiving");
+        assert_eq!((r.count, r.alarms), (Some(1), Some(0)));
+        assert_eq!(
+            r.kpi.last().unwrap().text,
+            "no alarm standing, 0 filed in 24h"
+        );
+        let out = regions(&inputs(&status, &[], &[], &[], &[], None, Some(&[])));
+        let r = by_name(&out, "receiving");
+        assert_eq!((r.count, r.alarms), (None, None));
+        assert_eq!(by_name(&out, "marshalling").alarms, None);
     }
 
     /// The two facts ported from the receiving yard's TypeScript live
@@ -614,6 +766,7 @@ mod tests {
             spec("backlog-item", "platform"),
             spec("maintenance-nightly", "platform"),
             spec("pr-train", "platform"),
+            spec("agent-run", "platform"),
             spec("sale", "commerce"),
         ];
         assert_eq!(inbound_kinds(&specs), vec!["backlog-item", "user-feedback"]);

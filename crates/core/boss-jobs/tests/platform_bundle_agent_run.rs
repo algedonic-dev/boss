@@ -618,6 +618,55 @@ fn a_verdict_that_never_comes_is_aged_like_a_silent_build_and_spares_a_live_gate
     );
 }
 
+/// A RUN LEFT AT `briefed` IS AGED LIKE A SILENT BUILD, AND ITS WORK IS
+/// FREED LIKE ONE (backlog 130ecb26). A printed dispatch whose `briefed`
+/// was refused after the prompt went out sits at `briefed` READY with
+/// `building` PENDING, which the building clock — an OPEN `building`
+/// only — never reached. The briefed clock is the building clock, guard
+/// and bound and all, judged while `briefed` is open and aimed at the
+/// `died` terminal: `building` behind an open `briefed` is refused by
+/// the step PUT as out of order, while an `aborted` outcome completes
+/// from any open state (fd0f92ae). Its reclaim is the building reclaim
+/// reading that terminal, which is where this death writes `result`.
+#[test]
+fn a_run_left_at_briefed_dies_like_a_silent_build_and_frees_its_step() {
+    let run = bundled("agent-run");
+    let building_clock = rule_args("agent-run-dies-when-building-is-silent");
+    let briefed_clock = rule_args("agent-run-dies-when-briefed-never-finishes");
+    let mut a = briefed_clock.as_table().cloned().unwrap_or_default();
+    let mut b = building_clock.as_table().cloned().unwrap_or_default();
+    assert_eq!(a.remove("step").as_ref().map(unquoted), Some("died"));
+    assert_eq!(
+        a.remove("while_open").as_ref().map(unquoted),
+        Some("briefed")
+    );
+    b.remove("step");
+    assert_eq!(
+        a, b,
+        "the briefed clock is the building clock, bound and guard and all"
+    );
+    // The two steps it names are the ones this protocol has, in the
+    // order the case needs: `building` waits on `briefed`, and `died`
+    // is the aborted terminal the server completes from pending.
+    assert_eq!(step(&run, "building").ready_when, "steps.briefed.done");
+    let died = step(&run, "died");
+    assert_eq!(died.metadata_defaults["outcome_kind"], "aborted");
+    assert!(
+        died.ready_when
+            .contains("steps.building.metadata.result = \"died\""),
+        "a died run reaches the same terminal by either clock: {}",
+        died.ready_when
+    );
+
+    let building_reclaim = rule_args("an-abandoned-step-is-reclaimed-when-its-run-died");
+    let briefed_reclaim = rule_args("an-abandoned-step-is-reclaimed-when-its-unbriefed-run-died");
+    let mut a = briefed_reclaim.as_table().cloned().unwrap_or_default();
+    let mut b = building_reclaim.as_table().cloned().unwrap_or_default();
+    assert_eq!(a.remove("run_step").as_ref().map(unquoted), Some("died"));
+    b.remove("run_step");
+    assert_eq!(a, b, "a run dead at briefed frees its step the same way");
+}
+
 /// The landing rule names the run's `building` step through the edge
 /// `boss gate` writes on the gate-run.
 #[test]
@@ -752,6 +801,43 @@ fn the_red_return_reads_the_ending_the_red_rule_writes() {
             .iter()
             .any(|f| f.name == "result" && f.field_type.split('|').any(|v| v == "refused")),
         "`refused` is a result `verdict` declares"
+    );
+}
+
+/// A REFUSED RUN'S RETURN READS THE ENDING `--report` WRITES (backlog
+/// dd49f300). `a-refused-run-returns-its-step-to-its-station` frees the
+/// step a run ended `refused` on `building`, and carries the run's
+/// `report`. Both facts are authored elsewhere: `refused` is a value of
+/// `building`'s required `result`, and `report` is the packet key the
+/// landing rule reads the handback from. Held equal here (CLAUDE.md
+/// 9a), so a renamed key leaves no refusal carrying nothing, silently;
+/// and the return follows the same run edge as the death reclaims.
+#[test]
+fn the_refused_return_reads_the_ending_the_report_writes() {
+    let back = rule_args("a-refused-run-returns-its-step-to-its-station");
+    let died = rule_args("an-abandoned-step-is-reclaimed-when-its-run-died");
+    let landing = rule_args("agent-run-lands-a-report-sent-before-green");
+    assert_eq!(unquoted(&back["run_step"]), "building");
+    assert_eq!(unquoted(&back["dead_result"]), "refused");
+    assert_eq!(unquoted(&back["after_hours"]), "0");
+    assert_eq!(
+        unquoted(&back["carry_run"]),
+        unquoted(&landing["requires"]),
+        "the return carries the packet key the report is written under"
+    );
+    for arg in ["run_kind", "run_step", "link"] {
+        assert_eq!(
+            back[arg], died[arg],
+            "`{arg}` is the building reclaim's own"
+        );
+    }
+    let run = bundled("agent-run");
+    assert!(
+        step(&run, "building")
+            .fields
+            .iter()
+            .any(|f| f.name == "result" && f.field_type.split('|').any(|v| v == "refused")),
+        "`refused` is a result `building` declares"
     );
 }
 

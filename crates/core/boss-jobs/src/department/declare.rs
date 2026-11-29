@@ -248,6 +248,9 @@ pub struct DepartmentsBatchOutcome {
     pub updated: Vec<UpdatedRow>,
     pub kept: Vec<KeptRow>,
     pub unchanged: usize,
+    /// Codes whose planned insert lost to another writer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub insert_conflicts: Vec<String>,
 }
 
 impl DepartmentsBatchOutcome {

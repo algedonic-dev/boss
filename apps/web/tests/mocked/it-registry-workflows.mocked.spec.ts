@@ -18,7 +18,7 @@
 
 import { expect, test, type Page, type Route } from './_test';
 import { mountPage } from './_helpers';
-import { JOBS_LIVE, WORKFLOW_DETAIL, installSmokeMocks } from './_smokeMocks';
+import { JOBS_LIVE, WORKFLOW_DETAIL, installSmokeMocks, signInWithPolicy } from './_smokeMocks';
 import { FAILURE_MARKER } from './_routes';
 
 const PAGE = '/engineering/registry';
@@ -61,13 +61,23 @@ const CATALOG = [
   workflow('hire', 'Hire someone', 'people'),
 ] as const;
 
-const REGISTRY_TABS = ['Workflows', 'Dispatcher', 'Rules', 'Step plugins', 'Subjects', 'Drift', 'Agents', 'Credentials'];
+// The Engineering sidebar's registry rows, in catalog order: the IT tab
+// strip's registry tabs until backlog 92bfcb04 (IT retiring as a
+// department), rows of the station that hosts them since. Credentials is
+// the vault's.
+const REGISTRY_ROWS = ['Registry', 'Step plugins', 'Dispatcher rules', 'Subjects & Classes', 'Protocol drift', 'Agents', 'Rule authoring'];
 
 async function openRegistry(
   page: Page,
-  opts: Readonly<{ workflows?: (r: Route) => Promise<void>; live?: (r: Route) => Promise<void> }> = {},
+  opts: Readonly<{
+    workflows?: (r: Route) => Promise<void>;
+    live?: (r: Route) => Promise<void>;
+    /// The sidebar draws rows for a signed-in role (AppShell `visible`).
+    signedIn?: true;
+  }> = {},
 ): Promise<void> {
   await installSmokeMocks(page);
+  if (opts.signedIn) await signInWithPolicy(page);
   await page.route(WORKFLOWS, opts.workflows ?? ((r) => json(r, CATALOG)));
   await page.route(
     JOBS_LIVE,
@@ -83,14 +93,15 @@ const noMatch = (page: Page) => page.getByText(/^No Workflows match/);
 const emptyRegistry = (page: Page) => page.getByText('The registry holds 0 active workflows.');
 
 test.describe('/engineering/registry — the catalog as it reads', () => {
-  test('every kind links to its detail page, with the header, tabs and New workflow around it', async ({ page }) => {
-    await openRegistry(page);
+  test('every kind links to its detail page, with the header, sidebar rows and New workflow around it', async ({ page }) => {
+    await openRegistry(page, { signedIn: true });
 
     await expect(page.locator('.catalog .exec-eyebrow')).toHaveText('IT · Registry');
     await expect(subtitle(page)).toHaveText(
       '4 active Workflows across 3 categories — every kind of work this instance runs',
     );
-    await expect(page.locator('nav[aria-label="IT registry"] a')).toHaveText(REGISTRY_TABS);
+    await expect(page.locator('.shell-sidebar a.shell-nav-item[href^="/engineering/registry"]')).toHaveText(REGISTRY_ROWS);
+    await expect(page.locator('.shell-sidebar a.shell-nav-item-active')).toHaveText('Registry');
     await expect(page.getByRole('link', { name: '+ New workflow' })).toHaveAttribute('href', '/engineering/registry/new');
 
     await expect(kindLinks(page)).toHaveCount(CATALOG.length);

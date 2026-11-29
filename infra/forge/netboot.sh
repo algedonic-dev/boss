@@ -8,6 +8,7 @@
 #   netboot.sh render-ipxe <base-url>   the iPXE script, to stdout
 #   netboot.sh render-dnsmasq <addr> <tftp-root> <script-url>
 #   netboot.sh ensure                   the converge step (install.sh calls it)
+#   netboot.sh allow                    refresh the two packet-backed allowlists
 #   netboot.sh units                    the daemons `ensure` runs, one per line
 #
 # WHY. w-2 was reinstalled on a new disk and looped on PXE: nothing on
@@ -30,7 +31,7 @@
 #   3. Scope stops at maintenance mode: the node joins nothing and
 #      installs nothing until an operator applies a config with talosctl.
 #
-# TRUST. Only the NICs the declaration names in netboot_macs get this
+# TRUST. Only the protected NICs open join-a-node packets authorize get this
 # boot; every other PXE client gets no answer at all, and an empty list
 # answers nobody (review bcff47dd N1: a LAN-wide answer would boot any
 # installed node that tries the network first into maintenance from
@@ -47,7 +48,7 @@
 # server every request, both to the journal; nothing here is -q.
 set -euo pipefail
 
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 ME=netboot
 
 # The one declaration. Overridable for the tests; `ensure` on a real host
@@ -62,6 +63,7 @@ FILES=(kernel-amd64 initramfs-amd64.xz)
 # up and `units` names them for the forge's unit observer (backlog
 # 2eae38d4), so what is started and what is watched are one list.
 NETBOOT_DAEMONS="dhcp http"
+NETBOOT_ALLOW=forge-netboot-allow
 
 # The kernel args land on an iPXE `kernel` line: `$`, `&&`, `||`, `;`,
 # `#` or a quote there is iPXE syntax, so every byte must be one of these.
@@ -100,24 +102,46 @@ read_declared() {
         *" talos.platform=metal "*) ;;
         *) refuse 2 "kernel_args does not carry talos.platform=metal — these are the factory's metal args: $D_ARGS" ;;
     esac
-    # D_MACS — WHO IS ANSWERED (review bcff47dd N1, backlog 8cf6faf7).
-    # Lowercase colon-separated only: iPXE prints ${netX/mac} that way,
-    # and the script's iseq compares strings. Split by read -a, never by
-    # an unquoted expansion, so a `*` cannot glob before it is refused.
-    D_MACS="$(decl_value netboot_macs)"
+    # Image data never carries an override of the live authorization.
+    D_MACS=""
     D_MAC_LIST=()
-    if [ -n "$D_MACS" ]; then
-        [[ "$D_MACS" =~ ^[0-9a-f:]+(\ [0-9a-f:]+)*$ ]] \
-            || refuse 2 "netboot_macs is not lowercase colon-separated MACs separated by single spaces: '$D_MACS'"
-        local mac seen=" "
-        read -r -a D_MAC_LIST <<<"$D_MACS"
-        for mac in "${D_MAC_LIST[@]}"; do
-            [[ "$mac" =~ ^[0-9a-f]{2}(:[0-9a-f]{2}){5}$ ]] \
-                || refuse 2 "netboot_macs holds '$mac', not a lowercase colon-separated MAC (aa:bb:cc:dd:ee:ff)"
-            case "$seen" in *" $mac "*) refuse 2 "netboot_macs names $mac twice" ;; esac
-            seen="$seen$mac "
-        done
+}
+
+read_allowed() {
+    local error_file header="" rc=0
+    local -a argv=(python3 -I "$HERE/netboot-allow.py")
+    D_MACS=""
+    D_MAC_LIST=()
+    ALLOW_DOWN_REASON=""
+    if [ -n "${NETBOOT_JOIN_SOURCE:-}" ]; then
+        argv+=(--fixture "$NETBOOT_JOIN_SOURCE")
+    else
+        # shellcheck source=infra/lib/sor.sh
+        . "$HERE/../lib/sor.sh"
+        if ! (sor_require BOSS_JOBS_URL); then
+            ALLOW_DOWN_REASON='system-of-record address unavailable; answering nobody'
+            return 0
+        fi
+        # The header is made in THIS shell, before command substitution,
+        # through the estate's host/proxy/slot guard. Only @file travels.
+        # shellcheck source=infra/lib/secret-header.sh
+        . "$HERE/../lib/secret-header.sh"
+        machine_token_header header "$BOSS_JOBS_URL/api/workflows/join-a-node" || header=""
+        argv+=(--base "$BOSS_JOBS_URL" --reader "$(sor_reader_header 'automation:netboot-allow')" --machine-header "$header")
     fi
+    if ! error_file="$(mktemp)"; then
+        ALLOW_DOWN_REASON='down: cannot retain the allowlist read diagnostic; answering nobody'
+        echo "$ME: $ALLOW_DOWN_REASON" >&2
+        return 0
+    fi
+    D_MACS="$("${argv[@]}" 2>"$error_file")" || rc=$?
+    cat "$error_file" >&2
+    if [ "$rc" -ne 0 ]; then
+        D_MACS=""
+        ALLOW_DOWN_REASON="down: $(cat "$error_file")"
+    fi
+    rm -f -- "$error_file"
+    [ -z "$D_MACS" ] || read -r -a D_MAC_LIST <<<"$D_MACS"
 }
 
 want_sha() { # <file name>
@@ -158,7 +182,7 @@ mirror() {
         rm -f -- "$tmp"
         url="$FACTORY/image/$D_SCHEMATIC/$D_VERSION/$name"
         echo "$ME: fetching $url" >&2
-        if ! curl -sSfL --connect-timeout 20 --max-time 900 --retry 2 -o "$tmp" -- "$url"; then
+  if ! curl -q -sSfL --connect-timeout 20 --max-time 900 --retry 2 -o "$tmp" -- "$url"; then
             rm -f -- "$tmp"
             echo "$ME: could not fetch $url — nothing is served until it is here and verified" >&2
             return 1
@@ -202,11 +226,11 @@ render_ipxe() {
     printf '#!ipxe\n'
     printf '# Rendered by infra/forge/netboot.sh from infra/cluster/talos/netboot.toml:\n'
     printf '# Talos %s, Image Factory schematic %s, booted into maintenance mode.\n' "$D_VERSION" "$D_SCHEMATIC"
-    printf '# Only for the NICs netboot_macs declares; every other one exits to its disk.\n'
+    printf '# Only for protected open node joins; every other NIC exits to its disk.\n'
     for mac in "${D_MAC_LIST[@]}"; do
         printf 'iseq ${netX/mac} %s && goto talos ||\n' "$mac"
     done
-    printf 'echo BOSS netboot: ${netX/mac} is not declared in infra/cluster/talos/netboot.toml - exiting to the next boot device\n'
+    printf 'echo BOSS netboot: ${netX/mac} has no protected open node join - exiting to the next boot device\n'
     printf 'exit\n'
     printf ':talos\n'
     printf 'imgfree\n'
@@ -252,8 +276,7 @@ enable-tftp
 tftp-root=$tftp
 # iPXE announces itself; firmware PXE does not.
 dhcp-userclass=set:ipxe,iPXE
-# Who is answered: the NICs infra/cluster/talos/netboot.toml declares in
-# netboot_macs, and nobody else — an undeclared client gets no packet.
+# Who is answered: protected open node joins, and nobody else.
 dhcp-ignore=tag:!netboot
 EOF
     for mac in "${D_MAC_LIST[@]}"; do
@@ -349,7 +372,7 @@ put() {
     esac
 }
 
-ensure() {
+prepare_host() {
     # WHICH MACHINE THIS IS, BEFORE ANYTHING IS WRITTEN (infra/lib/
     # host-check.sh carries the incident and the rule). Every place this
     # writes is a seam: all redirected, it is a test and is asked
@@ -368,12 +391,12 @@ ensure() {
     # tree never declared, so it is refused rather than honoured.
     if [ "${#host_real[@]}" -gt 0 ]; then
         local o
-        for o in NETBOOT_DECLARATION NETBOOT_FACTORY_URL NETBOOT_IPXE_DIR NETBOOT_DNSMASQ; do
+        for o in NETBOOT_DECLARATION NETBOOT_FACTORY_URL NETBOOT_IPXE_DIR NETBOOT_DNSMASQ NETBOOT_JOIN_SOURCE; do
             [ -z "${!o:-}" ] || refuse 78 "REFUSED — $o is set on a real host; the forge boots the tree's declaration from the factory, nothing else. Nothing was written."
         done
     fi
 
-    local etc systemctl apt root ipxe dnsmasq
+    # These are the caller's locals: ensure and allow share one context.
     etc="${INSTALL_ETC:-/etc/systemd/system}"
     systemctl="${INSTALL_SYSTEMCTL:-systemctl}"
     apt="${INSTALL_APT_GET:-apt-get}"
@@ -387,12 +410,15 @@ ensure() {
     . "$HERE/../run-summary.sh"
     # shellcheck source=infra/lib/sor.sh
     . "$HERE/../lib/sor.sh"
+}
+
+read_pair() {
     # From here this is the forge, so every refusal is netboot_down: it
     # stops AND disables both units rather than leave the last answer up.
     # sor_require and read_declared refuse by exiting, so each is asked
     # first where its exit can be caught; it prints why.
     ( sor_require BOSS_FORGE_HOST ) || netboot_down "BOSS_FORGE_HOST is not set"
-    local addr="$BOSS_FORGE_HOST"
+    addr="$BOSS_FORGE_HOST"
     [[ "$addr" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] \
         || netboot_down "BOSS_FORGE_HOST is not an IPv4 address dnsmasq can listen on: $addr"
     # A refused declaration stops the previous answer too (review
@@ -401,14 +427,50 @@ ensure() {
     # Asked as this script's own `declared`, in a process of its own: in a
     # subshell on the left of ||, errexit is off, and a refused key read
     # by $(decl_value ...) would come back empty instead of refusing.
-    bash "${BASH_SOURCE[0]}" declared >/dev/null \
+    bash "$HERE/netboot.sh" declared >/dev/null \
         || netboot_down "$DECLARATION is refused (the line above says why)"
     read_declared
+}
+
+refresh_lock() {
+    install -d -m 0755 -- "$root" || refuse 1 "cannot create the netboot root $root"
+    local mask
+    mask="$(umask)"
+    umask 077
+    exec 9>>"$root/.allow.lock"
+    umask "$mask"
+    flock -w 45 9 || refuse 75 'another netboot refresh still holds the lock; no files changed'
+}
+
+pause_listeners() {
+    # A cold mirror or package install can outlive a minute. Answer nobody
+    # during that work, rather than block the timer behind an old MAC.
+    local u
+    for u in $NETBOOT_DAEMONS; do
+        "$systemctl" stop "forge-netboot-$u.service" \
+            || netboot_down "cannot pause forge-netboot-$u.service before preparing images"
+    done
+}
+
+listener_start_order() {
+    # BindsTo stops DHCP when HTTP restarts. Start in the reverse of the
+    # safe stop order, or the last restart takes down the first listener.
+    local -a daemons
+    local i
+    read -r -a daemons <<<"$NETBOOT_DAEMONS"
+    for ((i=${#daemons[@]}-1; i>=0; i--)); do
+        printf '%s\n' "${daemons[i]}"
+    done
+}
+
+ensure_locked() {
+    read_pair
 
     # The packages: dnsmasq-base is the binary alone — the `dnsmasq`
     # package would also enable the distro's own DNS service on :53 — and
     # ipxe ships the two boot loaders handed out over TFTP.
     if [ ! -x "$dnsmasq" ] || [ ! -e "$ipxe/ipxe.efi" ] || [ ! -e "$ipxe/undionly.kpxe" ]; then
+        pause_listeners
         echo "$ME: installing dnsmasq-base and ipxe"
         if ! DEBIAN_FRONTEND=noninteractive timeout 300 "$apt" install -y \
             -o DPkg::Lock::Timeout=60 --no-install-recommends dnsmasq-base ipxe; then
@@ -418,6 +480,12 @@ ensure() {
 
     local gen
     install -d -m 0755 -- "$root"
+    gen="$root/images/$D_VERSION-$D_SCHEMATIC"
+    if [ ! -f "$gen/kernel-amd64" ] || [ ! -f "$gen/initramfs-amd64.xz" ] \
+        || [ "$(sha_of "$gen/kernel-amd64")" != "$D_KERNEL_SHA256" ] \
+        || [ "$(sha_of "$gen/initramfs-amd64.xz")" != "$D_INITRAMFS_SHA256" ]; then
+        pause_listeners
+    fi
     if ! gen="$(mirror "$root/images")" || [ "$gen" != "$root/images/$D_VERSION-$D_SCHEMATIC" ]; then
         # Serve NOTHING rather than a pair the tree no longer declares: a
         # node that finds no answer stays where it is, and this run is red.
@@ -425,6 +493,7 @@ ensure() {
     fi
 
     local dhcp_changed=0 http_changed=0 base f u server_sha
+    read_allowed
     base="http://$addr:$NETBOOT_HTTP_PORT"
     install -d -m 0755 -- "$root/tftp"
     for f in ipxe.efi undionly.kpxe; do
@@ -452,6 +521,8 @@ NETBOOT_SERVER_SHA256=$server_sha
 "
     put dhcp_changed place "$etc/forge-netboot-dhcp.service" 0644 "$HERE/forge-netboot-dhcp.service"
     put http_changed place "$etc/forge-netboot-http.service" 0644 "$HERE/forge-netboot-http.service"
+    put - place "$etc/$NETBOOT_ALLOW.service" 0644 "$HERE/$NETBOOT_ALLOW.service"
+    put - place "$etc/$NETBOOT_ALLOW.timer" 0644 "$HERE/$NETBOOT_ALLOW.timer"
 
     # Older generations are not served and not kept.
     for f in "$root/images"/*; do
@@ -462,8 +533,10 @@ NETBOOT_SERVER_SHA256=$server_sha
     done
 
     "$systemctl" daemon-reload
+    "$systemctl" enable --now "$NETBOOT_ALLOW.timer" \
+        || netboot_down "the packet allowlist refresh timer could not be enabled"
     local unit changed states="" bad=""
-    for u in $NETBOOT_DAEMONS; do
+    for u in $(listener_start_order); do
         unit="forge-netboot-$u.service"
         changed=$dhcp_changed
         [ "$u" = http ] && changed=$http_changed
@@ -488,15 +561,70 @@ NETBOOT_SERVER_SHA256=$server_sha
         # re-places their files and tries again.
         netboot_down "${bad# } not active (journalctl -u <unit>); declared Talos $D_VERSION at $base/boot.ipxe"
     fi
-    run_summary_field netboot "serving Talos $D_VERSION schematic ${D_SCHEMATIC:0:12} at $base/boot.ipxe, answering ${#D_MAC_LIST[@]} declared MAC(s);$states"
-    echo "$ME: serving Talos $D_VERSION (schematic $D_SCHEMATIC) at $base/boot.ipxe to ${#D_MAC_LIST[@]} declared MAC(s): ${D_MACS:-none} —$states"
+    allow_summary "$states"
+}
+
+allow_summary() {
+    local states="$1"
+    if [ -n "$ALLOW_DOWN_REASON" ]; then
+        run_summary_field netboot "$ALLOW_DOWN_REASON — empty DHCP and iPXE allowlists installed;$states"
+        echo "$ME: $ALLOW_DOWN_REASON — answering nobody;$states" >&2
+        return 1
+    fi
+    run_summary_field netboot "serving Talos $D_VERSION schematic ${D_SCHEMATIC:0:12} at $base/boot.ipxe, answering ${#D_MAC_LIST[@]} protected packet MAC(s);$states"
+    echo "$ME: serving Talos $D_VERSION at $base/boot.ipxe to ${#D_MAC_LIST[@]} protected packet MAC(s): ${D_MACS:-none} —$states"
+}
+
+allow_locked() {
+    read_pair
+    local base="http://$addr:$NETBOOT_HTTP_PORT" dhcp_changed=0 http_changed=0 u states="" state
+    [ -f "$root/serve.env" ] && [ -f "$etc/forge-netboot-dhcp.service" ] \
+        && [ -f "$etc/forge-netboot-http.service" ] \
+        || netboot_down 'ensure has not installed the verified image server and daemons'
+    grep -Fx "NETBOOT_PREFIX=$(served_prefix)" "$root/serve.env" >/dev/null \
+        || netboot_down 'the installed image generation differs from this refresh; waiting for converge'
+    read_allowed
+    put dhcp_changed place_text "$root/dnsmasq.conf" 0644 "$(render_dnsmasq "$addr" "$root/tftp" "$base/boot.ipxe")
+"
+    put http_changed place_text "$root/boot.ipxe" 0644 "$(render_ipxe "$base")
+"
+    for u in $(listener_start_order); do
+        local changed="$dhcp_changed"
+        [ "$u" = http ] && changed="$http_changed"
+        if [ "$changed" -eq 1 ]; then
+            "$systemctl" restart "forge-netboot-$u.service" \
+                || netboot_down "forge-netboot-$u.service could not adopt the current allowlist"
+        else
+            "$systemctl" start "forge-netboot-$u.service" \
+                || netboot_down "forge-netboot-$u.service could not be started"
+        fi
+        state="$("$systemctl" is-active "forge-netboot-$u.service")" || state="unread"
+        [ "$state" = active ] || netboot_down "forge-netboot-$u.service is $state after the allowlist refresh"
+        states="$states $u=$state"
+    done
+    allow_summary "$states"
+}
+
+ensure() {
+    local etc systemctl apt root ipxe dnsmasq addr
+    prepare_host
+    refresh_lock
+    # The shell keeps its lock; child commands cannot inherit descriptor9.
+    ensure_locked 9>&-
+}
+
+allow() {
+    local etc systemctl apt root ipxe dnsmasq addr
+    prepare_host
+    refresh_lock
+    allow_locked 9>&-
 }
 
 case "${1:-}" in
     declared)
         read_declared
-        printf 'schematic=%s\nversion=%s\nkernel_sha256=%s\ninitramfs_sha256=%s\nkernel_args=%s\nnetboot_macs=%s\n' \
-            "$D_SCHEMATIC" "$D_VERSION" "$D_KERNEL_SHA256" "$D_INITRAMFS_SHA256" "$D_ARGS" "$D_MACS"
+        printf 'schematic=%s\nversion=%s\nkernel_sha256=%s\ninitramfs_sha256=%s\nkernel_args=%s\n' \
+            "$D_SCHEMATIC" "$D_VERSION" "$D_KERNEL_SHA256" "$D_INITRAMFS_SHA256" "$D_ARGS"
         ;;
     mirror)
         [ -n "${2:-}" ] || refuse 2 "usage: $0 mirror <images-dir>"
@@ -506,20 +634,26 @@ case "${1:-}" in
     render-ipxe)
         [ -n "${2:-}" ] || refuse 2 "usage: $0 render-ipxe <base-url>"
         read_declared
+        read_allowed
         render_ipxe "$2"
         ;;
     render-dnsmasq)
         [ "$#" -eq 4 ] || refuse 2 "usage: $0 render-dnsmasq <forge-addr> <tftp-root> <script-url>"
         read_declared
+        read_allowed
         render_dnsmasq "$2" "$3" "$4"
         ;;
     ensure)
         ensure
         ;;
+    allow)
+        allow
+        ;;
     units)
         for u in $NETBOOT_DAEMONS; do echo "forge-netboot-$u.service"; done
+        printf '%s.service\n%s.timer\n' "$NETBOOT_ALLOW" "$NETBOOT_ALLOW"
         ;;
     *)
-        refuse 2 "usage: $0 declared|mirror <dir>|render-ipxe <base>|render-dnsmasq <addr> <tftp> <url>|ensure|units"
+        refuse 2 "usage: $0 declared|mirror <dir>|render-ipxe <base>|render-dnsmasq <addr> <tftp> <url>|ensure|allow|units"
         ;;
 esac

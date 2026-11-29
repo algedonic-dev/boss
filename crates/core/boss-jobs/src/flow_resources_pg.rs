@@ -16,6 +16,69 @@ fn storage(e: impl std::fmt::Display) -> JobsError {
     JobsError::Storage(e.to_string())
 }
 
+/// A bounded, read-only snapshot of the SAME tables and quantities the claim
+/// transaction reads. No row locks, registry writes or claim decisions occur.
+pub(crate) async fn occupancy(
+    pool: &sqlx::PgPool,
+    station: Option<&str>,
+    lease_budget: crate::resource_leases_pg::LeaseBudget,
+) -> Result<crate::resource_occupancy::Reading, JobsError> {
+    use crate::resource_occupancy::{self as reading, storage};
+    use std::collections::{BTreeMap, BTreeSet};
+    let deadline = lease_budget.deadline();
+    let budget = Some(StatementBudget::until(deadline));
+    tokio::time::timeout_at(deadline, async {
+        let mut tx = pool.begin().await.map_err(storage)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *tx).await.map_err(storage)?;
+        // Count and size BEFORE fetching bodies. All observations stay in this
+        // transaction, so concurrent reserve/release cannot tear the totals.
+        for source in [
+            "SELECT c.* FROM step_resource_claims c WHERE c.active",
+            "SELECT a.* FROM step_resource_allocations a JOIN step_resource_claims c USING(step_id) WHERE c.active",
+            "SELECT o.* FROM resource_stock_obligations o WHERE returned_by IS NULL",
+            "SELECT p.* FROM resource_pools p WHERE status='active'",
+            "SELECT s.* FROM stations s WHERE status='active'",
+            "SELECT s.id,s.metadata FROM steps s WHERE s.id IN (SELECT step_id FROM step_resource_claims WHERE active)",
+        ] {
+            refresh(&mut tx, budget).await.map_err(storage)?;
+            let query = format!("SELECT count(*)::bigint, COALESCE(sum(octet_length(to_jsonb(r)::text)),0)::bigint FROM ({source}) r");
+            let (count, bytes): (i64, i64) = sqlx::query_as(&query).fetch_one(&mut *tx).await.map_err(storage)?;
+            if count > reading::MAX_ROWS as i64 || bytes > reading::MAX_BYTES as i64 {
+                return Err(storage(format!("snapshot has {count} rows/{bytes} bytes beyond budget; no partial total")));
+            }
+        }
+        refresh(&mut tx, budget).await.map_err(storage)?;
+        let bodies: Vec<Value> = sqlx::query_scalar("SELECT body FROM step_resource_claims WHERE active ORDER BY step_id").fetch_all(&mut *tx).await.map_err(storage)?;
+        let claims: Vec<Claim> = bodies.into_iter().map(|v| serde_json::from_value(v).map_err(storage)).collect::<Result<_, _>>()?;
+        refresh(&mut tx, budget).await.map_err(storage)?;
+        let bodies: Vec<Value> = sqlx::query_scalar("SELECT body FROM resource_stock_obligations WHERE returned_by IS NULL ORDER BY acquisition,pool").fetch_all(&mut *tx).await.map_err(storage)?;
+        let obligations: Vec<crate::resource_leases::StockObligation> = bodies.into_iter().map(|v| serde_json::from_value(v).map_err(storage)).collect::<Result<_, _>>()?;
+        refresh(&mut tx, budget).await.map_err(storage)?;
+        let bodies: Vec<sqlx::types::Json<Box<serde_json::value::RawValue>>> = sqlx::query_scalar("SELECT spec || jsonb_build_object('status',status) FROM resource_pools WHERE status='active' ORDER BY name").fetch_all(&mut *tx).await.map_err(storage)?;
+        let declarations: Vec<PoolSpec> = bodies.into_iter().map(|raw| crate::resource_history::pool(raw.0.get()).map_err(storage)).collect::<Result<_, _>>()?;
+        refresh(&mut tx, budget).await.map_err(storage)?;
+        let stations = crate::stations::active_station_rows_in(&mut *tx).await.map_err(storage)?;
+        refresh(&mut tx, budget).await.map_err(storage)?;
+        let metadata: Vec<(uuid::Uuid, Value)> = sqlx::query_as("SELECT s.id,s.metadata FROM steps s WHERE s.id IN (SELECT step_id FROM step_resource_claims WHERE active)").fetch_all(&mut *tx).await.map_err(storage)?;
+        let metadata: BTreeMap<_, _> = metadata.into_iter().map(|(id, m)| (id.to_string(), m)).collect();
+        refresh(&mut tx, budget).await.map_err(storage)?;
+        let allocation_pools: Vec<String> = sqlx::query_scalar("SELECT DISTINCT a.pool FROM step_resource_allocations a JOIN step_resource_claims c USING(step_id) WHERE c.active UNION SELECT pool FROM resource_stock_obligations WHERE returned_by IS NULL").fetch_all(&mut *tx).await.map_err(storage)?;
+        let names: BTreeSet<_> = declarations.iter().map(|p| p.name.clone())
+            .chain(claims.iter().flat_map(|c| c.allocations.iter().map(|a| a.pool.clone())))
+            .chain(obligations.iter().map(|o| o.allocation.pool.clone())).chain(allocation_pools).collect();
+        reading::check_rows(names.len())?;
+        let mut quantities = BTreeMap::new();
+        for name in names {
+            quantities.insert(name.clone(), (held_in(&mut tx, &name, budget).await?, draws_in(&mut tx, &name, budget).await?));
+        }
+        let claims = claims.into_iter().map(|c| { let m = metadata.get(&c.step_id.to_string()); reading::holder(c, m) }).collect();
+        let result = reading::assemble("read-only-repeatable-read; claim-ledger-and-registries-in-one-database", boss_clock_client::wall_now(), declarations, &stations, station, claims, obligations, quantities)?;
+        // Read-only: there is no effect to commit or infer after a lost read.
+        tx.rollback().await.map_err(storage)?;
+        Ok(result)
+    }).await.map_err(|_| storage("snapshot deadline exceeded; no partial total"))?
+}
+
 pub(crate) async fn finish_write(
     tx: sqlx::Transaction<'_, sqlx::Postgres>,
     outcome: Result<(), JobsError>,
@@ -49,10 +112,86 @@ async fn held_in(
     Amount::parse(&held).map_err(storage)
 }
 
+/// Every running draw on `pool`, at the station each stands at
+/// ([`Claim::drawn_at`]): the active claims and the unreturned stock
+/// obligations — the set [`held_in`] sums — read in the caller's
+/// transaction (backlog 30c1efe8).
+async fn draws_in(
+    tx: &mut sqlx::PgConnection,
+    pool: &str,
+    budget: Option<StatementBudget>,
+) -> Result<Vec<flow::Draw>, JobsError> {
+    refresh(tx, budget).await.map_err(storage)?;
+    let rows: Vec<(Value, String)> = sqlx::query_as(
+        "SELECT c.body, a.amount::text FROM step_resource_allocations a \
+         JOIN step_resource_claims c USING(step_id) WHERE a.pool=$1 AND c.active \
+         UNION ALL SELECT body->'claim', amount::text FROM resource_stock_obligations \
+         WHERE pool=$1 AND returned_by IS NULL",
+    )
+    .bind(pool)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(storage)?;
+    rows.into_iter()
+        .map(|(body, amount)| {
+            let claim: Claim = serde_json::from_value(body).map_err(storage)?;
+            Ok((
+                claim.drawn_at(pool).map(str::to_owned),
+                Amount::parse(&amount).map_err(storage)?,
+            ))
+        })
+        .collect()
+}
+
+/// The books of `pool` along the claim station's line, read in the
+/// caller's transaction; none where the capacity is unknown, which
+/// [`flow::plan`] refuses before any line is read.
+async fn levels_in(
+    tx: &mut sqlx::PgConnection,
+    rows: &[crate::stations::StationSpec],
+    station: Option<&str>,
+    pool: &str,
+    capacity: &Capacity,
+    budget: Option<StatementBudget>,
+) -> Result<Vec<flow::Level>, JobsError> {
+    let Capacity::Known(capacity) = capacity else {
+        return Ok(Vec::new());
+    };
+    let draws = draws_in(tx, pool, budget).await?;
+    flow::line_levels(rows, station, pool, capacity, &draws).map_err(|why| {
+        JobsError::ResourceRefused(Refusal {
+            pool: pool.into(),
+            reason: format!("line-unreadable: {why}"),
+            observed: Vec::new(),
+        })
+    })
+}
+
+fn capacity_of(spec: Option<&PoolSpec>) -> Result<(i32, Capacity, bool), JobsError> {
+    Ok(match spec {
+        Some(spec) => (
+            spec.version,
+            match &spec.capacity {
+                PoolCapacity::Unknown {} => Capacity::Unknown,
+                PoolCapacity::Configured { amount } => {
+                    Capacity::Known(amount.amount().map_err(storage)?)
+                }
+            },
+            spec.kind == PoolKind::Stock,
+        ),
+        None => (0, Capacity::Unknown, false),
+    })
+}
+
+/// `station` is the id of the claim station the door resolved, where the
+/// claim is judged; none draws at the root (backlog 30c1efe8). The claim
+/// door never sends none for a billed claim — it refuses it by name
+/// (review 87c07f9c B1) — so none reaches here only from a direct caller.
 pub(crate) async fn reserve_flow_vector_in_tx(
     tx: &mut sqlx::PgConnection,
     step: &Step,
     actor: &str,
+    station: Option<&str>,
     budget: Option<StatementBudget>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<Claim>, JobsError> {
@@ -145,42 +284,41 @@ pub(crate) async fn reserve_flow_vector_in_tx(
         None
     };
     let bill = &flow::waive_workerless(bill, run.as_ref());
+    // EVERY POOL IS JUDGED ON THE CLAIM STATION'S LINE (backlog 30c1efe8):
+    // the station rows are read once here, and each pool's books along
+    // the line are read beside its held amount.
+    refresh(tx, budget).await.map_err(storage)?;
+    let stations = crate::stations::active_station_rows_in(&mut *tx)
+        .await
+        .map_err(storage)?;
     // THE vCPU IS PLACED ON A HOST FIRST (backlog 5608c1a2): a from-run
-    // bill billing vCPU reads its protocol owner's floating share of each
-    // box from the station rows, and the held amount on each, and names
-    // the box with the most room; the chosen pool is re-judged against
-    // that share under its lineage lock below, so a racing claim that
-    // filled it is refused there, on the pool, by name.
-    let shares = match (
-        flow::draws_a_host(bill),
-        crate::station_tree::protocol_owner(&workflow),
-    ) {
-        (true, Some(owner)) => {
-            refresh(tx, budget).await.map_err(storage)?;
-            let rows = crate::stations::active_station_rows_in(&mut *tx)
-                .await
-                .map_err(storage)?;
-            flow::floating_shares(&rows, owner).map_err(|why| {
-                JobsError::ResourceRefused(Refusal {
-                    pool: "host".into(),
-                    reason: format!("host-share-unreadable: {why}"),
-                    observed: Vec::new(),
-                })
-            })?
+    // bill billing vCPU reads the books of every host its claim station's
+    // line may draw on and names the box with the most room; the chosen
+    // pool is re-judged on that line under its lineage lock below, so a
+    // racing claim that filled it is refused there, on the pool, by name.
+    let mut candidates = Vec::new();
+    if flow::draws_a_host(bill) {
+        let line = crate::station_tree::line_of(&stations, station);
+        refresh(tx, budget).await.map_err(storage)?;
+        let specs: Vec<sqlx::types::Json<Box<serde_json::value::RawValue>>> = sqlx::query_scalar(
+            "SELECT spec FROM resource_pools WHERE status='active' AND starts_with(name,$1)",
+        )
+        .bind(crate::station_tree::HOST_POOL_PREFIX)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(storage)?;
+        let hosts = specs
+            .iter()
+            .map(|raw| crate::resource_history::pool(raw.0.get()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        for pool in flow::host_candidates(&line, hosts.iter().map(|p| p.name.clone())) {
+            let (_, capacity, _) = capacity_of(hosts.iter().find(|p| p.name == pool))?;
+            let levels = levels_in(tx, &stations, station, &pool, &capacity, budget).await?;
+            candidates.push((pool, levels));
         }
-        _ => Vec::new(),
-    };
-    let mut held_on_hosts = std::collections::BTreeMap::new();
-    for (pool, _) in &shares {
-        held_on_hosts.insert(pool.clone(), held_in(tx, pool, budget).await?);
     }
-    let bill = &flow::resolve_host(bill, &shares, |pool| {
-        held_on_hosts
-            .get(pool)
-            .cloned()
-            .ok_or_else(|| format!("{pool} was not read"))
-    })
-    .map_err(JobsError::ResourceRefused)?;
+    let bill = &flow::resolve_host(bill, &candidates).map_err(JobsError::ResourceRefused)?;
     // THE CLASS IS THE CLAIMANT'S, ELSE READ OFF THE RUN (backlogs
     // 7750d37d, af5dd547): a from-run bill reads the claimant's agents
     // row, then this packet's `model` and the active robot pools that
@@ -265,20 +403,8 @@ pub(crate) async fn reserve_flow_vector_in_tx(
             }));
         }
         let held = held_in(tx, &name, budget).await?;
-        let share = flow::share_of(&bill, &name, &shares).map_err(JobsError::ResourceRefused)?;
-        let (version, capacity, stock) = match spec {
-            Some(spec) => (
-                spec.version,
-                match spec.capacity {
-                    PoolCapacity::Unknown {} => Capacity::Unknown,
-                    PoolCapacity::Configured { amount } => {
-                        Capacity::Known(amount.amount().map_err(storage)?)
-                    }
-                },
-                spec.kind == PoolKind::Stock,
-            ),
-            None => (0, Capacity::Unknown, false),
-        };
+        let (version, capacity, stock) = capacity_of(spec.as_ref())?;
+        let levels = levels_in(tx, &stations, station, &name, &capacity, budget).await?;
         demands.push(Demand {
             pool: name,
             version,
@@ -286,10 +412,8 @@ pub(crate) async fn reserve_flow_vector_in_tx(
             capacity,
             held,
             stock,
-            share,
-            // A version-2 decision records no line (backlog 30c1efe8):
-            // readers go first, so this writer still writes version 2.
-            levels: Vec::new(),
+            share: None,
+            levels,
         });
     }
     let allocations = flow::plan(&demands).map_err(JobsError::ResourceRefused)?;
@@ -300,7 +424,7 @@ pub(crate) async fn reserve_flow_vector_in_tx(
         .ok_or_else(|| storage("resource generation exhausted"))?;
     let duration = flow::resolved_duration_ms(&workflow, step)?;
     let claim = Claim {
-        version: flow::WRITTEN_CLAIM_VERSION,
+        version: flow::CLAIM_VERSION,
         id: uuid::Uuid::new_v4(),
         step_id: step.id,
         job_id: step.job_id,
@@ -316,6 +440,10 @@ pub(crate) async fn reserve_flow_vector_in_tx(
         lease_until: Some(flow::lease_until(now, duration)?),
     };
     claim.validate().map_err(storage)?;
+    // Judged against the packet budget before the first claim row is
+    // written (review 7f932036 P2); the refusal rolls the claim's
+    // transaction back, so no step, claim or fact of it commits.
+    flow::admit_claim(&claim, step, now)?;
     refresh(tx, budget).await.map_err(storage)?;
     sqlx::query("INSERT INTO step_resource_claims(step_id,job_id,generation,holder,active,body,lease_until) VALUES($1,$2,$3,$4,true,$5,$6) ON CONFLICT(step_id) DO UPDATE SET generation=EXCLUDED.generation,holder=EXCLUDED.holder,active=true,body=EXCLUDED.body,lease_until=EXCLUDED.lease_until")
         .bind(*step.id.inner().as_uuid()).bind(*step.job_id.inner().as_uuid()).bind(generation).bind(actor).bind(json!(claim)).bind(claim.lease_until).execute(&mut *tx).await.map_err(storage)?;

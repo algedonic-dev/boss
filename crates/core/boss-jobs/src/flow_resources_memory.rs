@@ -28,6 +28,32 @@ pub(crate) fn held(state: &State, pool: &str) -> Result<Amount, String> {
             ),
     )
 }
+/// Every running draw on `pool`, at the station each stands at
+/// ([`Claim::drawn_at`]): the active claims and the stock obligations not
+/// yet returned — the same set [`held`] sums (backlog 30c1efe8).
+pub(crate) fn draws(state: &State, pool: &str) -> Vec<flow::Draw> {
+    state
+        .claims
+        .values()
+        .filter(|(_, active)| *active)
+        .flat_map(|(c, _)| c.allocations.iter().map(move |a| (c, a)))
+        .filter(|(_, a)| a.pool == pool)
+        .map(|(c, a)| (c.drawn_at(pool).map(str::to_owned), a.amount.clone()))
+        .chain(
+            state
+                .obligations
+                .values()
+                .filter(|o| o.allocation.pool == pool && o.returned_by.is_none())
+                .map(|o| {
+                    (
+                        o.claim.drawn_at(pool).map(str::to_owned),
+                        o.allocation.amount.clone(),
+                    )
+                }),
+        )
+        .collect()
+}
+
 pub(crate) fn publication_fence(
     state: &State,
     spec: &PoolSpec,
@@ -77,6 +103,7 @@ pub(crate) fn prepare(
     actor: &str,
     claimant_class: Option<&str>,
     stations: &[crate::stations::StationSpec],
+    station: Option<&str>,
     job: Option<&boss_core::job::Job>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<Claim>, JobsError> {
@@ -141,44 +168,33 @@ pub(crate) fn prepare(
     // af5dd547), against the pools under this same lock; any other bill
     // is unchanged. The claim records the resolved bill.
     //
-    // Its vCPU is placed first, on the host its protocol's owner floats
-    // the most room on (backlog 5608c1a2), while the bill still says
+    // Its vCPU is placed first, on the host its claim station's line has
+    // the most room on (backlogs 5608c1a2, 30c1efe8), while the bill still says
     // `from-run`; the slot's class is then named on that placed bill. A
     // run whose profile binds no worker has no vCPU to place (backlog
     // db88f6a9), so the waiver is read before anything else.
     let bill = &flow::waive_workerless(bill, job.map(|job| &job.metadata));
-    let shares = if flow::draws_a_host(bill) {
-        match crate::station_tree::protocol_owner(workflow) {
-            Some(owner) => flow::floating_shares(stations, owner).map_err(|why| {
-                JobsError::ResourceRefused(Refusal {
-                    pool: "host".into(),
-                    reason: format!("host-share-unreadable: {why}"),
-                    observed: Vec::new(),
-                })
-            })?,
-            None => Vec::new(),
-        }
-    } else {
-        Vec::new()
+    // Every pool is judged on the claim station's LINE (backlog 30c1efe8):
+    // the station the door resolved and its parents, each pool's books
+    // read off the station rows and the running draws under this lock.
+    let levels = |pool: &str, capacity: &Capacity| -> Result<Vec<flow::Level>, JobsError> {
+        let Capacity::Known(capacity) = capacity else {
+            return Ok(Vec::new());
+        };
+        flow::line_levels(stations, station, pool, capacity, &draws(state, pool)).map_err(|why| {
+            JobsError::ResourceRefused(Refusal {
+                pool: pool.into(),
+                reason: format!("line-unreadable: {why}"),
+                observed: Vec::new(),
+            })
+        })
     };
-    let placed = flow::resolve_host(bill, &shares, |pool| held(state, pool))
-        .map_err(JobsError::ResourceRefused)?;
-    let (bill, _) = flow::resolve_bill(
-        &placed,
-        job.map(|job| &job.metadata),
-        claimant_class,
-        state.rows.values(),
-    )
-    .map_err(JobsError::ResourceRefused)?;
-    let requested = bill.pools();
-    let mut demands = Vec::new();
-    for (name, quantity) in requested {
-        let share = flow::share_of(&bill, &name, &shares).map_err(JobsError::ResourceRefused)?;
+    let capacity_of = |pool: &str| -> Result<(i32, Capacity, bool), JobsError> {
         let spec = state
             .rows
             .values()
-            .find(|p| p.name == name && p.status == crate::registry::WorkflowStatus::Active);
-        let (version, capacity, stock) = match spec {
+            .find(|p| p.name == pool && p.status == crate::registry::WorkflowStatus::Active);
+        Ok(match spec {
             Some(spec) => (
                 spec.version,
                 match &spec.capacity {
@@ -190,18 +206,46 @@ pub(crate) fn prepare(
                 spec.kind == PoolKind::Stock,
             ),
             None => (0, Capacity::Unknown, false),
-        };
+        })
+    };
+    let candidates = if flow::draws_a_host(bill) {
+        let line = crate::station_tree::line_of(stations, station);
+        let hosts = state
+            .rows
+            .values()
+            .filter(|p| p.status == crate::registry::WorkflowStatus::Active)
+            .map(|p| p.name.clone());
+        flow::host_candidates(&line, hosts)
+            .into_iter()
+            .map(|pool| {
+                let (_, capacity, _) = capacity_of(&pool)?;
+                Ok((pool.clone(), levels(&pool, &capacity)?))
+            })
+            .collect::<Result<Vec<_>, JobsError>>()?
+    } else {
+        Vec::new()
+    };
+    let placed = flow::resolve_host(bill, &candidates).map_err(JobsError::ResourceRefused)?;
+    let (bill, _) = flow::resolve_bill(
+        &placed,
+        job.map(|job| &job.metadata),
+        claimant_class,
+        state.rows.values(),
+    )
+    .map_err(JobsError::ResourceRefused)?;
+    let requested = bill.pools();
+    let mut demands = Vec::new();
+    for (name, quantity) in requested {
+        let (version, capacity, stock) = capacity_of(&name)?;
         demands.push(Demand {
             pool: name.clone(),
             version,
+            levels: levels(&name, &capacity)?,
             capacity,
             stock,
             amount: quantity.amount().map_err(storage)?,
             held: held(state, &name).map_err(storage)?,
-            share,
-            // A version-2 decision records no line (backlog 30c1efe8):
-            // readers go first, so this writer still writes version 2.
-            levels: Vec::new(),
+            share: None,
         });
     }
     let allocations = flow::plan(&demands).map_err(JobsError::ResourceRefused)?;
@@ -213,7 +257,7 @@ pub(crate) fn prepare(
     demands.sort_by(|a, b| a.pool.cmp(&b.pool));
     let duration = flow::resolved_duration_ms(workflow, step)?;
     let claim = Claim {
-        version: flow::WRITTEN_CLAIM_VERSION,
+        version: flow::CLAIM_VERSION,
         id: uuid::Uuid::new_v4(),
         step_id: step.id,
         job_id: step.job_id,
@@ -229,6 +273,9 @@ pub(crate) fn prepare(
         lease_until: Some(flow::lease_until(now, duration)?),
     };
     claim.validate().map_err(storage)?;
+    // Judged against the packet budget before any write (review 7f932036
+    // P2): the caller applies nothing until this returns.
+    flow::admit_claim(&claim, step, now)?;
     Ok(Some(claim))
 }
 

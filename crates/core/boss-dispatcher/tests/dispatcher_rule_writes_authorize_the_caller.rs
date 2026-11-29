@@ -130,6 +130,7 @@ fn state(pool: sqlx::PgPool, policy: Arc<dyn PolicyClient>) -> HttpState {
         pool,
         authored_rules_dir: None,
         cascade: Arc::new(Cascade::default()),
+        handler_names: Some(Arc::new(["jobs.spawn".into()].into())),
         policy,
         clock: Arc::new(boss_clock_client::FixedClockClient::new(
             boss_clock_client::ClockNow {
@@ -179,6 +180,142 @@ fn draft_body(name: &str) -> Value {
         "do": [{"handler": "jobs.spawn", "args": {}}],
         "source": "tenant:acme",
     })
+}
+
+fn rule_body(name: &str) -> Value {
+    let mut body = draft_body(name);
+    body.as_object_mut().unwrap().remove("source");
+    body
+}
+
+#[tokio::test]
+async fn validate_names_an_unregistered_handler() {
+    let app = router(state(unreachable_pool(), defaults_policy()));
+    let mut body = rule_body("unknown-handler");
+    body["do"][0]["handler"] = json!("test.unregistered-handler");
+    let (status, _, text) = post(
+        &app,
+        "/api/dispatcher/rules/_validate",
+        Some(TENANT_SEED),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let response: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(response["ok"], false, "{text}");
+    assert_eq!(response["handler_names_checked"], true, "{text}");
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap()
+            .contains("test.unregistered-handler"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn signed_tenant_seed_validates_a_registered_handler() {
+    let app = router(state(unreachable_pool(), defaults_policy()));
+    let (status, _, text) = post(
+        &app,
+        "/api/dispatcher/rules/_validate",
+        Some(TENANT_SEED),
+        Some(&rule_body("tenant-rule")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap(),
+        json!({"ok": true, "error": null, "handler_names_checked": true})
+    );
+}
+
+#[tokio::test]
+async fn existing_syntax_only_caller_cannot_probe_the_handler_inventory() {
+    let app = router(state(unreachable_pool(), defaults_policy()));
+    let mut body = rule_body("syntax-only");
+    for handler in ["jobs.spawn", "test.unregistered-handler"] {
+        body["do"][0]["handler"] = json!(handler);
+        let (status, _, text) =
+            post(&app, "/api/dispatcher/rules/_validate", None, Some(&body)).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({"ok": true, "error": null, "handler_names_checked": false})
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unregistered_handler_is_refused_before_draft_storage() {
+    let app = router(state(unreachable_pool(), defaults_policy()));
+    let mut body = draft_body("unknown-handler");
+    body["do"][0]["handler"] = json!("test.unregistered-handler");
+    let (status, _, text) = post(
+        &app,
+        "/api/dispatcher/rules",
+        Some(TENANT_SEED),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    assert!(text.contains("test.unregistered-handler"), "{text}");
+}
+
+#[tokio::test]
+async fn an_unavailable_inventory_cannot_validate_handler_names_or_admit_writes() {
+    let mut state = state(unreachable_pool(), defaults_policy());
+    state.handler_names = None;
+    let app = router(state);
+    let (status, _, text) = post(
+        &app,
+        "/api/dispatcher/rules/_validate",
+        Some(TENANT_SEED),
+        Some(&rule_body("tenant-rule")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap(),
+        json!({"ok": true, "error": null, "handler_names_checked": false})
+    );
+
+    for (label, uri, body) in writes("tenant-rule").into_iter().take(2) {
+        let (status, _, text) = post(&app, &uri, Some(TENANT_SEED), body.as_ref()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{label}: {text}");
+        assert!(text.contains("handler registry unavailable"), "{text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn publish_rechecks_a_legacy_draft_without_retiring_the_active_rule() {
+    use boss_dispatcher::rules::authoring::{create_draft, list_versions, publish};
+
+    let db = TestDb::new().await;
+    let name = "legacy-handler";
+    let mut raw = serde_json::from_value(rule_body(name)).unwrap();
+    create_draft(&db.pool, &raw, Some("tenant:acme"), "emp-test")
+        .await
+        .unwrap();
+    publish(&db.pool, name, "emp-test").await.unwrap();
+    raw.do_steps[0].handler = "test.unregistered-handler".into();
+    create_draft(&db.pool, &raw, Some("tenant:acme"), "emp-test")
+        .await
+        .unwrap();
+
+    let app = router(state(db.pool.clone(), defaults_policy()));
+    let (status, _, text) = post(
+        &app,
+        &format!("/api/dispatcher/rules/{name}/publish"),
+        Some(TENANT_SEED),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
+    assert!(text.contains("test.unregistered-handler"), "{text}");
+    let versions = list_versions(&db.pool, name).await.unwrap();
+    assert_eq!(versions[0].status, "active");
+    assert_eq!(versions[1].status, "draft");
 }
 
 /// The three writes, as (label, uri, body).

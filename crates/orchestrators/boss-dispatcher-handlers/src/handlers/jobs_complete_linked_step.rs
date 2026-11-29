@@ -191,6 +191,17 @@
 //!   landed-but-unclosed item to a builder twice on 2026-09-23. Absent,
 //!   nothing is read: every rule before v8 is untouched.
 //!
+//! ## What the evidence calls the closing packet (backlog 65d7de09)
+//!
+//! - `evidence_id = "<key>"` — the key, inside the evidence, that names
+//!   the closing packet. Absent, it is `car`, which is what the closing
+//!   packet was when this handler was written and still is for every
+//!   rule a car's close fires. A gate-run is not a car: a run's
+//!   `building` read `gate_run.car = 387162a9` while its car was
+//!   6032a604, so the three rules a gate's close fires name it `id`
+//!   (`boss_jobs::gate_handoff::EVIDENCE_ID`, the key `boss gate`'s
+//!   hand-off writes). Guard 3 reads the same key.
+//!
 //! ## Idempotence
 //!
 //! JetStream is at-least-once and the close marker is emitted from
@@ -202,9 +213,10 @@
 //!    already completed (by us on the first delivery, or by a person).
 //!    A completed step is never re-completed, so no second
 //!    `step.done.*` marker fires and no second re-evaluation runs.
-//! 3. The step already carries this car's id under `evidence_key` →
-//!    belt to (2)'s braces, and the stamp that makes the write
-//!    self-describing about which delivery wrote it.
+//! 3. The step already carries the closing packet's id under
+//!    `evidence_key`, as `evidence_id` → belt to (2)'s braces, and the
+//!    stamp that makes the write self-describing about which delivery
+//!    wrote it.
 
 use super::common::{dispatcher_actor_header, dispatcher_reader_header, sim_origin_value};
 use async_trait::async_trait;
@@ -217,6 +229,10 @@ use std::sync::Arc;
 /// Default metadata key the arrival evidence lands under on the
 /// completed step. Overridable per rule via the `evidence_key` arg.
 const DEFAULT_EVIDENCE_KEY: &str = "arrived_from";
+
+/// Default key, inside the evidence, naming the closing packet.
+/// Overridable per rule via the `evidence_id` arg (backlog 65d7de09).
+const DEFAULT_EVIDENCE_ID: &str = "car";
 
 /// Step statuses that mean "open" — the branch triage actually opened
 /// is `ready` (nobody claimed it) or `active` (someone did). A
@@ -642,6 +658,10 @@ impl Handler for JobsCompleteLinkedStep {
             Some(Value::String(s)) if !s.is_empty() => s.as_str(),
             _ => DEFAULT_EVIDENCE_KEY,
         };
+        let evidence_id = match arg(args, "evidence_id") {
+            Some(Value::String(s)) if !s.is_empty() => s.as_str(),
+            _ => DEFAULT_EVIDENCE_ID,
+        };
         // Parsed before any read: a bad regex is the same on every
         // delivery, and dying on it after the reads wastes them. So is
         // a `link_from` nobody spells.
@@ -770,6 +790,7 @@ impl Handler for JobsCompleteLinkedStep {
             meta: closing_meta,
             allowed,
             evidence_key,
+            evidence_id,
             answer,
             args,
         };
@@ -795,6 +816,7 @@ struct Close<'a> {
     meta: serde_json::Value,
     allowed: Vec<&'a str>,
     evidence_key: &'a str,
+    evidence_id: &'a str,
     answer: AnswerSpec,
     args: &'a [(String, Value)],
 }
@@ -815,6 +837,7 @@ impl JobsCompleteLinkedStep {
         let closing_meta = &close.meta;
         let allowed: &[&str] = &close.allowed;
         let evidence_key: &str = close.evidence_key;
+        let evidence_id: &str = close.evidence_id;
         let answer = &close.answer;
         let args = close.args;
 
@@ -1010,9 +1033,7 @@ impl JobsCompleteLinkedStep {
                     }
                     return Ok(());
                 };
-                let facts = self
-                    .shipped(closing_id, closing, closing_meta, &answer_groups, ctx)
-                    .await;
+                let facts = self.shipped(close, &answer_groups, ctx).await;
                 self.complete_step(
                     target_id,
                     &routing_step,
@@ -1046,19 +1067,16 @@ impl JobsCompleteLinkedStep {
             }
         };
 
-        // GUARD 3 — already stamped by this same car. Cheap, and it
-        // makes the write self-describing about which delivery wrote
-        // it.
-        if stamped_by(&step, evidence_key, closing_id) {
+        // GUARD 3 — already stamped by this same closing packet, read
+        // under the key the rule names it by. Cheap, and it makes the
+        // write self-describing about which delivery wrote it.
+        if stamped_by(&step, evidence_key, evidence_id, closing_id) {
             return Ok(());
         }
 
         let facts = match shipped {
             Some(f) => f,
-            None => {
-                self.shipped(closing_id, closing, closing_meta, &answer_groups, ctx)
-                    .await
-            }
+            None => self.shipped(close, &answer_groups, ctx).await,
         };
         self.complete_step(
             target_id,
@@ -1280,13 +1298,19 @@ fn open_step<'a>(job: &'a serde_json::Value, allowed: &[&str]) -> Option<&'a ser
         .find(|s| is_open(s))
 }
 
-/// Does this step already carry `car` under `evidence_key`?
-fn stamped_by(step: &serde_json::Value, evidence_key: &str, car: &str) -> bool {
+/// Does this step already carry `closing_id` under `evidence_key`, as
+/// `evidence_id`?
+fn stamped_by(
+    step: &serde_json::Value,
+    evidence_key: &str,
+    evidence_id: &str,
+    closing_id: &str,
+) -> bool {
     step.get("metadata")
         .and_then(|m| m.get(evidence_key))
-        .and_then(|e| e.get("car"))
+        .and_then(|e| e.get(evidence_id))
         .and_then(|v| v.as_str())
-        == Some(car)
+        == Some(closing_id)
 }
 
 /// Is this key unset on the step? Absent, or the `""` placeholder.
@@ -1776,12 +1800,11 @@ impl JobsCompleteLinkedStep {
     /// are null, never invented.
     async fn shipped(
         &self,
-        closing_id: &str,
-        closing: &serde_json::Value,
-        closing_meta: &serde_json::Value,
+        close: &Close<'_>,
         answer: &serde_json::Map<String, serde_json::Value>,
         ctx: &InvocationContext,
     ) -> Shipped {
+        let (closing_id, closing, closing_meta) = (close.id, &close.job, &close.meta);
         let branch = closing_meta.get("branch").and_then(|v| v.as_str());
         let title = closing.get("title").and_then(|v| v.as_str()).unwrap_or("");
         let train_id = closing_meta
@@ -1805,8 +1828,11 @@ impl JobsCompleteLinkedStep {
                 .map(str::to_string),
             None => None,
         };
+        // The closing packet, named as the rule names it: `car` unless
+        // it says otherwise (`evidence_id`, backlog 65d7de09).
+        let id_key = close.evidence_id;
         let mut evidence = json!({
-                "car": closing_id,
+                id_key: closing_id,
                 "title": title,
                 // The car's BRANCH, from its metadata — not its
                 // subject. Until 2026-08-17 this read `subject.id`, so
@@ -4278,6 +4304,74 @@ mod tests {
             "{puts:?}"
         );
         assert_eq!(puts[0].1["metadata"]["gate_run"]["branch"], "fix/x");
+    }
+
+    /// A GATE-RUN IS NAMED AS A GATE-RUN, NOT AS A CAR (backlog 65d7de09).
+    /// The evidence stamped every closing packet's id under `car`, so a
+    /// run's `building` read `gate_run.car = 387162a9` — a gate-run —
+    /// while its real car was 6032a604. Each of the three rules a gate's
+    /// close fires, read from its file and matched as the dispatcher
+    /// matches it, names the gate-run under the key `boss gate`'s
+    /// hand-off writes (`gate_handoff::EVIDENCE_ID`), says nothing under
+    /// `car`, and guard 3 reads the same key: a step already carrying
+    /// this gate-run's stamp writes nothing.
+    #[tokio::test]
+    async fn a_gate_runs_close_names_the_gate_run_and_no_car() {
+        use boss_dispatcher::rules::expr::NoHelpers;
+        use boss_dispatcher::rules::registry::{Registry, match_event};
+        use boss_jobs::gate_handoff::EVIDENCE_ID;
+        for (rule, outcome) in [
+            ("agent-run-lands-on-gate-green", "completed"),
+            ("agent-run-is-refused-on-gate-red", "failed"),
+            ("agent-run-is-refused-on-gate-withdrawn", "withdrawn"),
+        ] {
+            let path = boss_testing::dispatcher_rules_dir().join(format!("{rule}.toml"));
+            let toml = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            let reg = Registry::from_toml(&toml).expect("the rule file parses");
+            let close = json!({ "id": GATE, "kind": "gate-run", "outcome": outcome,
+                                "closed_on": "2026-11-25", "parent_step_id": null });
+            let matched = match_event(&reg, "jobs.job.closed", &close, &NoHelpers).matched;
+            assert_eq!(matched.len(), 1, "{rule} fires once on {outcome}");
+            let inv = &matched[0].invocations[0];
+
+            let (base, puts, _) = mock_jobs(vec![
+                green_gate(json!({ "agent_run": RUN, "branch": "fix/x" })),
+                run("ready"),
+            ])
+            .await;
+            let h = JobsCompleteLinkedStep::with_client(
+                crate::handlers::common::api_client(),
+                base,
+                test_owner(),
+            );
+            h.invoke(&inv.args, &ctx(close.clone()))
+                .await
+                .expect("the close ends the run");
+            let puts = puts.lock().unwrap().clone();
+            assert_eq!(puts.len(), 1, "{rule}: {puts:?}");
+            let evidence = &puts[0].1["metadata"]["gate_run"];
+            assert_eq!(evidence[EVIDENCE_ID], GATE, "{rule}: {evidence}");
+            assert!(evidence.get("car").is_none(), "{rule}: {evidence}");
+
+            let mut stamped = run("ready");
+            stamped["steps"][2]["metadata"]["gate_run"] = json!({ EVIDENCE_ID: GATE });
+            let (base, puts, _) = mock_jobs(vec![
+                green_gate(json!({ "agent_run": RUN, "branch": "fix/x" })),
+                stamped,
+            ])
+            .await;
+            let h = JobsCompleteLinkedStep::with_client(
+                crate::handlers::common::api_client(),
+                base,
+                test_owner(),
+            );
+            h.invoke(&inv.args, &ctx(close)).await.expect("runs");
+            assert!(
+                puts.lock().unwrap().is_empty(),
+                "{rule}: already stamped by this gate-run"
+            );
+        }
     }
 
     /// The default is the JOB metadata — every rule authored before v7

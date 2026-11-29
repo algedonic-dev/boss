@@ -99,19 +99,23 @@ describe('openedPattern — what an open is recorded under', () => {
     expect(catalogPaths(ADDRESSES)).toContain(board!);
   });
 
-  // The site's root and /ux render My Day in place, as /it renders the
-  // board; My Day is the person's station's own page at /me (backlog
-  // 5cb56bb3), so an open of either is an open of /me — and needs no
-  // tree, because /me is the person's and not a position in it.
-  test('an open of / or /ux is an open of the person’s station at /me', () => {
+  // The existing /ux spelling and personal Home record /me, while the
+  // company root at / records its own address (474e2c1c).
+  test('personal Home is recorded at /me without needing the tree', () => {
     const me = pagePath(ROUTE_CATALOG.me as NavItem, ADDRESSES_LOADING);
     expect(me).toBe('/me');
-    for (const path of ['/', '/ux', '/dashboard/', '/me']) {
+    for (const path of ['/ux', '/me']) {
       for (const at of [ADDRESSES_LOADING, ADDRESSES]) {
         expect({ path, recorded: openedPattern(parseRoute(path, '', at), path, at) }).toEqual({ path, recorded: me });
       }
     }
     expect(catalogPaths(ADDRESSES_LOADING)).toContain(me!);
+  });
+
+  test('a resolved company root open is not attributed to personal Home', () => {
+    for (const path of ['/', '/dashboard/']) {
+      expect(openedPattern(parseRoute(path, '', ADDRESSES), path, ADDRESSES)).toBe('/');
+    }
   });
 
   test('until the tree places the board, the open waits rather than record a guess', () => {

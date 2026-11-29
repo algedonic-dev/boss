@@ -281,7 +281,18 @@ impl CadenceSilenceSweep {
         // cadence was reported dead with its remedy unnamed (d4698bc2).
         let rows: Vec<Value> = rows_or_refuse(&listing, &format!("the guard read ({url})"))
             .map_err(HandlerError::Downstream)?;
-        Ok(oldest_open_block(&rows, guard))
+        let block = oldest_open_block(&rows, guard);
+        if block.is_none()
+            && (!rows.is_empty() || listing.get("total").and_then(Value::as_u64) != Some(0))
+        {
+            return Err(HandlerError::Downstream(format!(
+                "the guard read ({url}) cannot establish an absent block: \
+                 {} row(s), total {}, no readable holder",
+                rows.len(),
+                listing.get("total").unwrap_or(&Value::Null)
+            )));
+        }
+        Ok(block)
     }
 }
 
@@ -1147,8 +1158,24 @@ fn alarm_title(label: &str, v: &Verdict) -> String {
 /// could not close is told RECOVERED, and that note is then false
 /// (a2d8bad3) — by `alarm_item`, which records that relapse as an
 /// occurrence on the alarm (backlog f4b0ad41), rather than here.
-pub fn refresh_patch(w: &Watched, v: &Verdict, now: DateTime<Utc>) -> Value {
-    Value::Object(measurement(w, v, now))
+fn refresh_patch(w: &Watched, v: &Verdict, now: DateTime<Utc>, block_absent: bool) -> Value {
+    let mut fields = measurement(w, v, now);
+    // A merge keeps omitted keys. Only a completed guard read (or a
+    // declaration with no guard) can replace the earlier block instance;
+    // a failed read must not turn that old evidence into an all-clear.
+    if block_absent {
+        fields.insert("suppressed".into(), json!(false));
+        for key in [
+            "suppressed_by_job",
+            "suppressed_by_title",
+            "suppressed_since",
+            "suppressed_for_minutes",
+            "past_suppression_threshold",
+        ] {
+            fields.insert(key.into(), Value::Null);
+        }
+    }
+    Value::Object(fields)
 }
 
 /// The merge onto a standing alarm whose cadence came back but which
@@ -1255,14 +1282,14 @@ impl Handler for CadenceSilenceSweep {
         // a transient still NAKs for retry (dedup makes the retry
         // idempotent) while every alarm that COULD raise, did.
         let mut errors: Vec<String> = Vec::new();
-        let mut findings: Vec<(&Watched, Verdict)> = Vec::new();
+        let mut findings: Vec<(&Watched, Verdict, bool)> = Vec::new();
         let mut clear: Vec<(&Watched, Verdict)> = Vec::new();
 
         for w in &watched {
             // An undetermined declaration needs no read: the finding is
             // that we cannot measure it.
             if let Declared::Undetermined(_) = &w.declared {
-                findings.push((w, verdict(&w.declared, None, None, now)));
+                findings.push((w, verdict(&w.declared, None, None, now), false));
                 continue;
             }
             // A listing with no `data` array fails like a failed read:
@@ -1323,6 +1350,7 @@ impl Handler for CadenceSilenceSweep {
                 None
             };
             let mut v = verdict(&w.declared, newest, declared_at, now);
+            let mut block_absent = w.guard.is_none();
             // A silence with a guard gets ONE more question: is the
             // cadence blocked rather than dead? Asked only when there is
             // already a finding — a cadence arriving on time needs no
@@ -1339,7 +1367,7 @@ impl Handler for CadenceSilenceSweep {
                     .await
                 {
                     Ok(Some(block)) => v = explained_by(v, &block, now),
-                    Ok(None) => {}
+                    Ok(None) => block_absent = true,
                     Err(e) => {
                         // The silence still raises, as an UNEXPLAINED
                         // one — losing the explanation is better than
@@ -1353,7 +1381,7 @@ impl Handler for CadenceSilenceSweep {
                 }
             }
             if v.is_finding() {
-                findings.push((w, v));
+                findings.push((w, v, block_absent));
             } else if v.is_explained() {
                 // Quiet on purpose: the guard is holding it and has not
                 // held it long enough to be the defect. Neither raise
@@ -1450,7 +1478,7 @@ impl Handler for CadenceSilenceSweep {
 
         // Raise or refresh, one packet per quiet cadence.
         let owner = owner_for_filing(self.owner.as_ref(), &ctx.rule_name).await;
-        for (w, v) in &findings {
+        for (w, v, block_absent) in &findings {
             let label = &w.label;
             let key = silence_key(label);
             let existing = open.get(&key);
@@ -1466,7 +1494,7 @@ impl Handler for CadenceSilenceSweep {
             // f4b0ad41): a standing alarm takes today's measurement, and
             // a silence back on one told it had RECOVERED is an
             // occurrence that withdraws the note.
-            let refresh = match refresh_patch(w, v, now) {
+            let refresh = match refresh_patch(w, v, now, *block_absent) {
                 Value::Object(m) => m,
                 _ => Default::default(),
             };
@@ -2094,7 +2122,7 @@ mod tests {
 
         // And the refresh carries the NEW measurement, so a standing
         // alarm shows today's age rather than the day it was raised.
-        let patch = refresh_patch(&watched(kind), &v, now);
+        let patch = refresh_patch(&watched(kind), &v, now, true);
         assert_eq!(
             patch["last_measured_at"],
             json!(now.to_rfc3339()),
@@ -2219,7 +2247,7 @@ mod tests {
             last: "2026-09-19T00:00:00+00:00".into(),
         };
         let now = at("2026-09-22T00:00:00Z");
-        let Value::Object(refresh) = refresh_patch(&watched("k"), &v, now) else {
+        let Value::Object(refresh) = refresh_patch(&watched("k"), &v, now, true) else {
             panic!("a refresh is a merge object");
         };
         let told = json!({"id": "alarm-1", "status": "open",
@@ -2245,6 +2273,134 @@ mod tests {
             assert!(
                 patch.as_object().expect("object").contains_key(key),
                 "{key} must be SENT as null — an absent key is left as it was"
+            );
+        }
+    }
+
+    /// A successful empty guard read replaces the old block instance;
+    /// an unavailable guard must not manufacture that same answer.
+    #[tokio::test]
+    async fn a_guard_refresh_clears_only_an_authoritatively_absent_block() {
+        use crate::handlers::listing_stub::{empty_listing, no_data_array, serve};
+        let old = json!({
+            "id": "standing-block", "status": "open",
+            "metadata": {
+                "cadence_silence": silence_key("maintenance-sweep/image-freshness"),
+                "suppressed": true,
+                "suppressed_by_job": "closed-holder",
+                "suppressed_by_title": "the old holder",
+                "suppressed_since": "2026-09-01T00:00:00Z",
+                "suppressed_for_minutes": 12000,
+                "past_suppression_threshold": true,
+                "suppression_guard": "NOT open_job_exists(...)",
+                "owned_decision": "keep this and the historical evidence"
+            }
+        });
+        for (guard, absent, readable) in [
+            (empty_listing(), true, true),
+            (no_data_array(), false, false),
+            (json!({"data": [], "total": 1}), false, false),
+            (json!({"data": [], "total": null}), false, false),
+            (
+                json!({"data": [{"id": "unreadable-holder"}], "total": 1}),
+                false,
+                false,
+            ),
+            (
+                json!({"data": [blocking_packet()], "total": 1}),
+                false,
+                true,
+            ),
+        ] {
+            let stub = serve(vec![
+                (
+                    "/api/jobs?kind=backlog-item&metadata_has=cadence_silence",
+                    json!({"data": [old.clone()], "total": 1}),
+                ),
+                (
+                    "/api/jobs?kind=maintenance-sweep&status=open",
+                    guard.clone(),
+                ),
+                (
+                    "/api/jobs?kind=maintenance-sweep",
+                    json!({"data": [packet("2026-09-01T00:00:00Z")], "total": 1}),
+                ),
+            ])
+            .await;
+            let handler = CadenceSilenceSweep {
+                rules: vec![image_freshness_rule()],
+                ..sweep(&stub.base)
+            };
+            let result = handler.invoke(&[], &sweep_ctx()).await;
+            assert_eq!(
+                result.is_ok(),
+                readable,
+                "guard={guard:?}, result={result:?}"
+            );
+            let sent = stub.sent();
+            let patch = &sent
+                .iter()
+                .find(|(path, _)| path == "PATCH /api/jobs/standing-block/metadata")
+                .expect("the current measurement refreshes the same alarm")
+                .1;
+            if absent {
+                assert_eq!(patch["suppressed"], json!(false));
+                for key in [
+                    "suppressed_by_job",
+                    "suppressed_by_title",
+                    "suppressed_since",
+                    "suppressed_for_minutes",
+                    "past_suppression_threshold",
+                ] {
+                    assert_eq!(
+                        patch.get(key),
+                        Some(&Value::Null),
+                        "{key} must be sent as null, not omitted by a merge"
+                    );
+                }
+                assert!(
+                    patch["condition"]
+                        .as_str()
+                        .unwrap()
+                        .contains("has filed no packet")
+                );
+            } else {
+                assert_ne!(
+                    patch.get("suppressed"),
+                    Some(&json!(false)),
+                    "a failed or still-blocked guard cannot clear a recorded block"
+                );
+                if readable {
+                    assert_eq!(
+                        patch
+                            .get("suppressed")
+                            .unwrap_or(&old["metadata"]["suppressed"]),
+                        &json!(true),
+                        "{patch:?}"
+                    );
+                    assert_eq!(patch["suppressed_by_job"], blocking_packet()["id"]);
+                } else {
+                    for key in [
+                        "suppressed_by_job",
+                        "suppressed_by_title",
+                        "suppressed_since",
+                        "suppressed_for_minutes",
+                        "past_suppression_threshold",
+                    ] {
+                        assert!(
+                            patch.get(key).is_none(),
+                            "an unread guard must preserve the previous {key}"
+                        );
+                    }
+                }
+            }
+            assert!(
+                patch.get("owned_decision").is_none(),
+                "only measured keys are written"
+            );
+            assert!(
+                !stub.writes().iter().any(|path| path == "POST /api/jobs"),
+                "a refresh must not create a second alarm"
             );
         }
     }

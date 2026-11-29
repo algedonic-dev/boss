@@ -1458,6 +1458,113 @@ async fn a_higher_priority_intake_before_selection_refuses_the_prepared_lower_he
     assert_eq!(count, 0, "stale selection cannot leave a receipt");
 }
 
+/// THE TRANSACTION, NOT THE DOOR, DECIDES THE HEAD (design 11c82c25,
+/// backlog 85940e9c). A selection prepared on a packet the machine holds
+/// for its relapse window — by a door that did not ask, or one that read
+/// the window elapsed on another clock — reaches the claim's transaction,
+/// which reads the stored window at its own stamp under the lock and
+/// refuses it as no longer the head: no claim, no receipt, the step READY.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_selection_prepared_on_a_waiting_recovery_window_is_refused_under_the_lock() {
+    let (db, repo, mut context, _) = fixture().await;
+    let stamp = boss_core::publisher::EventStamp::new(
+        "jobs",
+        boss_core::actor::ActorId::automation("ops-runner"),
+    );
+    let mut held = repo
+        .get_job(&context.validated_job.id)
+        .await
+        .unwrap()
+        .unwrap();
+    held.metadata["recovered_at"] =
+        serde_json::json!((stamp.timestamp - chrono::Duration::hours(1)).to_rfc3339());
+    held.metadata["held_days"] = serde_json::json!(7);
+    repo.update_job(&held).await.unwrap();
+    context.validated_job = repo.get_job(&held.id).await.unwrap().unwrap();
+    assert!(matches!(
+        repo.claim_station_head_at(&context, ACTOR, &[], &stamp, &[])
+            .await,
+        Err(boss_jobs::port::JobsError::SelectionConflict(_))
+    ));
+    let step = repo
+        .get_step(&context.validated_step.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(step.status, StepStatus::Ready);
+    assert_eq!(step.assignee_id, context.validated_step.assignee_id);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM station_claim_receipts")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "a refused stale head leaves no receipt");
+    // The same packet once its recorded window has elapsed: claimed.
+    held.metadata["recovered_at"] =
+        serde_json::json!((stamp.timestamp - chrono::Duration::days(8)).to_rfc3339());
+    repo.update_job(&held).await.unwrap();
+    context.validated_job = repo.get_job(&held.id).await.unwrap().unwrap();
+    fresh_request_can_claim_after_refusal(&repo, &context).await;
+}
+
+/// A ROUTED STEP INSIDE THE WINDOW IS CLAIMED UNDER THE LOCK (review
+/// 42570324 B1, car b44c0e94). A person completed the held packet's
+/// triage with a real-work route inside its window, which the completion
+/// fence admits, so the step it opened is work the transaction hands out:
+/// the stored window, judged at the claim's own stamp, does not refuse it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_routed_inside_a_waiting_recovery_window_is_claimed_under_the_lock() {
+    let (_db, repo, mut context, _) = fixture().await;
+    let stamp = boss_core::publisher::EventStamp::new(
+        "jobs",
+        boss_core::actor::ActorId::automation("ops-runner"),
+    );
+    let mut held = repo
+        .get_job(&context.validated_job.id)
+        .await
+        .unwrap()
+        .unwrap();
+    held.metadata["recovered_at"] =
+        serde_json::json!((stamp.timestamp - chrono::Duration::hours(1)).to_rfc3339());
+    held.metadata["held_days"] = serde_json::json!(7);
+    repo.update_job(&held).await.unwrap();
+    let mut triage = Step::new(held.id, "task", "Triage", 1);
+    triage.spec_slug = Some("triage".into());
+    triage.status = StepStatus::Completed;
+    triage.metadata = serde_json::json!({"disposition": "build"});
+    repo.add_step_at(
+        &triage,
+        stamp.timestamp,
+        &[stamp.event(
+            boss_jobs::events::STEP_CREATED,
+            boss_jobs::events::step_state_payload(&triage),
+        )],
+    )
+    .await
+    .unwrap();
+    context.validated_job = repo.get_job(&held.id).await.unwrap().unwrap();
+    context.request_id = uuid::Uuid::new_v4();
+    context.native_authority = Some(prepared(&repo, context.request_id).await);
+    let claim = boss_core::publisher::EventStamp::new(
+        "jobs",
+        boss_core::actor::ActorId::automation("ops-runner"),
+    );
+    let SelectionResult::Claimed { step, receipt } = repo
+        .claim_station_head_at(&context, ACTOR, &[], &claim, &[])
+        .await
+        .unwrap()
+    else {
+        panic!("the routed step heads the station inside the window")
+    };
+    assert_eq!(step.id, context.validated_step.id);
+    assert_eq!(step.status, StepStatus::Active);
+    assert_eq!(
+        repo.station_claim_receipt(context.request_id)
+            .await
+            .unwrap(),
+        Some(receipt)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn simultaneous_same_request_claims_once_and_copies_one_receipt() {
     let (db, repo, context, store) = fixture().await;
@@ -1875,7 +1982,7 @@ async fn claims_history_reads_the_actual_station_producer_group_and_replays_it()
         .await
         .unwrap()
     {}
-    let before = history.read(None, 24, chrono::Utc::now()).await.unwrap();
+    let before = history.read(24, chrono::Utc::now()).await.unwrap();
     let wire = serde_json::to_value(&before).unwrap();
     let claim = wire["claims"]
         .as_array()
@@ -1889,11 +1996,7 @@ async fn claims_history_reads_the_actual_station_producer_group_and_replays_it()
         .await
         .unwrap();
     assert_eq!(
-        history
-            .read(None, 24, chrono::Utc::now())
-            .await
-            .unwrap()
-            .claims,
+        history.read(24, chrono::Utc::now()).await.unwrap().claims,
         before.claims
     );
 }

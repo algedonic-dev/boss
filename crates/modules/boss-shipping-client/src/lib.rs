@@ -7,6 +7,7 @@
 
 use async_trait::async_trait;
 use boss_core::http_client::{self, HttpClientError, ServiceLabel};
+use boss_policy_client::User;
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
@@ -51,8 +52,13 @@ pub struct OutboundShipmentRow {
 pub trait ShippingClient: Send + Sync {
     /// Aggregate status view of outbound shipments currently in flight
     /// plus a small top-N of recent-delivery context.
+    ///
+    /// `caller` is the authenticated User of the request this read
+    /// serves, forwarded unchanged: boss-shipping asks policy for it
+    /// (backlog cda177ef). A refusal is an error, never an empty summary.
     async fn outbound_shipment_summary(
         &self,
+        caller: &User,
     ) -> Result<OutboundShipmentSummary, ShippingClientError>;
 }
 
@@ -72,11 +78,99 @@ impl ReqwestShippingClient {
 impl ShippingClient for ReqwestShippingClient {
     async fn outbound_shipment_summary(
         &self,
+        caller: &User,
     ) -> Result<OutboundShipmentSummary, ShippingClientError> {
         let url = format!(
             "{}/api/shipping/shipments/status-summary?direction=outbound",
             self.base_url
         );
-        http_client::get_json(&self.http, &url).await
+        // The receiving CurrentUser extractor reads exactly this JSON. The
+        // machine token says which service called, not who may read, so a
+        // caller is never substituted here (the assets client's shape).
+        let caller = serde_json::to_string(caller)
+            .map_err(|e| ShippingClientError::MalformedBody(e.to_string()))?;
+        let response = self
+            .http
+            .get(url)
+            .header("x-boss-user", caller)
+            .send()
+            .await
+            .map_err(|e| ShippingClientError::Unreachable(e.to_string()))?;
+        if !response.status().is_success() {
+            return Err(ShippingClientError::UnexpectedStatus(
+                response.status().as_u16(),
+            ));
+        }
+        response
+            .json()
+            .await
+            .map_err(|e| ShippingClientError::MalformedBody(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Answers one request with `response` and returns the head it read.
+    async fn asked(
+        response: &'static str,
+    ) -> (
+        Result<OutboundShipmentSummary, ShippingClientError>,
+        User,
+        String,
+    ) {
+        let caller = User {
+            id: "emp-reader".into(),
+            role: "shipment-reader".into(),
+            access_tier: boss_policy_client::AccessTier::User,
+            territory_account_ids: vec![],
+            direct_report_ids: vec!["emp-report".into()],
+            department: Some("warehouse".into()),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            ReqwestShippingClient::new(format!("http://{}", listener.local_addr().unwrap()));
+        let served = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let mut buf = [0; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                assert_ne!(n, 0);
+                head.extend_from_slice(&buf[..n]);
+            }
+            socket.write_all(response.as_bytes()).await.unwrap();
+            String::from_utf8(head).unwrap()
+        });
+        let answer = client.outbound_shipment_summary(&caller).await;
+        (answer, caller, served.await.unwrap())
+    }
+
+    /// boss-shipping asks policy about the caller (backlog cda177ef), so
+    /// the request it judges carries the caller this was given, whole.
+    #[tokio::test]
+    async fn the_summary_request_carries_the_caller_it_was_given() {
+        let (_, caller, head) = asked(
+            "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        )
+        .await;
+        let sent = head
+            .lines()
+            .find_map(|line| line.strip_prefix("x-boss-user: "))
+            .unwrap_or_else(|| panic!("the request named no caller: {head}"));
+        assert_eq!(serde_json::from_str::<User>(sent).unwrap(), caller);
+    }
+
+    /// A refusal is not a warehouse with nothing in flight.
+    #[tokio::test]
+    async fn a_refused_summary_is_an_error_never_an_empty_one() {
+        let (answer, _, _) =
+            asked("HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
+        assert!(
+            matches!(answer, Err(ShippingClientError::UnexpectedStatus(403))),
+            "{answer:?}"
+        );
     }
 }

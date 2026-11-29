@@ -1289,6 +1289,85 @@ assert not d.recognized(t,hybrid), 'partial historical shape is not an admitted 
         );
     }
 
+    /// Backlog dafb35b4: the worker runs the gate's DIGEST-pinned boss-ci
+    /// and asks the registry only when its node lacks it, so a warm node
+    /// starts the consist pod with the forge registry dark. `Always` on the
+    /// moving `:rust1.96` needed the registry for every Job.
+    #[test]
+    fn the_worker_runs_the_gates_pinned_image_and_pulls_only_what_its_node_lacks() {
+        let image = worker_image().unwrap();
+        let hex = image
+            .split_once("@sha256:")
+            .map(|(_, hex)| hex)
+            .unwrap_or_else(|| panic!("the consist worker's image {image} is not digest-pinned"));
+        assert!(
+            hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{image}"
+        );
+        let job = manifest(
+            "consist-test",
+            "https://example.invalid/repo.git",
+            "refs/heads/test",
+            &"a".repeat(40),
+            &"b".repeat(40),
+            120,
+            None,
+        )
+        .unwrap();
+        let pod = &job["spec"]["template"]["spec"];
+        let containers: Vec<&Value> = ["initContainers", "containers"]
+            .iter()
+            .flat_map(|k| pod[*k].as_array().unwrap())
+            .collect();
+        assert_eq!(containers.len(), 2);
+        for c in containers {
+            assert_eq!(c["image"], json!(image), "{c}");
+            assert_eq!(c["imagePullPolicy"], json!("IfNotPresent"), "{c}");
+        }
+    }
+
+    /// A consist Job is kept a day after it finishes, so for that day the
+    /// cluster holds workers stamped `Always` by the conductor before the
+    /// digest pin; unrecognised, each is an orphan that reds every dev
+    /// pre-flight (the same reason `generations` keeps its older shapes).
+    /// Only the whole old shape is admitted, never a hybrid.
+    #[test]
+    fn a_worker_stamped_before_the_digest_pin_is_still_recognized() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let code = r#"import copy, importlib.util, json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location('declaration', root/'infra/consist-worker/declaration.py')
+d = importlib.util.module_from_spec(spec); spec.loader.exec_module(d)
+t = json.loads((root/'infra/consist-worker/job.json').read_text())
+values={'$NAME':'consist-'+'a'*32,'$IMAGE':'example.invalid/worker@sha256:'+'c'*64,'$CLONE':'clone',
+'$WORKER':'worker','$URL':'https://example.invalid/repo.git','$REFERENCE':'refs/heads/test',
+'$HEAD':'1'*40,'$BASELINE':'2'*40,'$BUDGET':'120','$DEADLINE':300,'$EDIT_LEVEL':'','$TMP_SUBPATH':'private'}
+def fill(v):
+    if isinstance(v,str): return values.get(v,v)
+    if isinstance(v,list): return [fill(x) for x in v]
+    if isinstance(v,dict): return {k:fill(x) for k,x in v.items()}
+    return v
+current=fill(t); assert d.recognized(t,current)
+p=current['spec']['template']['spec']
+assert [c['imagePullPolicy'] for c in p['initContainers']+p['containers']]==['IfNotPresent','IfNotPresent']
+old=copy.deepcopy(current); o=old['spec']['template']['spec']
+for c in o['initContainers']+o['containers']: c['imagePullPolicy']='Always'
+o['initContainers'][0]['image']=o['containers'][0]['image']='example.invalid/worker:rust1.96'
+assert d.recognized(t,old), 'a retained pre-pin worker must remain recognized'
+hybrid=copy.deepcopy(old); hybrid['spec']['template']['spec']['containers'][0]['imagePullPolicy']='IfNotPresent'
+assert not d.recognized(t,hybrid), 'a half-pinned worker is no generation this conductor stamped'
+never=copy.deepcopy(current); never['spec']['template']['spec']['containers'][0]['imagePullPolicy']='Never'
+assert not d.recognized(t,never)
+"#;
+        let result = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(code)
+            .arg(root)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "pre-pin generation: {result:?}");
+    }
+
     #[test]
     fn worker_scratch_recognition_refuses_unbound_or_traversing_children() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");

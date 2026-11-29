@@ -650,18 +650,77 @@ fn an_unstamped_python_sender_is_refused() {
 // curl that is only a parameter's default (`"${DOOR:-curl}"`); curl as
 // xargs's command, where nothing follows the word; a fragment named
 // `.bash` or `.inc`; and a unit's own `Exec…=` line (the section A UNIT
-// RUNS NO REQUEST OF ITS OWN). STILL UNSEEN, and written here so green
-// is not read as more: a name filled by `read` from a file or a pipe, by
-// `eval`, by `declare`/`local -n`, or by a loop variable (`for c in curl;
-// do "$c" …`); a curl word built at run time (`"cu${x}rl"`, `$(echo
-// curl)`); xargs given its command through `sh -c`; `env`, `timeout`,
-// `nice` or `sudo` in front of a NAME that is one of the unseen kinds
-// (in front of the word curl itself they change nothing — the word is
-// still read); a shell file with no `#!` line under an extension
-// SHELL_EXTENSIONS does not name, or embedded in a heredoc of a file
-// that is not shell (a Dockerfile `RUN`, a Python string); and a unit
-// file that is not `.service` (a `.timer` runs no command; a drop-in
-// `.conf` could).
+// RUNS NO REQUEST OF ITS OWN).
+//
+// THAT LIST WAS STILL SHORTER THAN THE TRUTH (backlog 14c03e2f, N1-N5 of
+// review edcc4359, none in the tree). Closed on 2026-11-27, each with a
+// planted case: xargs's curl when it closes its command (`$(… | xargs
+// curl)`, `xargs curl;`), behind a value option (`-I %`, `-d '\n'`, `-a
+// FILE`), `--`, or `env`/`nice`/`nohup`/`timeout`; a lookup in
+// backticks, behind `--`, or wrapped (`$(readlink -f "$(command -v
+// curl)")`); `read N < <(…curl…)`; a unit a shell script writes from a
+// heredoc, and a `.service.in` template; and a roster needle whose only
+// word beyond curl and its flags is a flag's own value (`-o /dev/null`).
+//
+// AND THE FIRST PASS AT THAT NARROWED ONE THING (review bac64bca F1, F2,
+// F3; repaired on 2026-11-27 before it landed): a check that xargs
+// stood as a command named only a pipe, a separator and five keywords,
+// so `nohup xargs curl`, `LC_ALL=C xargs curl`, `sudo -u boss xargs
+// curl`, `env xargs curl`, `timeout 60 xargs curl` and `< urls.txt xargs
+// curl` ran nothing, where the backward walk before it counted each. Now
+// an xargs is a command unless its simple command opens with a word
+// that takes it as data (XARGS_AS_DATA: `for`, `echo`, …), so whatever
+// wrapper stands in front of it is read past. Every send the old walk
+// counted is counted still; what it counted and this does not is an
+// xargs that is data (`for t in jq xargs curl`, `echo xargs curl`) and
+// a curl that is an option's value (`xargs --max-args curl`). Also
+// read since: `xargs --max-lines curl` (the value is inline only), a
+// pass-through's own valued option (`timeout -s KILL 5 curl`, `env -u
+// HOME curl`, `sudo -u boss curl`), and a unit a script writes line by
+// line from a quoted `echo` or `printf` string.
+//
+// AND THAT SENTENCE WAS FALSE WHEN IT WAS WRITTEN (review bc7255d4 B1,
+// repaired on 2026-11-28 before it landed): a command opened only at a
+// separator a space set apart, so in `echo "$u"|xargs curl`, `echo
+// hi;xargs curl` and `echo hi&&xargs curl` the xargs was walked back to
+// the `echo` and read as data, where the old walk counted each. Now a
+// `|`, `;` or separator `&` inside a word opens a command too
+// (`after_opener`), so the sentence holds; `out=$(echo "$u"|xargs
+// curl)`, which no version counted, is read with them. And a unit
+// written from a string that opens with its section (`printf
+// '[Service]\nExecStart=…'`, N1) is read too.
+//
+// STILL UNSEEN, and written here so green is not read as more: a name
+// filled by `read` from a file or a plain pipe, by `eval`, by
+// `declare`/`local -n`, or by a loop variable (`for c in curl; do "$c"
+// …`); a curl word built at run time (`"cu${x}rl"`, `$(echo curl)`);
+// xargs given its command through `sh -c`, through a command that runs
+// the next one but is not in PASS_THROUGH (`stdbuf`, `setsid`, `flock`,
+// `ionice`, `chrt`), past an option of one that is but whose value-
+// taking option its row does not name, or past an option
+// XARGS_VALUE_SHORT/_LONG does not name that takes a separate value;
+// `env`, `timeout`, `nice` or `sudo` in front of a NAME that is one of
+// the unseen kinds (in front of the word curl itself they change
+// nothing — the word is still read); a shell file with no `#!` line
+// under an extension SHELL_EXTENSIONS does not name, or embedded in a
+// heredoc of a file that is not shell (a Dockerfile `RUN`, a Python
+// string); a unit file that is neither `.service` nor `.service.in` (a
+// `.timer` runs no command; a drop-in `.conf` could); and a unit line a
+// script writes from anything but a heredoc line or a quoted string
+// that holds the `Exec…=` key at its start or after a `\n` (a variable
+// holding the line, a string split across two `echo`s).
+//
+// AND IT REFUSES MORE THAN IT SHOULD, in the fail-closed direction, each
+// escaped by a NOT_A_SEND entry: a name is made an alias by a line that
+// only mentions curl — `msg="curl-failed"`, `printf -v msg 'curl failed
+// %s'`, `read -r line <<< "$curl_out"`, `: "${ERR:=$TMP/curl.err}"` — and
+// a default that is a path holding curl (`"${W:-/tmp/curl-work}"`) is
+// read as a curl; `read -r line < <(grep curl f)` makes an alias too
+// (review bac64bca); and an xargs given as an argument to a command
+// that does not run it (`command -v xargs curl`, `apt-get install xargs
+// curl`) is read as xargs running curl, as it was before 2026-11-27.
+// None occurs in the tree on 2026-11-27 (review edcc4359 N2 measured
+// each; the default past its brace, N2a, is fixed).
 
 /// One roster entry: in `file`, at most `sends` unstamped sends on
 /// commands whose text holds `needle`.
@@ -993,7 +1052,7 @@ const NOT_A_SEND: &[Site] = &[
     ),
     site(
         "infra/tla/run-tlc.sh",
-        "curl -sL -o ${JAR}",
+        "curl -sL -o ${JAR} https://github.com/tlaplus/",
         1,
         "prose: a download command printed for the operator",
     ),
@@ -1080,8 +1139,11 @@ fn is_curl_word(word: &str, aliases: &[String]) -> bool {
             .collect();
         let rest = &var[name.len()..];
         // `${DOOR:-curl}` / `${DOOR:=curl}`: the name says nothing and
-        // the default is the curl (backlog 7369b078, F5).
+        // the default is the curl (backlog 7369b078, F5). The default
+        // ends at its brace: `"${TMPDIR:-/tmp}/curl.err"` is a file
+        // (backlog 14c03e2f, N2a of review edcc4359).
         let default = rest.strip_prefix(':').unwrap_or(rest);
+        let default = default.split('}').next().unwrap_or(default);
         if default.starts_with(['-', '=']) && default.to_ascii_lowercase().contains("curl") {
             return true;
         }
@@ -1106,30 +1168,226 @@ fn is_curl_word(word: &str, aliases: &[String]) -> bool {
 fn sends(reader: &Reader, command: &str) -> usize {
     let words: Vec<&str> = command.split_whitespace().collect();
     (0..words.len())
-        .filter(|&i| {
-            is_curl_word(words[i], &reader.aliases)
-                && (words.get(i + 1).is_some_and(|next| {
-                    next.starts_with(['-', '"', '$', '@', '\'']) || next.starts_with("http")
-                }) || xargs_runs(&words, i))
-        })
+        .filter(|&i| runs_curl(&words, i, &reader.aliases))
         .count()
 }
 
-/// Is `words[i]` the command `xargs` runs? Walk back over xargs's own
-/// options and their values (`-0`, `-r`, `-n 1`, `-P 4`, `-I {}`).
-fn xargs_runs(words: &[&str], i: usize) -> bool {
-    words[..i]
-        .iter()
-        .rev()
-        .find(|w| {
-            let bare = w.trim_matches(['"', '\'']);
-            !(bare.starts_with('-') || bare == "{}" || bare.chars().all(|c| c.is_ascii_digit()))
-        })
-        .is_some_and(|w| {
-            w.trim_start_matches(['|', ';', '&', '('])
-                .ends_with("xargs")
-        })
+/// Does `words[i]` run curl with an argument? The one predicate `sends`
+/// and the curlrc scan both ask. As xargs's command the word may close
+/// the command it stands in — `$(… | xargs curl)`, `xargs curl;` — so
+/// that arm reads it without the `)` or `;` (backlog 14c03e2f, N1).
+fn runs_curl(words: &[&str], i: usize, aliases: &[String]) -> bool {
+    (is_curl_word(words[i], aliases)
+        && words.get(i + 1).is_some_and(|next| {
+            next.starts_with(['-', '"', '$', '@', '\'']) || next.starts_with("http")
+        }))
+        || (xargs_runs(words, i)
+            && is_curl_word(words[i].trim_end_matches([')', ';', '&', '|']), aliases))
 }
+
+/// xargs's options that take the NEXT word as their value when they end
+/// their word (`-I %`, `-d ' '`, `-a FILE`, `-n 1`), read the way getopt
+/// reads them; `-e`, `-i` and `-l` take theirs only inline, and so do
+/// their long forms `--eof`, `--replace` and `--max-lines` (backlog
+/// 14c03e2f, F2 of review bac64bca: listing `max-lines` here read
+/// `xargs --max-lines curl`'s curl as the option's value).
+const XARGS_VALUE_SHORT: &str = "adEILnPs";
+const XARGS_VALUE_LONG: &[&str] = &[
+    "arg-file",
+    "delimiter",
+    "max-args",
+    "max-chars",
+    "max-procs",
+    "process-slot-var",
+];
+
+/// Commands that run the command after them, and are read past as
+/// xargs's command: (name, its short options that take the next word,
+/// its long ones that do). Their other flags, `NAME=value` words and a
+/// count or a duration are read past too (`timeout 5s`, `nice -n 10`,
+/// `env -i A=1`); an option the table does not name that takes a
+/// separate value stops the walk (backlog 14c03e2f, F3b of review
+/// bac64bca: `timeout -s KILL 5 curl`, `env -u HOME curl`).
+const PASS_THROUGH: &[(&str, &str, &[&str])] = &[
+    ("command", "", &[]),
+    ("env", "uCS", &["unset", "chdir", "split-string"]),
+    ("exec", "a", &[]),
+    ("nice", "n", &["adjustment"]),
+    ("nohup", "", &[]),
+    (
+        "sudo",
+        "CDghpRrTtUu",
+        &["chdir", "group", "host", "prompt", "user"],
+    ),
+    ("time", "fo", &["format", "output"]),
+    ("timeout", "sk", &["signal", "kill-after"]),
+];
+
+/// Simple commands whose words are data, not a command: an xargs among
+/// them runs nothing (`for tool in jq xargs curl`, `echo xargs curl`).
+const XARGS_AS_DATA: &[&str] = &["case", "echo", "for", "printf", "select"];
+/// Words that open a command and are not one: an xargs behind them is
+/// judged by what follows.
+const SHELL_KEYWORDS: &[&str] = &[
+    "!", "{", "do", "elif", "else", "if", "then", "time", "until", "while",
+];
+
+/// Is `words[i]` the command an `xargs` runs? Find the nearest xargs
+/// before it that stands as a command, then walk forward over its
+/// options and their values, a `--`, a redirection and the pass-through
+/// commands, to the word it runs (backlog 14c03e2f, N1 of review
+/// edcc4359: walking BACK stopped at the first value word, so `-I %`,
+/// `-d '\n'` and `-a FILE` hid the curl).
+fn xargs_runs(words: &[&str], i: usize) -> bool {
+    (0..i)
+        .rev()
+        .find(|&x| is_xargs_command(words, x))
+        .is_some_and(|x| xargs_command(words, x) == Some(i))
+}
+
+/// The syntax a command opens behind: a pipe, a separator, a subshell or
+/// substitution, a group, a negation, a backtick.
+const OPENS: [char; 7] = ['|', ';', '&', '(', '{', '!', '`'];
+
+/// What follows the last place inside `word` where a command opens: a
+/// `(`, a backtick, `;`, `|` or an `&` that is a separator. The shell
+/// needs no space around them, so `"$u"|xargs`, `hi;xargs` and
+/// `hi&&xargs` each hold a command word after their separator (backlog
+/// 14c03e2f, B1 of review bc7255d4: cutting only at `(` and a backtick
+/// walked `echo "$u"|xargs curl` back to its `echo`). The `&` of a
+/// redirection (`2>&1`, `&>log`) and the `|` of `>|` open nothing.
+fn after_opener(word: &str) -> &str {
+    let b = word.as_bytes();
+    let redirects = |k: usize| k > 0 && matches!(b[k - 1], b'>' | b'<');
+    (0..b.len())
+        .rev()
+        .find(|&k| match b[k] {
+            b'(' | b'`' | b';' => true,
+            b'|' => !redirects(k),
+            b'&' => !redirects(k) && b.get(k + 1) != Some(&b'>'),
+            _ => false,
+        })
+        .map_or(word, |k| &word[k + 1..])
+}
+
+/// The word with the syntax that opens a command cut off its front —
+/// `out=$(`, `(`, a backtick, `|`, `;`, `&`, `{`, `!`, at its start or
+/// inside it — and its quotes.
+fn command_core(word: &str) -> &str {
+    after_opener(word)
+        .trim_start_matches(OPENS)
+        .trim_matches(['"', '\''])
+}
+
+/// Does `words[s]` open a simple command: first on the line, behind
+/// that syntax, or carrying it on its own front or inside it (`|xargs`,
+/// `$(xargs`, `"$u"|xargs`)?
+fn opens_a_command(words: &[&str], s: usize) -> bool {
+    s == 0
+        || words[s - 1].ends_with(OPENS)
+        || words[s].starts_with(OPENS)
+        || after_opener(words[s]).len() < words[s].len()
+}
+
+/// Does the xargs word at `x` stand as a command? It does unless the
+/// simple command it stands in opens with a word that takes it as data.
+/// Whatever else stands in front of it — `nohup`, `sudo -u boss`,
+/// `LC_ALL=C`, `< urls.txt`, `stdbuf -oL`, any wrapper — runs the word
+/// after it, so it is read past (backlog 14c03e2f, F1 of review bac64bca:
+/// a check that named only a pipe, a separator and five keywords made
+/// `nohup xargs curl` and five more shapes run nothing, each of which the
+/// backward walk before this car counted).
+fn is_xargs_command(words: &[&str], x: usize) -> bool {
+    // A path, or `\xargs` past an alias, as the walk before this car read it.
+    if !command_core(words[x]).ends_with("xargs") {
+        return false;
+    }
+    let start = (0..=x)
+        .rev()
+        .find(|&s| opens_a_command(words, s))
+        .unwrap_or(0);
+    let first = (start..x)
+        .map(|s| command_core(words[s]))
+        .find(|w| !SHELL_KEYWORDS.contains(w));
+    !first.is_some_and(|w| XARGS_AS_DATA.contains(&w))
+}
+
+/// A redirection word: `<`, `<file`, `>>log`, `2>&1`, `&>/dev/null`.
+/// The bare operator takes the next word as its target.
+static REDIRECTION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[0-9]*(?:&>>?|<<<|<<-?|<>|<&|>&|>>|>\||<|>)(.*)$").unwrap());
+
+/// The index of the word the xargs at `x` runs.
+fn xargs_command(words: &[&str], x: usize) -> Option<usize> {
+    let bare = |j: usize| words.get(j).map(|w| w.trim_matches(['"', '\'']));
+    // A redirection at `j`: how many words it spans, the operator and
+    // its target (`< urls.txt`) or the one word (`<urls.txt`).
+    let redirection = |j: usize| {
+        bare(j)
+            .and_then(|w| REDIRECTION.captures(w))
+            .map(|c| if c[1].is_empty() { 2 } else { 1 })
+    };
+    let mut j = x + 1;
+    while let Some(w) = bare(j) {
+        if let Some(n) = redirection(j) {
+            j += n;
+            continue;
+        }
+        j += 1;
+        if w.is_empty() {
+            // The halves of a quoted value split on its space (`-d ' '`).
+            continue;
+        }
+        if w == "--" {
+            break;
+        }
+        if let Some(long) = w.strip_prefix("--") {
+            j += usize::from(XARGS_VALUE_LONG.contains(&long));
+        } else if let Some(short) = w.strip_prefix('-') {
+            j += usize::from(takes_next(short, XARGS_VALUE_SHORT));
+        } else {
+            j -= 1;
+            break;
+        }
+    }
+    while let Some((_, short, long)) = bare(j).and_then(|w| {
+        let name = w.rsplit('/').next().unwrap_or(w);
+        PASS_THROUGH.iter().find(|(n, _, _)| *n == name)
+    }) {
+        j += 1;
+        while let Some(w) = bare(j) {
+            if let Some(n) = redirection(j) {
+                j += n;
+            } else if w == "--" {
+                j += 1;
+                break;
+            } else if let Some(l) = w.strip_prefix("--") {
+                j += 1 + usize::from(long.contains(&l));
+            } else if let Some(s) = w.strip_prefix('-') {
+                j += 1 + usize::from(takes_next(s, short));
+            } else if ENV_ASSIGNMENT.is_match(w) || DURATION.is_match(w) {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    (j < words.len()).then_some(j)
+}
+
+/// Does the short-option cluster `short` (the word without its `-`)
+/// end with an option of `takes` that takes the next word as its value,
+/// the way getopt reads `-rn 1` or `-oL`?
+fn takes_next(short: &str, takes: &str) -> bool {
+    short
+        .find(|c| takes.contains(c))
+        .is_some_and(|k| k + 1 == short.len())
+}
+
+static ENV_ASSIGNMENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*=").unwrap());
+static DURATION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[0-9]+(?:\.[0-9]+)?[smhd]?$").unwrap());
 
 /// The command without a trailing comment. Cutting too early only loses
 /// headers, which refuses; it never finds one.
@@ -1198,10 +1456,13 @@ fn aliases_of(text: &str) -> Vec<String> {
 /// `${NAME:=value}` / `${NAME=value}`.
 static ALIAS_BY_DEFAULT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*):?=([^}]*)\}").unwrap());
-/// `NAME=$(command -v …curl)`, `which` and `type -p` the same.
+/// `NAME=$(command -v …curl)`, `which` and `type -p` the same; in
+/// backticks, behind `--`, or inside the substitution that wraps the
+/// lookup (`NAME=$(readlink -f "$(command -v curl)")`) too (backlog
+/// 14c03e2f, N3 of review edcc4359: each gave no alias).
 static ALIAS_BY_LOOKUP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?:^|[\s;&|(])([A-Za-z_][A-Za-z0-9_]*)="?\$\(\s*(?:command\s+-v|which|type\s+-[pP])\s+\S*(?i:curl)"#,
+        r#"(?:^|[\s;&|(])([A-Za-z_][A-Za-z0-9_]*)="?(?:\$\(|`)[^)`]*?(?:command\s+-v|which|type\s+-[pP])\s+(?:--\s+)?\S*(?i:curl)"#,
     )
     .unwrap()
 });
@@ -1209,10 +1470,13 @@ static ALIAS_BY_LOOKUP: LazyLock<Regex> = LazyLock::new(|| {
 static ALIAS_BY_PRINTF: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:^|[\s;&|(])printf\s+-v\s+([A-Za-z_][A-Za-z0-9_]*)\s.*(?i:curl)").unwrap()
 });
-/// `read [-r …] NAME <<< …curl…`.
+/// `read [-r …] NAME <<< …curl…`, and `read NAME < <(…curl…)`, whose
+/// process substitution is on the same line (backlog 14c03e2f, N3).
 static ALIAS_BY_READ: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:^|[\s;&|(])read\s+(?:-\S+\s+)*([A-Za-z_][A-Za-z0-9_]*)\s*<<<.*(?i:curl)")
-        .unwrap()
+    Regex::new(
+        r"(?:^|[\s;&|(])read\s+(?:-\S+\s+)*([A-Za-z_][A-Za-z0-9_]*)\s*(?:<<<|<\s*<\().*(?i:curl)",
+    )
+    .unwrap()
 });
 
 /// A reader CALL, not a mention: at the start of the line, or behind
@@ -1720,13 +1984,92 @@ fn a_roster_entry_excuses_its_count_and_no_more() {
 /// flags in that file, up to its count, wherever it goes: after one of
 /// the three was deleted, a new `curl -s -m 5 "$BASE/api/jobs"` would
 /// have been excused as "a host's systemd-journal-gatewayd".
+///
+/// NOR A FLAG'S OWN VALUE (backlog 14c03e2f, N5 of review edcc4359):
+/// `-o /dev/null` and `-w '%{http_code}'` passed, and each names where
+/// curl writes or what it prints, not where it sends. The value of a
+/// header, a config or a user flag names the credential and counts.
+///
+/// A flag's value is every word of it: a quoted value that holds a space
+/// (`-w '%{http_code} %{time_total}'`) runs to its closing quote (N1 of
+/// review bac64bca, which measured its second half read as a
+/// destination).
 fn needle_names_more_than_curl_and_its_flags(needle: &str) -> bool {
-    needle.split_whitespace().any(|w| {
+    let words: Vec<&str> = needle.split_whitespace().collect();
+    let mut i = 0;
+    while let Some(w) = words.get(i) {
+        if takes_a_plain_value(w) {
+            i += 1 + value_words(&words[i + 1..]);
+            continue;
+        }
         let bare = w.trim_matches(['"', '\'']);
-        !is_curl_word(w, &[])
+        if !is_curl_word(w, &[])
             && !bare.starts_with('-')
             && !bare.is_empty()
             && !bare.chars().all(|c| c.is_ascii_digit())
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// How many of `words` one value spans: one, or, when the first opens a
+/// quote it does not close, every word up to the one that closes it.
+fn value_words(words: &[&str]) -> usize {
+    let Some(first) = words.first() else {
+        return 0;
+    };
+    let Some(quote) = first.chars().next().filter(|c| matches!(c, '\'' | '"')) else {
+        return 1;
+    };
+    if first.len() > 1 && first.ends_with(quote) {
+        return 1;
+    }
+    words[1..]
+        .iter()
+        .position(|w| w.ends_with(quote))
+        .map_or(words.len(), |k| k + 2)
+}
+
+/// curl's options whose value is the next word, read the way getopt
+/// reads a cluster (`-sSo /dev/null`). The credential ones — `-H`, `-K`,
+/// `-u`, `-U`, `-b`, `-E` — are left out: their value names what the
+/// request carries.
+const CURL_PLAIN_VALUE_SHORT: &str = "AcCdDeFmoPQrtTwxXyYz";
+const CURL_CREDENTIAL_VALUE_SHORT: &str = "bEHKuU";
+const CURL_PLAIN_VALUE_LONG: &[&str] = &[
+    "connect-timeout",
+    "data",
+    "data-binary",
+    "data-raw",
+    "data-urlencode",
+    "dump-header",
+    "form",
+    "max-time",
+    "output",
+    "request",
+    "retry",
+    "retry-delay",
+    "retry-max-time",
+    "upload-file",
+    "user-agent",
+    "write-out",
+];
+
+fn takes_a_plain_value(flag: &str) -> bool {
+    let bare = flag.trim_matches(['"', '\'']);
+    if let Some(long) = bare.strip_prefix("--") {
+        return CURL_PLAIN_VALUE_LONG.contains(&long);
+    }
+    bare.strip_prefix('-').is_some_and(|short| {
+        short
+            .char_indices()
+            .find(|(_, c)| {
+                CURL_PLAIN_VALUE_SHORT.contains(*c) || CURL_CREDENTIAL_VALUE_SHORT.contains(*c)
+            })
+            .is_some_and(|(k, c)| k + 1 == short.len() && CURL_PLAIN_VALUE_SHORT.contains(c))
     })
 }
 
@@ -1744,6 +2087,38 @@ fn every_roster_needle_names_a_destination_or_a_credential() {
     ));
     assert!(needle_names_more_than_curl_and_its_flags(
         "-H \"$FORGE_HDR\""
+    ));
+    // A flag's own value is no destination (backlog 14c03e2f, N5 of
+    // review edcc4359): these passed before.
+    assert!(!needle_names_more_than_curl_and_its_flags("-o /dev/null"));
+    assert!(!needle_names_more_than_curl_and_its_flags(
+        "-w '%{http_code}'"
+    ));
+    // Nor a quoted value that holds a space (N1 of review bac64bca).
+    assert!(!needle_names_more_than_curl_and_its_flags(
+        "-w '%{http_code} %{time_total}'"
+    ));
+    assert!(!needle_names_more_than_curl_and_its_flags(
+        "curl -sS -w \"%{http_code} %{size_download}\" -o /dev/null"
+    ));
+    assert!(needle_names_more_than_curl_and_its_flags(
+        "-w '%{http_code} x' \"$BASE/api\""
+    ));
+    assert!(!needle_names_more_than_curl_and_its_flags(
+        "curl -sSo /dev/null -X POST"
+    ));
+    assert!(!needle_names_more_than_curl_and_its_flags(
+        "--output \"$tmp\" --max-time 5"
+    ));
+    assert!(needle_names_more_than_curl_and_its_flags(
+        "-o \"$tmp\" -- \"$url\""
+    ));
+    assert!(needle_names_more_than_curl_and_its_flags("-K \"$cfg\""));
+    assert!(needle_names_more_than_curl_and_its_flags(
+        "-H \"Host: $site\""
+    ));
+    assert!(needle_names_more_than_curl_and_its_flags(
+        "curl -sSL \"${URL}\""
     ));
     for s in roster() {
         assert!(
@@ -1772,7 +2147,14 @@ fn every_roster_needle_names_a_destination_or_a_credential() {
 // that truly belongs in a unit line gets a roster here, written by the
 // car that needs it, with the reason.
 
-/// (refused `file:line: text`, unit files with at least one Exec line).
+/// (refused `file:line: text`, files with at least one unit Exec line).
+///
+/// A unit is read where it is written (backlog 14c03e2f, N4 of review
+/// edcc4359): a `.service` file, a `.service.in` template
+/// (infra/gcp/root-tree-units/), and the `Exec…=` lines of a unit a shell
+/// script writes from a heredoc (infra/nats/setup.sh writes
+/// nats-server.service so). In a shell file the per-call-site scan saw
+/// `ExecStart=/usr/bin/curl` as no curl word, for the `=`.
 fn unit_sends(root: &Path) -> (Vec<String>, usize) {
     let mut files = Vec::new();
     walk(&root.join("infra"), &mut files);
@@ -1781,30 +2163,48 @@ fn unit_sends(root: &Path) -> (Vec<String>, usize) {
     let mut refused = Vec::new();
     let mut units = 0;
     for f in files {
-        if f.extension().is_none_or(|x| x != "service") {
-            continue;
-        }
+        let name = f
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        let unit = name.ends_with(".service") || name.ends_with(".service.in");
         let Ok(text) = std::fs::read_to_string(&f) else {
             continue;
         };
+        if !unit && !is_shell(&f, &text) {
+            continue;
+        }
         let rel = f.strip_prefix(root).unwrap().to_string_lossy().into_owned();
         let mut has_exec = false;
         for (n, command) in commands(&text) {
             let line = command.trim_start();
-            if line.starts_with(';') || !line.starts_with("Exec") {
-                continue;
-            }
-            let Some((_, run)) = line.split_once('=') else {
-                continue;
+            // A unit key, `Exec…=`: in a shell file a line that merely
+            // opens with the letters is no unit line. A shell file may
+            // also write the line from a quoted string, one per `echo`
+            // or several per `printf` (F3a of review bac64bca).
+            let written = if unit {
+                Vec::new()
+            } else {
+                written_unit_lines(line)
             };
-            has_exec = true;
-            // systemd's own prefixes on the executable: `-`, `@`, `+`,
-            // `!`, `!!`, `:`.
-            let run = run
-                .trim_start()
-                .trim_start_matches(['-', '@', '+', '!', ':']);
-            if sends(&none, run) > 0 {
-                refused.push(format!("{rel}:{n}: {}", line.trim_end()));
+            let lines = if UNIT_EXEC_KEY.is_match(line) {
+                vec![line]
+            } else {
+                written
+            };
+            for unit_line in lines {
+                let Some((_, run)) = unit_line.split_once('=') else {
+                    continue;
+                };
+                has_exec = true;
+                // systemd's own prefixes on the executable: `-`, `@`,
+                // `+`, `!`, `!!`, `:`.
+                let run = run
+                    .trim_start()
+                    .trim_start_matches(['-', '@', '+', '!', ':']);
+                if sends(&none, run) > 0 {
+                    refused.push(format!("{rel}:{n}: {}", unit_line.trim_end()));
+                }
             }
         }
         units += usize::from(has_exec);
@@ -1812,12 +2212,45 @@ fn unit_sends(root: &Path) -> (Vec<String>, usize) {
     (refused, units)
 }
 
+static UNIT_EXEC_KEY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^Exec[A-Za-z]*\s*=").unwrap());
+
+/// A quoted string that opens with a unit's `Exec…=` key, to its closing
+/// quote: `echo "ExecStartPre=-…"`, `printf 'ExecStart=%s\n' …`.
+static QUOTED_UNIT_EXEC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#""(Exec[A-Za-z]*\s*=[^"]*)"|'(Exec[A-Za-z]*\s*=[^']*)'"#).unwrap()
+});
+
+/// Any quoted string, to its closing quote.
+static QUOTED_STRING: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""([^"]*)"|'([^']*)'"#).unwrap());
+
+/// The unit lines a shell command writes from quoted strings: each
+/// string, split on a `printf` / `echo -e` `\n`, keeping the pieces that
+/// are themselves `Exec…=` lines. Read twice — the strings that open
+/// with the key, and every string — so a string that opens with its
+/// section (`'[Service]\nExecStart=…'`, N1 of review bc7255d4) is read,
+/// and a stray quote earlier on the line (`it's`) still cannot swallow a
+/// string the first reading finds. A line both readings find is one.
+fn written_unit_lines(command: &str) -> Vec<&str> {
+    let mut lines: Vec<&str> = QUOTED_UNIT_EXEC
+        .captures_iter(command)
+        .chain(QUOTED_STRING.captures_iter(command))
+        .filter_map(|c| c.get(1).or_else(|| c.get(2)))
+        .flat_map(|m| m.as_str().split("\\n"))
+        .filter(|l| UNIT_EXEC_KEY.is_match(l))
+        .collect();
+    lines.sort_by_key(|l| l.as_ptr().addr());
+    lines.dedup_by_key(|l| l.as_ptr().addr());
+    lines
+}
+
 #[test]
 fn no_unit_runs_curl_in_its_own_exec_line() {
     let (refused, units) = unit_sends(&repo_root());
     assert!(
         units >= 10,
-        "the unit scan found {units} unit files with an Exec line, fewer than ten — it has \
+        "the unit scan found {units} files with a unit Exec line, fewer than ten — it has \
          stopped seeing the tree, and a scanner that sees nothing passes everything"
     );
     assert!(
@@ -1885,6 +2318,87 @@ fn a_unit_that_runs_curl_is_refused() {
     assert_eq!(refused.len(), 4, "{refused:#?}");
 }
 
+/// A unit a script writes, and a unit template, are units too (backlog
+/// 14c03e2f, N4 of review edcc4359): infra/nats/setup.sh writes
+/// nats-server.service from a heredoc, and infra/gcp/root-tree-units/
+/// holds `.service.in` files, and the scan above read neither.
+#[test]
+fn a_unit_a_script_writes_that_runs_curl_is_refused() {
+    let root = boss_testing::scratch_dir("unit-sends-written");
+    let dir = root.join("infra/forge");
+    std::fs::create_dir_all(&dir).unwrap();
+    let cases: &[(&str, &str, usize)] = &[
+        (
+            "writes-a-unit.sh",
+            "#!/bin/bash\nsudo tee /etc/systemd/system/x.service >/dev/null <<EOF\n[Service]\n\
+             ExecStart=/usr/bin/curl -fsS http://127.0.0.1:7900/api/jobs\nEOF\n",
+            1,
+        ),
+        (
+            "writes-a-quiet-unit.sh",
+            "#!/bin/bash\ncat > \"$UNIT\" <<'EOF'\n[Service]\n\
+             ExecStart=${INSTALL_PATH} -c /etc/nats-server.conf\nEOF\n",
+            0,
+        ),
+        (
+            "x.service.in",
+            "[Service]\nExecStartPre=-/usr/bin/curl -fsS \"@SOR@/api/x\"\n",
+            1,
+        ),
+        // Written line by line rather than from a heredoc (F3a of review
+        // bac64bca): infra/forge/probe-account.sh and
+        // infra/ops/install-ops-runner.sh write units this way today.
+        (
+            "echoes-a-unit.sh",
+            "#!/bin/bash\n{\n    echo \"[Service]\"\n\
+             \x20   echo \"ExecStartPre=-/usr/bin/curl -fsS http://127.0.0.1:7900/api/jobs\"\n\
+             } > x.service\n",
+            1,
+        ),
+        (
+            "printfs-a-unit.sh",
+            "#!/bin/bash\nprintf 'ExecStart=\\nExecStart=/usr/bin/curl -fsS %s\\n' \"$U\" > x.conf\n",
+            1,
+        ),
+        (
+            "printfs-a-quiet-unit.sh",
+            "#!/bin/bash\nprintf 'ExecStart=\\nExecStart=%s/infra/ops/ops-runner.sh\\n' \"$REPO\"\n\
+             echo \"ExecStopPost=-$LIBEXEC/probe-account reap\"\n",
+            0,
+        ),
+        // A string that opens with its section and carries the Exec line
+        // after a `\n` (N1 of review bc7255d4): the shape of
+        // infra/ops/install-ops-runner.sh:462, read as no unit before.
+        (
+            "printfs-a-whole-unit.sh",
+            "#!/bin/bash\nprintf '[Service]\\nType=oneshot\\nExecStart=/usr/bin/curl -fsS %s\\n' \"$U\" > x.service\n",
+            1,
+        ),
+        (
+            "echoes-a-whole-unit.sh",
+            "#!/bin/bash\necho -e \"[Unit]\\nDescription=x\\n[Service]\\nExecStart=/usr/bin/curl -fsS http://x\" > x.service\n",
+            1,
+        ),
+        (
+            "printfs-a-quiet-whole-unit.sh",
+            "#!/bin/bash\nprintf '[Service]\\nExecStart=%s/infra/ops/ops-runner-wake.sh\\n' \"$REPO\" > x.service\n",
+            0,
+        ),
+    ];
+    for (name, body, _) in cases {
+        boss_testing::write_file(&dir.join(name), body);
+    }
+    let (refused, units) = unit_sends(&root);
+    assert_eq!(units, cases.len(), "{refused:#?}");
+    for (name, _, want) in cases {
+        let got = refused
+            .iter()
+            .filter(|l| l.starts_with(&format!("infra/forge/{name}:")))
+            .count();
+        assert_eq!(got, *want, "{name}: refused {got} time(s): {refused:#?}");
+    }
+}
+
 #[test]
 fn the_per_site_matchers_read_a_command_not_a_line() {
     assert!(is_curl_word("curl", &[]));
@@ -1944,6 +2458,93 @@ fn the_per_site_matchers_read_a_command_not_a_line() {
     assert_eq!(sends(&none, "echo \"$u\" | xargs -r curl -fsS"), 1);
     assert_eq!(sends(&none, "find . -print0 | xargs -0 grep -l curl"), 0);
     assert_eq!(sends(&none, "for tool in jq xargs curl; do :; done"), 0);
+    // And followed as far as xargs goes (backlog 14c03e2f, N1 of review
+    // edcc4359): each of these measured sends=0 before.
+    for shape in [
+        "out=$(echo \"$u\" | xargs curl)",
+        "echo \"$u\" | xargs curl; echo done",
+        "echo \"$u\" | xargs -I % curl %",
+        "echo \"$u\" | xargs -I URL curl URL",
+        "echo \"$u\" | xargs -d '\\n' curl",
+        "echo \"$u\" | xargs -d ' ' curl",
+        "echo \"$u\" | xargs -a list.txt curl",
+        "echo \"$u\" | xargs --arg-file list.txt curl",
+        "echo \"$u\" | xargs -0rn 1 curl",
+        "echo \"$u\" | xargs -- curl",
+        "echo \"$u\" | xargs env curl",
+        "echo \"$u\" | xargs env -i A=1 /usr/bin/curl",
+        "echo \"$u\" | xargs -n 1 timeout 5s nice -n 10 curl",
+        "echo \"$u\" | xargs curl -fsS",
+        "echo \"$u\" |xargs curl",
+    ] {
+        assert_eq!(sends(&none, shape), 1, "{shape}");
+    }
+    // An xargs behind whatever runs it is still a command (backlog
+    // 14c03e2f, F1 of review bac64bca): each gave 1 before this car's
+    // first commit, and 0 at its head 3100369c. And `--max-lines` takes
+    // its value only inline (F2), and a pass-through's own option takes
+    // one too (F3b): `-s KILL`, `-u HOME`, `-u boss`.
+    for shape in [
+        "echo \"$u\" | nohup xargs curl",
+        "echo \"$u\" | LC_ALL=C xargs curl",
+        "echo \"$u\" | sudo -u boss xargs curl",
+        "echo \"$u\" | env xargs curl",
+        "echo \"$u\" | timeout 60 xargs curl",
+        "< urls.txt xargs curl",
+        "<urls.txt xargs curl",
+        "echo \"$u\" | stdbuf -oL xargs curl",
+        "echo \"$u\" | command xargs curl",
+        "echo \"$u\" | exec xargs curl",
+        "if xargs curl < urls.txt; then :; fi",
+        "while read -r u; do echo \"$u\" | nohup xargs curl; done",
+        "out=`echo \"$u\" | xargs curl`",
+        "echo u | xargs --max-lines curl",
+        "echo \"$u\" | xargs timeout -s KILL 5 curl",
+        "echo \"$u\" | xargs env -u HOME curl",
+        "echo \"$u\" | xargs sudo -u boss curl",
+        "echo \"$u\" | xargs <urls.txt curl",
+        "echo \"$u\" | \\xargs curl",
+        "echo \"$u\" | /usr/bin/xargs -r curl",
+    ] {
+        assert_eq!(sends(&none, shape), 1, "{shape}");
+    }
+    // An xargs behind a separator with no space before it opens a
+    // command all the same (backlog 14c03e2f, B1 of review bc7255d4):
+    // the first six gave 1 at the merge-base and 0 at af057e48, which
+    // walked `"$u"|xargs` back to its `echo`; the last two gave 0 at
+    // every version.
+    for shape in [
+        "echo \"$u\"|xargs curl",
+        "echo $u|xargs curl",
+        "printf '%s\\n' \"$u\"|xargs curl",
+        "echo \"$u\"|nohup xargs curl",
+        "echo hi;xargs curl < f",
+        "echo hi&&xargs curl < f",
+        "out=$(echo \"$u\"|xargs curl)",
+        "echo \"$u\" 2>&1|xargs curl",
+    ] {
+        assert_eq!(sends(&none, shape), 1, "{shape}");
+    }
+    // xargs as a word, not a command, still runs nothing.
+    assert_eq!(sends(&none, "echo xargs curl;"), 0);
+    assert_eq!(sends(&none, "printf '%s\\n' xargs curl"), 0);
+    assert_eq!(sends(&none, "for tool in jq xargs curl"), 0);
+    assert_eq!(
+        sends(&none, "if true; then for t in xargs curl; do :; done; fi"),
+        0
+    );
+    assert_eq!(sends(&none, "find . | xargs -I % grep -l curl %"), 0);
+    // A default ends at its brace (N2a): the path after it is no curl.
+    assert_eq!(sends(&none, "cat \"${TMPDIR:-/tmp}/curl.err\" \"$x\""), 0);
+    // The lookup spellings a reader expects to hold (N3).
+    assert_eq!(aliases_of("api=`command -v curl`\n"), vec!["api"]);
+    assert_eq!(aliases_of("api=\"$(command -v -- curl)\"\n"), vec!["api"]);
+    assert_eq!(
+        aliases_of("api=$(readlink -f \"$(command -v curl)\")\n"),
+        vec!["api"]
+    );
+    assert_eq!(aliases_of("read -r api < <(echo curl)\n"), vec!["api"]);
+    assert!(aliases_of("api=$(command -v jq)\nread -r x < <(echo jq)\n").is_empty());
     // Shell by extension, with no `#!` line.
     assert!(is_shell(Path::new("infra/lib/x.bash"), "f() { :; }\n"));
     assert!(is_shell(Path::new("infra/lib/x.inc"), "f() { :; }\n"));
@@ -1986,7 +2587,8 @@ fn the_per_site_matchers_read_a_command_not_a_line() {
 // command that RUNS one of them — `bash <it>`, `sh <it>`, or <it> as the
 // command word, named literally or through a variable this file assigns
 // its path — must hand it the read in that same command:
-// `BOSS_LINT_SOR_HANDED_URL=…` (with `_CODE` and `_BODY`), which
+// `BOSS_LINT_SOR_HANDED_URL=…` with `_CODE` and `_BODY`, each given a
+// value that is not empty (`hands_the_read`, backlog 37ac46f4), which
 // lint_sor_read answers from without a request, and which the script
 // reads itself, stamped. A file that holds no token sends the same
 // request either way and is not judged here.
@@ -1997,11 +2599,44 @@ fn the_per_site_matchers_read_a_command_not_a_line() {
 // as BOSS_EDIT_LEVEL_ANSWER, backlog 934ccad1); and a stamping file that
 // exports the handed variables once and runs the lint later — written
 // per command on purpose, so the hand-over is read where the lint runs.
+// And a script that holds the token only through a library it sources,
+// never calling `machine_token_header` in its own lines, is not judged
+// at all (review f11aa430 N2; no such script in the tree on 2026-11-27).
 
 /// The helper a lint reads the record through.
 const LINT_READ_LIB: &str = "lib/sor-read.sh";
-/// The hand-over lint_sor_read answers from without a request.
-const HANDED_READ: &str = "BOSS_LINT_SOR_HANDED_URL=";
+/// The hand-over lint_sor_read answers from without a request: all
+/// three, each given a value on the command that runs the lint.
+const HANDED_READ: [&str; 3] = [
+    "BOSS_LINT_SOR_HANDED_URL",
+    "BOSS_LINT_SOR_HANDED_CODE",
+    "BOSS_LINT_SOR_HANDED_BODY",
+];
+
+static HANDED_ASSIGNMENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:^|[\s;(])(BOSS_LINT_SOR_HANDED_[A-Z]+)=(\S*)").unwrap());
+
+/// Does this command hand its lint the whole read? THE PRESENCE OF THE
+/// NAME IS NOT A HAND-OVER (backlog 37ac46f4, review f11aa430 N1): until
+/// then this judged only that `BOSS_LINT_SOR_HANDED_URL=` stood on the
+/// command, and lint_sor_read reads an empty URL as nothing handed in —
+/// so `BOSS_LINT_SOR_HANDED_URL="" bash "$REPO/$PLINT"` on
+/// registry-drift.sh passed 20/20 while the lint read bare. Each of the
+/// three must carry a value that is not empty quotes. A variable that
+/// expands empty at run time cannot be judged here; with the code or
+/// the body set beside it, lint_sor_read refuses that half-made
+/// hand-over itself, which is why all three are required.
+fn hands_the_read(command: &str) -> bool {
+    let given: Vec<(String, String)> = HANDED_ASSIGNMENT
+        .captures_iter(before_comment(command))
+        .map(|c| (c[1].to_string(), c[2].replace(['"', '\''], "")))
+        .collect();
+    HANDED_READ.iter().all(|name| {
+        given
+            .iter()
+            .any(|(n, value)| n == name && !value.is_empty())
+    })
+}
 
 /// The basenames of the lints that send a request of their own.
 fn record_reading_lints(root: &Path) -> Vec<String> {
@@ -2110,7 +2745,7 @@ fn unhanded_lint_runs(root: &Path) -> (Vec<String>, usize) {
                 continue;
             }
             runs += 1;
-            if !before_comment(&command).contains(HANDED_READ) {
+            if !hands_the_read(&command) {
                 let shown = command.split_whitespace().collect::<Vec<_>>().join(" ");
                 refused.push(format!("{rel}:{n}: {shown}"));
             }
@@ -2198,6 +2833,42 @@ fn an_unhanded_lint_run_is_refused_however_it_is_spelled() {
             stamps,
             "LINT=infra/lint/the-live-x.sh\nBOSS_LINT_SOR_HANDED_URL=\"$B/api/x\" BOSS_LINT_SOR_HANDED_CODE=\"$c\" \\\n    BOSS_LINT_SOR_HANDED_BODY=\"$t/x.json\" bash \"$LINT\" --require-live\n",
             0,
+        ),
+        // An empty URL is no hand-over: lint_sor_read reads for itself,
+        // tokenless (backlog 37ac46f4, review f11aa430 N1 — this spelling
+        // on registry-drift.sh passed the pin 20/20).
+        (
+            "handed-an-empty-url.sh",
+            stamps,
+            "PLINT=infra/lint/the-live-x.sh\nBOSS_LINT_SOR_HANDED_URL=\"\" BOSS_LINT_SOR_HANDED_CODE=\"$c\" \\\n    BOSS_LINT_SOR_HANDED_BODY=\"$t/x.json\" bash \"$REPO/$PLINT\"\n",
+            1,
+        ),
+        (
+            "handed-a-bare-url.sh",
+            stamps,
+            "BOSS_LINT_SOR_HANDED_URL= BOSS_LINT_SOR_HANDED_CODE=200 BOSS_LINT_SOR_HANDED_BODY=x.json \\\n    bash infra/lint/the-live-x.sh\n",
+            1,
+        ),
+        (
+            "handed-single-quoted-nothing.sh",
+            stamps,
+            "BOSS_LINT_SOR_HANDED_URL='' BOSS_LINT_SOR_HANDED_CODE=200 BOSS_LINT_SOR_HANDED_BODY=x.json \\\n    bash infra/lint/the-live-x.sh\n",
+            1,
+        ),
+        // The URL alone is half a hand-over: with no code or body set, a
+        // URL that expands empty at run time is indistinguishable from
+        // nothing handed in, so the lint could not refuse it.
+        (
+            "handed-the-url-alone.sh",
+            stamps,
+            "BOSS_LINT_SOR_HANDED_URL=\"$u\" bash infra/lint/the-live-x.sh\n",
+            1,
+        ),
+        (
+            "handed-an-empty-code.sh",
+            stamps,
+            "BOSS_LINT_SOR_HANDED_URL=\"$u\" BOSS_LINT_SOR_HANDED_CODE= BOSS_LINT_SOR_HANDED_BODY=x.json \\\n    bash infra/lint/the-live-x.sh\n",
+            1,
         ),
         (
             "handed-only-in-a-comment.sh",
@@ -2502,11 +3173,7 @@ fn curlrc_reads(root: &Path) -> (Vec<String>, usize) {
             }
             let words: Vec<&str> = command.split_whitespace().collect();
             for i in 0..words.len() {
-                let runs = is_curl_word(words[i], &reader.aliases)
-                    && (words.get(i + 1).is_some_and(|next| {
-                        next.starts_with(['-', '"', '$', '@', '\'']) || next.starts_with("http")
-                    }) || xargs_runs(&words, i));
-                if !runs || in_prose(&words, i) {
+                if !runs_curl(&words, i, &reader.aliases) || in_prose(&words, i) {
                     continue;
                 }
                 let name = word_name(words[i]);

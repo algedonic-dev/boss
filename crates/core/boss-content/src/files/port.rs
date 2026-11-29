@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::files::error::FileError;
-use crate::files::types::{FileRef, FileRefDraft, ResourceRef};
+use crate::files::types::{FilePin, FileRef, FileRefDraft, PinOutcome, ResourceRef};
 
 /// Metadata persistence — the `file_refs` table behind a trait.
 ///
@@ -60,6 +60,9 @@ pub trait FileRepository: Send + Sync {
     /// (`{file_id, target_kind, target_id, deleted_by, deleted_at}`)
     /// in-tx — and ONLY when this call actually flipped the row, so
     /// a repeat soft-delete records no duplicate event.
+    /// A pinned row refuses with `Conflict(types::pinned_refusal)` and
+    /// stays live (design 6ab85352 car 3): evidence bytes are never
+    /// detached.
     async fn soft_delete(
         &self,
         id: Uuid,
@@ -67,6 +70,23 @@ pub trait FileRepository: Send + Sync {
         deleted_by: &str,
         stamp: &EventStamp,
     ) -> Result<(), FileError>;
+
+    /// Pin a live row as evidence a packet's metadata references
+    /// (design 6ab85352 car 3, backlog 4f8783fb). Pins are permanent:
+    /// the first pin is kept, and pinning a pinned row answers
+    /// `AlreadyPinned` with the row as it stands and writes nothing.
+    /// Refuses, writing nothing: an unknown id as `NotFound`, a
+    /// detached row as `Conflict(types::detached_pin_refusal)`, and a
+    /// pin naming no packet or key as `Validation`.
+    /// OUTBOX: records `content.file.pinned`
+    /// (`{file_id, sha256, packet, key, pinned_by, pinned_at}`) in-tx,
+    /// and only when this call pinned the row.
+    async fn pin(
+        &self,
+        id: Uuid,
+        pin: FilePin,
+        stamp: &EventStamp,
+    ) -> Result<PinOutcome, FileError>;
 }
 
 /// Object-storage interface — the bytes layer behind a trait.

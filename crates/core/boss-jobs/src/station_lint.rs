@@ -46,12 +46,13 @@
 //!   reader once refused the whole floor over it (backlog 1bb8c479).
 //! - **A tree row that cannot stand in the tree** (T2 of design 4b27a65a,
 //!   backlog 3f58c823). A tree field — `parent`, `mode`, `capacity`,
-//!   `machines`, `allocation` — on a row with no `id` places nothing; an
+//!   `allocation` — on a row with no `id` places nothing; an
 //!   id or parent that is blank names nothing; a row that is its own
 //!   parent is a one-element cycle; a tree row declares its mode; seats
 //!   are at least one, and on equipment they are its bays (the two
-//!   fields say one thing until `bays` retires); a machine is an
-//!   automation, named once. Whether the parent exists, the tree has one
+//!   fields say one thing until `bays` retires). A station's machines
+//!   are no field of its row: they are the automation rows that name it
+//!   (backlog 096a4354). Whether the parent exists, the tree has one
 //!   root and the allocations fit needs the other rows, and is
 //!   [`crate::station_tree::validate_station_tree`]'s question.
 //! - **A placement that cannot be drawn** (backlog e3a927c3). An empty
@@ -460,7 +461,6 @@ fn check_tree_fields(spec: &StationSpec, errs: &mut Vec<StationLintError>) {
                 ("parent", spec.parent.is_some()),
                 ("mode", spec.mode.is_some()),
                 ("capacity", spec.capacity.is_some()),
-                ("machines", !spec.machines.is_empty()),
                 ("allocation", !spec.allocation.is_empty()),
             ]
             .into_iter()
@@ -511,21 +511,6 @@ fn check_tree_fields(spec: &StationSpec, errs: &mut Vec<StationLintError>) {
                     "declares capacity {capacity} and bays {bays}; on equipment they are one \
                      number until `bays` retires"
                 ),
-            ));
-        }
-    }
-    for (at, machine) in spec.machines.iter().enumerate() {
-        if !is_automation_id(machine) {
-            errs.push(err(
-                spec,
-                "machines",
-                format!("`{machine}` is not an automation id (`automation:<slug>`)"),
-            ));
-        } else if spec.machines[..at].contains(machine) {
-            errs.push(err(
-                spec,
-                "machines",
-                format!("names machine `{machine}` more than once"),
             ));
         }
     }
@@ -930,7 +915,6 @@ mod tests {
         spec.parent = Some("2d0f4c1e-0000-4000-8000-000000000000".into());
         spec.mode = Some(crate::stations::StationMode::Standing);
         spec.capacity = Some(1);
-        spec.machines = vec!["automation:train-conductor".into()];
         spec.allocation
             .insert("host:w-1".into(), crate::resources::Quantity::from(1_u64));
         spec
@@ -948,10 +932,7 @@ mod tests {
         let errs = validate_station(&spec);
         let mut fields = reasons(&errs);
         fields.sort();
-        assert_eq!(
-            fields,
-            vec!["allocation", "capacity", "machines", "mode", "parent"]
-        );
+        assert_eq!(fields, vec!["allocation", "capacity", "mode", "parent"]);
         // No tree field and no id: outside the tree, and viable.
         assert_eq!(validate_station(&equipment()), Vec::new());
     }
@@ -971,14 +952,6 @@ mod tests {
                 }),
             ),
             ("capacity", Box::new(|s| s.capacity = Some(2))),
-            (
-                "machines",
-                Box::new(|s| s.machines = vec!["gate-runner".into()]),
-            ),
-            (
-                "machines",
-                Box::new(|s| s.machines = vec!["automation:a".into(), "automation:a".into()]),
-            ),
         ];
         for (field, edit) in cases {
             let mut spec = tree_row();

@@ -57,7 +57,7 @@
 //! event in the log, carrying the entry whole, so an entry that ages out
 //! of the packet is still on the record.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use boss_jobs::conditional_metadata::{Command, Expected, Receipt};
 use serde_json::{Value, json};
 
@@ -154,6 +154,68 @@ pub(crate) fn requested(
         }
     }
     Ok(class)
+}
+
+/// Require filing evidence before the CLI opens an item or joins an open class.
+/// A complete filing needs no roster read. An incomplete filing needs one to
+/// distinguish a registered agent or alias from a person or an automaton.
+pub(crate) async fn check_registered_filing_evidence(
+    wire: &crate::steps::Wire,
+    owner: &str,
+    kind: &str,
+    lane: Option<&str>,
+    class: Option<&str>,
+    area: Option<&str>,
+    md: &Option<Value>,
+) -> Result<()> {
+    let Some(lane) = lane.and_then(InputChannel::parse).filter(|lane| {
+        kind == "backlog-item"
+            && (CLASS_IS_REQUIRED_OF.contains(lane)
+                || matches!(
+                    lane,
+                    InputChannel::PipelineFailure | InputChannel::Telemetry
+                ))
+    }) else {
+        return Ok(());
+    };
+    let missing = if class.is_none() {
+        "--defect-class <class>"
+    } else {
+        let area = area.or_else(|| md.as_ref()?.get(crate::item_source::AREA_KEY)?.as_str());
+        match crate::item_source::area(area, md) {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => "--area <area>",
+            Err(_) => "--area <area> (lowercase letters, digits, - and / only)",
+        }
+    };
+    let roster = wire
+        .call(reqwest::Method::GET, "/api/agents", None)
+        .await
+        .context("reading the agents registry to check filing evidence")?
+        .context("the agents registry answered no JSON body")?;
+    let rows = roster
+        .get("data")
+        .and_then(Value::as_array)
+        .context("the agents registry answered no rows")?;
+    ensure!(
+        !rows.is_empty()
+            && roster.get("total").and_then(Value::as_u64) == Some(rows.len() as u64)
+            && rows.iter().all(|row| {
+                row.get("id").and_then(Value::as_str).is_some()
+                    && row
+                        .get("aliases")
+                        .and_then(Value::as_array)
+                        .is_some_and(|aliases| aliases.iter().all(Value::is_string))
+            }),
+        "an empty or incomplete agents registry cannot identify the filer"
+    );
+    if crate::factory::spellings(&roster, owner).is_some() {
+        bail!(
+            "a {} backlog item filed by a registered agent requires {missing}",
+            lane.label()
+        );
+    }
+    Ok(())
 }
 
 /// The read that finds a class's open items.

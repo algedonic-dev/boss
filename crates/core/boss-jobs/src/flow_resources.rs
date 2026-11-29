@@ -89,23 +89,11 @@ pub struct Claim {
     pub lease_until: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-/// The newest acquisition version a reader accepts: 3 records where each
+/// The acquisition version every claim door writes: 3 records where each
 /// allocation was drawn — the claim station's line, and of each amount
 /// the part its own reservation held and the part borrowed above it
 /// (backlog 30c1efe8). Versions 1 and 2 still replay and validate.
 pub const CLAIM_VERSION: u32 = 3;
-
-/// The acquisition version every claim door WRITES — still 2, a version
-/// below what readers accept, so READERS GO FIRST (review 6fdc1391 P1):
-/// a version-3 token persisted by a new replica would be unreadable to
-/// an old one's release, identity binding, expiry and replay, whose
-/// `Claim` reader refuses version 3 and whose `Demand` and `Allocation`
-/// deny the new fields — during a rolling deploy and after a rollback
-/// alike. This car ships the version-3 reader; the claim door writes
-/// version 3 only in the car after it, once every reader in the estate
-/// is this one (backlog 30c1efe8). Held equal to what the old reader
-/// accepts by `a_written_claim_is_read_by_the_reader_before_version_three`.
-pub const WRITTEN_CLAIM_VERSION: u32 = 2;
 
 impl Claim {
     /// The name of the station whose line this claim's draw on `pool`
@@ -371,6 +359,32 @@ pub(crate) fn state_events(
     Ok(result)
 }
 
+pub(crate) fn claim_state_events(
+    events: &[boss_core::event::Event],
+    step: &boss_core::job::Step,
+    stamp: &boss_core::publisher::EventStamp,
+    billed: bool,
+    intent: Option<crate::recovery_hold::ClaimIntent>,
+) -> Result<Vec<boss_core::event::Event>, crate::port::JobsError> {
+    use crate::port::JobsError;
+
+    if !billed && intent.is_none() {
+        return Ok(events.to_vec());
+    }
+    let mut facts = state_events(events, step, stamp)?;
+    if let Some(intent) = intent {
+        for fact in facts
+            .iter_mut()
+            .filter(|fact| fact.kind == crate::events::STEP_UPDATED)
+        {
+            crate::events::set_claim_fact_intent(&mut fact.payload, intent)
+                .map_err(|e| JobsError::Storage(e.to_string()))?;
+            crate::packet_budget::admit(fact, true).map_err(JobsError::OverBudget)?;
+        }
+    }
+    Ok(facts)
+}
+
 /// The step metadata key a refused claim leaves its wait under.
 pub const WAITING_KEY: &str = "waiting_on";
 /// Set inside a waiting step's `waiting_on` by the re-offer rule when its
@@ -514,8 +528,53 @@ pub(crate) fn refused_step(
         );
     let invalidated = crate::events::void_stamps_if_moved(stamp, &step.shape_hash(), &mut refused);
     let mut facts=vec![stamp.event(crate::events::STEP_UPDATED,serde_json::json!(refused)),stamp.event(REFUSED,serde_json::json!({"job_id":step.job_id,"step_id":step.id,"reason":reason,"step":refused}))];
+    // A refusal carries the decision it refused, line and all (review
+    // 7f932036 P2): one the bus could never carry is not recorded at all,
+    // and the door answers the bound's refusal instead.
+    for fact in &facts {
+        crate::packet_budget::admit(fact, false).map_err(crate::port::JobsError::OverBudget)?;
+    }
     facts.extend(invalidated);
     Ok((refused, facts))
+}
+
+/// THE CLAIM IS JUDGED AGAINST THE PACKET BUDGET BEFORE ANYTHING IS
+/// WRITTEN (review 7f932036 P2, item bf2310ed). Every claim door calls it
+/// with the claim it planned and the step it planned it for, before any
+/// resource, step or audit write: the adapters' `prepare` and
+/// `reserve_flow_vector_in_tx`, which every direct and native claim path
+/// goes through. What it judges is the claim's largest fact,
+/// `jobs.step.reserved` — the claim, and the step carrying it as its
+/// token — measured by the outbox's own encoder, as a write that GROWS
+/// the packet: at or past [`crate::packet_budget::BUDGET`] it is refused,
+/// so the step's own state event (a subset of it) stays under the bound.
+/// The release that later carries the same claim is NOT bounded by this
+/// (review 87c07f9c N1): the step may grow through the merge door while
+/// the claim runs, and the release carries step and claim together. Only
+/// a claim near half the budget, on a line hundreds of stations deep,
+/// could reach the bound that way; it is disclosed, not judged here.
+/// The refusal is the packet budget's, 413 at the door, and nothing is
+/// written; the decision evidence is never truncated to fit. The claim's
+/// own status move and assignee add a few dozen bytes the reserve holds.
+pub(crate) fn admit_claim(
+    claim: &Claim,
+    step: &boss_core::job::Step,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), crate::port::JobsError> {
+    let mut carried = step.clone();
+    let metadata = carried
+        .metadata
+        .as_object_mut()
+        .ok_or_else(|| crate::port::JobsError::Storage("step metadata is not an object".into()))?;
+    metadata.insert(TOKEN_KEY.into(), serde_json::json!(claim));
+    metadata.remove(WAITING_KEY);
+    let fact = boss_core::event::Event::new(
+        "jobs",
+        RESERVED,
+        serde_json::json!({"job_id":step.job_id,"step_id":step.id,"claim":claim,"step":carried}),
+        now,
+    );
+    crate::packet_budget::admit(&fact, true).map_err(crate::port::JobsError::OverBudget)
 }
 
 pub(crate) fn reserved_event(
@@ -891,16 +950,9 @@ impl Share {
 // and the tree is admissible while every borrowed(T) is within T's limit
 // and the root borrows nothing. That is order-free — a release never makes
 // it worse — so admission asks only whether ONE more claim keeps it so.
-// The host shares of backlog 5608c1a2 (`floating_shares`, a run's vCPU
-// bounded by its owner's floating) are this rule at engineering, with
+// The host shares of backlog 5608c1a2 (once `floating_shares`, a run's
+// vCPU bounded by its owner's floating) are this rule at engineering, with
 // engineering borrowing none of host:w-1 (`borrow_limit` 0 on its row).
-//
-// READERS GO FIRST (review 6fdc1391 P1). This is the rule a version-3
-// token records and every reader re-derives ([`Claim::validate`] through
-// [`plan`]); the claim door still WRITES version 2
-// ([`WRITTEN_CLAIM_VERSION`]) and judges by the owner's share, so a
-// replica that predates this reader never meets a token it cannot read.
-// The car after this one writes version 3 on the line.
 
 /// One station's book of one pool, as a claim read it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -922,6 +974,13 @@ pub struct Level {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub borrow_limit: Option<Amount>,
 }
+
+/// The most children's reservations a level a claim RECORDS names (review
+/// 7f932036 P2, item bf2310ed): the station standing next on the claim's
+/// own line first, then the largest; the rest are summed into one entry.
+/// Eight keeps every level of Algedonic's tree whole (no station has more
+/// than seven children).
+pub const NAMED_RESERVATIONS: usize = 8;
 
 fn less(a: &Amount, b: &Amount) -> Amount {
     a.checked_sub(b).unwrap_or_else(|_| Amount::zero())
@@ -1069,13 +1128,52 @@ pub fn line_levels(
     }
     let mut all = books(stations, pool, capacity, draws)?;
     line.iter()
-        .map(|row| {
-            all.iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let level = all
+                .iter()
                 .position(|l| l.station == row.name)
                 .map(|i| all.swap_remove(i))
-                .ok_or_else(|| format!("station {} stands outside the tree's books", row.name))
+                .ok_or_else(|| format!("station {} stands outside the tree's books", row.name))?;
+            let next = i.checked_sub(1).map(|below| line[below].name.as_str());
+            witness(level, next)
         })
         .collect()
+}
+
+/// A level as a claim RECORDS it (review 7f932036 P2, item bf2310ed): at
+/// most [`NAMED_RESERVATIONS`] children's reservations by name — `next`,
+/// the station below it on the claim's own line, first, then the largest,
+/// a tie by name — and the rest summed into one entry named for how many
+/// it holds. The decision reads a level's children only through their sum
+/// ([`Level::floating`]), so the witness floats exactly what the whole map
+/// floated: the token re-decides to the same allocations on validation,
+/// and the claim's size no longer grows with the tree's width. Before it,
+/// 4,000 zero-reservation siblings under the root made a 1,037,460-byte
+/// step and a 2,074,986-byte fact. A level no wider than the bound is
+/// recorded whole, as it always was.
+fn witness(level: Level, next: Option<&str>) -> Result<Level, String> {
+    if level.reserved.len() <= NAMED_RESERVATIONS {
+        return Ok(level);
+    }
+    let mut named: Vec<(String, Amount)> = level.reserved.into_iter().collect();
+    named.sort_by(|(a, x), (b, y)| {
+        (Some(b.as_str()) == next)
+            .cmp(&(Some(a.as_str()) == next))
+            .then_with(|| y.cmp(x))
+            .then_with(|| a.cmp(b))
+    });
+    let rest = named.split_off(NAMED_RESERVATIONS - 1);
+    let others = format!("{} other stations", rest.len());
+    let mut sum = Amount::sum(rest.iter().map(|(_, amount)| amount))?;
+    let mut reserved: std::collections::BTreeMap<String, Amount> = named.into_iter().collect();
+    // A station that happens to bear the summary's name keeps its amount
+    // in the one entry: the sum, not the names, is the decision's.
+    if let Some(same) = reserved.remove(&others) {
+        sum = sum.checked_add(&same)?;
+    }
+    reserved.insert(others, sum);
+    Ok(Level { reserved, ..level })
 }
 
 /// THE ONE ADMISSION RULE. A claim of `amount` standing at the first of
@@ -1119,39 +1217,95 @@ fn walk(levels: &[Level], amount: &Amount) -> Result<Amount, Option<usize>> {
     Err(None)
 }
 
-/// The floating share of every host pool the station whose `id` is
-/// `owner` allocates — the station that owns the run's protocol, so the
-/// one whose capacity executes it (agent-run names engineering). Ordered
-/// by pool name; empty when no tree row has that id or it holds no host.
-pub fn floating_shares(
-    stations: &[crate::stations::StationSpec],
-    owner: &str,
-) -> Result<Vec<(String, Share)>, String> {
-    let rows = crate::station_tree::tree_rows(stations);
-    let Some(station) = rows.iter().find(|r| r.id.as_deref() == Some(owner)) else {
-        return Ok(Vec::new());
-    };
-    station
-        .allocation
+/// The most one more claim standing at the first of `levels` could draw
+/// now: at each limited level, what the levels up to it have free plus
+/// what is left of its limit.
+pub fn room(levels: &[Level]) -> Result<Amount, String> {
+    let last = levels.len().checked_sub(1).ok_or("no line to draw on")?;
+    let mut free = Amount::zero();
+    let mut most: Option<Amount> = None;
+    for (i, level) in levels.iter().enumerate() {
+        free = free.checked_add(&level.free()?)?;
+        let limit = if i == last {
+            Some(Amount::zero())
+        } else {
+            level.borrow_limit.clone()
+        };
+        if let Some(limit) = limit {
+            let here = free.checked_add(&less(&limit, &level.borrowed()?))?;
+            most = Some(match most {
+                Some(most) if most < here => most,
+                _ => here,
+            });
+        }
+    }
+    most.ok_or_else(|| "no line to draw on".into())
+}
+
+/// Whether the step `slug` names on `protocol` bills any resource, read as
+/// both adapters read it before reserving (`flow_resources_memory::prepare`,
+/// `flow_resources_pg::reserve_flow_vector_in_tx`): no bill, or one whose
+/// every amount is zero, reserves nothing and needs no line. The claim
+/// door asks it to decide whether an unresolved claim station refuses the
+/// claim (review 87c07f9c B1).
+pub(crate) fn bills_resources(
+    protocol: &crate::registry::WorkflowSpec,
+    slug: Option<&str>,
+) -> bool {
+    protocol
+        .steps
         .iter()
-        .filter(|(pool, _)| crate::station_tree::host_of(pool).is_some())
-        .map(|(pool, held)| {
-            let reserved = rows
+        .find(|s| Some(s.title.as_str()) == slug)
+        .and_then(|s| s.resources.as_ref())
+        .is_some_and(|bill| {
+            bill.pools()
                 .iter()
-                .filter(|child| child.parent.as_deref() == Some(owner))
-                .filter_map(|child| child.allocation.get(pool).map(|q| (child, q)))
-                .map(|(child, q)| Ok((child.name.clone(), q.amount()?)))
-                .collect::<Result<_, String>>()?;
-            Ok((
-                pool.clone(),
-                Share {
-                    station: station.name.clone(),
-                    allocated: held.amount()?,
-                    reserved,
-                },
-            ))
+                .any(|(_, amount)| !amount.amount().is_ok_and(|a| a.is_zero()))
         })
-        .collect()
+}
+
+/// The id of the claim station the door resolved, as the claim's own
+/// fact records it ([`crate::events::CLAIM_STATION_ID_KEY`] on its
+/// `jobs.step.updated`): where the claim is judged, read from the record
+/// rather than a second resolution that could disagree with it.
+pub fn claim_station_of(events: &[boss_core::event::Event]) -> Option<String> {
+    events
+        .iter()
+        .filter(|event| event.kind == crate::events::STEP_UPDATED)
+        .find_map(|event| {
+            event
+                .payload
+                .get(crate::events::CLAIM_STATION_ID_KEY)?
+                .as_str()
+                .map(str::to_owned)
+        })
+}
+
+/// The host pools a claim on `line` may place its vCPU on: every host
+/// pool a station of the line below the root reserves — where its own
+/// executors run — or, for a claim standing at the root alone, every
+/// host pool `hosts` names, since the root holds each whole. Ordered by
+/// name, so two adapters choose alike.
+pub(crate) fn host_candidates(
+    line: &[&crate::stations::StationSpec],
+    hosts: impl IntoIterator<Item = String>,
+) -> Vec<String> {
+    let mut out: Vec<String> = match line {
+        [] => Vec::new(),
+        [_root] => hosts
+            .into_iter()
+            .filter(|pool| crate::station_tree::host_of(pool).is_some())
+            .collect(),
+        stations => stations[..stations.len() - 1]
+            .iter()
+            .flat_map(|row| row.allocation.keys())
+            .filter(|pool| crate::station_tree::host_of(pool).is_some())
+            .cloned()
+            .collect(),
+    };
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// A RUN THAT BINDS NO WORKER IS BILLED NO vCPU (backlog db88f6a9).
@@ -1187,47 +1341,37 @@ pub(crate) fn draws_a_host(bill: &crate::resources::ResourceBill) -> bool {
     bill.takes_model_from_run() && bill.vcpu.is_some() && bill.host.is_none()
 }
 
-/// The share a demand on `pool` draws: the one `bill.host` names when
-/// `pool` is that host's pool, else none. A bill naming a host whose
-/// share is not among `shares` is refused on the pool, never planned
-/// against the whole box.
-pub(crate) fn share_of(
+/// Whether a claim of the authored `bill` for a packet holding
+/// `metadata` places that packet's vCPU on a host: the claim door's own
+/// two rules, [`waive_workerless`] then [`draws_a_host`], for a reader
+/// that judges a claim it did not make. `boss dispatch --started` asks
+/// it of a claim that names no host before it binds a worker under one
+/// (backlog e9f84298): spelled once here, so the door that refuses the
+/// worker and the door that drew the claim cannot disagree on which
+/// bills draw a host.
+pub fn claim_draws_a_host(
     bill: &crate::resources::ResourceBill,
-    pool: &str,
-    shares: &[(String, Share)],
-) -> Result<Option<Share>, Refusal> {
-    let Some(host) = &bill.host else {
-        return Ok(None);
-    };
-    if crate::station_tree::host_of(pool) != Some(host.node.as_str()) {
-        return Ok(None);
-    }
-    shares
-        .iter()
-        .find(|(p, s)| p == pool && s.station == host.station)
-        .map(|(_, s)| Some(s.clone()))
-        .ok_or_else(|| Refusal {
-            pool: pool.into(),
-            reason: "host-share-unknown".into(),
-            observed: Vec::new(),
-        })
+    metadata: Option<&serde_json::Value>,
+) -> bool {
+    draws_a_host(&waive_workerless(bill, metadata))
 }
 
 /// THE RUN'S vCPU IS DRAWN FROM A HOST (backlog 5608c1a2). Measured
 /// 2026-11-08 10:05-10:42Z: a Codex reviewer's worker waited 300 s on the
 /// scheduler for w-1's CPU and memory while robots:opus held 4 of 6 —
 /// the robot slot was admitted and no box had been asked. A from-run bill
-/// that bills `vcpu` therefore names the box at the claim: the host pool,
-/// among those its owner floats a share of (`shares`, from
-/// [`floating_shares`]), with the most room left — share less what
-/// `held` reads held on the pool — and the lower node name on a tie, so
-/// both adapters choose alike. The draw is then bounded by that share in
-/// [`plan`]. Any other bill returns as it is; an owner that floats no
-/// host is refused by name, never placed on the root's slack.
+/// that bills `vcpu` therefore names the box at the claim: among the host
+/// pools its claim station's line may draw on (`candidates`, each with its
+/// books along that line, from [`host_candidates`] and [`line_levels`]),
+/// the one with the most [`room`] — and the lower node name on a tie, so
+/// both adapters choose alike. The draw is then judged on that line by
+/// [`plan`]'s one rule. Any other bill returns as it is; a line that
+/// holds no host is refused by name, never placed on a box no station of
+/// it reserves (backlog 30c1efe8: the line replaced the protocol owner's
+/// share, and records the claim station as the station it drew at).
 pub(crate) fn resolve_host(
     bill: &crate::resources::ResourceBill,
-    shares: &[(String, Share)],
-    held: impl Fn(&str) -> Result<Amount, String>,
+    candidates: &[(String, Vec<Level>)],
 ) -> Result<crate::resources::ResourceBill, Refusal> {
     if !draws_a_host(bill) {
         return Ok(bill.clone());
@@ -1237,27 +1381,27 @@ pub(crate) fn resolve_host(
         reason: format!("host-share-unreadable: {why}"),
         observed: Vec::new(),
     };
-    let mut best: Option<(Amount, &String, &Share)> = None;
-    for (pool, share) in shares {
-        let floating = share.floating().map_err(unrepresentable)?;
-        let room = floating
-            .checked_sub(&held(pool).map_err(unrepresentable)?)
-            .unwrap_or_else(|_| Amount::zero());
-        // Shares arrive in pool order, so keeping the first of equals
+    let mut best: Option<(Amount, &String, &Level)> = None;
+    for (pool, levels) in candidates {
+        let Some(first) = levels.first() else {
+            continue;
+        };
+        let room = room(levels).map_err(unrepresentable)?;
+        // Candidates arrive in pool order, so keeping the first of equals
         // keeps the lower node name.
         if best.as_ref().is_none_or(|(most, _, _)| room > *most) {
-            best = Some((room, pool, share));
+            best = Some((room, pool, first));
         }
     }
-    let (_, pool, share) = best.ok_or_else(|| Refusal {
+    let (_, pool, first) = best.ok_or_else(|| Refusal {
         pool: "host".into(),
-        reason: "owner-floats-no-host".into(),
+        reason: "line-holds-no-host".into(),
         observed: Vec::new(),
     })?;
     Ok(crate::resources::ResourceBill {
         host: crate::station_tree::host_of(pool).map(|node| crate::resources::HostDraw {
             node: node.into(),
-            station: share.station.clone(),
+            station: first.station.clone(),
         }),
         ..bill.clone()
     })
@@ -1580,8 +1724,9 @@ mod host_tests {
     //! pinned through the router on both adapters in
     //! tests/flow_resource_claims.rs.
     use super::{
-        Allocation, Amount, CAPACITY_EXHAUSTED, Capacity, Claim, Demand, Draw, Share, books,
-        draws_a_host, floating_shares, line_levels, plan, resolve_host, waive_workerless,
+        Allocation, Amount, CAPACITY_EXHAUSTED, Capacity, Claim, Demand, Draw, Level,
+        NAMED_RESERVATIONS, Share, books, draws_a_host, host_candidates, line_levels, plan,
+        resolve_host, room, waive_workerless,
     };
     use crate::resources::ResourceBill;
     use crate::stations::StationSpec;
@@ -1795,6 +1940,146 @@ mod host_tests {
         assert!(plan(&[root]).is_err());
     }
 
+    /// THE RECORD IS BOUNDED (review 7f932036 P2, item bf2310ed). A claim
+    /// records every level of its line, and each level once carried EVERY
+    /// child's reservation by name: 4,000 zero-reservation siblings under
+    /// the root made a 1,037,460-byte step and a 2,074,986-byte fact, past
+    /// the packet budget and the event bound. A recorded level names at
+    /// most [`NAMED_RESERVATIONS`] — the line's own next station first,
+    /// then the largest — and sums the rest into one entry, so it floats
+    /// exactly what the whole map floated and the token decides, and
+    /// re-decides on validation, exactly as the whole line would.
+    #[test]
+    fn a_recorded_level_names_a_bounded_few_and_floats_what_the_whole_map_did() {
+        let narrow = tree();
+        let mut tree = narrow.clone();
+        for i in 0..4000 {
+            let reserves = if i % 1000 == 7 { "1" } else { "0" };
+            tree.push(row(
+                &format!("sibling-{i:04}"),
+                &format!("sib-{i}"),
+                Some("root"),
+                json!({ "robots:opus": reserves }),
+                json!({}),
+            ));
+        }
+        let draws = [at("build", "1"), (None, a("2"))];
+        for (station, amount) in [(Some("bld"), "1"), (Some("bld"), "4"), (None, "3")] {
+            let witnessed = line_levels(&tree, station, "robots:opus", &a("10"), &draws).unwrap();
+            // The whole line, read straight off the books.
+            let whole: Vec<Level> = crate::station_tree::line_of(&tree, station)
+                .iter()
+                .map(|r| {
+                    books(&tree, "robots:opus", &a("10"), &draws)
+                        .unwrap()
+                        .into_iter()
+                        .find(|l| l.station == r.name)
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(witnessed.len(), whole.len());
+            for (w, l) in witnessed.iter().zip(&whole) {
+                assert!(
+                    w.reserved.len() <= NAMED_RESERVATIONS,
+                    "{} names {} reservations",
+                    w.station,
+                    w.reserved.len()
+                );
+                assert_eq!(
+                    w.floating().unwrap(),
+                    l.floating().unwrap(),
+                    "{}",
+                    w.station
+                );
+                assert_eq!(
+                    (&w.holds, &w.drawn, &w.borrow_limit),
+                    (&l.holds, &l.drawn, &l.borrow_limit)
+                );
+            }
+            let root = witnessed.last().unwrap();
+            for named in [
+                "sibling-0007",
+                "sibling-1007",
+                "sibling-2007",
+                "sibling-3007",
+            ] {
+                assert!(
+                    root.reserved.contains_key(named),
+                    "the largest are named: {named}"
+                );
+            }
+            if station.is_some() {
+                assert!(
+                    root.reserved.contains_key("engineering"),
+                    "the line's own next station is always named"
+                );
+            }
+            let decide = |levels: Vec<Level>| {
+                let held = Amount::sum(draws.iter().map(|(_, x)| x)).unwrap();
+                plan(&[Demand {
+                    levels,
+                    ..Demand::flow("robots:opus", 1, a(amount), Capacity::Known(a("10")), held)
+                }])
+                .map_err(|refused| (refused.pool, refused.reason))
+            };
+            assert_eq!(
+                decide(witnessed.clone()),
+                decide(whole),
+                "{station:?} asking {amount}"
+            );
+            // The root floats 6 (10 less the four 1s), 3 drawn: 4 is refused.
+            assert_eq!(decide(witnessed.clone()).is_ok(), amount != "4");
+            let bytes = serde_json::to_vec(&witnessed).unwrap().len();
+            assert!(
+                bytes < 2_000,
+                "{bytes} bytes for a line of {}",
+                witnessed.len()
+            );
+        }
+        // A tree no wider than the bound is recorded whole, as before.
+        let small = line_levels(&narrow, Some("bld"), "host:w-1", &a("32"), &[]).unwrap();
+        assert_eq!(
+            small[1].reserved,
+            [("gates".to_string(), a("12"))].into(),
+            "engineering's book names gates"
+        );
+    }
+
+    /// A refusal records the decision it refused, line and all (review
+    /// 7f932036 P2): one whose fact the bus could never carry is not
+    /// recorded, and the door answers the bound's refusal instead.
+    #[test]
+    fn a_refusal_the_bus_could_never_carry_is_refused_by_the_bound() {
+        let stamp = boss_core::publisher::EventStamp::new(
+            "jobs",
+            boss_core::actor::ActorId::automation("flow-contract"),
+        );
+        let step = boss_core::job::Step::new(boss_core::job::JobId::new(), "task", "deep", 1);
+        let level = |i: usize| Level {
+            station: format!("deep-{i:04}-{}", "y".repeat(1000)),
+            holds: a("0"),
+            reserved: Default::default(),
+            drawn: a("0"),
+            borrow_limit: None,
+        };
+        let refusal = |depth: usize| super::Refusal {
+            pool: "robots:opus".into(),
+            reason: CAPACITY_EXHAUSTED.into(),
+            observed: vec![Demand {
+                levels: (0..depth).map(level).collect(),
+                ..Demand::flow("robots:opus", 1, a("1"), Capacity::Known(a("1")), a("1"))
+            }],
+        };
+        assert!(super::refused_step(&step, &refusal(10), &stamp).is_ok());
+        match super::refused_step(&step, &refusal(1000), &stamp) {
+            Err(crate::port::JobsError::OverBudget(over)) => {
+                assert!(over.over_bound, "{over}");
+                assert_eq!(over.kind, super::REFUSED);
+            }
+            other => panic!("a refusal past the bound must not be recorded: {other:?}"),
+        }
+    }
+
     /// CONSERVATION (backlog 30c1efe8): at every station and instant,
     /// sum(children's reservations) + lent + free = what it holds, and the
     /// rule admits a claim exactly when admitting it leaves every station
@@ -1890,36 +2175,40 @@ mod host_tests {
         }
     }
 
-    // THE VERSION-2 WRITER STILL PLACES A RUN'S vCPU ON ITS OWNER'S SHARE
-    // (backlog 5608c1a2): readers go first (review 6fdc1391), so the claim
-    // door keeps main's placement until the version-3 writer car.
     #[test]
-    fn the_owners_floating_share_is_its_allocation_less_its_childrens() {
-        let shares = floating_shares(&tree(), "eng").unwrap();
-        assert_eq!(shares.len(), 1, "{shares:?}");
-        let (pool, share) = &shares[0];
-        assert_eq!(pool, "host:w-1");
-        assert_eq!(share.station, "engineering");
-        assert_eq!(share.allocated, a("28"));
-        assert_eq!(share.reserved.get("gates"), Some(&a("12")));
-        assert_eq!(share.floating().unwrap(), a("16"));
-        // A station that is not the owner, or no station, floats nothing.
-        assert!(floating_shares(&tree(), "nobody").unwrap().is_empty());
-    }
-
-    #[test]
-    fn a_run_draws_its_vcpu_from_the_owners_host_with_the_most_room() {
+    fn a_run_draws_its_vcpu_on_its_lines_host_with_the_most_room() {
         let mut tree = tree();
         let q = |s: &str| crate::resources::Quantity::parse(s).unwrap();
         tree[1].allocation.insert("host:w-2".into(), q("4"));
-        let shares = floating_shares(&tree, "eng").unwrap();
-        // w-1 floats 16 with 15 held (1 free); w-2 floats 4 with none.
-        let held = |pool: &str| Ok(a(if pool == "host:w-1" { "15" } else { "0" }));
-        let bill = resolve_host(&run_bill(Some("2.5")), &shares, held).unwrap();
+        tree[1].borrow_limit.insert("host:w-2".into(), q("0"));
+        tree[4].allocation.clear();
+        let line = crate::station_tree::line_of(&tree, Some("bld"));
+        let hosts = ["host:w-1", "host:w-2", "host:w-3"].map(String::from);
+        let candidates = host_candidates(&line, hosts.clone());
+        assert_eq!(
+            candidates,
+            ["host:w-1", "host:w-2"],
+            "the hosts its line reserves"
+        );
+        // w-1 floats 16 with 15 drawn (1 free); w-2 floats 4 with none.
+        let fifteen = [at("build", "15")];
+        let lines: Vec<(String, Vec<Level>)> = candidates
+            .iter()
+            .map(|pool| {
+                let draws: &[Draw] = if pool == "host:w-1" { &fifteen } else { &[] };
+                (
+                    pool.clone(),
+                    line_levels(&tree, Some("bld"), pool, &a("32"), draws).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(room(&lines[0].1).unwrap(), a("1"));
+        assert_eq!(room(&lines[1].1).unwrap(), a("4"));
+        let bill = resolve_host(&run_bill(Some("2.5")), &lines).unwrap();
         let host = bill.host.as_ref().expect("the claim names its host");
         assert_eq!(
             (host.node.as_str(), host.station.as_str()),
-            ("w-2", "engineering")
+            ("w-2", "build")
         );
         assert!(
             bill.pools()
@@ -1928,30 +2217,25 @@ mod host_tests {
             "the vCPU bills the host, not the summed HUD pool: {:?}",
             bill.pools()
         );
-        // Equal room: the lower node name, so two adapters choose alike.
-        tree[1].allocation.insert("host:w-2".into(), q("16"));
-        let shares = floating_shares(&tree, "eng").unwrap();
-        let bill = resolve_host(&run_bill(Some("2.5")), &shares, |_| Ok(a("0"))).unwrap();
-        assert_eq!(bill.host.unwrap().node, "w-1");
+        // A claim at the root alone may draw on any host the root holds.
+        let root = crate::station_tree::line_of(&tree, None);
+        assert_eq!(host_candidates(&root, hosts.clone()).len(), 3);
+        // No tree, no line, no host.
+        assert!(host_candidates(&crate::station_tree::line_of(&[], Some("bld")), hosts).is_empty());
     }
 
     #[test]
     fn a_bill_billing_no_vcpu_or_not_from_the_run_draws_no_host() {
-        let shares = floating_shares(&tree(), "eng").unwrap();
-        let none = |_: &str| Ok(a("0"));
-        assert_eq!(
-            resolve_host(&run_bill(None), &shares, none).unwrap(),
-            run_bill(None)
-        );
+        assert_eq!(resolve_host(&run_bill(None), &[]).unwrap(), run_bill(None));
         let fixed: ResourceBill = serde_json::from_value(json!({"vcpu":"1"})).unwrap();
-        assert_eq!(resolve_host(&fixed, &shares, none).unwrap(), fixed);
+        assert_eq!(resolve_host(&fixed, &[]).unwrap(), fixed);
     }
 
     #[test]
-    fn an_owner_floating_no_host_is_refused_by_name() {
-        let refused = resolve_host(&run_bill(Some("2.5")), &[], |_| Ok(a("0"))).unwrap_err();
+    fn a_line_that_holds_no_host_is_refused_by_name() {
+        let refused = resolve_host(&run_bill(Some("2.5")), &[]).unwrap_err();
         assert_eq!(refused.pool, "host");
-        assert_eq!(refused.reason, "owner-floats-no-host");
+        assert_eq!(refused.reason, "line-holds-no-host");
     }
 
     // An analyst run binds no worker (backlog db88f6a9): the bill's

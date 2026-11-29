@@ -1,0 +1,22 @@
+[Unit]
+Description=BOSS forge: refresh PXE answers from protected open node joins
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+EnvironmentFile=/etc/boss/sor.env
+Environment=BOSS_RUN_SUMMARY_FILE=/run/forge-netboot-allow/summary.json
+RuntimeDirectory=forge-netboot-allow
+RuntimeDirectoryMode=0700
+TimeoutStartSec=100s
+LimitCORE=0
+# Visibility must not prevent fail-closed refresh when the SoR is dark.
+ExecStartPre=-/var/lib/boss/tree/current/infra/boss-maintenance-wrap.sh maintenance-netboot-allow "Forge refreshes packet-backed PXE allowlists"
+ExecStart=/var/lib/boss/tree/current/infra/forge/netboot.sh allow
+ExecStopPost=-/var/lib/boss/tree/current/infra/boss-step.sh maintenance-netboot-allow run
+NoNewPrivileges=yes
+# No mount namespace: this bounded host operation changes live systemd
+# state and its root-owned configs, through the same checked door as ensure.
+

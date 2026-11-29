@@ -1519,7 +1519,9 @@ RE_MESSAGE_END = re.compile(r"^(note: run with `RUST_BACKTRACE|stack backtrace:$
 # (2026-10-19) quoted cargo's `could not compile` summary as its only
 # error line while the E0308 and its file:line sat in the log tail
 # (backlog 6e2709ab).
-RE_ERROR = re.compile(r"^\s*(error(\[E\d{4}\])?|Error|ERROR)[: ]")
+# svelte-check --output machine prefixes ERROR with an epoch timestamp.
+# Keep this aligned with gate.sh's marker through the shared native fixture.
+RE_ERROR = re.compile(r"^\s*(?:[0-9]+\s+)?(error(\[E\d{4}\])?|Error|ERROR)[: ]")
 # Cargo's own summary of the errors above it. It names the crate, never
 # the cause, so error_lines ranks it after every line that does.
 RE_ERROR_SUMMARY = re.compile(r"^\s*error: (could not compile|aborting due to)\b")
@@ -2089,21 +2091,37 @@ def excerpt(lines, budget):
     return note + text[:head] + mid % (len(text) - head - tail) + text[-tail:]
 
 
+def panic_entry_shape(message):
+    """A diagnostic prefix from the parsed panic message, before it is clipped."""
+    message = message.strip().lower()
+    if message.startswith("assertion "):
+        return "assertion-prefix"
+    if re.match(r"deadline (expired|exceeded|has elapsed|exhausted)\b", message):
+        return "deadline-prefix"
+    return "unknown"
+
+
 def detail(name, got):
-    """What `fails` says about one failed check.
+    """The text and diagnostic shape of each `fails` entry for one check.
 
     A precedence ladder, and every rung names which one it is standing
     on, so a reader never has to guess whether a line was parsed or
     merely quoted.
     """
+    out = []
+
+    def record(text, shape="unknown"):
+        out.append((text, shape))
+
     if got is None:
-        return ["%s: no ::group:: block in gate.log - it failed before it ran, or gate.sh "
-                "changed its grouping and this extractor needs updating" % name]
+        record("%s: no ::group:: block in gate.log - it failed before it ran, or gate.sh "
+               "changed its grouping and this extractor needs updating" % name)
+        return out
     body, total = got
     if not body:
-        return ["%s: the check produced no output at all" % name]
+        record("%s: the check produced no output at all" % name)
+        return out
 
-    out = []
     tests = failing_tests(body)
     found = panics(body)
 
@@ -2111,12 +2129,13 @@ def detail(name, got):
         for test in tests[:PER_CHECK]:
             own = own_panic(test, found)
             if own is None:
-                out.append("%s: %s - FAILED, with no panic line for it in this check's "
-                           "output" % (name, test))
+                record("%s: %s - FAILED, with no panic line for it in this check's "
+                       "output" % (name, test), "unpanicked-rollup")
                 continue
             loc, msg, before = own
+            shape = panic_entry_shape(msg)
             if not before:
-                out.append("%s: %s - panicked at %s: %s" % (name, test, loc, msg))
+                record("%s: %s - panicked at %s: %s" % (name, test, loc, msg), shape)
                 continue
             # The earlier panics are context, so they are counted and the
             # first one's thread named AHEAD of the located rung, where no
@@ -2134,62 +2153,64 @@ def detail(name, got):
             first = before[0].replace("panicked at", "panicked-at")
             if len(first) > THREAD_CHARS:
                 first = first[:THREAD_CHARS] + "..."
-            out.append("%s: %s - after %d panic(s) on other threads ('%s' first, quoted in the "
-                       "excerpt), its own thread panicked at %s: %s" % (
-                           name, test, len(before), first, loc, msg))
+            record("%s: %s - after %d panic(s) on other threads ('%s' first, quoted in the "
+                   "excerpt), its own thread panicked at %s: %s" % (
+                       name, test, len(before), first, loc, msg), shape)
         if len(tests) > PER_CHECK:
-            out.append("%s: + %d more failing test(s) not named here (%d failed in all) - the "
-                       "Job log replay lists them" % (name, len(tests) - PER_CHECK, len(tests)))
+            record("%s: + %d more failing test(s) not named here (%d failed in all) - the "
+                   "Job log replay lists them" % (name, len(tests) - PER_CHECK, len(tests)))
         return out
 
     unit = bun_failures(body)
     if unit:
         for file_, test, why in unit[:PER_CHECK]:
             if test is None:
-                out.append("%s: %s - %s" % (name, file_, why))
+                record("%s: %s - %s" % (name, file_, why))
             else:
-                out.append("%s: %s - (fail) %s - %s" % (name, file_ or "(file not named)",
-                                                         test, why))
+                record("%s: %s - (fail) %s - %s" % (name, file_ or "(file not named)", test, why))
         if len(unit) > PER_CHECK:
-            out.append("%s: + %d more failing unit test(s) not named here (%d in all) - the "
-                       "excerpt and the Job log replay list them" % (
-                           name, len(unit) - PER_CHECK, len(unit)))
+            record("%s: + %d more failing unit test(s) not named here (%d in all) - the "
+                   "excerpt and the Job log replay list them" % (
+                       name, len(unit) - PER_CHECK, len(unit)))
         return out
 
     loose = [(loc, msg) for _, loc, msg, _ in found]
     if loose:
         for loc, msg in loose[:PER_CHECK]:
-            out.append("%s: panicked at %s: %s (no failing test name in this check's "
-                       "output)" % (name, loc, msg))
+            record("%s: panicked at %s: %s (no failing test name in this check's "
+                   "output)" % (name, loc, msg), panic_entry_shape(msg))
         if len(loose) > PER_CHECK:
-            out.append("%s: + %d more panic(s) (%d in all)" % (
+            record("%s: + %d more panic(s) (%d in all)" % (
                 name, len(loose) - PER_CHECK, len(loose)))
         return out
 
     specs, set_aside = spec_verdicts(body)
     if specs:
-        out.append("%s: no cargo test failure in this check's output; %d playwright verdict "
-                   "line(s), first %d:" % (name, len(specs), min(PER_CHECK, len(specs))))
+        record("%s: no cargo test failure in this check's output; %d playwright verdict "
+               "line(s), first %d:" % (name, len(specs), min(PER_CHECK, len(specs))))
         if set_aside:
-            out.append("%s: %s" % (name, set_aside))
-        out += ["%s: | %s" % (name, s) for s in specs[:PER_CHECK]]
+            record("%s: %s" % (name, set_aside))
+        for spec in specs[:PER_CHECK]:
+            record("%s: | %s" % (name, spec))
         if len(specs) > PER_CHECK:
-            out.append("%s: + %d more verdict line(s) not quoted here - the excerpt has "
-                       "them" % (name, len(specs) - PER_CHECK))
+            record("%s: + %d more verdict line(s) not quoted here - the excerpt has "
+                   "them" % (name, len(specs) - PER_CHECK))
         return out
 
     errs = error_lines(body)
     if errs:
-        out.append("%s: no cargo test failure in this check's output; %d error line(s), "
-                   "first %d:" % (name, len(errs), min(PER_CHECK, len(errs))))
-        out += ["%s: | %s" % (name, e) for e in errs[:PER_CHECK]]
+        record("%s: no cargo test failure in this check's output; %d error line(s), "
+               "first %d:" % (name, len(errs), min(PER_CHECK, len(errs))))
+        for error in errs[:PER_CHECK]:
+            record("%s: | %s" % (name, error))
         return out
 
     said = [line for line in body if line.strip()]
     quoted = said[-QUOTE_LINES:]
-    out.append("%s: nothing this parser recognises - no failing test, no panic, no error "
-               "line; last %d of %d line(s) quoted verbatim:" % (name, len(quoted), total))
-    out += ["%s: | %s" % (name, line) for line in quoted]
+    record("%s: nothing this parser recognises - no failing test, no panic, no error "
+           "line; last %d of %d line(s) quoted verbatim:" % (name, len(quoted), total))
+    for line in quoted:
+        record("%s: | %s" % (name, line))
     return out
 
 
@@ -2279,13 +2300,23 @@ def write(entries, replay, excerpts=None, contexts=None):
         return
     RECEIPT["fails_excerpt"] = excerpts or {}
     RECEIPT["fails_context"] = contexts or {}
+    fails = [text for text, _ in entries]
     if len(entries) > TOTAL_ENTRIES:
-        dropped = len(entries) - TOTAL_ENTRIES + 1
-        entries = entries[:TOTAL_ENTRIES - 1] + [
+        omitted = entries[TOTAL_ENTRIES - 1:]
+        # Count only the detail rows removed here (e9e0e755). Per-check
+        # summaries and unrecognised evidence remain unknown. The fixed
+        # labels and counts fit the old entry cap and carry no clearance.
+        counts = dict.fromkeys(("assertion-prefix", "deadline-prefix", "unpanicked-rollup",
+                                "unknown"), 0)
+        for _, shape in omitted:
+            counts[shape] += 1
+        shapes = ", ".join("%s=%d" % item for item in counts.items())
+        dropped = len(omitted)
+        fails[TOTAL_ENTRIES - 1:] = [
             "+ %d more entr%s omitted - this receipt caps `fails` at %d so it stays readable; "
-            "the Job log replay has the rest" % (dropped, "y" if dropped == 1 else "ies",
-                                                 TOTAL_ENTRIES)]
-    RECEIPT["fails"] = [clip(e) for e in entries]
+            "the Job log replay has the rest (omitted entry shapes %s)" % (
+                dropped, "y" if dropped == 1 else "ies", TOTAL_ENTRIES, shapes)]
+    RECEIPT["fails"] = [clip(e) for e in fails]
     tmp = receipt_path + ".tmp"
     with open(tmp, "w") as fh:
         json.dump(RECEIPT, fh, indent=2)
@@ -2321,7 +2352,7 @@ if not failed:
             "or a crash before the receipt)")
     if RECEIPT.get("refused_because"):
         note += "; see `refused_because` on this receipt"
-    write([note], ["gate-runner: verdict is %s but %s" % (RECEIPT.get("verdict"), note)]
+    write([(note, "unknown")], ["gate-runner: verdict is %s but %s" % (RECEIPT.get("verdict"), note)]
           + raw_tail())
     raise SystemExit(0)
 
@@ -2845,6 +2876,7 @@ else
                 0) echo "gate-runner: seed refreshed to $HEAD_SHA in $((SECONDS - t0))s" ;;
                 2) echo "gate-runner: seed refresh skipped — another writer holds the seed lock — the previous seed stands" ;;
                 3) echo "gate-runner: seed refresh skipped — the seed already at $HEAD_SHA stands" ;;
+                4) echo "gate-runner: seed refresh skipped — a trial froze the seed" ;;
                 *) echo "gate-runner: seed refresh failed (exit $seed_rc) after $((SECONDS - t0))s — the previous seed stands, or none does" ;;
             esac
             ;;

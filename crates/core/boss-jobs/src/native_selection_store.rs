@@ -1926,6 +1926,7 @@ mod tests {
                 inputs: crate::station_claim::TreePullInputs {
                     stations: stations.list_active().await.unwrap(),
                     protocols: vec![pinned.clone()],
+                    declined: Default::default(),
                 },
                 executor: observation.pull_executor(),
             });

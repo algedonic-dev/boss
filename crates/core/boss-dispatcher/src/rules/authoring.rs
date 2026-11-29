@@ -26,9 +26,9 @@
 //! is the edge that puts a row into service, so publish is where the
 //! question has to be asked.
 //!
-//! What `Rule::from_raw` does NOT check: handler NAMES. Those pass through
-//! as opaque strings and resolve at dispatch, where an unknown one is a
-//! loud `DispatchError::UnknownHandler` rather than a silent no-op.
+//! The HTTP doors also check handler names against the live inventory
+//! supplied by the dispatcher. Offline seed readers have no runtime
+//! inventory and use the structural validator.
 //!
 //! What [`validate`] checks that `Rule::from_raw` does not: a `delay`.
 //! The runtime stores one and never acts on it, so the validator refuses
@@ -36,6 +36,8 @@
 //! timing claim the dispatcher would break on the first matching event —
 //! a malformed or unsupported one with its reason (`delayed.rs`), a
 //! supported one as not executed yet.
+
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
@@ -114,9 +116,8 @@ pub enum AuthoringError {
     NotFound(String),
     /// The row is well-formed storage but would not load as a `Rule` —
     /// a `when` or arg expression that will not parse, an unparseable
-    /// topic pattern, or a broken on_event/schedule XOR. (NOT an unknown
-    /// handler: handler names are opaque to `Rule::from_raw` and resolve
-    /// at dispatch.) Distinct from `Invalid` (a caller's bad body)
+    /// topic pattern, a broken on_event/schedule XOR, or a handler no
+    /// longer registered. Distinct from `Invalid` (a caller's bad body)
     /// because this one is about a row already in the table, and it
     /// leaves as 422 rather than 400.
     #[error("rule would not load: {0}")]
@@ -185,6 +186,24 @@ pub fn validate(raw: &RawRule) -> Result<(), RegistryError> {
         });
     }
     Rule::from_raw(raw.clone()).map(|_| ())
+}
+
+/// Check the names against the handlers this deployment registered.
+pub fn validate_handler_names(
+    raw: &RawRule,
+    names: &BTreeSet<String>,
+) -> Result<(), RegistryError> {
+    if let Some(step) = raw
+        .do_steps
+        .iter()
+        .find(|step| !names.contains(&step.handler))
+    {
+        return Err(RegistryError::UnknownHandler {
+            rule: raw.name.clone(),
+            handler: step.handler.clone(),
+        });
+    }
+    Ok(())
 }
 
 fn row_to_version(row: &sqlx::postgres::PgRow) -> Result<RuleVersion, AuthoringError> {
@@ -414,7 +433,7 @@ pub async fn publish(
     name: &str,
     publisher: &str,
 ) -> Result<RuleVersion, AuthoringError> {
-    publish_with_lane_policy(pool, name, publisher, true).await
+    publish_with_lane_policy(pool, name, publisher, None).await
 }
 
 /// HTTP cannot enable an independent consumer, even from a pre-existing draft.
@@ -424,15 +443,16 @@ pub async fn publish_from_http(
     pool: &PgPool,
     name: &str,
     publisher: &str,
+    handler_names: &BTreeSet<String>,
 ) -> Result<RuleVersion, AuthoringError> {
-    publish_with_lane_policy(pool, name, publisher, false).await
+    publish_with_lane_policy(pool, name, publisher, Some(handler_names)).await
 }
 
 async fn publish_with_lane_policy(
     pool: &PgPool,
     name: &str,
     publisher: &str,
-    allow_lane: bool,
+    http_handler_names: Option<&BTreeSet<String>>,
 ) -> Result<RuleVersion, AuthoringError> {
     let mut tx = pool.begin().await.map_err(store)?;
     // Read the WHOLE draft row, not just its version: the gate below has to
@@ -454,7 +474,7 @@ async fn publish_with_lane_policy(
         )));
     };
     let promoted = row_to_version(&row)?;
-    if !allow_lane && promoted.delivery_lane.is_some() {
+    if http_handler_names.is_some() && promoted.delivery_lane.is_some() {
         return Err(AuthoringError::Unviable(
             "delivery_lane is restricted to reviewed seed/car publication, not HTTP authoring"
                 .into(),
@@ -471,8 +491,10 @@ async fn publish_with_lane_policy(
     // means the rules runner never starts and EVERY rule stops firing.
     // `?` here rolls the transaction back untouched, so the incumbent keeps
     // serving — a refused publish is not an outage.
-    validate(&promoted.to_raw()).map_err(|e| AuthoringError::Unviable(e.to_string()))?;
-    if !allow_lane {
+    let raw = promoted.to_raw();
+    validate(&raw).map_err(|e| AuthoringError::Unviable(e.to_string()))?;
+    if let Some(names) = http_handler_names {
+        validate_handler_names(&raw, names).map_err(|e| AuthoringError::Unviable(e.to_string()))?;
         refuse_a_removed_passkey_edge(&mut tx, name, Some(&promoted)).await?;
     }
 
@@ -674,22 +696,17 @@ mod tests {
         assert!(err.to_string().contains("bad"), "names the rule: {err}");
     }
 
-    /// What the gate does NOT cover, pinned so the limit is documented
-    /// rather than assumed. `Rule::from_raw` checks the trigger XOR, the
-    /// topic pattern, and every expression — it passes `handler` through
-    /// as an opaque string. An unknown handler is therefore publishable,
-    /// and surfaces at dispatch time instead. Tracked separately; if a
-    /// handler-name check ever lands, this test is what tells you to
-    /// delete it.
     #[test]
-    fn an_unknown_handler_is_not_caught_by_this_gate() {
+    fn an_unknown_handler_is_named_by_the_authoring_gate() {
         let bad = version("bad", Some("jobs.step.done"), "handler_that_does_not_exist");
-        assert!(
-            validate(&bad.to_raw()).is_ok(),
-            "handler names are not validated at authoring time — if this now \
-             fails, the check landed and this test should be replaced by its \
-             positive form"
-        );
+        let names = BTreeSet::from(["tenant.registered".into()]);
+        assert!(matches!(
+            validate_handler_names(&bad.to_raw(), &names),
+            Err(RegistryError::UnknownHandler { rule, handler })
+                if rule == "bad" && handler == "handler_that_does_not_exist"
+        ));
+        let good = version("good", Some("jobs.step.done"), "tenant.registered");
+        assert!(validate_handler_names(&good.to_raw(), &names).is_ok());
     }
 
     /// A `delay` is a timing claim nothing executes (backlog 84a010cb):

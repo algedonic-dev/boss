@@ -367,6 +367,12 @@ pub struct Border {
     /// How many packets stand at the border now. `null` when the read
     /// that would answer it failed — never 0.
     pub waiting: Option<usize>,
+    /// OF `waiting`, how many are backlog items an alarm rule filed
+    /// ([`crate::alarm_items`]), so triage's load is not read off a total
+    /// the watches fill (backlog 40cbb7ec). Present only on the border
+    /// triage works, and absent where its queue was not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_alarms: Option<usize>,
     /// Up to [`MAX_HOLDS`] of them, each with its reason.
     pub holds: Vec<Hold>,
     /// All of them, by whom they wait on — summing to `waiting`, and
@@ -460,6 +466,8 @@ struct Flow {
     /// one number and cannot drift apart. `None` when the queue could
     /// not be read.
     classes: Option<HoldsByClass>,
+    /// [`Border::waiting_alarms`].
+    alarms: Option<usize>,
     holds: Vec<Hold>,
     /// Set when a row this border needs could not be read. The border
     /// is then troubled and this is its `why`.
@@ -501,6 +509,7 @@ impl Flow {
             rate: unknown_rate(),
             last: None,
             classes: None,
+            alarms: None,
             holds: Vec::new(),
             unread: Some(why.to_string()),
             oldest_waiting: None,
@@ -536,6 +545,7 @@ impl Flow {
             rate: rate_trend("crossings", w, cur, prev),
             last,
             classes: Some(classes),
+            alarms: None,
             holds: holds.into_iter().take(MAX_HOLDS).collect(),
             unread: None,
             oldest_waiting: None,
@@ -610,10 +620,12 @@ fn flow_of(spec: &BorderSpec, r: &RegionInputs<'_>, w: &Windows, stuck: &BTreeSe
             };
             let stamps: Vec<Instant> = inbound.iter().filter_map(|(_, s)| taken_in_at(s)).collect();
             let today = r.now.date_naive();
-            // What waits here is RECEIVING's own count — the packets not
-            // yet taken in — and never a packet the next border also
-            // counts (design 62de32ae decision 4): the two used to be
-            // 325 and 321 of largely the same packets.
+            // What waits here is everything standing in RECEIVING — the
+            // packets not yet taken in, its count and its alarms — and
+            // never a packet the next border also counts (design 62de32ae
+            // decision 4): the two used to be 325 and 321 of largely the
+            // same packets. How many of them are alarms is said beside
+            // the total ([`Border::waiting_alarms`]).
             let mut open: Vec<&Job> = receiving_standing(r).unwrap_or_default();
             open.sort_by_key(|j| j.opened_on);
             let holds = open
@@ -635,7 +647,14 @@ fn flow_of(spec: &BorderSpec, r: &RegionInputs<'_>, w: &Windows, stuck: &BTreeSe
                 open.iter()
                     .map(|j| class_of(&j.id.to_string(), HoldClass::Person)),
             );
-            Flow::of(w, stamps, classes, holds)
+            let alarms = open
+                .iter()
+                .filter(|j| crate::alarm_items::is_alarm_item(j))
+                .count();
+            Flow {
+                alarms: Some(alarms),
+                ..Flow::of(w, stamps, classes, holds)
+            }
         }
         // routed -> being built: an actor took a packet off a station
         // and a run opened on it (design c87fb59b car 2). One crossing
@@ -865,11 +884,14 @@ fn flow_of(spec: &BorderSpec, r: &RegionInputs<'_>, w: &Windows, stuck: &BTreeSe
             // A parked car is in line for a train — behind a predecessor
             // still in flight too, which boards by itself when that one
             // lands. An edge that can never clear, and a car braked on
-            // the dock by hand, are the stuck block's; an edge nobody
-            // could read is unknown (the conductor boards it anyway).
-            let unjudged = |id: &str| {
+            // the dock by hand, are the stuck block's; a car held because
+            // its predecessor could not be read is unknown, never a
+            // machine wait (backlog c303aa90, design 87c7a624 D2).
+            let unread = |id: &str| {
                 edges.iter().any(|(d, o)| {
-                    d.id == id && matches!(o, crate::car::EdgeOutcome::BoardUnjudged(_))
+                    d.id == id
+                        && matches!(o, crate::car::EdgeOutcome::Hold(h)
+                            if h.kind == crate::car::EDGE_HOLD_UNREAD)
                 })
             };
             let classes = HoldsByClass::of(
@@ -880,7 +902,7 @@ fn flow_of(spec: &BorderSpec, r: &RegionInputs<'_>, w: &Windows, stuck: &BTreeSe
                     .chain(status.dock.iter().map(|c| {
                         class_of(
                             &c.id,
-                            if unjudged(&c.id) {
+                            if unread(&c.id) {
                                 HoldClass::Unknown
                             } else {
                                 HoldClass::Machine
@@ -1284,6 +1306,7 @@ pub fn borders(inputs: &BorderInputs<'_>) -> Borders {
                     crossing: spec.crossing.to_string(),
                     last_crossed: flow.last.map(|t| t.to_rfc3339()),
                     waiting: flow.waiting(),
+                    waiting_alarms: flow.alarms,
                     holds_by_class: flow.classes,
                     flowing: motion.flowing,
                     held_since: motion.held_since.map(|t| t.to_rfc3339()),
@@ -1883,6 +1906,61 @@ mod tests {
             why_of("fix/first-half").contains("a train is due"),
             "the car that CAN board is still due"
         );
+    }
+
+    /// AN EDGE NOBODY COULD READ HOLDS ITS CAR (backlog c303aa90, design
+    /// 87c7a624 D1-D2): the car is listed with the conductor's own
+    /// refusal, cause and all, and counted UNKNOWN — not as a machine
+    /// wait, which is what a car in line for a train is. The car beside
+    /// it with no edge is still in line, and still due.
+    #[test]
+    fn a_car_held_on_an_unread_edge_is_listed_held_and_counted_unknown() {
+        let parked = |branch: &str, md: Value| {
+            let j = job("ship-a-change", branch, JobStatus::Open, md);
+            let s = vec![step(&j, crate::car::REVIEW_SLUG, StepStatus::Ready, None)];
+            (j, s)
+        };
+        let pred_id = "dddddddd-1111-2222-3333-444444444444".to_string();
+        let cars = vec![
+            parked(
+                "fix/after-a-blip",
+                json!({ "branch": "fix/after-a-blip", "boards_after": pred_id }),
+            ),
+            parked("fix/unrelated", json!({ "branch": "fix/unrelated" })),
+        ];
+        let mut status = empty_status();
+        status.dock = cars.iter().map(|(j, _)| crate::yard::dock_car(j)).collect();
+        status.boarding.threshold_met = Some(true);
+        let preds = vec![(
+            pred_id,
+            crate::car::Predecessor::Unreadable("HTTP 503 Service Unavailable".into()),
+        )];
+        let mut inputs = region_inputs(&status, &cars, &[], &[], Some(&[]), Some(&[]));
+        inputs.predecessors = &preds;
+        let out = borders(&BorderInputs {
+            regions: &inputs,
+            firings: Some(&[]),
+            dispatcher_firings: Some(&[]),
+            machines_withheld: None,
+        });
+        let b = only(&out, "dock", "track");
+        let why_of = |what: &str| {
+            b.holds
+                .iter()
+                .find(|h| h.what == what)
+                .map(|h| h.why.clone())
+                .unwrap_or_else(|| panic!("no hold for {what}: {:?}", b.holds))
+        };
+        let held = why_of("fix/after-a-blip");
+        assert!(
+            held.starts_with("cannot board — boards after car dddddddd")
+                && held.contains("HTTP 503 Service Unavailable"),
+            "{held}"
+        );
+        assert!(!held.contains("a train is due"), "{held}");
+        assert!(why_of("fix/unrelated").contains("a train is due"), "{held}");
+        let classes = b.holds_by_class.expect("the dock was read");
+        assert_eq!((classes.unknown, classes.machine), (1, 1), "{classes:?}");
     }
 
     #[test]
@@ -2907,9 +2985,17 @@ mod tests {
             let steps = vec![admitted, step(&j, "triage", StepStatus::Ready, None)];
             (j, steps)
         };
+        // An alarm rule's item waits here as any other does, and is said
+        // beside the total (backlog 40cbb7ec).
+        let mut alarm = intake("a quiet title", (2026, 9, 19));
+        alarm.0.metadata = json!({
+            "opened_by": "automation:rule:estate-alarm-on-comparison",
+            "input_channel": "telemetry/monitoring",
+        });
         let inbound = vec![
             intake("fresh", (2026, 9, 19)),
             intake("a week old", (2026, 9, 12)),
+            alarm,
         ];
         let station = |name: &str, members: &[&str], served: Option<i64>| StationReading {
             name: name.to_string(),
@@ -2934,9 +3020,12 @@ mod tests {
         });
         assert_eq!(
             classes(only(&out, "receiving", "marshalling")),
-            (0, 1, 0, 1),
-            "fresh waits on a person; a week old is past the 3-day band"
+            (0, 2, 0, 1),
+            "fresh and the alarm wait on a person; a week old is past the 3-day band"
         );
+        let triage = only(&out, "receiving", "marshalling");
+        assert_eq!((triage.waiting, triage.waiting_alarms), (Some(3), Some(1)));
+        assert_eq!(only(&out, "marshalling", "shop-floor").waiting_alarms, None);
         assert_eq!(
             classes(only(&out, "marshalling", "shop-floor")),
             (0, 1, 2, 1),
@@ -2996,6 +3085,7 @@ mod tests {
             reason: "held for the restart".to_string(),
             kind: crate::yard::CarHoldKind::Operator,
             release: None,
+            owed: None,
             auto_release: None,
         });
         status.gates.queued.push(crate::yard::QueuedGate {

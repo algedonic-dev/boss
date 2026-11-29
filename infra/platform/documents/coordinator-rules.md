@@ -11,6 +11,19 @@ door and the rules for each executor you assign. Sign as yourself and
 stay within existing authorization. This document defines an operating
 cycle; it grants no authority and supplies no timer, daemon or wake path.
 
+## One coordinator
+
+The coordinator is the executor seated at the root station `algedonic`.
+If your actor has a different seat and another actor has an open
+coordinating work-session, work as a worker. Pull eligible work with
+`boss dispatch --next`, report your own runs and leave routing to the
+coordinator. Only an authorized operator can re-seat the coordinator.
+Silence is a reason to record an observation or raise an alarm through
+the existing protocol. The current seat assignment governs while that
+is resolved.
+
+## Operating cycle
+
 1. **Observe before acting.** At startup/resume, sync source decisions
    to `origin/main` and run `boss orient`. Read current native execution
    capacity and worker status, ready/active claims, recent gate verdicts
@@ -78,6 +91,62 @@ cycle; it grants no authority and supplies no timer, daemon or wake path.
    gate on a historical verdict already carried by a merged car. Free
    native capacity with eligible work is an explicit finding with a next
    action; quiet is not evidence that the queues are healthy.
+
+   Select by registered executor capability and claimant class, not by
+   the coordinator's CLI. Read the supported native adapter and actual
+   account availability before admission; register the run before native
+   execution and preserve its exact START, worker binding and terminal
+   result. An existing seated executor receives work through its ready
+   step nomination or work-session order, never its pane. Reconcile all
+   resource constraints, including station ancestors, host CPU/RAM and
+   bays; free robot units alone do not prove an admissible host. A queued
+   capacity refusal retains its owner, full bounded receipt and next
+   release event before a retry. An unknown constraint is not free, and
+   unchanged constraints do not justify repeatedly pushing a refusal.
+   Source preparation of a new adapter or seat is not activation,
+   credential placement, account recovery or unattended wake evidence.
+
+   **Record the bundles you approve.** This seat approves or splits each
+   proposed cluster of related items (David, 2026-11-26; backlog
+   5dd77f43). An approval is written, not remembered: run
+   `boss bundle <parent> --member <id> ... --why-file <file>`, where the
+   parent is the lead member or an item filed for the theme. The parent
+   records its members, and each member records `bundled_into` and waits
+   on the parent, so urgent-first and the station pull pass over it until
+   the parent closes. A record is never resized, so the verb refuses one
+   its car could not be gated for: a bundle names at most 5 members,
+   because the parent rides in the same car, and the parent and members
+   are all marked in one trust area or all unmarked. A bigger cluster is
+   two bundles, each with its own parent and car. Build the parent with
+   every member on `--park-also-answers`: the arrival rule closes them
+   all on merge, and the parent's close wakes any member still open. The
+   credentials pilot's verdicts lived only in `pilot_verdicts`, so every
+   member stayed ready work.
+
+   **Draft the designs nobody drafts.** The `drafting` station
+   (/algedonic/engineering/design/drafting) holds every open backlog
+   item whose `draft-design` step is ready or being drafted, urgent first
+   and then oldest. Until it existed no station held them and no seat
+   pulled them: 128 waited on 2026-11-26, the oldest since 2026-09-21
+   (backlog c4ab4e11). This seat keeps one draft moving. Each cycle,
+   when fewer than one analyst draft run is open — no open `agent-run`
+   on a `draft-design` step — take the next with
+   `boss dispatch --next --station drafting`
+   and hand its prompt to the executor that runs it. That slot is
+   filled once urgent builds and owed reviews have theirs, and never
+   waits behind standard builds: drafting ranked there is drafting that
+   never runs, which is how the queue grew. The claim door decides
+   whether the step is yours to take; its refusal is an answer, recorded
+   once. user-feedback's `draft-design` steps are not on this station
+   yet, because a station predicate matches one Job kind and holding a
+   second is a decision still to be reviewed; dispatch those by name.
+
+   **A fold batch is one dispatch.** The rule
+   ready-folds-are-offered-as-one-batch-hourly nominates up to ten ready
+   `fold` steps of the `folding` station at once, to the seat up its line
+   (design 47c74967 Q1, backlog 84d94505). Each record names the whole
+   batch, so dispatch one of them by name: its one car carries them all,
+   and no backlog item is filed for any.
 
 5. **Keep gate submissions ready.** Builders retain useful targeted
    TDD and mandatory preflight; comprehensive validation belongs in the

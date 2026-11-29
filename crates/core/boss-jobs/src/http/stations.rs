@@ -17,7 +17,7 @@ use axum::extract::Path;
 
 use crate::JobsError;
 use crate::station_projection::derived_stations;
-use crate::station_queue::evaluate_station;
+use crate::station_queue::{StationQueue, evaluate_station};
 use crate::stations::{StationError, StationRegistry, StationSpec};
 
 // This macro is used only by the two native read-preparation surfaces.
@@ -55,6 +55,13 @@ pub(super) use prepare_selection;
 #[serde(deny_unknown_fields)]
 pub(super) struct ClaimNextRequest {
     request_id: uuid::Uuid,
+    /// Packets this pull's caller declines (backlog 96d3dd84): its
+    /// dispatch door refused each one after an earlier claim of the same
+    /// pull, so they do not compete for the head
+    /// ([`crate::station_claim::TreePullInputs::declined`]). Absent is
+    /// empty, the request every caller sent before this field.
+    #[serde(default)]
+    declined: std::collections::BTreeSet<uuid::Uuid>,
 }
 
 pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventBus + 'static>(
@@ -67,6 +74,17 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
     mode: Option<axum::Extension<boss_core::machine_gate::RequestModeObservation>>,
     Json(request): Json<ClaimNextRequest>,
 ) -> Response {
+    if request.declined.len() > crate::station_claim::MAX_DECLINED {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!(
+                "a pull may decline at most {} packets, and this one names {}",
+                crate::station_claim::MAX_DECLINED,
+                request.declined.len()
+            ),
+        )
+            .into_response();
+    }
     // A resolved runner keeps its credential-bound identity. Otherwise the
     // estate gate's actual match admits the named machine caller, whose
     // registry row and policy are consumed by the native owner below.
@@ -269,6 +287,7 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
                 inputs: crate::station_claim::TreePullInputs {
                     stations,
                     protocols,
+                    declined: request.declined.clone(),
                 },
                 executor,
             })
@@ -277,9 +296,27 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
             Ok(tree) => Some(tree),
             Err(error) => return (StatusCode::CONFLICT, error.to_string()).into_response(),
         }
+    } else if !request.declined.is_empty() {
+        // Only the tree selector reads the list, so a projected station
+        // refuses it rather than hand back the packet it was told to pass
+        // over (backlog 96d3dd84).
+        return (
+            StatusCode::CONFLICT,
+            format!("`declined` narrows only a tree station's pull, and `{name}` has no tree id"),
+        )
+            .into_response();
     } else {
         None
     };
+    // The instant a claim's stamp reads, minted the way the claim's own
+    // stamp is: the adapter judges the head again at that stamp, under its
+    // lock (design 11c82c25). Not the clock port, whose simulated time is
+    // not the clock a recovery window's `recovered_at` was stamped on.
+    let now = state
+        .publisher
+        .stamp_with_actor(state.publisher.default_actor())
+        .await
+        .timestamp;
     let selected = match &tree_selection {
         Some(tree) => crate::station_claim::head_in_tree(
             &station,
@@ -288,8 +325,9 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
             &packets,
             &tree.inputs,
             &tree.executor,
+            now,
         ),
-        None => crate::station_claim::head(&station, &scope, &active, &packets),
+        None => crate::station_claim::head(&station, &scope, &active, &packets, now),
     };
     let candidate = match selected {
         Ok(Some(candidate)) => candidate,
@@ -719,7 +757,9 @@ pub(super) struct StationListQuery {
 /// `pools_unavailable`, a host pool no estate row answers is
 /// `host_unavailable` on that pool, an estate the caller may not read is
 /// `hosts_unavailable`, and a live node no host pool declares is listed
-/// in `hosts_without_pool`. `outside_tree` names the active rows (authored
+/// in `hosts_without_pool`. Each node carries its `machines`, the
+/// automation rows that name it, and an automation registry this read
+/// cannot reach is `machines_unavailable`. `outside_tree` names the active rows (authored
 /// or projected) that declare no `id`. 404 when no tree row is `under`.
 async fn station_tree_read<R: JobsRepository + 'static, B: EventBus + 'static>(
     state: &Arc<JobsApiState<R, B>>,
@@ -727,7 +767,23 @@ async fn station_tree_read<R: JobsRepository + 'static, B: EventBus + 'static>(
     rows: &[StationSpec],
     under: &str,
 ) -> Response {
-    let nodes = match crate::station_tree::subtree(rows, under) {
+    // A station's machines are the automation rows that name it (backlog
+    // 096a4354). A registry this read cannot reach is a named gap, and
+    // every node's list is then empty rather than guessed.
+    let (automations, machines_unavailable) = match state.agents.as_ref() {
+        None => (
+            Vec::new(),
+            Some("the automation registry is not configured on this server".to_string()),
+        ),
+        Some(agents) => match agents.list_automations().await {
+            Ok(rows) => (rows, None),
+            Err(e) => (
+                Vec::new(),
+                Some(format!("the automation registry could not be read: {e}")),
+            ),
+        },
+    };
+    let nodes = match crate::station_tree::subtree(rows, &automations, under) {
         Ok(nodes) => nodes,
         Err(why) => return (StatusCode::NOT_FOUND, why).into_response(),
     };
@@ -807,6 +863,7 @@ async fn station_tree_read<R: JobsRepository + 'static, B: EventBus + 'static>(
         "pools": pool_rows,
         "pools_unavailable": pools_unavailable,
         "hosts_unavailable": hosts_unavailable,
+        "machines_unavailable": machines_unavailable,
         "hosts_without_pool": hosts_without_pool,
         "outside_tree": outside_tree,
     }))
@@ -837,7 +894,11 @@ async fn station_tree_read<R: JobsRepository + 'static, B: EventBus + 'static>(
 /// rather than under-reports, which is the safer direction for a
 /// congestion signal. The STEP-level answer — how long has this
 /// obligation waited, from the `became_ready_at` stamp — is the
-/// queue-age lens, `GET /api/jobs/queue-age` (2a0b034e).
+/// queue-age lens, `GET /api/jobs/queue-age` (2a0b034e), and a row whose
+/// predicate names a step carries its summary here: `ready_steps`, the
+/// members READY at that step, and `oldest_ready_since` /
+/// `oldest_ready_age_days`, the longest any of them has been ready (null
+/// for a row that names no step; backlog 84d94505).
 ///
 /// OPEN PACKETS ONLY. Stations with a `terminal_window_days` also hold
 /// recently-departed packets so a filer can see an outcome; those are
@@ -876,12 +937,13 @@ pub(super) async fn stations_load<R: JobsRepository + 'static, B: EventBus + 'st
     // Fetched ONCE and shared. Every constraint station matches on a
     // step, so per-station fetching would re-read the same rows 55
     // times.
-    let packets = match resolved_open_packets(&state, scope, &active).await {
+    let packets = match resolved_open_packets(&state, scope.clone(), &active).await {
         Ok(p) => p,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
 
-    let today = boss_clock_client::now_from(&state.clock).await.date_naive();
+    let now = boss_clock_client::now_from(&state.clock).await;
+    let today = now.date_naive();
     // Membership first, rows second: a row's `also_elsewhere` needs every
     // station's members before any row can be written.
     let memberships: Vec<(
@@ -917,6 +979,17 @@ pub(super) async fn stations_load<R: JobsRepository + 'static, B: EventBus + 'st
             *acc.entry(id).or_insert(0) += 1;
             acc
         });
+    // When each outstanding step went ready, off the queue-age lens's own
+    // read, so a row dates its oldest READY step by the step's wait beside
+    // the packet's age (backlog 84d94505).
+    let ready_since: BTreeMap<String, chrono::DateTime<chrono::Utc>> =
+        match state.jobs.queue_age(&scope).await {
+            Ok(ages) => ages
+                .into_iter()
+                .map(|r| (r.step_id.to_string(), r.since))
+                .collect(),
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
     let mut rows: Vec<serde_json::Value> = Vec::with_capacity(memberships.len());
     for (bound, members) in &memberships {
         let depth = members.len();
@@ -924,7 +997,26 @@ pub(super) async fn stations_load<R: JobsRepository + 'static, B: EventBus + 'st
             .iter()
             .filter(|(job, _)| standings.get(&job.id.to_string()).is_some_and(|n| *n > 1))
             .count();
+        let alarms = members
+            .iter()
+            .filter(|(job, _)| crate::alarm_items::is_alarm_item(job))
+            .count();
         let oldest = members.iter().map(|(j, _)| j.opened_on).min();
+        // The READY steps the predicate's own clause names, per member.
+        // A station that names no step reads none: null, not a zero.
+        let ready: Option<Vec<String>> = bound.predicate.step.as_ref().map(|clause| {
+            members
+                .iter()
+                .flat_map(|(_, steps)| steps)
+                .filter(|s| s.status == boss_core::job::StepStatus::Ready && clause.matches(s))
+                .map(|s| s.id.to_string())
+                .collect()
+        });
+        let oldest_ready = ready
+            .iter()
+            .flatten()
+            .filter_map(|id| ready_since.get(id))
+            .min();
         rows.push(serde_json::json!({
             "station": bound.name,
             "kind": bound.kind,
@@ -934,8 +1026,18 @@ pub(super) async fn stations_load<R: JobsRepository + 'static, B: EventBus + 'st
             // predicate spans kinds (backlog c7c5c1de).
             "workflow_kind": bound.predicate.kind,
             "depth": depth,
+            // Of `depth`, the backlog items an alarm rule filed, and what
+            // is left without them (backlog 40cbb7ec, design 47c74967 D3).
+            // `depth` itself stays the queue an agent reads here; the
+            // backlog standing is the figure that leaves the alarms out,
+            // so a firing watch never reads as the backlog growing.
+            "alarms": alarms,
+            "depth_less_alarms": depth - alarms,
             "oldest_opened_on": oldest,
             "oldest_age_days": oldest.map(|d| (today - d).num_days()),
+            "ready_steps": ready.as_ref().map(Vec::len),
+            "oldest_ready_since": oldest_ready,
+            "oldest_ready_age_days": oldest_ready.map(|t| (now - *t).num_days().max(0)),
             // Packets this station's own predicate CANNOT see — absent,
             // not deprioritised, because a projected key never reached
             // their step (backlog abda9ab4). `depth + unreachable` is
@@ -1133,6 +1235,19 @@ pub(super) async fn stations_flow<R: JobsRepository + 'static, B: EventBus + 'st
 /// the caller. A failed read is that failure on every station, never a
 /// zero; a per-actor station this caller cannot bind (no identified
 /// actor) says so rather than counting the unbound row.
+///
+/// A GROUP — a tree station with stations standing in it — is counted
+/// over its subtree (backlog 42fed52a): the distinct steps any node's
+/// bound predicate admits, or whose declared address is inside the
+/// subtree ([`crate::station_queue::step_addressed_in`], the half of
+/// [`at_station`] the queue read adds to the predicate). Until then a
+/// group was its own predicate alone, and on 2026-11-21 engineering
+/// (`tags_any: [station:engineering]`) read 0 arrived while gates inside
+/// it read 179, so the live floor dashed every admission route. A LEAF
+/// is counted as it always was, by its predicate alone. A per-actor node
+/// this caller cannot bind contributes nothing — it has no queue for
+/// them — and the address reads the kind's ACTIVE row, the same row the
+/// steps are resolved against here, not the packet's pinned version.
 async fn step_window_flow<R: JobsRepository + 'static, B: EventBus + 'static>(
     state: &Arc<JobsApiState<R, B>>,
     user: &boss_policy_client::User,
@@ -1142,7 +1257,26 @@ async fn step_window_flow<R: JobsRepository + 'static, B: EventBus + 'static>(
 ) -> Json<serde_json::Value> {
     let as_of = boss_clock_client::now_from(&state.clock).await;
     let since = as_of - chrono::Duration::hours(window_hours);
-    let active = active_rows(state).await;
+    // ONE read of the protocol set. A leaf keeps its old reading of a
+    // failed read (steps resolved against no row); a group is refused,
+    // because its address half would answer "nothing addressed here".
+    let (active, protocols_unread) = match &state.kind_registry {
+        Some(reg) => match reg.list_active(None).await {
+            Ok(rows) => (
+                rows.into_iter()
+                    .map(|row| (row.kind.clone(), row))
+                    .collect::<BTreeMap<_, _>>(),
+                None,
+            ),
+            Err(e) => (
+                BTreeMap::new(),
+                Some(format!(
+                    "a group is counted over its subtree's addresses, and the protocol set is unreadable: {e}"
+                )),
+            ),
+        },
+        None => (BTreeMap::new(), None),
+    };
     let packets = state
         .jobs
         .station_window_packets(since, &scope)
@@ -1168,8 +1302,44 @@ async fn step_window_flow<R: JobsRepository + 'static, B: EventBus + 'static>(
                     "a per-actor station, and this caller is not an identified actor, so it has no queue here",
                 );
             };
-            let flow =
-                crate::station_window::station_window_flow(&bound.predicate, packets, in_window);
+            let group = spec.id.is_some()
+                && stations
+                    .iter()
+                    .any(|c| c.parent.is_some() && c.parent == spec.id && c.name != spec.name);
+            let flow = if !group {
+                crate::station_window::station_window_flow(&bound.predicate, packets, in_window)
+            } else {
+                if let Some(why) = &protocols_unread {
+                    return unavailable(spec, why);
+                }
+                // Membership and predicates only: no node's machines are
+                // read here, so no automation rows (backlog 096a4354).
+                let nodes = match crate::station_tree::subtree(stations, &[], &spec.name) {
+                    Ok(nodes) => nodes,
+                    Err(why) => return unavailable(spec, &why),
+                };
+                let inside: std::collections::BTreeSet<String> = nodes
+                    .iter()
+                    .flat_map(|n| n.station.id.iter().chain(std::iter::once(&n.station.name)))
+                    .cloned()
+                    .collect();
+                let predicates: Vec<_> = nodes
+                    .iter()
+                    .filter_map(|n| n.station.predicate.bind_self(self_id(user)))
+                    .collect();
+                crate::station_window::subtree_window_flow(
+                    &predicates,
+                    |packet, step| {
+                        crate::station_queue::step_addressed_in(
+                            &inside,
+                            active.get(&packet.job.kind),
+                            step,
+                        )
+                    },
+                    packets,
+                    in_window,
+                )
+            };
             serde_json::json!({
                 "station": spec.name,
                 "kind": spec.kind,
@@ -1214,7 +1384,9 @@ pub(super) async fn tree_addresses(
         return Ok(None);
     }
     let rows = reg.list_active().await.map_err(station_err_response)?;
-    let nodes = crate::station_tree::subtree(&rows, &spec.name)
+    // Membership only: the automation rows fill each node's machines,
+    // which an address set never reads, so it hands none (backlog 096a4354).
+    let nodes = crate::station_tree::subtree(&rows, &[], &spec.name)
         .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e).into_response())?;
     Ok(Some(TreeAddresses {
         members: nodes
@@ -1451,7 +1623,66 @@ pub(super) async fn station_queue<R: JobsRepository + 'static, B: EventBus + 'st
             *steps = as_recorded;
         }
     }
-    Json(queue).into_response()
+    let role_steps = role_queue_steps(&spec, &queue, &recorded, &state.step_registry);
+    Json(QueueRead {
+        queue: &queue,
+        role_steps,
+    })
+    .into_response()
+}
+
+#[derive(serde::Serialize)]
+struct QueueRead<'a> {
+    #[serde(flatten)]
+    queue: &'a StationQueue,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    role_steps: BTreeMap<String, Vec<RoleQueueStep<'a>>>,
+}
+
+#[derive(serde::Serialize)]
+struct RoleQueueStep<'a> {
+    step_id: String,
+    spec_slug: Option<&'a str>,
+    title: &'a str,
+    status: boss_core::job::StepStatus,
+    expected_executor: super::jobs::ExpectedExecutor,
+}
+
+/// Show just the steps that put each visible packet into the role
+/// queue. Like assignments, describe the pinned step, since a block
+/// inferred for routing is not a declaration the packet carries.
+fn role_queue_steps<'a>(
+    spec: &StationSpec,
+    queue: &'a StationQueue,
+    recorded: &'a BTreeMap<String, Vec<boss_core::job::Step>>,
+    kinds: &crate::step_registry::StepRegistry,
+) -> BTreeMap<String, Vec<RoleQueueStep<'a>>> {
+    let Some(matcher) = spec.predicate.step.as_ref().filter(|_| {
+        spec.kind == crate::stations::StationKind::Constraint && spec.name.starts_with("q.")
+    }) else {
+        return BTreeMap::new();
+    };
+    queue
+        .data
+        .iter()
+        .filter_map(|job| {
+            let id = job.id.to_string();
+            let steps: Vec<_> = recorded
+                .get(&id)
+                .or_else(|| queue.steps.get(&id))?
+                .iter()
+                .filter(|step| matcher.matches(step))
+                .map(|step| RoleQueueStep {
+                    step_id: step.id.to_string(),
+                    spec_slug: step.spec_slug.as_deref(),
+                    title: &step.title,
+                    status: step.status,
+                    expected_executor: super::jobs::expected_executor(step, kinds.get(&step.kind)),
+                })
+                .collect();
+            (!steps.is_empty()).then_some((id, steps))
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------

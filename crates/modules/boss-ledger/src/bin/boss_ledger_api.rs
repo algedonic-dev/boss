@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use boss_ledger::config::LedgerApiConfig;
-use boss_ledger::http::{LedgerApiState, router};
+use boss_ledger::http::{LedgerApiState, router_with};
 use clap::Parser;
 use tokio::net::TcpListener;
 use tracing::info;
@@ -134,7 +134,23 @@ async fn main() -> Result<()> {
         // the surface has no open configuration.
         policy,
     };
-    let app = router(state).merge(wiring.inventory);
+    // The Finance station's Financial accounts tab (design 02894662,
+    // backlog e955e8e9): the Stripe balance, projected from its gauge
+    // sensor's newest reading on the jobs API's sensor door.
+    let jobs_url = std::env::var("BOSS_JOBS_URL").unwrap_or_else(|_| boss_ports::url("jobs"));
+    let accounts = Arc::new(
+        boss_ledger::financial_accounts_sensors::SensorFinancialAccounts::new(jobs_url.clone())
+            .with_context(|| "building the financial-accounts reader")?,
+    );
+    info!(%jobs_url, "financial accounts read from the sensor door");
+    // A month reopening consumes a signed packet read from the jobs API
+    // and the owner roster from people (backlog e536e91a); both ports
+    // are wired here, never one in place of the other (review f56f4f9e).
+    let approvals = boss_ledger::reopening::HttpReopenApprovals::new(
+        jobs_url,
+        std::env::var("BOSS_PEOPLE_URL").unwrap_or_else(|_| boss_ports::url("people")),
+    )?;
+    let app = router_with(state, accounts, Arc::new(approvals)).merge(wiring.inventory);
     // Sim-origin middleware: extract x-sim-origin header and set the
     // per-request task-local so the publisher inherits the sim
     // marker. Closes the gap where a sim chain could trigger a

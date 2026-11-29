@@ -19,10 +19,10 @@
 # WHAT FIRES, AND WHAT IT DOES. Once a sim-day the same handler runs
 # with `phase = "revoke"` and no packet in its payload (a clock firing
 # carries only `_day`). In that mode it lists every open
-# rotate-a-credential packet about this credential — opened ON it
-# (subject_id) or naming it on the scope step (`credential`), the two
-# spellings the rotation rule's `when` matches — whose `revoke` step is
-# ready, and runs ONLY the revoke phase on each: it reads the account's
+# rotate-a-credential packet opened ON this credential (subject_id, as
+# the rotation rule's `when` matches; a scope step that says otherwise
+# is refused by name, backlog fb38a691) whose `revoke` step is ready,
+# and runs ONLY the revoke phase on each: it reads the account's
 # live tunnel list, takes every tunnel named `<tunnel_name_prefix>-*`
 # whose id is not the one the installed Secret names (the current one,
 # never a candidate), plus what the install phase recorded the rewritten

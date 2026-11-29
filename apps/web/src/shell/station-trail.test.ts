@@ -24,7 +24,6 @@ import {
   type Viewing,
 } from './station-trail';
 import { parseTree } from '../it/tree/station-tree';
-import { stationHref } from '../it/tree/station-page';
 import { ADDRESSES, TREE_ROWS, chainRows, idOf, treeRead } from '../../tests/fixtures/station-tree';
 import { parseRoute, type Route } from '../router';
 
@@ -75,6 +74,13 @@ describe('what a route views', () => {
 });
 
 describe('the trail: Home, then the path from the root to the station being viewed', () => {
+  test('the company root route is current and its crumb links back to /', () => {
+    const t = trailAt('/');
+    expect(t).toMatchObject({ kind: 'ready', home: false });
+    if (t.kind !== 'ready') return;
+    expect(t.stops.map((s) => [s.name, s.href, s.current])).toEqual([['company', '/', true]]);
+    expect(sidebarOf(viewedBy(parseRoute('/', '', ADDRESSES), ADDRESSES), ADDRESSES)).toEqual(sidebarOf({ kind: 'root' }, ADDRESSES));
+  });
   test('the root alone, current, on a page the root hosts', () => {
     const t = trailAt('/alarms');
     expect(t.kind).toBe('ready');
@@ -117,10 +123,9 @@ describe('the trail: Home, then the path from the root to the station being view
       expect(names(t.stops)).toEqual(Array.from({ length: depth + 1 }, (_, i) => `s${i}`));
       // Every link is the address the router places that station at —
       // the same derivation the routes use, so a crumb cannot disagree
-      // with a route. The root's own address is /, which renders the
-      // person's day until it renders the root; its link is the root's
-      // station page by name, the address the router gives it today.
-      expect(t.stops[0]!.href).toBe(stationHref('s0'));
+      // with a route, including the root at /.
+      expect(t.stops[0]!.href).toBe('/');
+      expect(parseRoute(t.stops[0]!.href, '', at)).toEqual({ kind: 'systemStation', station: 's0' });
       for (let i = 1; i <= depth; i += 1) {
         expect(t.stops[i]!.href).toBe(at.stations.find((s) => s.name === `s${i}`)!.prefix);
       }
@@ -134,7 +139,7 @@ describe('the trail: Home, then the path from the root to the station being view
     expect(t.kind).toBe('ready');
     if (t.kind !== 'ready') return;
     expect(names(t.stops)).toEqual(['company', 'operations', 'gates']);
-    expect(t.stops.map((s) => s.href)).toEqual([stationHref('company'), '/operations', '/operations/gates']);
+    expect(t.stops.map((s) => s.href)).toEqual(['/', '/operations', '/operations/gates']);
   });
 
   test('an unread tree says so — loading, or failed with why — never an empty trail', () => {

@@ -125,9 +125,9 @@ export type ReviewPacket = Readonly<{
 // rollout, and the permanent state of any install that has not taken
 // 138) must render a named page, not an untitled one.
 export const FALLBACK_HEADER = {
-  eyebrow: 'IT · Design review',
+  eyebrow: 'Design station',
   title: 'Design review',
-  subtitle: 'Open questions and ADRs',
+  subtitle: 'Design documents waiting for review',
 } as const;
 
 export type PageHeader = Readonly<{

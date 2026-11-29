@@ -83,6 +83,9 @@ use sha2::{Digest, Sha256};
 
 use crate::session::{self, Session};
 
+/// Shared request budget for the gateway's authentication routes.
+pub const AUTH_BODY_LIMIT: usize = 8 * 1024;
+
 // --------------------------------------------------------------------
 // On-disk model.
 // --------------------------------------------------------------------
@@ -567,11 +570,11 @@ pub enum GuestAccess {
     Off,
     /// The OSS default: a `visitor` session, which reads only what the
     /// install grants that role as policy data — on every read that
-    /// asks policy. Not every read does yet: the employee roster and the
-    /// DTC customers do (backlog cda177ef), but many module services'
-    /// reads (accounts, assets, invoices, inventory, shipments, products,
-    /// campaigns, the catalog) still answer any session, this one
-    /// included, until each is given its check.
+    /// asks policy. Not every read does yet: the employee roster, the
+    /// DTC customers, the assets and the shipments do (backlog cda177ef),
+    /// but many module services' reads (accounts, invoices, inventory,
+    /// products, campaigns, the catalog) still answer any session, this
+    /// one included, until each is given its check.
     Basic,
     /// An instance's explicit opt-in to the system-audit read: an
     /// `audit-readonly` session, Read on every shipped resource (the

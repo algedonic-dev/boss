@@ -101,6 +101,13 @@ tar -xf "$stage/context.tar" -C "$stage/context"
 /usr/bin/python3 -I "$HERE/image-witness.py" inputs "$SOURCE" > "$stage/inputs"
 mapfile -t inputs < "$stage/inputs"
 VERSION=${inputs[0]}; TOOLCHAIN=${inputs[1]}
+# The gate's line names boss-ci by DIGEST since backlog dafb35b4 (a tag
+# before it): the repository is what precedes the @, or the last colon of
+# a tag, and the reference what follows — the manifests path takes either.
+case $TOOLCHAIN in
+    *@sha256:*) TOOLCHAIN_REPO=${TOOLCHAIN%@*}; TOOLCHAIN_REF=${TOOLCHAIN#*@} ;;
+    *) TOOLCHAIN_REPO=${TOOLCHAIN%:*}; TOOLCHAIN_REF=${TOOLCHAIN##*:} ;;
+esac
 PLATFORM=amd64/linux; SCHEME=http; NAME=agent-image
 say() { printf '%s: %s\n' "$NAME" "$*"; }
 refuse() { printf '%s: %s — %s\n' "$NAME" "$1" "${2:-}" >&2; exit 1; }
@@ -129,8 +136,8 @@ fetch_image() {
     /usr/bin/python3 -I "$HERE/image-witness.py" verify "$out"
     rm -f -- "${token_path#@}" "$out/header-path"
 }
-fetch_image "${TOOLCHAIN%:*}" "${TOOLCHAIN##*:}" "$stage/toolchain"
-TOOLCHAIN_PIN="${TOOLCHAIN%:*}@$(cat "$stage/toolchain/digest")"
+fetch_image "${TOOLCHAIN_REPO}" "${TOOLCHAIN_REF}" "$stage/toolchain"
+TOOLCHAIN_PIN="${TOOLCHAIN_REPO}@$(cat "$stage/toolchain/digest")"
 # All commands use the system socket and an empty environment. The broker's
 # Docker consumer path rides push/pull only, never build or image execution.
 native() {

@@ -30,8 +30,25 @@ use boss_jobs::car::{self, Receipt};
 
 use super::common::{
     Judged, StepEvent, api_client, dispatcher_actor_header, get_json, owner_for_filing,
-    rows_or_refuse, write_json, write_json_expecting,
+    rows_or_refuse, sim_origin_value, write_json, write_json_expecting,
 };
+
+const LINKED_ITEM_ROUTING_REFUSAL: &str = "park_linked_item_routing_refusal";
+
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "category", rename_all = "kebab-case")]
+enum LinkRoutingRefusal {
+    InvalidLink,
+    RequestFailed,
+    InvalidItemResponse,
+    HttpRefusal {
+        status: u16,
+    },
+    #[serde(rename = "step_changed")]
+    StepChanged {
+        status: u16,
+    },
+}
 
 pub struct JobsAutoPark {
     client: boss_core::machine_token::Client,
@@ -281,6 +298,16 @@ impl JobsAutoPark {
         else {
             return Ok(());
         };
+        // A gate supplies its review head directly. The write still
+        // depends on the open review holding what we read, because a
+        // concurrent manual hold or release must win (949438f1).
+        let judged = judged.or_else(|| {
+            body.get(car::HOLD_SHA).and_then(Value::as_str)?;
+            let review = car::find_step(car, car::REVIEW_SLUG, car::REVIEW)?;
+            Some(car::hold_as_judged(
+                review.get("metadata").unwrap_or(&Value::Null),
+            ))
+        });
         let url = format!("{}{path}", self.base());
         match judged {
             None => write_json(&self.client, reqwest::Method::PATCH, &url, &body, rule).await?,
@@ -298,7 +325,7 @@ impl JobsAutoPark {
                     let car_id = car.get("id").and_then(Value::as_str).unwrap_or_default();
                     return Err(HandlerError::Downstream(format!(
                         "car {car_id}'s review step changed between this refresh's read and its \
-                         hold write — its hold or hold_sha is no longer the one judged \
+                        hold write — its hold state is no longer the one judged \
                          ({judged:?}), so nothing was written and the car was not refreshed; a \
                          redelivery judges the hold it carries now (backlog cd1f68c6)"
                     )));
@@ -330,71 +357,131 @@ impl JobsAutoPark {
     /// `boss park` so the two park paths cannot disagree about it, and
     /// idempotent — a triage a person already completed answers `None`.
     ///
-    /// NOTHING HERE MAY FAIL THE PARK. By the time this runs the car is
-    /// filed and its steps are complete; a routing write that cannot
-    /// reach the system of record is worth a warning, not a redelivery
-    /// that would re-do the whole park. CLAUDE.md records a fallible
-    /// write inside a reconcile loop freezing ALL landings — so every
-    /// failure here is logged and swallowed.
-    async fn triage_linked_item(&self, item_id: &str, car_id: &str, branch: &str, rule: &str) {
-        // A stored edge may be a >= 8-char prefix — seven cars have one
-        // — and `GET /api/jobs/{prefix}` is a permanent 400. Same test
-        // the arrival rule applies to the same edge, one definition
-        // (CLAUDE.md §9a).
-        if let Some(why) = super::jobs_complete_linked_step::unusable_link(item_id) {
-            tracing::warn!(rule = %rule, car = %car_id,
-                "park left the linked item un-routed — {why}");
-            return;
-        }
-        let item = match get_json(
+    /// The park is already acknowledged when this runs. A routing
+    /// refusal belongs on this gate-run, beside the park diagnostics,
+    /// so a failed follow-up never asks the dispatcher to replay the park.
+    async fn triage_linked_item(
+        &self,
+        item_id: &str,
+        car_id: &str,
+        branch: &str,
+        gate_run: &str,
+        rule: &str,
+    ) {
+        let (phase, refusal) = match self.route_linked_item(item_id, car_id, branch, rule).await {
+            Ok(()) => return,
+            Err(failure) => failure,
+        };
+        tracing::warn!(rule = %rule, gate_run = %gate_run, car = %car_id, item = %item_id,
+            phase, ?refusal, "park left linked-item routing unfinished");
+        let patch = json!({
+            LINKED_ITEM_ROUTING_REFUSAL: {
+                "car": uuid::Uuid::parse_str(car_id).ok(),
+                "item": uuid::Uuid::parse_str(item_id).ok(),
+                "phase": phase,
+                "refusal": refusal,
+                "triage_merge_acknowledged": phase == "complete-triage",
+            },
+        });
+        if let Err(e) = write_json(
             &self.client,
-            &format!("{}/api/jobs/{}", self.base(), item_id),
+            reqwest::Method::PATCH,
+            &format!("{}/api/jobs/{gate_run}/metadata", self.base()),
+            &patch,
             rule,
         )
         .await
         {
-            Ok(item) => item,
-            Err(e) => {
-                tracing::warn!(rule = %rule, car = %car_id, item = %item_id,
-                    "park could not read the linked item to route it: {e}");
-                return;
-            }
-        };
+            tracing::warn!(rule = %rule, gate_run = %gate_run, car = %car_id,
+                "linked-item routing refusal could not be recorded on the gate-run: {e}");
+        }
+    }
+
+    // A linked item can have a different audience from the gate-run.
+    // Only the HTTP status and the known step-race code cross that edge.
+    async fn send_link_route_request(
+        &self,
+        request: reqwest::RequestBuilder,
+        rule: &str,
+    ) -> Result<reqwest::Response, LinkRoutingRefusal> {
+        let response = request
+            .header("x-boss-user", dispatcher_actor_header(rule))
+            .header("x-sim-origin", sim_origin_value())
+            .send()
+            .await
+            .map_err(|_| LinkRoutingRefusal::RequestFailed)?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        if status == reqwest::StatusCode::CONFLICT
+            && response
+                .json::<Value>()
+                .await
+                .is_ok_and(|body| boss_jobs::step_metadata_write::is_step_race(&body))
+        {
+            return Err(LinkRoutingRefusal::StepChanged {
+                status: status.as_u16(),
+            });
+        }
+        Err(LinkRoutingRefusal::HttpRefusal {
+            status: status.as_u16(),
+        })
+    }
+
+    async fn route_linked_item(
+        &self,
+        item_id: &str,
+        car_id: &str,
+        branch: &str,
+        rule: &str,
+    ) -> Result<(), (&'static str, LinkRoutingRefusal)> {
+        // A stored edge may be a >= 8-char prefix — seven cars have one
+        // — and `GET /api/jobs/{prefix}` is a permanent 400. Same test
+        // the arrival rule applies to the same edge, one definition
+        // (CLAUDE.md §9a).
+        if super::jobs_complete_linked_step::unusable_link(item_id).is_some() {
+            return Err(("validate-link", LinkRoutingRefusal::InvalidLink));
+        }
+        let response = self
+            .send_link_route_request(
+                self.client
+                    .get(format!("{}/api/jobs/{item_id}", self.base())),
+                rule,
+            )
+            .await
+            .map_err(|e| ("read-item", e))?;
+        let item = response
+            .json()
+            .await
+            .map_err(|_| ("read-item", LinkRoutingRefusal::InvalidItemResponse))?;
         let Some(write) = car::triage_on_park(&item, car_id, branch) else {
-            return;
+            return Ok(());
         };
         // The route through the step merge door, THEN a status-only PUT —
         // a PUT carrying metadata replaces the step's stored keys
         // wholesale, so the old read-then-PUT dropped anything written
         // between the two (backlog e39a9d2a). Merge first: the step's
         // required-at-done fields are validated on the flip.
-        let merged = write_json(
-            &self.client,
-            reqwest::Method::PATCH,
-            &format!("{}{}", self.base(), write.merge_path(item_id)),
-            &write.metadata,
+        self.send_link_route_request(
+            self.client
+                .patch(format!("{}{}", self.base(), write.merge_path(item_id)))
+                .json(&write.metadata),
             rule,
         )
-        .await;
-        let routed = match merged {
-            Ok(()) => {
-                write_json(
-                    &self.client,
-                    reqwest::Method::PUT,
-                    &format!("{}{}", self.base(), write.status_path(item_id)),
-                    &write.status_body,
-                    rule,
-                )
-                .await
-            }
-            Err(e) => Err(e),
-        };
-        match routed {
-            Ok(()) => tracing::info!(rule = %rule, car = %car_id, item = %item_id,
-                "routed the linked item to `build`: the car that names it IS its build"),
-            Err(e) => tracing::warn!(rule = %rule, car = %car_id, item = %item_id,
-                "park could not route the linked item to `build`: {e}"),
-        }
+        .await
+        .map_err(|e| ("merge-triage", e))?;
+        self.send_link_route_request(
+            self.client
+                .put(format!("{}{}", self.base(), write.status_path(item_id)))
+                .json(&write.status_body),
+            rule,
+        )
+        .await
+        .map_err(|e| ("complete-triage", e))?;
+        tracing::info!(rule = %rule, car = %car_id, item = %item_id,
+            "routed the linked item to `build`: the car that names it IS its build");
+        Ok(())
     }
 }
 
@@ -492,7 +579,8 @@ type HoldWrite = (String, Value, Option<serde_json::Map<String, Value>>);
 /// depends on the review step this read: every write whose `hold_sha`
 /// `car::hold_follows_head` decided carries `car::hold_as_judged`, and
 /// the merge door lands it only on a step that still reads so (backlog
-/// cd1f68c6). A gate's own bound hold names its own head and needs none.
+/// cd1f68c6). `hold_car` also compares the hold before writing the
+/// gate's own bound head (backlog 949438f1).
 fn hold_write(car: &Value, inputs: &AutoParkInputs) -> Result<Option<HoldWrite>, String> {
     let car_id = car.get("id").and_then(Value::as_str).unwrap_or_default();
     let open = car::find_step(car, car::REVIEW_SLUG, car::REVIEW).filter(|s| {
@@ -509,17 +597,15 @@ fn hold_write(car: &Value, inputs: &AutoParkInputs) -> Result<Option<HoldWrite>,
     // A REFRESH MOVES A LIVE REVIEW HOLD'S HEAD (backlog 6b12a70f): a
     // green with no hold of its own, refreshing a car already held for a
     // review, carries that hold to the head the green vouches for, so the
-    // review of that head releases it. `car::hold_follows_head` decides
-    // it for `boss rerail --finish` too.
+    // review of that head releases it. `car::carried_hold` is the hold
+    // `car::regate` hands every refresh door beside its receipt.
     let Some(reason) = inputs.hold.as_deref() else {
-        return Ok(review.and_then(|step_id| {
-            car::hold_follows_head(review_md, head).map(|body| {
-                (
-                    format!("/api/jobs/{car_id}/steps/{step_id}/metadata"),
-                    body,
-                    Some(car::hold_as_judged(review_md)),
-                )
-            })
+        return Ok(review.and(car::carried_hold(car, head)).map(|carried| {
+            (
+                format!("/api/jobs/{car_id}/steps/{}/metadata", carried.step_id),
+                carried.body,
+                Some(carried.judged),
+            )
         }));
     };
     let Some(step_id) = review else {
@@ -528,6 +614,37 @@ fn hold_write(car: &Value, inputs: &AutoParkInputs) -> Result<Option<HoldWrite>,
              carry it — refusing to park the car unheld; nothing further was written to it"
         ));
     };
+    // A bound green records its independent review obligation beside
+    // the existing hold (949438f1). Only the operator's hold door
+    // records a STOP. Keep the existing reason, reservation and any
+    // STOP exactly as recorded.
+    if boss_jobs::stranded::marked(review_md, "hold").is_some()
+        && review_md
+            .get(car::HOLD_SHA)
+            .and_then(Value::as_str)
+            .is_none_or(|head| head.trim().is_empty())
+    {
+        if !inputs.hold_bound {
+            // An unread diff contributes no review binding.
+            return Ok(None);
+        }
+        if head.is_empty() {
+            return Err(format!(
+                "car {car_id} has an unbound hold and the gate supplied no review head; \
+                 the gate receipt was not applied"
+            ));
+        }
+        let mut expected = car::hold_as_judged(review_md);
+        expected.insert(
+            car::OPERATOR_STOP.into(),
+            review_md[car::OPERATOR_STOP].clone(),
+        );
+        return Ok(Some((
+            format!("/api/jobs/{car_id}/steps/{step_id}/metadata"),
+            json!({ car::HOLD_SHA: head }),
+            Some(expected),
+        )));
+    }
     // THE HEAD THE HOLD WAS JUDGED AT rides in the same write (design
     // 7cedfa29 D2, backlog b7b02024): the receipt's head, which is the
     // head the gate's hold was stamped on. The conductor then boards
@@ -536,7 +653,14 @@ fn hold_write(car: &Value, inputs: &AutoParkInputs) -> Result<Option<HoldWrite>,
     // An unbound hold over a released car deletes the `hold_sha` that
     // release lifted, so it is not read as judged there (backlog
     // 6c463c66, `car::hold_body`).
-    let mut body = car::hold_body(review_md, reason);
+    // A re-gate refreshes its review binding, never an operator's STOP
+    // reason or reservation (8bd1bcf5, A2156). The merge keeps its marker.
+    let reason = if car::has_operator_stop(review_md) {
+        boss_jobs::stranded::marked(review_md, "hold").unwrap_or_else(|| reason.to_owned())
+    } else {
+        reason.to_owned()
+    };
+    let mut body = car::hold_body(review_md, &reason);
     let mut judged = None;
     if inputs.hold_bound && !head.is_empty() {
         body[car::HOLD_SHA] = json!(head);
@@ -546,6 +670,15 @@ fn hold_write(car: &Value, inputs: &AutoParkInputs) -> Result<Option<HoldWrite>,
         // too (backlog 6b12a70f) — but only over the review hold this
         // read: a release landing first leaves a hold this write must
         // not bind to the new head (backlog cd1f68c6).
+        //
+        // UNDER AN OPERATOR STOP TOO (8bd1bcf5, decided 2026-11-11 on
+        // review 2ced79f6 B1): the STOP's reason and marker stand, and
+        // only the head its retained review obligation names moves. That
+        // cannot board an unreviewed head: a bare release keeps
+        // `hold_sha`, and `mutating_verb::dock` holds any car carrying one
+        // with no release, while every release the door grants is of the
+        // head its review read. Leaving the old head would only make a
+        // review of the repaired head unreleasable (eb86ac0c).
         body[car::HOLD_SHA] = moved[car::HOLD_SHA].clone();
         judged = Some(car::hold_as_judged(review_md));
     }
@@ -608,11 +741,20 @@ fn gated_head(verdict_meta: &serde_json::Map<String, Value>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// PURE: the conditional command that pays the re-gate a red train owed
+/// `car` with this refresh's green (`car::regate_owed_payment`, backlog
+/// 316f50d4), as the body the conditional door takes — `None` when the
+/// car owes nothing or the green does not pay it.
+fn owed_payment(car: &Value, inputs: &AutoParkInputs) -> Option<Value> {
+    car::regate_owed_payment(car, &inputs.receipt, uuid::Uuid::new_v4())
+        .and_then(|c| serde_json::to_value(c).ok())
+}
+
 /// PURE: the metadata patch a re-gate writes onto the car already at
 /// the dock — everything the LATEST green stamped, so the car carries
 /// what it is now, not what its first build was.
 ///
-/// The receipt and the cleared skip (`car::regate_patch`); the current
+/// The receipt and the cleared skip (`car::regate`); the current
 /// proof intent, since the builder may have written or fixed the probe
 /// on the re-gate; the car's current account of itself (c30e6276) —
 /// the scope/build/gate steps are frozen at the first park's words, so
@@ -621,7 +763,15 @@ fn gated_head(verdict_meta: &serde_json::Map<String, Value>) -> Option<String> {
 /// item provenance, since a re-gate may be the run where the builder
 /// first said which item this car is a piece of.
 fn refresh_patch(car: &Value, inputs: &AutoParkInputs, note: &str) -> Value {
-    let mut patch = car::regate_patch(&inputs.receipt, note, inputs.delivery_channel.as_deref());
+    // The hold this re-gate owes is sent already: the refresh calls
+    // `hold_car` first, and `hold_write` asks the same `car::carried_hold`
+    // unless the gate brought a hold of its own.
+    let car::Regate { mut patch, .. } = car::regate(
+        car,
+        &inputs.receipt,
+        note,
+        inputs.delivery_channel.as_deref(),
+    );
     if let Some(m) = patch.as_object_mut() {
         m.extend(inputs.proof.clone());
         m.extend(inputs.flake.clone());
@@ -1390,6 +1540,9 @@ impl Handler for JobsAutoPark {
         // not an authority — every write it leads to is judged on the
         // holder the launch stamped on the car's step (`car::edge_green`).
         let edge = boss_jobs::fulfils::of(gate_run.get("metadata").unwrap_or(&Value::Null));
+        // This gate-run's previous attempt is recorded on the job, outside
+        // the immutable launch intent. A fresh gate can state a fresh route.
+        let link_refused = gate_run["metadata"][LINKED_ITEM_ROUTING_REFUSAL].is_object();
         let source = boss_jobs::gate_reservation::source_metadata(
             gate_run.get("metadata").unwrap_or(&Value::Null),
         )
@@ -1587,6 +1740,24 @@ impl Handler for JobsAutoPark {
             let id = parked.get("id").and_then(Value::as_str).ok_or_else(|| {
                 HandlerError::Downstream("auto-park: parked car has no id".into())
             })?;
+            // THE ONE CAR, WHOLE, BEFORE ITS HOLD IS JUDGED (backlog
+            // 4a5630a3). The open list that found this car is slim — no
+            // step carries its metadata — so a hold judged on its row
+            // reads as no hold: a bound green's compare (949438f1)
+            // refused every re-gate of a held car, and before it (an
+            // unread diff's green until now) a STOP's, a person's or a
+            // red train's words were written over as if the step held
+            // nothing. One GET of the car found, not a `full` listing;
+            // the row's own marker says it was left short.
+            let slim = car::find_step(parked, car::REVIEW_SLUG, car::REVIEW)
+                .is_some_and(|s| s.get(boss_core::job::SLIM_STEP_MARKER).is_some());
+            let whole = if slim {
+                let url = format!("{}/api/jobs/{id}", self.base());
+                Some(get_json(&self.client, &url, &ctx.rule_name).await?)
+            } else {
+                None
+            };
+            let parked = whole.as_ref().unwrap_or(parked);
             // A held re-gate holds the car it refreshes, FIRST: the car
             // is already at the dock, so the fresh receipt must not make
             // it boardable a moment before the brake is on.
@@ -1607,6 +1778,29 @@ impl Handler for JobsAutoPark {
                 &ctx.rule_name,
             )
             .await?;
+            // The re-gate a red train owed this car, paid by this green or
+            // not (backlog 316f50d4): decided on the car as read above and
+            // sent after the receipt it answers, to the conditional door,
+            // which lands it only while the car still carries the marker
+            // judged — a newer red's marker stamped since is not erased by
+            // a payment of the older one (review a1ae0317 of car
+            // a1a65381). A refusal leaves the marker for the dock's
+            // ordinary re-gate, which is what every refresh did before
+            // 316f50d4, so it is logged and the refresh goes on.
+            if let Some(payment) = owed_payment(parked, &inputs)
+                && let Err(e) = write_json(
+                    &self.client,
+                    reqwest::Method::POST,
+                    &format!("{}{}", self.base(), car::regate_owed_payment_path(id)),
+                    &payment,
+                    &ctx.rule_name,
+                )
+                .await
+            {
+                tracing::warn!(rule = %ctx.rule_name, car = %id,
+                    "the owed re-gate this green answers was NOT paid: {e} — the receipt \
+                     landed; the dock still judges the car for the marker it carries now");
+            }
             // A re-gate may also be the run where the builder first said
             // which car this one lands behind. Separate and best-effort
             // for the reason `boards_after_patch` documents: this packet
@@ -1629,8 +1823,8 @@ impl Handler for JobsAutoPark {
             // A re-gate restates the route too: the item may still be
             // un-triaged from the first park (this is new), and a
             // second pass over an item already routed writes nothing.
-            if let Some(item) = inputs.backlog_item.as_deref() {
-                self.triage_linked_item(item, id, &inputs.branch, &ctx.rule_name)
+            if let Some(item) = inputs.backlog_item.as_deref().filter(|_| !link_refused) {
+                self.triage_linked_item(item, id, &inputs.branch, ev.job_id, &ctx.rule_name)
                     .await;
             }
             return Ok(());
@@ -1863,8 +2057,8 @@ impl Handler for JobsAutoPark {
 
         // THE CAR IS THE ITEM'S BUILD — say so on the item, last, so a
         // failure here costs the routing and not the car.
-        if let Some(item) = inputs.backlog_item.as_deref() {
-            self.triage_linked_item(item, car_id, &inputs.branch, &ctx.rule_name)
+        if let Some(item) = inputs.backlog_item.as_deref().filter(|_| !link_refused) {
+            self.triage_linked_item(item, car_id, &inputs.branch, ev.job_id, &ctx.rule_name)
                 .await;
         }
 
@@ -2054,6 +2248,54 @@ mod tests {
         let patch = refresh_patch(&car, &inputs, "n");
         assert_eq!(patch.get(car::BACKLOG_ITEM), Some(&Value::Null));
         assert_eq!(patch[car::PARTIAL_ITEM], "old-parent");
+    }
+
+    /// The auto-park refresh is one of the three roads a fresh green
+    /// takes onto a parked car, and it pays the re-gate a red train
+    /// owed that car the way `boss rerail --finish` and `boss park` do
+    /// — through the one builder, `car::regate_owed_payment` (backlog
+    /// 316f50d4), as a conditional command EXPECTING the marker it read,
+    /// never inside the refresh's plain merge (review a1ae0317).
+    ///
+    /// Only a green whose gate ran AFTER the red pays it (review c5d0ee82
+    /// P2): the same refresh with a green its own timeline dates before
+    /// the red leaves the marker for the dock.
+    #[test]
+    fn a_refresh_pays_the_regate_a_red_train_owed_the_car() {
+        let marker = json!({"train": "1042cc8a", "failing": [], "met": [],
+                            "at": "2026-10-17T23:00:00+00:00"});
+        let car = json!({"metadata": {"branch": "fix/x", car::REGATE_OWED: marker}});
+        let green_from = |at: &str| {
+            let mut meta = green_step_meta();
+            let raw = json!({"verdict": "green", "head": "deadbeef", "mode": "full",
+                             "fails": [], "timeline": {"phases": [{"at": at, "phase": "prepare"}]}});
+            meta.insert("receipt".to_string(), json!(raw.to_string()));
+            auto_park_inputs(&gate_run(json!({"park_summary": "repair"})), &meta).unwrap()
+        };
+        let after = green_from("2026-10-17T23:30:00.000Z");
+        let patch = refresh_patch(&car, &after, "re-gated in place");
+        assert!(
+            patch.get(car::REGATE_OWED).is_none() && patch.get(car::REGATE_OWED_PAID).is_none(),
+            "the plain merge pays nothing: {patch}"
+        );
+        let payment = owed_payment(&car, &after).expect("a green after the red pays");
+        assert_eq!(
+            payment["expected"][car::REGATE_OWED],
+            json!({"present": true, "value": marker}),
+            "{payment}"
+        );
+        assert_eq!(
+            payment["patch"].get(car::REGATE_OWED),
+            Some(&Value::Null),
+            "{payment}"
+        );
+        assert_eq!(
+            payment["patch"][car::REGATE_OWED_PAID]["owed"],
+            marker,
+            "{payment}"
+        );
+        let before = green_from("2026-10-17T22:00:00.000Z");
+        assert_eq!(owed_payment(&car, &before), None);
     }
 
     fn gate_run(extra_md: Value) -> Value {
@@ -3006,7 +3248,7 @@ mod a_moved_head_tests {
             head: NEW_HEAD.to_string(),
             mode: "full".to_string(),
         };
-        let patch = car::regate_patch(&fresh, "re-gated in place", None);
+        let patch = car::regate(&json!({}), &fresh, "re-gated in place", None).patch;
         assert_eq!(patch["regate_receipt"], fresh.raw);
         assert!(
             patch["regate_receipt"].as_str().unwrap().contains(NEW_HEAD),
@@ -3098,6 +3340,164 @@ mod park_routes_its_item_tests {
         })
     }
 
+    #[tokio::test]
+    async fn a_refused_auto_park_route_leaves_a_diagnostic_and_acknowledges_the_park() {
+        use axum::{
+            Json, Router,
+            extract::Request,
+            http::{Method, StatusCode},
+            response::IntoResponse,
+        };
+
+        const RUN: &str = "0c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f";
+        const REFUSAL: &str = r#"{"code":"step_changed","message":"triage moved"}"#;
+        const NOTE: &str = "park_linked_item_routing_refusal";
+
+        for (refused, phase, status, category) in [
+            (
+                Method::GET,
+                "read-item",
+                StatusCode::FORBIDDEN,
+                "http-refusal",
+            ),
+            (
+                Method::PATCH,
+                "merge-triage",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "http-refusal",
+            ),
+            (
+                Method::PUT,
+                "complete-triage",
+                StatusCode::CONFLICT,
+                "step_changed",
+            ),
+        ] {
+            let gate_path = format!("/api/jobs/{RUN}");
+            let gate_metadata_path = format!("{gate_path}/metadata");
+            let item_path = format!("/api/jobs/{ITEM}");
+            let car_metadata_path = format!("/api/jobs/{CAR_ID}/metadata");
+            let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let recorded = Arc::new(std::sync::Mutex::new(Value::Null));
+            let observed_calls = calls.clone();
+            let note = recorded.clone();
+            let rejected_method = refused.clone();
+            let app = Router::new().fallback(move |request: Request| {
+                let calls = observed_calls.clone();
+                let note = note.clone();
+                let rejected_method = rejected_method.clone();
+                let gate_path = gate_path.clone();
+                let gate_metadata_path = gate_metadata_path.clone();
+                let item_path = item_path.clone();
+                let car_metadata_path = car_metadata_path.clone();
+                async move {
+                    let method = request.method().clone();
+                    let path = request.uri().path().to_string();
+                    let note_was_recorded = !note.lock().unwrap().is_null();
+                    if method == Method::GET && path == gate_path {
+                        let mut metadata = json!({
+                            "branch": "fix/x", "sha": "deadbeef",
+                            "park_summary": "s", "park_excludes": "e",
+                            "park_test": "t", "park_verified": "v",
+                            "park_probe": "echo ok", "park_expect": "ok",
+                            "park_backlog_item": ITEM,
+                        });
+                        if note_was_recorded {
+                            metadata[NOTE] = note.lock().unwrap().clone();
+                        }
+                        return Json(json!({"id": RUN, "metadata": metadata})).into_response();
+                    }
+                    if method == Method::GET && path == "/api/jobs" {
+                        let rows = if request.uri().query().unwrap().contains("status=open") {
+                            vec![json!({
+                                "id": CAR_ID, "kind": "ship-a-change", "status": "open",
+                                "metadata": {"branch": "fix/x"},
+                                "steps": [
+                                    {"spec_slug": "gate", "title": car::GATE, "status": "completed"},
+                                    {"spec_slug": "review", "title": car::REVIEW, "status": "ready"},
+                                ],
+                            })]
+                        } else {
+                            vec![]
+                        };
+                        return Json(json!({"total": rows.len(), "data": rows})).into_response();
+                    }
+                    calls.lock().unwrap().push((method.clone(), path.clone()));
+                    if method == Method::PATCH && path == car_metadata_path {
+                        return StatusCode::NO_CONTENT.into_response();
+                    }
+                    if method == Method::PATCH && path == gate_metadata_path {
+                        let bytes = axum::body::to_bytes(request.into_body(), 16384).await.unwrap();
+                        let body: Value = serde_json::from_slice(&bytes).unwrap();
+                        *note.lock().unwrap() = body[NOTE].clone();
+                        return StatusCode::NO_CONTENT.into_response();
+                    }
+                    assert!(path.starts_with(&item_path), "{method} {path}");
+                    if method == rejected_method {
+                        return (status, REFUSAL).into_response();
+                    }
+                    if method == Method::GET {
+                        return Json(untriaged_item()).into_response();
+                    }
+                    StatusCode::NO_CONTENT.into_response()
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let h = JobsAutoPark::new(
+                format!("http://{}", listener.local_addr().unwrap()),
+                Arc::new(boss_core::platform_owner::Fixed("emp-owner".into())),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let ctx = InvocationContext {
+                rule_name: "jobs.auto-park".into(),
+                triggering_event_id: "evt-green".into(),
+                triggering_topic: "step.done.gate-verdict".into(),
+                event_timestamp: None,
+                event_payload: json!({
+                    "job_id": RUN, "step_id": "verdict", "kind": "gate-verdict",
+                    "metadata": {
+                        "verdict": "green",
+                        "receipt": r#"{"verdict":"green","head":"deadbeef","mode":"full"}"#,
+                    },
+                }),
+            };
+            h.invoke(&[], &ctx).await.unwrap();
+            let calls_before_replay = calls.lock().unwrap().clone();
+            assert_eq!(
+                calls_before_replay[0],
+                (Method::PATCH, format!("/api/jobs/{CAR_ID}/metadata")),
+                "the refresh must land before routing"
+            );
+            let diagnostic = recorded.lock().unwrap().clone();
+            assert_eq!(diagnostic["phase"], phase, "{diagnostic}");
+            assert_eq!(diagnostic["car"], CAR_ID);
+            assert_eq!(diagnostic["item"], ITEM);
+            assert_eq!(
+                diagnostic["refusal"],
+                json!({"category": category, "status": status.as_u16()}),
+                "only the status and known category cross the item boundary"
+            );
+            assert_eq!(
+                diagnostic["triage_merge_acknowledged"],
+                refused == Method::PUT
+            );
+            assert_eq!(
+                calls_before_replay[calls_before_replay.len() - 2].0,
+                refused
+            );
+
+            h.invoke(&[], &ctx).await.unwrap();
+            let after_replay = calls.lock().unwrap().clone();
+            assert!(
+                after_replay[calls_before_replay.len()..]
+                    .iter()
+                    .all(|(_, path)| path == &format!("/api/jobs/{CAR_ID}/metadata")),
+                "the same gate verdict must not attempt the refused route again: {after_replay:?}"
+            );
+            server.abort();
+        }
+    }
+
     /// THE WRITE. Parking a car that names an un-triaged item completes
     /// that item's triage with `disposition = build` and evidence naming
     /// the car — so the `build` step the arrival rule completes actually
@@ -3110,8 +3510,9 @@ mod park_routes_its_item_tests {
             base,
             Arc::new(boss_core::platform_owner::Fixed("emp-owner".into())),
         );
-        h.triage_linked_item(ITEM, CAR_ID, "fix/x", "jobs.auto-park")
-            .await;
+        h.route_linked_item(ITEM, CAR_ID, "fix/x", "jobs.auto-park")
+            .await
+            .unwrap();
 
         // TWO writes, merge first (backlog e39a9d2a): the route through
         // the step merge door, then a PUT carrying the status alone — a
@@ -3144,8 +3545,9 @@ mod park_routes_its_item_tests {
             base,
             Arc::new(boss_core::platform_owner::Fixed("emp-owner".into())),
         );
-        h.triage_linked_item(ITEM, CAR_ID, "fix/x", "jobs.auto-park")
-            .await;
+        h.route_linked_item(ITEM, CAR_ID, "fix/x", "jobs.auto-park")
+            .await
+            .unwrap();
         assert!(
             puts.lock().unwrap().is_empty(),
             "a person's disposition is never overwritten"
@@ -3159,23 +3561,28 @@ mod park_routes_its_item_tests {
     /// (CLAUDE.md §Diagnosis). The same holds for an edge stored as an
     /// 8-char prefix, which would be a permanent 400.
     #[tokio::test]
-    async fn a_routing_write_that_cannot_land_does_not_fail_the_park() {
+    async fn an_unreadable_item_or_invalid_edge_never_reaches_a_triage_write() {
         let (base, puts) = mock_item(None, axum::http::StatusCode::INTERNAL_SERVER_ERROR).await;
         let h = JobsAutoPark::new(
             base.clone(),
             Arc::new(boss_core::platform_owner::Fixed("emp-owner".into())),
         );
-        // Returns () — there is no error for the park to propagate.
-        h.triage_linked_item(ITEM, CAR_ID, "fix/x", "jobs.auto-park")
-            .await;
+        let (phase, _) = h
+            .route_linked_item(ITEM, CAR_ID, "fix/x", "jobs.auto-park")
+            .await
+            .unwrap_err();
+        assert_eq!(phase, "read-item");
         assert!(puts.lock().unwrap().is_empty());
 
         let h = JobsAutoPark::new(
             base,
             Arc::new(boss_core::platform_owner::Fixed("emp-owner".into())),
         );
-        h.triage_linked_item("5942f205", CAR_ID, "fix/x", "jobs.auto-park")
-            .await;
+        let (phase, _) = h
+            .route_linked_item("5942f205", CAR_ID, "fix/x", "jobs.auto-park")
+            .await
+            .unwrap_err();
+        assert_eq!(phase, "validate-link");
         assert!(
             puts.lock().unwrap().is_empty(),
             "a prefix edge is not followed — it is a permanent 400"
@@ -4233,7 +4640,7 @@ mod held_park_tests {
             json!({ "hold": REASON, car::HOLD_SHA: inputs.receipt.head }),
             "the head the hold was judged at rides in the same write (b7b02024)"
         );
-        assert_eq!(judged, None, "a gate's own bound hold names its own head");
+        assert_eq!(judged, None, "the gate supplies the head");
         assert!(
             !inputs.receipt.head.is_empty(),
             "the fixture's receipt names a head"
@@ -4249,6 +4656,86 @@ mod held_park_tests {
         assert_eq!(
             boss_jobs::car_release::hold_sha(&parked),
             Some(inputs.receipt.head.as_str())
+        );
+    }
+
+    #[test]
+    fn operator_stop_survives_a_held_auto_park_refresh() {
+        let inputs = auto_park_inputs(&held_gate_run(), &green_meta()).unwrap();
+        let mut parked = fresh_car();
+        parked["steps"][3]["status"] = json!("ready");
+        let before = json!({"hold":"operator STOP", "operator_stop":true, car::HOLD_SHA:"old-head", "releaser":"emp-david"});
+        parked["steps"][3]["metadata"] = before.clone();
+        let (_, body, judged) = hold_write(&parked, &inputs).unwrap().unwrap();
+        assert_eq!(judged, None, "a gate's own bound hold names its own head");
+        let mut after = before;
+        for (k, v) in body.as_object().unwrap() {
+            after[k] = v.clone();
+        }
+        assert_eq!(after["hold"], "operator STOP");
+        assert_eq!(after["operator_stop"], true);
+        assert_eq!(after["releaser"], "emp-david");
+        assert_eq!(after[car::HOLD_SHA], inputs.receipt.head);
+    }
+
+    /// A REFRESH UNDER AN OPERATOR STOP MOVES ONLY THE HEAD ITS REVIEW
+    /// OBLIGATION NAMES (backlog 8bd1bcf5, decided 2026-11-11 on review
+    /// 2ced79f6 B1, where main's `car::hold_follows_head` met this car's
+    /// STOP). An UNHELD green over a STOP that kept a live review hold's
+    /// `hold_sha` writes `{hold_sha: <new head>}` alone, fenced on the hold
+    /// as read: the STOP's reason, marker and reservation are untouched,
+    /// so only a person's explicit release lifts it, and the review it
+    /// still owes is of the head the car now stands at. A STOP that kept
+    /// no review binding binds none.
+    #[test]
+    fn an_unheld_refresh_under_an_operator_stop_moves_only_its_review_head() {
+        let mut gr = held_gate_run();
+        gr["metadata"].as_object_mut().unwrap().remove("hold");
+        let inputs = auto_park_inputs(&gr, &green_meta()).unwrap();
+        let b = inputs.receipt.head.clone();
+        let mut parked = fresh_car();
+        parked["steps"][3]["status"] = json!("ready");
+        let before = json!({"hold": "operator STOP", car::OPERATOR_STOP: true,
+                            car::HOLD_SHA: "old-head", car::RELEASER: "emp-david"});
+        parked["steps"][3]["metadata"] = before.clone();
+        let (_, body, judged) = hold_write(&parked, &inputs)
+            .unwrap()
+            .expect("the retained review obligation follows the refresh");
+        assert_eq!(body, json!({ car::HOLD_SHA: b }), "the head alone");
+        assert_eq!(judged, Some(car::hold_as_judged(&before)));
+        // A STOP placed where no review hold stood carries no head to move.
+        parked["steps"][3]["metadata"] = json!({"hold": "operator STOP", car::OPERATOR_STOP: true});
+        assert_eq!(hold_write(&parked, &inputs), Ok(None));
+    }
+
+    /// AN UNBOUND GATE HOLD OVER AN OPERATOR STOP keeps the STOP's reason
+    /// (this car, A2156 FOLD N1) AND carries the retained review head to
+    /// the refreshed one (main, 6b12a70f) — the two halves review 2ced79f6
+    /// B1 found in conflict, each of which alone fails this: the car's
+    /// side left `hold_sha` at the old head, main's wrote the gate's reason
+    /// over the STOP's.
+    #[test]
+    fn an_unbound_gate_hold_over_a_stop_keeps_its_reason_and_carries_its_head() {
+        let mut gr = held_gate_run();
+        gr["metadata"][car::HOLD_UNBOUND] = json!(true);
+        let inputs = auto_park_inputs(&gr, &green_meta()).unwrap();
+        assert!(!inputs.hold_bound);
+        let b = inputs.receipt.head.clone();
+        let mut parked = fresh_car();
+        parked["steps"][3]["status"] = json!("ready");
+        let before = json!({"hold": "operator STOP", car::OPERATOR_STOP: true,
+                            car::HOLD_SHA: "old-head"});
+        parked["steps"][3]["metadata"] = before.clone();
+        let (_, body, judged) = hold_write(&parked, &inputs).unwrap().unwrap();
+        assert_eq!(
+            body,
+            json!({ "hold": "operator STOP", car::HOLD_SHA: b }),
+            "the STOP's reason stands; its review head follows the refresh"
+        );
+        assert_eq!(judged, Some(car::hold_as_judged(&before)));
+        assert!(
+            body.get(car::OPERATOR_STOP).is_none(),
+            "the marker is untouched"
         );
     }
 
@@ -4277,6 +4764,60 @@ mod held_park_tests {
         // The mark absent, or false: a review hold, bound.
         gr["metadata"][car::HOLD_UNBOUND] = json!(false);
         assert!(auto_park_inputs(&gr, &green_meta()).unwrap().hold_bound);
+    }
+
+    #[test]
+    fn a_held_refresh_pins_review_under_an_unbound_hold() {
+        let bound = auto_park_inputs(&held_gate_run(), &green_meta()).unwrap();
+        let unbound = unbound_refresh();
+        for held_at in [Value::Null, json!(""), json!("   "), json!(42)] {
+            for releaser in [Value::Null, json!("emp-david")] {
+                for existing_stop in [false, true] {
+                    let mut parked = fresh_car();
+                    parked["steps"][3]["status"] = json!("ready");
+                    let mut before = json!({
+                        "hold": "Waiting for the operating evidence",
+                        car::HOLD_SHA: held_at,
+                    });
+                    if !releaser.is_null() {
+                        before[car::RELEASER] = releaser.clone();
+                    }
+                    if existing_stop {
+                        before[car::OPERATOR_STOP] = json!(true);
+                    }
+                    parked["steps"][3]["metadata"] = before.clone();
+                    let (_, body, judged) = hold_write(&parked, &bound)
+                        .expect("the review binding can coexist with the prior hold")
+                        .expect("the review binding must be written");
+                    let mut expect = car::hold_as_judged(&before);
+                    expect.insert(
+                        car::OPERATOR_STOP.into(),
+                        before[car::OPERATOR_STOP].clone(),
+                    );
+                    assert_eq!(judged, Some(expect));
+                    assert_eq!(
+                        body,
+                        json!({ car::HOLD_SHA: bound.receipt.head }),
+                        "existing hold metadata stays as recorded"
+                    );
+                    assert_eq!(hold_write(&parked, &unbound), Ok(None));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_held_refresh_records_review_beside_a_strike_hold() {
+        let mut parked = fresh_car();
+        parked["steps"][3]["status"] = json!("ready");
+        let inputs = auto_park_inputs(&held_gate_run(), &green_meta()).unwrap();
+        let before = json!({"hold": car::judged_red_hold_head("34ee0219")});
+        parked["steps"][3]["metadata"] = before.clone();
+        let (_, body, judged) = hold_write(&parked, &inputs).unwrap().unwrap();
+        assert_eq!(body, json!({ car::HOLD_SHA: inputs.receipt.head }));
+        let mut expected = car::hold_as_judged(&before);
+        expected.insert(car::OPERATOR_STOP.into(), Value::Null);
+        assert_eq!(judged, Some(expected));
     }
 
     #[test]
@@ -4688,6 +5229,35 @@ mod held_park_tests {
         assert!(err.to_string().contains("nothing was written"), "{err}");
         assert!(md.get("hold").is_none(), "{md}");
         assert_eq!(md[car::HOLD_SHA], HELD_AT, "{md}");
+    }
+
+    #[tokio::test]
+    async fn a_bound_refresh_cannot_overwrite_a_concurrent_manual_hold_or_release() {
+        let inputs = auto_park_inputs(&held_gate_run(), &green_meta()).unwrap();
+        for concurrent in [
+            json!({"hold": "David reads this one first", car::HOLD_SHA: null,
+                   car::RELEASER: "emp-david"}),
+            json!({"hold": null,
+                   car::RELEASE: {"sha": HELD_AT, "review": "7cb2438c"}}),
+        ] {
+            let mut expected = held_car_metadata();
+            expected
+                .as_object_mut()
+                .unwrap()
+                .extend(concurrent.as_object().unwrap().clone());
+            expected
+                .as_object_mut()
+                .unwrap()
+                .retain(|_, v| !v.is_null());
+            let (answer, md) = refresh_after(Some(concurrent.clone()), &inputs).await;
+            let err = answer.expect_err("the bound gate must re-read a changed hold");
+            assert!(!err.is_permanent(), "a fresh read can judge again: {err}");
+            assert!(err.to_string().contains("nothing was written"), "{err}");
+            assert_eq!(
+                md, expected,
+                "{concurrent}: the concurrent authority stands"
+            );
+        }
     }
 
     fn held_car_metadata() -> Value {

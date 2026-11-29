@@ -124,7 +124,10 @@ controls! {
     CREATE_INVOICE: Create "invoice", all;
     UPDATE_INVOICE: Update "invoice", all;
 
-    // asset — the same, for the asset write (backlog f922edea).
+    /// Asset data reads have no implemented scoped row predicate,
+    /// including aggregates, Parts and the stream (cda177ef).
+    READ_ASSET: Read "asset", all;
+    // Asset writes likewise require all (backlog f922edea).
     UPDATE_ASSET: Update "asset", all;
 
     CREATE_BUSINESS_CALENDAR: Create "business-calendar", all;
@@ -224,6 +227,11 @@ controls! {
     PUBLISH_STEP_PLUGIN: Publish "step-plugin";
     RETIRE_STEP_PLUGIN: Retire "step-plugin";
 
+    /// A shipment names an account and no owner, team or department, and
+    /// the shipping reads implement no row predicate, the status summary
+    /// included, so they admit only scope `all` (backlog cda177ef).
+    READ_SHIPMENT: Read "shipment", all;
+
     /// Subjects as a search result: all-or-nothing, like events.
     READ_SUBJECT: Read "subject", all;
 
@@ -271,7 +279,7 @@ mod tests {
     /// a control read as held.
     #[test]
     fn the_scope_all_doors_are_declared_scope_all() {
-        let doors: [(Pair, &str); 38] = [
+        let doors: [(Pair, &str); 40] = [
             (
                 READ_MANUAL_INVENTORY,
                 "boss-content manual_baseline_http inventory",
@@ -287,6 +295,7 @@ mod tests {
             (UPDATE_POLICY_RULE, "boss-policy authority::may"),
             (DELETE_POLICY_RULE, "boss-policy authority::may"),
             (UPDATE_ASSET, "boss-assets require_asset_update_on"),
+            (READ_ASSET, "boss-assets require_asset_read_on"),
             (CREATE_INVOICE, "boss-commerce require_on"),
             (UPDATE_INVOICE, "boss-commerce require_on"),
             (CREATE_AGREEMENT, "boss-commerce require_on"),
@@ -343,6 +352,7 @@ mod tests {
             (READ_EVENT, "boss-search unrestricted_read"),
             (READ_SUBJECT, "boss-search unrestricted_read"),
             (READ_CUSTOMER, "boss-customers http read_customers"),
+            (READ_SHIPMENT, "boss-shipping http read_shipments"),
         ];
         for (pair, door) in doors {
             assert!(

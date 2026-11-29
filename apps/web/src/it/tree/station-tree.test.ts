@@ -71,6 +71,16 @@ describe('the tree read', () => {
     expect(t.gaps).toContain('this caller may not read the estate registry');
   });
 
+  test('machines are read beside each station, and an unread registry is a gap (backlog 096a4354)', () => {
+    const raw = treeRead();
+    // A station row is no source: the server derives machines from the
+    // automation rows and serves them beside the row.
+    const onRow = { ...raw, data: raw.data.map((n) => ({ ...n, station: { ...n.station, machines: ['automation:stale'] }, machines: [] })) };
+    expect(parseTree(onRow).byName.get('gates')?.machines).toEqual([]);
+    const dark = { ...raw, machines_unavailable: 'the automation registry could not be read: down' };
+    expect(parseTree(dark).gaps).toContain('the automation registry could not be read: down');
+  });
+
   test('a wrong shape is a throw, never an empty floor', () => {
     expect(() => parseTree({ under: 'x' })).toThrow('station tree');
     expect(() => parseTree({ ...treeRead(), data: [] })).toThrow('no station');

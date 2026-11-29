@@ -110,7 +110,7 @@ async fn create_period_emits_audit_trail() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn lock_and_unlock_emit_audit_trail() {
+async fn a_lock_emits_an_audit_trail_and_an_unreviewed_reopen_does_not() {
     let db = TestDb::new().await;
     let app = build_router(&db);
 
@@ -163,20 +163,8 @@ async fn lock_and_unlock_emit_audit_trail() {
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-
-    let unlocked = count_audit_events(&db, "ledger.period.unlocked").await;
-    assert_eq!(unlocked, 1, "unlock event landed exactly once");
-
-    let payload: (Value,) = sqlx::query_as(
-        "SELECT payload FROM audit_log WHERE kind = 'ledger.period.unlocked' ORDER BY id DESC LIMIT 1",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    assert_eq!(payload.0["period_id"], id);
-    assert!(payload.0["actor_id"].is_string());
-    assert!(payload.0["unlocked_at"].is_string());
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(count_audit_events(&db, "ledger.period.unlocked").await, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

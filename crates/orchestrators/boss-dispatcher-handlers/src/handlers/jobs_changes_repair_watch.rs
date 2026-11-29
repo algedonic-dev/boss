@@ -1,9 +1,8 @@
 //! `jobs.changes_repair_watch` — every hour, each HELD car whose review
 //! stands at a CHANGES verdict is judged again: its item's build is
 //! returned to its station by the same judgement the verdict's own rule
-//! makes, and a car that has gone the rule's bound with no repair
-//! gate-run since the verdict files one alarm naming it (backlog
-//! 205ce78a).
+//! makes. A CHANGES still owed a repair at the held head past the rule's
+//! bound files one alarm (backlogs 205ce78a and 8493ca22).
 //!
 //! THE CASE. Measured 2026-11-21 16:14-16:30Z (triage run 85bad576, every
 //! car read whole): of 15 held cars standing at CHANGES, 11 were stranded.
@@ -31,15 +30,12 @@
 //! still active on agent-codex). A noted build with no run edge is a
 //! hand's claim, and is left.
 //!
-//! THE ALARM IS THE RECORD OF THE REPAIR, not of the build. A car is
-//! repaired by a gate-run on its branch: one opened AFTER the verdict
-//! (`metadata={"branch": …}`, the containment the jobs API answers) ends
-//! the wait, whatever the build step says. Past `alarm_hours` with none,
-//! the car files ONE alarm keyed by the car, through `alarm_item` (an
-//! open alarm holds the next tick; closing it re-arms), naming the review
-//! run, the item and what the sweep found the build doing. The alarm does
-//! not depend on the return: a car the repair door refuses — held at a
-//! head other than the one reviewed (df0ec606) — is still unrepaired.
+//! THE ALARM reads the head recorded on the hold, as the yard does.
+//! A parked repair or refresh advances that binding when it moves the
+//! held car. An aged CHANGES at the recorded head is still owed a repair.
+//! A different recorded head owes a re-review. Missing or abbreviated
+//! evidence leaves the obligation unjudged. An open alarm deduplicates
+//! by car, and the alarm records the review, item and build state.
 //!
 //! IT TELLS THE OWNER, as `jobs.unheld_review_watch` does: an alarm
 //! assigned to nobody pages nobody (backlog 35dabc3d), so a filing is
@@ -69,12 +65,7 @@ use super::jobs_release_on_review::held_review;
 /// The handler's registered name.
 pub const HANDLER: &str = "jobs.changes_repair_watch";
 
-/// The `scope` every alarm this handler files carries.
-pub const SCOPE: &str = "changes-unrepaired";
-
-/// The alarm-metadata key naming the car whose repair is late — the
-/// dedup key, read over OPEN backlog items only.
-pub const CAR_KEY: &str = "changes_unrepaired_car";
+pub use boss_jobs::changes_alarm_retirement::{CAR_KEY, SCOPE, verdict_at};
 
 /// The key the schedule runner writes the firing instant under, on
 /// every sub-day tick.
@@ -85,8 +76,7 @@ const TICK_AT: &str = "_at";
 pub struct Declaration {
     /// The packet kind whose open board holds the cars.
     pub kind: String,
-    /// How long a CHANGES verdict may stand with no repair gate-run
-    /// before its car is alarmed.
+    /// How long CHANGES at the held head may stand before its car is alarmed.
     pub alarm_hours: i64,
 }
 
@@ -128,40 +118,6 @@ pub fn held_cars(packets: &[Json]) -> Vec<(&Json, &str)> {
 
 /// PURE: when the verdict was recorded (`review.at`, written by `boss
 /// review`), or `None` when it carries no readable stamp.
-pub fn verdict_at(run: &Json) -> Option<DateTime<Utc>> {
-    let at = text(run, &format!("/metadata/{}/at", car_release::REVIEW_KEY));
-    DateTime::parse_from_rfc3339(at)
-        .ok()
-        .map(|t| t.with_timezone(&Utc))
-}
-
-/// PURE: the first gate-run among `gates` opened AFTER `since` — the
-/// repair the car is waiting for. An undated gate-run is not one: the
-/// alarm errs loud.
-pub fn repaired_since(gates: &[Json], since: DateTime<Utc>) -> Option<&str> {
-    gates
-        .iter()
-        .filter(|g| DateTime::parse_from_rfc3339(text(g, "/opened_at")).is_ok_and(|t| t > since))
-        .map(|g| text(g, "/id"))
-        .find(|id| !id.is_empty())
-}
-
-/// PURE: the `/api/jobs` filter for the gate-runs filed on `branch`:
-/// metadata containment, its value percent-encoded.
-pub fn gate_runs_filter(branch: &str) -> String {
-    let containment = json!({ "branch": branch }).to_string();
-    let encoded: String = containment
-        .bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                char::from(b).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect();
-    format!("kind=gate-run&metadata={encoded}")
-}
-
 /// PURE: the verdict rule's plan for the build ([`plan`]), widened by one
 /// case (module doc): a build this verdict already returned and someone
 /// took again is released when its run edge names a run — the release
@@ -233,7 +189,7 @@ pub fn alarm_body(u: &Unrepaired, owner: &str, now: DateTime<Utc>, rule: &str) -
     let detail = format!(
         "Raised by {HANDLER} (rule {rule}, backlog 205ce78a) at {now}: held car {car} ({title}) \
          has stood {h}h at a CHANGES verdict from review run {run}, recorded {at} at head {head}, \
-         against a bound of {b}h, and no gate-run has been opened on its branch {branch} since. \
+         against a bound of {b}h. The hold on {branch} still records that head. \
          Its item {item}: {build}. A returned build waits at its station until a builder pulls \
          it; `boss dispatch {item}` admits it as this car's REPAIR and briefs the findings. While \
          this alarm stays open the car is not alarmed again, and closing it re-arms the watch.",
@@ -272,7 +228,7 @@ pub fn alarm_body(u: &Unrepaired, owner: &str, now: DateTime<Utc>, rule: &str) -
     json!({
         "kind": "backlog-item",
         "title": format!(
-            "UNREPAIRED CHANGES: car {} ({}) {}h at review {}'s CHANGES with no repair gate-run",
+            "UNREPAIRED CHANGES: car {} ({}) {}h at review {}'s CHANGES on the held head",
             short(&u.car),
             u.car_title,
             u.waited_hours,
@@ -396,6 +352,7 @@ impl Handler for JobsChangesRepairWatch {
         let held = held_cars(&packets);
         let mut unrepaired: Vec<Unrepaired> = Vec::new();
         let mut undated = 0usize;
+        let mut unjudged_head = 0usize;
         for (car, reviewer) in &held {
             let Some(run) = read_job(&self.client, self.base(), reviewer).await? else {
                 continue;
@@ -405,6 +362,11 @@ impl Handler for JobsChangesRepairWatch {
                 continue;
             };
             let (item, build) = self.return_the_build(car, &changes, now, rule).await?;
+            if !changes.run.eq_ignore_ascii_case(reviewer)
+                || car_release::builder_run(car) == Some(changes.run.as_str())
+            {
+                continue;
+            }
             let Some(at) = verdict_at(&run) else {
                 undated += 1;
                 tracing::warn!(rule, car = %changes.car, review = %changes.run,
@@ -415,19 +377,26 @@ impl Handler for JobsChangesRepairWatch {
             if waited <= decl.alarm_hours as f64 {
                 continue;
             }
-            let branch = text(car, "/metadata/branch").to_string();
-            let gates =
-                jobs_where_slim(&self.client, self.base(), &gate_runs_filter(&branch), rule)
-                    .await?;
-            if let Some(gate) = repaired_since(&gates, at) {
-                tracing::info!(rule, car = %changes.car, gate,
-                    "{HANDLER}: a gate-run since the verdict is the repair");
-                continue;
+            let held_head = car_release::hold_sha(car);
+            match held_head.and_then(|head| car_release::reviewed_head_matches(head, &changes.head))
+            {
+                Some(true) => {}
+                Some(false) => {
+                    tracing::info!(rule, car = %changes.car, review = %changes.run,
+                        "{HANDLER}: the recorded heads differ; the car owes a re-review");
+                    continue;
+                }
+                None => {
+                    unjudged_head += 1;
+                    tracing::warn!(rule, car = %changes.car, review = %changes.run,
+                        "{HANDLER}: a held or reviewed head is missing or unreadable");
+                    continue;
+                }
             }
             unrepaired.push(Unrepaired {
                 car: changes.car.clone(),
                 car_title: text(car, "/title").to_string(),
-                branch,
+                branch: text(car, "/metadata/branch").to_string(),
                 review_run: changes.run.clone(),
                 item,
                 head: changes.head.clone(),
@@ -442,6 +411,7 @@ impl Handler for JobsChangesRepairWatch {
                 rule,
                 held = held.len(),
                 undated,
+                unjudged_head,
                 "{HANDLER}: no unrepaired CHANGES"
             );
             return Ok(());
@@ -480,7 +450,7 @@ impl Handler for JobsChangesRepairWatch {
             let occ = Occurrence::new(
                 now.to_rfc3339(),
                 format!(
-                    "{}h at review {}'s CHANGES with no repair gate-run",
+                    "{}h at review {}'s CHANGES on the held head",
                     u.waited_hours,
                     short(&u.review_run)
                 ),
@@ -515,6 +485,7 @@ impl Handler for JobsChangesRepairWatch {
             held = held.len(),
             unrepaired = unrepaired.len(),
             undated,
+            unjudged_head,
             filed,
             "{HANDLER}: read {} open {} packet(s)",
             packets.len(),
@@ -547,10 +518,6 @@ mod tests {
             ("kind".into(), Value::String("ship-a-change".into())),
             ("alarm_hours".into(), Value::Int(12)),
         ]
-    }
-
-    fn at(s: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
     }
 
     /// A held car in the shape the live board had: its review step held
@@ -627,24 +594,6 @@ mod tests {
         assert_eq!(got, vec![REVIEWER]);
     }
 
-    #[test]
-    fn a_gate_run_opened_after_the_verdict_is_the_repair() {
-        let since = at("2026-11-18T09:57:39Z");
-        let before = gate("g-before", "2026-11-18T09:00:00Z");
-        let after = gate("g-after", "2026-11-18T13:17:16Z");
-        let undated = json!({"id": "g-undated", "kind": "gate-run"});
-        assert_eq!(repaired_since(&[before.clone(), undated], since), None);
-        assert_eq!(repaired_since(&[before, after], since), Some("g-after"));
-    }
-
-    #[test]
-    fn the_gate_run_filter_is_the_branch_containment_encoded() {
-        assert_eq!(
-            gate_runs_filter("feat/x"),
-            "kind=gate-run&metadata=%7B%22branch%22%3A%22feat%2Fx%22%7D"
-        );
-    }
-
     /// b007e3e3: the build this verdict returned was taken again by a
     /// repair run that ended refused. The verdict rule leaves a noted,
     /// active build as its holder's; the sweep releases it — the release
@@ -676,9 +625,7 @@ mod tests {
     const PUT_BUILD: &str = "PUT /api/jobs/56b81861-0000-4000-8000-000000000000/steps/00000000-0000-4000-8000-000000000b1d";
     const PATCH_BUILD: &str = "PATCH /api/jobs/56b81861-0000-4000-8000-000000000000/steps/00000000-0000-4000-8000-000000000b1d/metadata";
 
-    fn gates_route() -> &'static str {
-        Box::leak(format!("/api/jobs?{}", gate_runs_filter(BRANCH)).into_boxed_str())
-    }
+    const GATE_ROUTE: &str = "/api/jobs?kind=gate-run&metadata=%7B%22branch%22%3A%22feat%2Fjob-convert-cohort-mode%22%7D";
 
     fn ctx() -> InvocationContext {
         InvocationContext {
@@ -715,7 +662,7 @@ mod tests {
             (OPEN, listing(vec![car])),
             (by_id(REVIEWER), verdict),
             (by_id(ITEM), item),
-            (gates_route(), listing(gates)),
+            (GATE_ROUTE, listing(gates)),
             (ALARMS, listing_stub::empty_listing()),
         ];
         for r in runs {
@@ -726,8 +673,8 @@ mod tests {
     }
 
     /// THE CASE (d59e29b5, 2026-11-13): a CHANGES eight days old, the
-    /// build active on a builder run that closed after the verdict, no
-    /// gate-run since. One sweep returns the build to its station AND
+    /// build active on a builder run that closed after the verdict and a
+    /// matching recorded hold. One sweep returns the build to its station AND
     /// files one alarm naming the car.
     #[tokio::test]
     async fn an_eight_day_old_changes_on_a_closed_run_is_returned_and_alarmed() {
@@ -797,11 +744,8 @@ mod tests {
         );
     }
 
-    /// df0ec606: the hold stands at another head than the one reviewed,
-    /// so the repair door refuses the return; with no gate-run since, the
-    /// car is still unrepaired and still alarmed.
     #[tokio::test]
-    async fn a_car_the_repair_door_refuses_is_still_alarmed() {
+    async fn a_changes_verdict_at_a_different_held_head_is_not_alarmed() {
         let stub = serve(
             held_car(H2),
             verdict("changes", H1, "2026-11-18T09:57:39Z"),
@@ -811,30 +755,43 @@ mod tests {
         )
         .await;
         handler(&stub).invoke(&args(), &ctx()).await.unwrap();
-        assert_eq!(
-            stub.writes(),
-            vec!["POST /api/jobs", "POST /api/messages/send"]
-        );
-        let alarm = &stub.sent()[0].1;
-        assert_eq!(alarm["metadata"]["item"], ITEM, "the car's own link");
-        let build = alarm["metadata"]["build"].as_str().unwrap();
-        assert!(build.starts_with("not returned:"), "{build}");
+        assert!(stub.writes().is_empty(), "{:?}", stub.writes());
     }
 
-    /// A gate-run on the branch since the verdict is the repair: the car
-    /// is not alarmed (4bcc782d, df0ec606 measured so on 2026-11-21).
     #[tokio::test]
-    async fn a_gate_run_since_the_verdict_holds_the_alarm() {
+    async fn a_later_failed_gate_does_not_discharge_same_head_changes() {
+        let mut failed = gate("g-failed", "2026-11-18T13:17:16Z");
+        failed["metadata"]["verdict"] = json!("red");
         let stub = serve(
             held_car(H1),
             verdict("changes", H1, "2026-11-18T09:57:39Z"),
             item("ready", None, Some(BUILDER), true),
             vec![],
-            vec![gate("g-repair", "2026-11-18T13:17:16Z")],
+            vec![failed],
         )
         .await;
         handler(&stub).invoke(&args(), &ctx()).await.unwrap();
-        assert!(stub.writes().is_empty(), "{:?}", stub.writes());
+        assert_eq!(
+            stub.writes(),
+            vec!["POST /api/jobs", "POST /api/messages/send"]
+        );
+        assert_eq!(stub.read_count(GATE_ROUTE), 0);
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_abbreviated_held_head_leaves_eligibility_unjudged() {
+        for held_head in ["", "b9c34453"] {
+            let stub = serve(
+                held_car(held_head),
+                verdict("changes", H1, "2026-11-18T09:57:39Z"),
+                item("ready", None, Some(BUILDER), true),
+                vec![],
+                vec![],
+            )
+            .await;
+            handler(&stub).invoke(&args(), &ctx()).await.unwrap();
+            assert!(stub.writes().is_empty(), "{:?}", stub.writes());
+        }
     }
 
     /// Inside the bound nothing is alarmed, though the return still runs;
@@ -887,7 +844,7 @@ mod tests {
                 item("active", Some("agent-codex"), Some(REPAIR), true),
             ),
             (by_id(REPAIR), run(REPAIR, "open")),
-            (gates_route(), listing(vec![])),
+            (GATE_ROUTE, listing(vec![])),
             (ALARMS, listing(vec![open_alarm])),
         ])
         .await;

@@ -1,0 +1,10 @@
+[Unit]
+Description=BOSS forge: refresh packet-backed PXE allowlists every minute
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

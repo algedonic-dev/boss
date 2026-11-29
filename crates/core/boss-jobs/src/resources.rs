@@ -147,8 +147,35 @@ pub const RUN_MODEL_KEY: &str = "model";
 
 /// The packet metadata key [`ResourceBill::workerless_profiles`] is read
 /// against: the execution `profile` `boss dispatch` writes on every
-/// `agent-run` (backlog db88f6a9).
+/// `agent-run` (backlog db88f6a9). Written once: see
+/// [`profile_write_refused`].
 pub const RUN_PROFILE_KEY: &str = "profile";
+
+/// What the job metadata PATCH answers a refused [`RUN_PROFILE_KEY`]
+/// write with.
+pub const PROFILE_PATCH_REFUSAL: &str = "a packet's `profile` decides its bill at the claim \
+     (workerless_profiles), so it is written once: a packet that records one keeps it, and \
+     no later write may change or erase it — re-sending the same value is admitted";
+
+/// Whether a metadata write that sends [`RUN_PROFILE_KEY`] as `sent`
+/// must be refused on a row that holds `stored` (backlog e9f84298).
+///
+/// WHY. The claim reads the key against the bill's `workerless_profiles`
+/// and a listed profile draws no host ([`crate::flow_resources`]
+/// `waive_workerless`); `boss dispatch --started` reads it again to
+/// refuse a worker under such a claim. Both read ordinary job metadata,
+/// and the run's own actor — the writer the policy rightly admits to
+/// annotate its packet — could PATCH it between the two: claimed as
+/// `analyst`, read as `builder`, and a 2.5-vCPU worker ran under a claim
+/// no host pool counted (the 5608c1a2 class; review N1 of car 221885da).
+/// A key the bill is decided by is not one its claimant may rewrite.
+///
+/// THE RULE. A null is refused: it would erase the record. A value that
+/// differs from a recorded one is refused. The same value is a re-send
+/// and lands, and a row that records none may record one, once.
+pub fn profile_write_refused(stored: Option<&serde_json::Value>, sent: &serde_json::Value) -> bool {
+    sent.is_null() || stored.is_some_and(|stored| !stored.is_null() && stored != sent)
+}
 
 /// The prefix every robot pool carries, `robots:<class>` — see
 /// [`robot_pool`]. It was `model-slot:` until T5 (backlog 84f570a1).

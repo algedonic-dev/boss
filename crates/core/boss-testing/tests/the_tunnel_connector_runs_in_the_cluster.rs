@@ -33,8 +33,8 @@
 //!   * the connector mounts the credentials Secret by name, read-only,
 //!     and never `optional` — and no document tells a human to mint it
 //!     by hand any more (51c98681: the converge creates the object
-//!     empty, the broker fills it); the registry row and the ConfigMap
-//!     still agree on the key;
+//!     empty, the broker fills it); the current consumer declaration
+//!     and the ConfigMap still agree on the key;
 //!   * the image is pinned by tag AND digest;
 //!   * the converge reads the connector after the roll: the Secret's
 //!     name is DERIVED from the rendered manifest through the lib's own
@@ -66,7 +66,7 @@ const CONFIG: &str = "infra/cluster/manifests/cloudflared-config.yaml";
 const README: &str = "infra/cluster/manifests/README.md";
 const LIB: &str = "infra/forge/cluster-deploy-lib.sh";
 const RUNNER: &str = "infra/forge/cluster-deploy-runner.sh";
-const SCHEMA: &str = "infra/postgres/schema";
+const TUNNEL_RULE: &str = "infra/dispatcher/rules/broker-rotates-the-cloudflare-tunnel.toml";
 
 const SECRET: &str = "cloudflare-tunnel-credentials";
 const SECRET_KEY: &str = "credentials.json";
@@ -83,6 +83,164 @@ const REFUSED: i32 = 2;
 fn read(rel: &str) -> String {
     std::fs::read_to_string(repo_root().join(rel))
         .unwrap_or_else(|e| panic!("the tree carries {rel}: {e}"))
+}
+
+/// The rule is the current consumer declaration. Historical SQL can
+/// mention the same credential while removing its old seed row; neither
+/// directory order nor a historical INSERT describes today's destination.
+fn check_tunnel_consumer(tree: &Path) -> Result<(), String> {
+    let path = tree.join(TUNNEL_RULE);
+    let text =
+        std::fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let registry: toml::Value =
+        toml::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+    let rules = registry
+        .get("rule")
+        .and_then(toml::Value::as_array)
+        .ok_or("consumer declaration has no rule array")?;
+    if rules.len() != 1
+        || rules[0].get("name").and_then(toml::Value::as_str)
+            != Some("broker-rotates-the-cloudflare-tunnel")
+    {
+        return Err("consumer declaration must contain exactly the named rotation rule".into());
+    }
+    let steps = rules[0]
+        .get("do")
+        .and_then(toml::Value::as_array)
+        .ok_or("consumer declaration has no handler array")?;
+    if steps.len() != 1
+        || steps[0].get("handler").and_then(toml::Value::as_str)
+            != Some("credential.rotate.cloudflare-tunnel")
+    {
+        return Err("consumer declaration must name exactly the tunnel rotation handler".into());
+    }
+    let args = steps[0]
+        .get("args")
+        .and_then(toml::Value::as_table)
+        .ok_or("consumer declaration has no handler args")?;
+    for (key, expected) in [
+        ("secret_namespace", "boss"),
+        ("secret_name", SECRET),
+        ("secret_key", SECRET_KEY),
+        ("credential_id", SECRET),
+        ("restart_deployment", "cloudflared"),
+    ] {
+        let expression = args
+            .get(key)
+            .and_then(toml::Value::as_str)
+            .ok_or_else(|| format!("consumer declaration is missing literal {key}"))?;
+        let actual: String = serde_json::from_str(expression).map_err(|error| {
+            format!("consumer declaration {key} is not a literal string: {error}")
+        })?;
+        if actual != expected {
+            return Err(format!(
+                "consumer declaration {key}: expected {expected}, read {actual}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_tunnel_consumer_pin_ignores_historical_sql_appearance_and_order() {
+    let rule = read(TUNNEL_RULE);
+    for (name, order) in [("delete-first", [2, 0, 1]), ("insert-first", [0, 1, 2])] {
+        let tree = scratch_dir(&format!("tunnel-consumer-{name}"));
+        std::fs::create_dir_all(tree.join("infra/dispatcher/rules")).unwrap();
+        write_file(&tree.join(TUNNEL_RULE), &rule);
+        assert_eq!(check_tunnel_consumer(&tree), Ok(()), "no SQL is required");
+        let names = [
+            "20260916035349-the-tunnel-credentials-are-declared.sql",
+            "20260916040500-the-cloudflare-tunnel-credential-is-declared.sql",
+            "20260918063829-instance-data-leaves-the-platform-schema.sql",
+        ];
+        std::fs::create_dir_all(tree.join("infra/postgres/schema")).unwrap();
+        for index in order {
+            let path = format!("infra/postgres/schema/{}", names[index]);
+            write_file(&tree.join(&path), &read(&path));
+        }
+        assert_eq!(check_tunnel_consumer(&tree), Ok(()), "{name}");
+        // A correct-looking historical row cannot cover a broken current
+        // consumer declaration. This is the SAME checker the tree pin uses.
+        let mut changed: toml::Value = toml::from_str(&rule).unwrap();
+        changed["rule"][0]["do"][0]["args"]["secret_key"] =
+            toml::Value::String("\"wrong.json\"".into());
+        write_file(&tree.join(TUNNEL_RULE), &toml::to_string(&changed).unwrap());
+        assert!(
+            check_tunnel_consumer(&tree)
+                .unwrap_err()
+                .contains("secret_key")
+        );
+    }
+}
+
+#[test]
+fn the_tunnel_consumer_pin_refuses_unread_ambiguous_or_changed_declarations() {
+    let tree = scratch_dir("tunnel-consumer-invalid");
+    assert!(
+        check_tunnel_consumer(&tree)
+            .unwrap_err()
+            .contains(TUNNEL_RULE)
+    );
+    std::fs::create_dir_all(tree.join("infra/dispatcher/rules")).unwrap();
+    let rule: toml::Value = toml::from_str(&read(TUNNEL_RULE)).unwrap();
+    for case in [
+        "missing",
+        "duplicate",
+        "handler",
+        "missing-key",
+        "expression",
+        "secret_namespace",
+        "secret_name",
+        "secret_key",
+        "credential_id",
+        "restart_deployment",
+    ] {
+        let mut changed = rule.clone();
+        match case {
+            "missing" => changed["rule"] = toml::Value::Array(Vec::new()),
+            "duplicate" => {
+                let duplicate = changed["rule"][0].clone();
+                changed["rule"].as_array_mut().unwrap().push(duplicate);
+            }
+            "handler" => {
+                changed["rule"][0]["do"][0]["handler"] = toml::Value::String("other".into())
+            }
+            "missing-key" => {
+                changed["rule"][0]["do"][0]["args"]
+                    .as_table_mut()
+                    .unwrap()
+                    .remove("secret_key");
+            }
+            "expression" => {
+                changed["rule"][0]["do"][0]["args"]["secret_key"] =
+                    toml::Value::String("metadata.secret_key".into())
+            }
+            key => {
+                changed["rule"][0]["do"][0]["args"][key] = toml::Value::String("\"other\"".into())
+            }
+        }
+        write_file(&tree.join(TUNNEL_RULE), &toml::to_string(&changed).unwrap());
+        assert!(check_tunnel_consumer(&tree).is_err(), "{case}");
+    }
+    std::fs::write(tree.join(TUNNEL_RULE), [0xff]).unwrap();
+    assert!(
+        check_tunnel_consumer(&tree)
+            .unwrap_err()
+            .contains(TUNNEL_RULE)
+    );
+    write_file(&tree.join(TUNNEL_RULE), "[[rule\nmalformed");
+    assert!(
+        check_tunnel_consumer(&tree)
+            .unwrap_err()
+            .contains(TUNNEL_RULE)
+    );
+    write_file(&tree.join(TUNNEL_RULE), &read(TUNNEL_RULE));
+    assert_eq!(
+        check_tunnel_consumer(&tree),
+        Ok(()),
+        "restored positive control"
+    );
 }
 
 /// `key = "value"` lines under `[name]` headers — the shell-readable
@@ -438,9 +596,9 @@ fn the_connector_mounts_the_credentials_secret_by_name_and_the_mint_shape_is_spe
     // creates the object empty and the broker fills it, so a `create
     // secret … --from-file` instruction is not merely stale, it fails
     // AlreadyExists against the object the converge made. The header
-    // and the README name the two halves instead; the registry row's
-    // storage line and the ConfigMap's credentials-file path still
-    // agree on the key.
+    // and the README name the two halves instead; the current consumer
+    // declaration and the ConfigMap's credentials-file path still
+    // agree on the Secret and key.
     for (doc, text) in [(CONNECTOR, manifest.clone()), (README, read(README))] {
         assert!(
             !text.contains(HAND_MINT),
@@ -455,21 +613,8 @@ fn the_connector_mounts_the_credentials_secret_by_name_and_the_mint_shape_is_spe
             "{doc} names the rule that fills it"
         );
     }
-    let migration = std::fs::read_dir(repo_root().join(SCHEMA))
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| std::fs::read_to_string(p).is_ok_and(|s| s.contains(&format!("'{SECRET}'"))))
-        .unwrap_or_else(|| panic!("a migration under {SCHEMA} declares the registry row"));
-    let row = std::fs::read_to_string(&migration).unwrap();
-    assert!(
-        row.contains(&format!("k8s Secret boss/{SECRET} key {SECRET_KEY}")),
-        "{}: storage_location names the Secret and key",
-        migration.display()
-    );
-    assert!(
-        row.contains("'cloudflare-tunnel-credentials'") && row.contains("cloudflared"),
-        "kind and consumer"
-    );
+    check_tunnel_consumer(&repo_root())
+        .expect("the current consumer declares the mounted Secret and key");
     assert!(
         config.contains(&format!(
             "credentials-file: /etc/cloudflared-creds/{SECRET_KEY}"

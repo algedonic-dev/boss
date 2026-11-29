@@ -44,13 +44,14 @@ ASSIGNMENT=crates/core/boss-dispatcher/src
 #   actor or sim-origin to present. The broker HANDLER's jobs-api
 #   calls live in credential_rotate_forgejo.rs, which stays covered.
 #
-#   stripe_charges.rs, stripe_payouts.rs — the sensor's EXTERNAL
-#   adapters (design 14c9b2ad, 2026-09-17; the payouts source from
-#   backlog 21eb9516): Stripe's API, authenticated by the restricted
-#   read-only key as a bearer. Not a BOSS service. The sensor
+#   stripe_charges.rs, stripe_payouts.rs, stripe_balance.rs — the
+#   sensor's EXTERNAL adapters (design 14c9b2ad, 2026-09-17; the
+#   payouts source from backlog 21eb9516; the balance gauge from design
+#   02894662, backlog e955e8e9): Stripe's API, authenticated by the
+#   restricted read-only key as a bearer. Not a BOSS service. The sensor
 #   HANDLER's jobs-api calls live in sensor_poll.rs, which stays
 #   covered.
-ALLOW="webhook_notify.rs credential_issuer.rs stripe_charges.rs stripe_payouts.rs"
+ALLOW="webhook_notify.rs credential_issuer.rs stripe_charges.rs stripe_payouts.rs stripe_balance.rs"
 
 failures=""
 scanned=0

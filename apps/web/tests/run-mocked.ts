@@ -150,6 +150,10 @@ async function main(): Promise<never> {
         PORT: String(target.port),
         BOSS_SCRATCH: '0',
         [MOCKED_FLAG]: '1',
+        // Bun annotates browser exceptions in GitHub Actions before
+        // Playwright judges them (backlog 827889c5). Keep the diagnostics
+        // in stderr and let the suite's exit drive the gate annotation.
+        GITHUB_ACTIONS: 'false',
       },
       // Piped, not inherited: the ready line is read off it below, and
       // every line is echoed on so the "Bundled page in Xms" diagnostic

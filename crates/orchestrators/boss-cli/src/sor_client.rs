@@ -302,14 +302,25 @@ pub(crate) async fn api_raw_at_signed_with(
             .await?;
     if !status.is_success() {
         let service = service_at(base);
-        let body = String::from_utf8_lossy(&body);
-        bail!(
-            "{service} {method} {path} -> {status}: {}{}",
-            body.trim(),
-            ways_out(&body)
-        );
+        return Err(http_refusal(&service, &method, path, status, &body));
     }
     Ok((status, body))
+}
+
+/// Format the ordinary terminal diagnostic for a non-success response.
+pub(crate) fn http_refusal(
+    service: &str,
+    method: &reqwest::Method,
+    path: &str,
+    status: reqwest::StatusCode,
+    body: &[u8],
+) -> anyhow::Error {
+    let body = String::from_utf8_lossy(body);
+    anyhow!(
+        "{service} {method} {path} -> {status}: {}{}",
+        body.trim(),
+        ways_out(&body)
+    )
 }
 
 /// Original response status and bytes, including structured native refusals.

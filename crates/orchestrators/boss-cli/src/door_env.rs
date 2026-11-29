@@ -283,10 +283,7 @@ impl NoTokenInReach {
     /// probe, whose door hands it the record's address on purpose. Call
     /// it LAST on a command, so nothing set after it can name a token.
     pub(crate) fn token_only<'c>(&self, cmd: &'c mut Command) -> &'c mut Command {
-        for name in Self::TOKEN_REMOVED {
-            cmd.env_remove(name);
-        }
-        cmd.env(boss_core::machine_token::TOKEN_DIR_ENV, self.dir());
+        self.unrouted(cmd);
         let store = Path::new(DEV_CONTROL_STORE);
         match dev_child_route(store) {
             DevChild::Local => {}
@@ -294,6 +291,21 @@ impl NoTokenInReach {
             DevChild::Refuse(why) => refuse_dev_child(cmd, store, &why),
         }
         cmd
+    }
+
+    /// No token in reach, and the command still runs HERE — for this
+    /// CLI's own git push, which needs the forge credential it carries
+    /// and so must not be forwarded to a dev worker, but which starts
+    /// programs of its own: no hook of the checkout, since `git_auth`
+    /// builds it to run none (backlog 954b9a08), but a path remote's
+    /// hooks run under it. It takes the MACHINE token out of reach and
+    /// nothing else; the forge header is `git_auth`'s to place (backlog
+    /// ffd4454a). Hold `self` until the command has exited.
+    pub(crate) fn unrouted<'c>(&self, cmd: &'c mut Command) -> &'c mut Command {
+        for name in Self::TOKEN_REMOVED {
+            cmd.env_remove(name);
+        }
+        cmd.env(boss_core::machine_token::TOKEN_DIR_ENV, self.dir())
     }
 
     /// No token, no address, no rendered sor.env for fixtures executing
@@ -321,11 +333,37 @@ mod tests {
     /// c02f30c5): the definitions snapshot behind dispatch's
     /// unloaded-definitions refusal, and the attribution lines a brief
     /// carries. The published door dropped both, so under isolation the
-    /// refusal passed every call and every brief lost its trailer.
-    const SESSION_DATA_ENV: [&str; 2] = [
-        crate::dispatch::SESSION_DEFINITIONS_ENV,
-        crate::documents::TRAILER_ENV,
-    ];
+    /// refusal passed every call and every brief lost its trailer. And
+    /// the Claude Code session id a dispatch records its run under
+    /// (backlog 02654d45): dropped, every run the coordinator files
+    /// reads `session: null` whatever the hook manages to link.
+    ///
+    /// The session variables are not named here (backlog 5c58d393, S2):
+    /// they are every `[session].env` the harness roster declares — the
+    /// variables `dispatch_session::supplied` reads — so a family that
+    /// declares one fails this pin until the door carries it.
+    fn session_data_env() -> Vec<String> {
+        let roster =
+            crate::harness::read_all(&boss_testing::repo_root()).expect("the harness roster reads");
+        let mut names: Vec<String> = [
+            crate::dispatch::SESSION_DEFINITIONS_ENV,
+            crate::documents::TRAILER_ENV,
+            // The hook's word that the dispatch's stdout is its own
+            // (review cbe998fe of car 97fac683).
+            crate::dispatch_hook::HOOK_STDOUT_ENV,
+        ]
+        .iter()
+        .map(|n| n.to_string())
+        .chain(
+            roster
+                .iter()
+                .filter_map(|h| h.session.as_ref().map(|s| s.env.clone())),
+        )
+        .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
 
     /// A LIVE-LOOKING token: 43 base64url characters, the shape the
     /// broker mints. Not a real one — a test never reads or prints one.
@@ -665,9 +703,10 @@ date -d @0 '+DATE=%Y-%m-%d %H:%M:%S %z'
     /// identity name fails this test until the door carries it — and
     /// the worker-bound plans carry none, because a worker signs nothing.
     ///
-    /// Held to [`SESSION_DATA_ENV`] too (backlog c02f30c5): the two names
+    /// Held to [`session_data_env`] too (backlog c02f30c5): the names
     /// the session's own verbs read that are not identity, which the door
-    /// dropped the same way.
+    /// dropped the same way — among them every session variable the
+    /// harness roster declares (backlog 5c58d393, S2).
     #[test]
     fn the_published_door_carries_every_identity_name_the_cli_reads() {
         let source = boss_testing::repo_root().join("infra/dev/control-tools.py");
@@ -716,7 +755,7 @@ print(json.dumps(seen))
             .arg(&source)
             .arg(&generation)
             .args(crate::harness::IDENTITY_ENV)
-            .args(SESSION_DATA_ENV)
+            .args(session_data_env())
             .output()
             .expect("run python3 over the published door's plan");
         assert!(
@@ -728,8 +767,8 @@ print(json.dumps(seen))
             serde_json::from_slice(&out.stdout).expect("the plan reads back as JSON");
         let mut carried: Vec<String> = crate::harness::IDENTITY_ENV
             .iter()
-            .chain(SESSION_DATA_ENV.iter())
             .map(|n| n.to_string())
+            .chain(session_data_env())
             .collect();
         carried.sort();
         for session in ["boss dispatch", "boss-api GET /api/jobs"] {

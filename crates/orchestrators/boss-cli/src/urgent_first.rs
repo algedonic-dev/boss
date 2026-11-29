@@ -21,7 +21,11 @@
 //! `GET /api/jobs/assignments?for=me` — the read `boss orient`'s MY WORK
 //! and `dispatch --next` make, whose server expands the caller through
 //! the agents registry (design ea906603 Q2), so the alias rule lives in
-//! one place. Ranked by `top_board::priority_rank`, the drain order every
+//! one place. It asks for the caller's own rows alone, `held=own`, and
+//! refuses an answer that does not echo it (backlog fa402f71): the role
+//! half holds nothing the door counts, and past 1000 rows written
+//! between pages it made every dispatch refuse.
+//! Ranked by `top_board::priority_rank`, the drain order every
 //! other surface keeps. A candidate is then CONFIRMED with the reads a
 //! dispatch of it would itself make — its packet, the cars that name it,
 //! the open runs that name it, and its kind's row when its step carries
@@ -47,7 +51,11 @@
 //! in flight, or landed awaiting proof (`orient::carried_items`, MY
 //! WORK's own words), which the landed and in-flight doors would refuse
 //! anyway; a step an open agent-run already names; and a step declaring
-//! no agent block, which nothing can dispatch.
+//! no agent block, which nothing can dispatch. And for a car (backlog
+//! 402288c2): an item that waits on another packet, and a review its
+//! reviewer of record already decided at the head its hold stands at,
+//! which dispatch refuses (80d1c8f5) — work that is ready on the record
+//! and not startable by anyone ([`item_waits`], [`review_decided`]).
 //!
 //! WHAT REMAINS UNREAD: a queue it cannot read whole, or a walk with no
 //! confirmed candidate and a failed candidate read. Dispatch refuses
@@ -60,7 +68,9 @@
 //! the hook exits 0 whatever this verb answers, so a refusal there would
 //! launch the agent with no run behind it.
 
+use boss_core::job::Priority;
 use chrono::{DateTime, Utc};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 /// The key on the STANDARD packet's metadata that records an override:
@@ -93,8 +103,11 @@ pub(crate) struct Urgent {
 /// What the door found.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Verdict {
-    /// Nothing urgent is the caller's to start: admitted as before.
-    Clear,
+    /// Nothing urgent is the caller's to start: admitted as before, with
+    /// the urgent rows read and not counted, each with why — said on the
+    /// admission ([`admitted`]), since a decided review's skip names the
+    /// run, head, verdict and action owed (review 94c4bb83, N1).
+    Clear { skipped: Vec<String> },
     /// The caller's startable urgent work, drain order first, and the
     /// urgent rows read but not counted, each with why.
     Holding {
@@ -170,9 +183,10 @@ pub(crate) fn excluded(
     // The job edge a design-review block rides: the dispatcher clears it
     // to "" when the packet waited on closes, so only a non-empty id
     // waits.
-    let waits = text(job, "/metadata/waiting_on").trim();
-    if !waits.is_empty() {
-        return Some(format!("waits on {} (metadata.waiting_on)", id8(waits)));
+    // A block `boss block` recorded names the blocker's step too
+    // (backlog e6416efa), and the refusal says which: `<job8>:<step>`.
+    if let Some(on) = job.get("metadata").and_then(boss_jobs::block::describe) {
+        return Some(format!("waits on {on} (metadata.waiting_on)"));
     }
     // The step as the packet holds it NOW — the queue row is a copy.
     let step_id = text(row, "/step/id");
@@ -189,7 +203,7 @@ pub(crate) fn excluded(
     if crate::dispatch::unheld_review_refusal(text(job, "/kind"), slug, step).is_some() {
         return Some("its car carries no hold — its review is owed after it lands".to_string());
     }
-    if let Some(state) = crate::orient::carried_items(cars).get(packet) {
+    if let Some(state) = crate::orient::carried_items(cars).whole.get(packet) {
         return Some(state.clone());
     }
     if let Some(run) = runs.iter().find(|r| {
@@ -314,16 +328,35 @@ pub(crate) fn note(slug: &str, by: &str, why: &str, verdict: &Verdict) -> Value 
             n["overrode"] = json!([]);
             n["queue_unread"] = json!(reason);
         }
-        Verdict::Clear => n["overrode"] = json!([]),
+        Verdict::Clear { .. } => n["overrode"] = json!([]),
     }
     n
 }
 
-/// The word for a [`crate::top_board::priority_rank`].
+/// What a CLEAR door says on the admission (review 94c4bb83, N1): the
+/// urgent rows it read and did not count, each with why — or nothing,
+/// when it skipped none. Every candidate excluded used to clear with no
+/// data, so a skip naming the work that IS owed (a decided review's
+/// release, a repair) reached nobody.
+pub(crate) fn admitted(skipped: &[String]) -> Option<String> {
+    if skipped.is_empty() {
+        return None;
+    }
+    let mut out = vec![format!(
+        "boss dispatch: urgent-first admitted this step — {} urgent step(s) read and not \
+         counted, because each is not yours to start now:",
+        skipped.len()
+    )];
+    out.extend(skipped.iter().map(|s| format!("    {s}")));
+    Some(out.join("\n"))
+}
+
+/// The word for a dispatch priority rank.
 pub(crate) fn word(rank: u8) -> &'static str {
     match rank {
         0 => "emergency",
         1 => "urgent",
+        3 => "scheduled",
         _ => "standard",
     }
 }
@@ -345,22 +378,89 @@ fn car_item(job: &Value) -> Option<&str> {
 /// and its item's: every car is filed `standard` (boss-jobs car.rs), so
 /// the review a trust-boundary hold on an URGENT item waits for read as
 /// standard work and was refused. One read, for cars only; an item that
-/// cannot be read is an error, never a guess of `standard`.
+/// cannot be read is an error. The station scale retains the scheduled
+/// level so that a CHANGES repair gets the same lift as a station pull.
 pub(crate) async fn rank<F, Fut>(get: &F, job: &Value) -> Result<u8, String>
 where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<Option<Value>>>,
 {
-    let own = crate::top_board::priority_rank(job);
+    let priority_rank = |packet: &Value| {
+        let priority = Priority::deserialize(&packet["priority"]).unwrap_or(Priority::Standard);
+        boss_jobs::station_queue::priority_rank(priority)
+    };
+    let own = priority_rank(job);
     let Some(item) = car_item(job) else {
         return Ok(own);
     };
     let path = format!("/api/jobs/{item}");
     match get(path.clone()).await {
-        Ok(Some(item)) => Ok(own.min(crate::top_board::priority_rank(&item))),
+        Ok(Some(item)) => Ok(own.min(priority_rank(&item))),
         Ok(None) => Err(format!("{path} answered nothing")),
         Err(e) => Err(format!("{path}: {e:#}")),
     }
+}
+
+/// PURE (backlog 402288c2): why a car's READY step is still not work the
+/// caller can START, from the two packets around it the queue row does
+/// not hold — its item, and the reviewer its review step stands on.
+///
+/// Measured 2026-11-25: urgent-first refused Codex's landed-review on
+/// b44296f4 in favour of car b13b8de9's review. Run 5a25868e had already
+/// recorded RELEASE at exactly the head the hold stands at, the hold
+/// waited on native evidence another item delivers, and `boss dispatch`
+/// refuses that review as decided (80d1c8f5) — so the refusal named, as
+/// the first thing to take, a command the next door refuses. It was
+/// cleared by hand with `waiting_on`. Two facts now say it for the door:
+///
+/// - the car's ITEM waits on another packet — David 2026-11-25 (design
+///   3f6b579f): a sequencing wait is a block on the item, and the door
+///   read `waiting_on` only on the packet it dispatches;
+/// - the review is already decided at the head its hold stands at, by
+///   the dispatch door's own predicate
+///   ([`crate::dispatch::review_already_decided`]), so the two cannot
+///   drift: what is owed there is the release or a repair, not a review.
+///
+/// Two functions, judged in that order by [`confirm`], because the item's
+/// wait needs no reviewer: read first, a 502 on the reviewer made a car
+/// the record already said nobody could start unread, and dispatch
+/// refused standard work over it (review 94c4bb83, B1). And both come
+/// AFTER [`excluded`], for the same reason one level up: what the car's
+/// own packet says (its `waiting_on`, its status, an unheld review, an
+/// open run, a step no longer ready) needs neither read (review 8e653d5c,
+/// B1b).
+///
+/// The wait is read through the one block reader every surface shares
+/// (`boss_jobs::block::describe`, backlog e6416efa), so a step-level
+/// block on the item names its step as the packet's own does.
+fn item_waits(car: &Value, item: &Value) -> Option<String> {
+    let on = item.get("metadata").and_then(boss_jobs::block::describe)?;
+    Some(format!(
+        "its item {} waits on {on} (metadata.waiting_on)",
+        id8(car_item(car).unwrap_or(""))
+    ))
+}
+
+/// The second half of [`item_waits`]'s judgement: a review its reviewer
+/// of record already decided at the head the hold stands at.
+fn review_decided(car: &Value, slug: &str, reviewer: &Value) -> Option<String> {
+    let decided = Some(reviewer)
+        .filter(|_| slug == boss_jobs::car::REVIEW_SLUG)
+        .and_then(|run| crate::dispatch::review_already_decided(car, run))?;
+    let owed = match decided.verdict == boss_jobs::car_release::RELEASE {
+        true => match boss_jobs::car_release::reserved_for(car) {
+            Some(by) => format!("the release, reserved for {by}"),
+            None => "the release".to_string(),
+        },
+        false => "a repair".to_string(),
+    };
+    Some(format!(
+        "review run {} already judged {} at {}, the head its hold stands at — dispatch refuses \
+         it as decided (80d1c8f5); what is owed is {owed}, not a review",
+        id8(&decided.review),
+        decided.verdict,
+        &decided.head[..decided.head.len().min(12)]
+    ))
 }
 
 /// One candidate, read.
@@ -459,18 +559,52 @@ where
         }
     }
     let kind_row = kind_rows.get(&kind).and_then(Option::as_ref);
-    match excluded(row, &job, kind_row, &cars, &runs, me) {
-        Some(why) => Read::NotCounted(why),
-        None => Read::Counts(Urgent {
-            packet: packet.to_string(),
-            title: text(row, "/job_title").to_string(),
-            workflow: text(row, "/workflow").to_string(),
-            slug: text(row, "/step/spec_slug").to_string(),
-            priority: word(level).to_string(),
-            opened_on: text(row, "/opened_on").parse().ok(),
-            ready_since: ready_since(&job, &step),
-        }),
+    if let Some(why) = excluded(row, &job, kind_row, &cars, &runs, me) {
+        return Read::NotCounted(why);
     }
+    // 402288c2: a car's item, then its reviewer of record, read as a
+    // dispatch of it would read them ([`item_waits`], [`review_decided`]),
+    // and only for a car `excluded` left counted — what its own packet
+    // says needs neither read (review 8e653d5c, B1b). The item is read a
+    // second time here, beside `rank`'s read, so that function stays the
+    // one dispatch shares; a failed read is this candidate's. The item's
+    // wait is judged BEFORE the reviewer is read (review 94c4bb83, B1),
+    // and the reviewer is read only for the review step, the one its
+    // verdict can decide.
+    if text(&job, "/kind") == boss_jobs::regions::CAR_KIND {
+        if let Some(id) = car_item(&job) {
+            match read(format!("/api/jobs/{id}")).await {
+                Ok(item) => {
+                    if let Some(why) = item_waits(&job, &item) {
+                        return Read::NotCounted(why);
+                    }
+                }
+                Err(why) => return Read::Unread(why),
+            }
+        }
+        let slug = text(row, "/step/spec_slug");
+        if slug == boss_jobs::car::REVIEW_SLUG
+            && let Some(id) = boss_jobs::car_release::reviewer_of_record(&job)
+        {
+            match read(format!("/api/jobs/{id}")).await {
+                Ok(run) => {
+                    if let Some(why) = review_decided(&job, slug, &run) {
+                        return Read::NotCounted(why);
+                    }
+                }
+                Err(why) => return Read::Unread(why),
+            }
+        }
+    }
+    Read::Counts(Urgent {
+        packet: packet.to_string(),
+        title: text(row, "/job_title").to_string(),
+        workflow: text(row, "/workflow").to_string(),
+        slug: text(row, "/step/spec_slug").to_string(),
+        priority: word(level).to_string(),
+        opened_on: text(row, "/opened_on").parse().ok(),
+        ready_since: ready_since(&job, &step),
+    })
 }
 
 /// Read candidates in drain order until the first confirmed urgent work
@@ -481,7 +615,10 @@ where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<Option<Value>>>,
 {
-    let for_me = match crate::top_board::read_for_me(&get).await {
+    // The caller's OWN rows only (backlog fa402f71): role-held rows are
+    // never a candidate (`queued`), and paging a role queue past 1000
+    // rows that the factory writes between pages refused every dispatch.
+    let for_me = match crate::top_board::read_own(&get).await {
         Ok(body) => body,
         Err(why) => return Verdict::Unread(why),
     };
@@ -521,7 +658,7 @@ where
         }
     }
     match unread.is_empty() {
-        true => Verdict::Clear,
+        true => Verdict::Clear { skipped },
         false => Verdict::Unread(unread.join("; ")),
     }
 }
@@ -560,10 +697,12 @@ mod tests {
         })
     }
 
+    /// The caller's OWN queue as the door reads it — `for=me&held=own`,
+    /// which echoes the selector and no roles (backlog fa402f71).
     fn for_me(rows: Vec<Value>) -> Value {
         let n = rows.len();
         json!({ "data": rows, "total": n,
-                "for": { "ids": ME, "roles": ["platform-admin"] } })
+                "for": { "ids": ME, "roles": [], "held": "own" } })
     }
 
     /// The urgent packet as the jobs API answers it: open, its build
@@ -638,6 +777,14 @@ mod tests {
         let waiting = packet(URGENT, json!({ "waiting_on": design }));
         let why = excluded(&r, &waiting, None, &[], &[], &me()).expect("waits");
         assert!(why.contains("waits on 9f1d0c2a"), "{why}");
+        // A block on one STEP of the blocker (`boss block --on
+        // <job>:<step>`, e6416efa) is skipped too, and says which step.
+        let on_step = packet(
+            URGENT,
+            boss_jobs::block::block_patch(design, Some("merged"), "after it lands", "a", "t"),
+        );
+        let why = excluded(&r, &on_step, None, &[], &[], &me()).expect("waits on a step");
+        assert!(why.contains("waits on 9f1d0c2a:merged"), "{why}");
         // A cleared wait is the dispatcher's empty string: it counts.
         let cleared = packet(URGENT, json!({ "waiting_on": "" }));
         assert_eq!(excluded(&r, &cleared, None, &[], &[], &me()), None);
@@ -672,6 +819,15 @@ mod tests {
         let why = excluded(&r, &clean, None, &[held_car], &[], &me()).expect("carried");
         assert!(why.contains("HELD at the dock"), "{why}");
         assert!(why.contains("fix/the-urgent-thing"), "{why}");
+
+        // A component is explanatory provenance, not the closing edge:
+        // remaining urgent work keeps precisely its existing eligibility.
+        let partial = json!({
+            "id":"11111111-0000-4000-8000-000000000000", "status":"open",
+            "metadata":{"partial_item":URGENT,"branch":"fix/a-component"},
+            "steps":[{"spec_slug":"review","title":"Open for review","status":"ready","metadata":{"hold":"component review"}}]
+        });
+        assert_eq!(excluded(&r, &clean, None, &[partial], &[], &me()), None);
 
         let mut shut = clean.clone();
         shut["status"] = json!("closed");
@@ -834,7 +990,7 @@ mod tests {
         last["offset"] = json!(1000);
         last["has_more"] = json!(false);
         last["snapshot"] = first["snapshot"].clone();
-        let path = crate::top_board::for_me_path();
+        let path = crate::top_board::own_path();
         let (get, log) = served(vec![
             (format!("{path}&offset=1000"), Ok(last)),
             (format!("{path}&offset=0"), Ok(first)),
@@ -956,9 +1112,15 @@ mod tests {
         );
 
         let (get, _) = served(routes(car("backlog_item", ITEM, false), item("urgent")));
-        assert_eq!(judge(get, TARGET).await, Verdict::Clear, "unheld");
+        assert!(
+            matches!(judge(get, TARGET).await, Verdict::Clear { .. }),
+            "unheld"
+        );
         let (get, _) = served(routes(car("backlog_item", ITEM, true), item("standard")));
-        assert_eq!(judge(get, TARGET).await, Verdict::Clear, "standard item");
+        assert!(
+            matches!(judge(get, TARGET).await, Verdict::Clear { .. }),
+            "standard item"
+        );
     }
 
     /// B1 (review fc24ec5f): the builder cannot review its own car,
@@ -981,7 +1143,10 @@ mod tests {
                 ),
                 ("/api/jobs?kind=agent-run".into(), empty()),
             ]);
-            assert_eq!(judge(get, TARGET).await, Verdict::Clear, "{builder}");
+            assert!(
+                matches!(judge(get, TARGET).await, Verdict::Clear { .. }),
+                "{builder}"
+            );
         }
     }
 
@@ -1011,6 +1176,212 @@ mod tests {
                 (_, got) => panic!("unexpected builder verdict: {got:?}"),
             }
         }
+    }
+
+    // ---- backlog 402288c2: only STARTABLE urgent work counts -----------
+
+    const REVIEWER: &str = "5a25868e-3bba-4b06-8136-e10f7ec252fa";
+    const HELD_AT: &str = "80e0a67fda719878f6222fbcffca37048d3e1d20";
+    const WAITED_ON: &str = "7bfa8db1-46d2-45f2-a3d1-dddc5bcf7a54";
+
+    /// THE 2026-11-25 FIXTURE: car b13b8de9 as the jobs API answered it at
+    /// 00:30Z on 11-26 — held for review at 80e0a67f, its release reserved
+    /// to agent-codex, the reviewer's idle claim freed (`released.
+    /// from_run`, so the step names no `agent_run`) after run 5a25868e
+    /// recorded RELEASE at exactly that head. `reviewed_sha` varies so a
+    /// control can move the head.
+    fn reviewed_car(reviewed_sha: &str) -> (Value, Value) {
+        let mut held = car("partial_item", ITEM, true);
+        let md = &mut held["steps"][0]["metadata"];
+        md["hold_sha"] = json!(HELD_AT);
+        md["releaser"] = json!("agent-codex");
+        md["released"] = json!({ "from": "agent-codex", "from_run": REVIEWER,
+                                 "by": "codex@algedonic.dev" });
+        let run = json!({
+            "id": REVIEWER, "kind": "agent-run", "status": "closed",
+            "metadata": { "packet": CAR, "step": "review", "agent": "codex@algedonic.dev",
+                          "review": { "car": CAR, "verdict": "release",
+                                      "reviewed_sha": reviewed_sha } },
+        });
+        (held, run)
+    }
+
+    fn reviewed_routes(
+        held: Value,
+        reviewer: Result<Value, &'static str>,
+        item: Value,
+    ) -> Vec<(String, Result<Value, &'static str>)> {
+        vec![
+            (
+                "/api/jobs/assignments?for=me".into(),
+                Ok(for_me(vec![car_row()])),
+            ),
+            (at(CAR), Ok(held)),
+            (at(ITEM), Ok(item)),
+            (at(REVIEWER), reviewer),
+            ("/api/jobs?kind=agent-run".into(), empty()),
+        ]
+    }
+
+    /// A REVIEW ALREADY DECIDED AT ITS HELD HEAD IS NOT STARTABLE. On
+    /// 2026-11-25 urgent-first refused Codex's landed-review on b44296f4
+    /// in favour of b13b8de9's review, which `boss dispatch` itself refuses
+    /// as decided (80d1c8f5): the refusal named a command the next door
+    /// refuses. A moved head is a fresh review and counts; a reviewer that
+    /// cannot be read is unread, never "not decided".
+    #[tokio::test]
+    async fn a_review_already_decided_at_its_held_head_is_not_startable() {
+        let (held, run) = reviewed_car(HELD_AT);
+        let why = review_decided(&held, "review", &run).expect("decided");
+        for says in [
+            "5a25868e",
+            "release",
+            "80e0a67fda71",
+            "agent-codex",
+            "80d1c8f5",
+        ] {
+            assert!(why.contains(says), "{says}: {why}");
+        }
+        let (get, _) = served(reviewed_routes(held, Ok(run), item("urgent")));
+        assert!(
+            matches!(judge(get, TARGET).await, Verdict::Clear { .. }),
+            "decided"
+        );
+
+        let (held, run) = reviewed_car("0000000000000000000000000000000000000000");
+        assert_eq!(review_decided(&held, "review", &run), None);
+        let (get, _) = served(reviewed_routes(held, Ok(run), item("urgent")));
+        assert!(
+            matches!(judge(get, TARGET).await, Verdict::Holding { .. }),
+            "a moved head is owed a review"
+        );
+
+        let (held, _) = reviewed_car(HELD_AT);
+        let (get, _) = served(reviewed_routes(held, Err("502 reviewer"), item("urgent")));
+        match judge(get, TARGET).await {
+            Verdict::Unread(why) => assert!(why.contains("502 reviewer"), "{why}"),
+            other => panic!("expected unread, got {other:?}"),
+        }
+    }
+
+    /// A CAR WHOSE ITEM WAITS IS NOT STARTABLE. David 2026-11-25: a
+    /// sequencing wait is a block on the ITEM (design 3f6b579f), and the
+    /// door honoured `waiting_on` only on the packet it dispatches — so a
+    /// wait recorded where the rule says left the item's held car counted.
+    /// A cleared wait (the dispatcher's "") counts again.
+    #[tokio::test]
+    async fn a_car_whose_item_waits_on_another_packet_is_not_startable() {
+        let mut waiting = item("urgent");
+        waiting["metadata"]["waiting_on"] = json!(WAITED_ON);
+        let held = car("backlog_item", ITEM, true);
+        let why = item_waits(&held, &waiting).expect("waits");
+        assert!(why.contains("90bff1f3"), "{why}");
+        assert!(why.contains("waits on 7bfa8db1"), "{why}");
+        let (get, _) = served(reviewed_routes(held.clone(), Err("unread"), waiting));
+        assert!(
+            matches!(judge(get, TARGET).await, Verdict::Clear { .. }),
+            "item waits"
+        );
+
+        let mut cleared = item("urgent");
+        cleared["metadata"]["waiting_on"] = json!("");
+        let (get, _) = served(reviewed_routes(held, Err("unread"), cleared));
+        assert!(matches!(judge(get, TARGET).await, Verdict::Holding { .. }));
+    }
+
+    /// B1 (review 94c4bb83): A KNOWN ITEM WAIT IS JUDGED BEFORE THE
+    /// REVIEWER IS READ. The 2026-11-25 car had BOTH a reviewer of record
+    /// (5a25868e) and an item waiting on 7bfa8db1. The reviewer read came
+    /// first, so a 502 there made the only urgent candidate unread and
+    /// dispatch refused the standard work — over a car the record already
+    /// said nobody could start. The wait needs no reviewer to be read.
+    #[tokio::test]
+    async fn a_waiting_item_is_not_startable_even_when_its_reviewer_is_unread() {
+        let mut waiting = item("urgent");
+        waiting["metadata"]["waiting_on"] = json!(WAITED_ON);
+        let (held, _) = reviewed_car(HELD_AT);
+        let (get, reads) = served(reviewed_routes(held, Err("502 reviewer"), waiting));
+        assert!(
+            matches!(judge(get, TARGET).await, Verdict::Clear { .. }),
+            "item waits"
+        );
+        assert!(
+            !reads.lock().unwrap().iter().any(|p| p.contains(REVIEWER)),
+            "the reviewer is not read once the item's wait has decided"
+        );
+    }
+
+    /// B1b (review 8e653d5c): WHAT THE CAR ITSELF SAYS IS JUDGED BEFORE
+    /// THE ITEM OR THE REVIEWER IS READ. The reads 402288c2 added ran
+    /// ahead of `excluded`, so a 502 on the reviewer made Unread of a car
+    /// the record already excluded from its own packet — its own
+    /// `waiting_on` (the hand workaround written on 2026-11-25), an unheld
+    /// review, a closed packet — and dispatch refused standard work as
+    /// "could not judge". origin/main reads no reviewer, so each was
+    /// NotCounted there. The control is the same three cars with the
+    /// reviewer READABLE: each is skipped for the reason the car gives.
+    #[tokio::test]
+    async fn what_the_car_itself_excludes_needs_no_reviewer_read() {
+        let (mut waits, _) = reviewed_car(HELD_AT);
+        waits["metadata"]["waiting_on"] = json!(WAITED_ON);
+        let mut unheld = car("partial_item", ITEM, false);
+        unheld["steps"][0]["metadata"]["released"] =
+            json!({ "from": "agent-codex", "from_run": REVIEWER });
+        let (mut closed, _) = reviewed_car(HELD_AT);
+        closed["status"] = json!("closed");
+        let cases = [
+            ("the car's own waiting_on", waits, "waits on 7bfa8db1"),
+            ("an unheld car", unheld, "its car carries no hold"),
+            ("a closed car", closed, "its packet is closed"),
+        ];
+        let (_, moved) = reviewed_car("0000000000000000000000000000000000000000");
+        for (case, held, says) in cases {
+            for reviewer in [Err("502 reviewer"), Ok(moved.clone())] {
+                let failed = reviewer.is_err();
+                let (get, reads) = served(reviewed_routes(held.clone(), reviewer, item("urgent")));
+                let verdict = judge(get, TARGET).await;
+                let Verdict::Clear { skipped } = &verdict else {
+                    panic!("{case} (reviewer failed: {failed}): expected clear, got {verdict:?}")
+                };
+                assert!(
+                    skipped.iter().any(|s| s.contains(says)),
+                    "{case}: {says} in {skipped:?}"
+                );
+                assert!(
+                    !reads.lock().unwrap().iter().any(|p| p.contains(REVIEWER)),
+                    "{case}: the reviewer is not read once the car excludes itself"
+                );
+            }
+        }
+    }
+
+    /// N1 (review 94c4bb83): A CLEAR DOOR STILL SAYS WHAT IT SKIPPED. The
+    /// reported case had ONE urgent candidate, the decided review, and the
+    /// operator asking for standard work. Every candidate excluded made a
+    /// data-free Clear and dispatch printed nothing, so the run, head,
+    /// verdict and action owed that the skip reason names never reached
+    /// the operator. Clear now carries the skips and `admitted` renders
+    /// them; a queue with nothing skipped stays silent.
+    #[tokio::test]
+    async fn a_clear_door_says_the_decided_review_it_skipped() {
+        let (held, run) = reviewed_car(HELD_AT);
+        let (get, _) = served(reviewed_routes(held, Ok(run), item("urgent")));
+        let verdict = judge(get, TARGET).await;
+        let Verdict::Clear { skipped } = &verdict else {
+            panic!("expected clear, got {verdict:?}")
+        };
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        let line = admitted(skipped).expect("a skip is said");
+        for says in [
+            "e7f3ed8c review",
+            "5a25868e",
+            "80e0a67fda71",
+            "release",
+            "the release, reserved for agent-codex",
+        ] {
+            assert!(line.contains(says), "{says}: {line}");
+        }
+        assert_eq!(admitted(&[]), None, "nothing skipped, nothing said");
     }
 
     /// F2. A Workflow row that cannot be read is not a row that declares
@@ -1122,7 +1493,7 @@ mod tests {
     async fn all_seven_excluded_candidates_are_read_before_the_door_is_clear() {
         let (ids, routes) = seven_waiting_candidates();
         let (get, reads) = served(routes);
-        assert_eq!(judge(get, TARGET).await, Verdict::Clear);
+        assert!(matches!(judge(get, TARGET).await, Verdict::Clear { .. }));
         let packets = reads
             .lock()
             .unwrap()
@@ -1210,6 +1581,163 @@ mod tests {
         match judge(get, TARGET).await {
             Verdict::Unread(why) => assert!(why.contains("0 of at least 3"), "{why}"),
             other => panic!("expected unread, got {other:?}"),
+        }
+    }
+
+    // ---- backlog fa402f71: the door reads the caller's own rows -------
+
+    /// One page of a queue of `total` rows read for `who`, as a paging
+    /// server answers `path`, its snapshot `version` — or the unpaged cut
+    /// answer when `path` names no offset. Every row is role-held and
+    /// urgent: in the whole queue that is what the 930 of 1000 were.
+    fn queue_page(path: &str, who: &Value, total: usize, version: u64) -> Value {
+        let offset = path
+            .split("&offset=")
+            .nth(1)
+            .and_then(|o| o.parse::<usize>().ok());
+        let from = offset.unwrap_or(0);
+        let to = total.min(from + crate::top_board::FOR_ME_LIMIT);
+        let rows: Vec<Value> = (from..to)
+            .map(|n| row(&format!("role-{n}"), "urgent", "ready", None))
+            .collect();
+        let mut page = json!({ "data": rows, "total": total, "for": who });
+        match offset {
+            None => page["truncated"] = json!(to < total),
+            Some(o) => {
+                page["offset"] = json!(o);
+                page["has_more"] = json!(to < total);
+                page["snapshot"] = json!(format!("{version:064x}"));
+            }
+        }
+        page
+    }
+
+    /// The measured jobs API of 2026-11-21 (backlog fa402f71): the WHOLE
+    /// `for=me` queue holds 1452 rows, mostly role-held, and a write
+    /// lands between every two of its pages — its snapshot changes on
+    /// each read. The own-only read answers `own`, or, when `own` is
+    /// `None`, is itself a 1452-row queue drifting the same way. Every
+    /// other read goes to `routes`; every read is logged.
+    fn role_heavy(
+        own: Option<Result<Value, &'static str>>,
+        routes: Vec<(String, Result<Value, &'static str>)>,
+    ) -> (
+        impl Fn(String) -> std::future::Ready<anyhow::Result<Option<Value>>>,
+        Reads,
+    ) {
+        let drifting_own = own.is_none();
+        let mut all = Vec::new();
+        if let Some(own) = own {
+            all.push((crate::top_board::own_path(), own));
+        }
+        all.extend(routes);
+        let (inner, log) = served(all);
+        let l = log.clone();
+        let writes = std::sync::atomic::AtomicU64::new(0);
+        let get = move |path: String| {
+            let version = writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if path.starts_with(&crate::top_board::for_me_path()) {
+                l.lock().unwrap().push(path.clone());
+                let who = json!({ "ids": ME, "roles": ["platform-admin"] });
+                return std::future::ready(Ok(Some(queue_page(&path, &who, 1452, version))));
+            }
+            if drifting_own && path.starts_with(&crate::top_board::own_path()) {
+                l.lock().unwrap().push(path.clone());
+                let who = json!({ "ids": ME, "roles": [], "held": "own" });
+                return std::future::ready(Ok(Some(queue_page(&path, &who, 1452, version))));
+            }
+            inner(path)
+        };
+        (get, log)
+    }
+
+    /// THE SEAT DISPATCHES WHATEVER THE ROLE QUEUE DOES (backlog
+    /// fa402f71). Measured 2026-11-21T01:05Z: agent-claude-b's whole
+    /// queue passed 1000 rows, the door paged it, a write landed between
+    /// pages on each of three attempts, and every dispatch refused —
+    /// over 930 role-held rows the door never counts. It now reads the
+    /// caller's own rows alone (`for=me&held=own`): an own urgent row
+    /// holds, none clears, and the whole queue is never read at all.
+    #[tokio::test]
+    async fn the_door_judges_the_own_queue_however_large_and_drifting_the_role_queue_is() {
+        // Control: the fake really is the measured failure — the whole
+        // queue cannot be read whole through the shared reader.
+        let (get, _) = role_heavy(Some(Ok(for_me(vec![]))), vec![]);
+        let whole = crate::top_board::read_queue(&get, crate::top_board::for_me_path(), None).await;
+        assert!(
+            whole.as_ref().is_err_and(|e| e.contains("3 attempts")),
+            "{whole:?}"
+        );
+
+        let (get, log) = role_heavy(
+            Some(Ok(for_me(vec![row(
+                URGENT,
+                "urgent",
+                "ready",
+                Some("claude-b@algedonic.dev"),
+            )]))),
+            vec![
+                (at(URGENT), Ok(packet(URGENT, json!({})))),
+                ("/api/jobs?".into(), empty()),
+            ],
+        );
+        match judge(get, TARGET).await {
+            Verdict::Holding { urgent, .. } => {
+                assert_eq!(urgent.len(), 1);
+                assert_eq!(urgent[0].packet, URGENT);
+            }
+            other => panic!("expected holding, got {other:?}"),
+        }
+        let reads = log.lock().unwrap().clone();
+        assert!(
+            !reads
+                .iter()
+                .any(|p| p.starts_with(&crate::top_board::for_me_path())),
+            "the role queue is never read: {reads:?}"
+        );
+
+        let (get, _) = role_heavy(
+            Some(Ok(for_me(vec![row(
+                OTHER,
+                "standard",
+                "ready",
+                Some("agent-claude-b"),
+            )]))),
+            vec![],
+        );
+        assert!(matches!(judge(get, TARGET).await, Verdict::Clear { .. }));
+    }
+
+    /// AND IT STILL REFUSES WHAT IT CANNOT READ (backlog fa402f71). The
+    /// own-only read failing; answering without its `for` block; answering
+    /// with one that does not echo `held: "own"` — an older server, which
+    /// ignores the key and hands back the whole queue looking filtered;
+    /// or itself cut and written between its pages on every attempt —
+    /// each is Unread, and dispatch refuses an Unread verdict whatever
+    /// `--force-standard` says (dispatch.rs, c4153946).
+    #[tokio::test]
+    async fn an_own_queue_it_cannot_read_whole_is_unread_never_clear() {
+        let mut old = for_me(vec![]);
+        old["for"] = json!({ "ids": ME, "roles": ["platform-admin"] });
+        for (case, own, says) in [
+            (
+                "errors",
+                Some(Err("connection refused")),
+                "connection refused",
+            ),
+            (
+                "no for block",
+                Some(Ok(json!({ "data": [], "total": 0 }))),
+                "`for` block",
+            ),
+            ("no held echo", Some(Ok(old)), "held"),
+            ("cut and drifting", None, "3 attempts"),
+        ] {
+            let (get, _) = role_heavy(own, vec![]);
+            match judge(get, TARGET).await {
+                Verdict::Unread(why) => assert!(why.contains(says), "{case}: {why}"),
+                other => panic!("{case}: expected unread, got {other:?}"),
+            }
         }
     }
 

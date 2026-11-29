@@ -1036,6 +1036,263 @@ async fn the_read_carries_what_outranks_regular_order_oldest_first() {
     assert_eq!(board[1]["at"]["slug"], "triage");
 }
 
+#[tokio::test]
+async fn stranded_builds_count_unassigned_active_steps_after_the_run_closed() {
+    let (app, jobs) = app_with_intake();
+    for (n, outcome, run_status, step_status, job_metadata, step_wait) in [
+        (
+            1,
+            "refused",
+            JobStatus::Closed,
+            StepStatus::Active,
+            json!({}),
+            None,
+        ),
+        (
+            2,
+            "landed",
+            JobStatus::Closed,
+            StepStatus::Active,
+            json!({}),
+            None,
+        ),
+        (3, "", JobStatus::Open, StepStatus::Active, json!({}), None),
+        (
+            4,
+            "landed",
+            JobStatus::Closed,
+            StepStatus::Active,
+            json!({"completion_contract_design":{"design": Uuid::from_u128(100)}}),
+            None,
+        ),
+        (
+            5,
+            "refused",
+            JobStatus::Closed,
+            StepStatus::Ready,
+            json!({}),
+            None,
+        ),
+        (
+            6,
+            "refused",
+            JobStatus::Closed,
+            StepStatus::Active,
+            json!({"waiting_on": Uuid::from_u128(101)}),
+            None,
+        ),
+        (
+            7,
+            "refused",
+            JobStatus::Closed,
+            StepStatus::Active,
+            json!({}),
+            Some(
+                json!({"on":"packet","id":Uuid::from_u128(102),"since":NOW,"why":"awaiting review"}),
+            ),
+        ),
+        (
+            8,
+            "landed",
+            JobStatus::Closed,
+            StepStatus::Active,
+            json!({}),
+            None,
+        ),
+        (
+            9,
+            "refused",
+            JobStatus::Closed,
+            StepStatus::Active,
+            json!({}),
+            None,
+        ),
+        (
+            10,
+            "refused",
+            JobStatus::Closed,
+            StepStatus::Active,
+            json!({}),
+            None,
+        ),
+        (
+            11,
+            "landed",
+            JobStatus::Closed,
+            StepStatus::Active,
+            json!({}),
+            None,
+        ),
+    ] {
+        let item = Job {
+            priority: Priority::Urgent,
+            ..job(
+                "backlog-item",
+                &Uuid::from_u128(n).to_string(),
+                "item",
+                JobStatus::Open,
+                job_metadata,
+            )
+        };
+        let mut run = job(
+            "agent-run",
+            &Uuid::from_u128(1000 + n).to_string(),
+            "run",
+            run_status,
+            json!({"packet": item.id.to_string(), "step": "build", "outcome": outcome}),
+        );
+        if n == 11 {
+            run.metadata[boss_jobs::gate_handoff::KEY] = json!({
+                "schema": boss_jobs::gate_handoff::SCHEMA,
+                "run": run.id.to_string(),
+                "gate_run": Uuid::from_u128(2001),
+                "command": Uuid::from_u128(2002),
+                "event_id": Uuid::from_u128(2003),
+                "receipt_event_id": Uuid::from_u128(2004),
+                "accepted_at": NOW,
+                "accepted_by": "agent-claude",
+            });
+        }
+        jobs.create_job_at(&item, t(NOW), &[]).await.unwrap();
+        if n != 10 {
+            jobs.create_job_at(&run, t(NOW), &[]).await.unwrap();
+        }
+        let handoff = match n {
+            8 => Some(job(
+                "gate-run",
+                &Uuid::from_u128(2000 + n).to_string(),
+                "gate",
+                JobStatus::Open,
+                json!({"agent_run": run.id.to_string()}),
+            )),
+            9 => Some(job(
+                "agent-run",
+                &Uuid::from_u128(2000 + n).to_string(),
+                "new run",
+                JobStatus::Open,
+                json!({"packet": item.id.to_string(), "step": "build"}),
+            )),
+            _ => None,
+        };
+        if let Some(handoff) = handoff {
+            jobs.create_job_at(&handoff, t(NOW), &[]).await.unwrap();
+        }
+        let mut metadata = json!({"agent_run": run.id.to_string()});
+        if let Some(wait) = step_wait {
+            metadata["waiting_on"] = wait;
+        }
+        let build = step(&item.id, "build", "Build", step_status, metadata);
+        jobs.add_step_at(&build, t(NOW), &[]).await.unwrap();
+    }
+
+    let (status, map) = get(&app, "operator", "/api/yard/regions").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        map["stranded_builds"]["reading"],
+        json!({"state": "read", "count": 2, "unread": 1})
+    );
+    assert_eq!(
+        map["stranded_builds"]["coverage"],
+        "urgent-and-emergency-backlog-builds"
+    );
+
+    let (status, map) = get(&app, "sales", "/api/yard/regions").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        map["stranded_builds"]["reading"],
+        json!({"state": "withheld"})
+    );
+}
+
+#[tokio::test]
+async fn stranded_builds_require_gate_evidence_from_early_cars() {
+    for (car_status, gate_status, gate_owner, expected) in [
+        (JobStatus::Open, StepStatus::Pending, None, 1),
+        (JobStatus::Closed, StepStatus::Skipped, None, 1),
+        (
+            JobStatus::Open,
+            StepStatus::Ready,
+            Some(Uuid::from_u128(1000)),
+            1,
+        ),
+        (
+            JobStatus::Open,
+            StepStatus::Active,
+            Some(Uuid::from_u128(1001)),
+            0,
+        ),
+    ] {
+        let (app, jobs) = app_with_intake();
+        let item = Job {
+            priority: Priority::Urgent,
+            ..job(
+                "backlog-item",
+                &Uuid::from_u128(1).to_string(),
+                "item",
+                JobStatus::Open,
+                json!({}),
+            )
+        };
+        let run = job(
+            "agent-run",
+            &Uuid::from_u128(1001).to_string(),
+            "run",
+            JobStatus::Closed,
+            json!({"packet": item.id.to_string(), "step": "build", "outcome": "refused"}),
+        );
+        let car = job(
+            "ship-a-change",
+            &Uuid::from_u128(3001).to_string(),
+            "early car",
+            car_status,
+            json!({
+                "agent_run": run.id.to_string(),
+                "branch": "fix/early-car",
+                "admitted_by": "boss dispatch --started",
+                "outcome": (car_status == JobStatus::Closed).then_some("abandoned"),
+            }),
+        );
+        for row in [&item, &run, &car] {
+            jobs.create_job_at(row, t(NOW), &[]).await.unwrap();
+        }
+        let build = step(
+            &item.id,
+            "build",
+            "Build",
+            StepStatus::Active,
+            json!({"agent_run": run.id.to_string()}),
+        );
+        let mut gate_metadata = json!({});
+        if let Some(owner) = gate_owner {
+            let gate_run = job(
+                "gate-run",
+                &Uuid::from_u128(2001).to_string(),
+                "gate run",
+                if gate_status == StepStatus::Active {
+                    JobStatus::Open
+                } else {
+                    JobStatus::Closed
+                },
+                json!({"agent_run": owner}),
+            );
+            jobs.create_job_at(&gate_run, t(NOW), &[]).await.unwrap();
+            gate_metadata = json!({"gate_run": gate_run.id, "build_run": run.id});
+        }
+        let gate = step(&car.id, "gate", "Gate", gate_status, gate_metadata);
+        for row in [&build, &gate] {
+            jobs.add_step_at(row, t(NOW), &[]).await.unwrap();
+        }
+
+        let (status, map) = get(&app, "operator", "/api/yard/regions").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            map["stranded_builds"]["reading"],
+            json!({"state": "read", "count": expected, "unread": 0}),
+            "car {car_status:?}, gate {gate_status:?}, gate owner {gate_owner:?}",
+        );
+    }
+}
+
 /// A CLAIM SAYS WHETHER ANYONE IS ON IT, END TO END (backlog 8e9d3723).
 /// Two urgent items at `build` ACTIVE, both held by agent-claude: one
 /// with an open agent-run building it, one whose run is gone — the shape
@@ -1249,6 +1506,95 @@ async fn a_cut_page_of_runs_reads_a_claims_run_as_unread() {
         claimed_run(&app, "operator").await,
         json!({ "state": "unread" })
     );
+    let (status, map) = get(&app, "operator", "/api/yard/regions").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        map["stranded_builds"]["reading"],
+        json!({"state": "open-runs-capped"})
+    );
+}
+
+/// A REVIEWER THAT CLOSED WITHIN REACH IS DELIVERED TOO (backlog
+/// 06a6a11a; review run 4286c5d0, CHANGES at 182ebc74, finding 1). The
+/// top board reads the open runs PLUS every run closed within reach, and
+/// hands both to the claim judge as the runs it carries; the by-id read
+/// of the runs a claim names skipped every carried id, closed ones
+/// included, and the verdict was looked up only among the by-id rows. So
+/// a reviewer that recorded CHANGES at the car's head and closed TODAY
+/// read `no-run`, printed `STALLED: claimed, no open run`, for the whole
+/// reach window — exactly when the board is read — and `delivered` only
+/// once it aged out. Two held cars differ only in when their reviewer
+/// closed: outside reach (by-id) and inside it (carried). Both read the
+/// same delivered verdict, in every section or in none.
+#[tokio::test]
+async fn a_reviewer_closed_within_reach_reads_delivered_like_one_closed_before_it() {
+    const H1: &str = "1152416e7552a88f91f19279218c052514873dcc";
+    let agents: Arc<dyn boss_jobs::agents::AgentsRegistry> = Arc::new(
+        boss_jobs::agents::InMemoryAgents::new()
+            .with_agent("agent-claude", ["claude@algedonic.dev"]),
+    );
+    let door = Arc::new(boss_jobs::agent_budget::BudgetDoor {
+        agents,
+        runs: Arc::new(boss_jobs::agent_runs::InMemoryAgentRuns::new(vec![])),
+    });
+    let (app, jobs) = app_with_intake_and(Some(door));
+    let mut expected = Vec::new();
+    for (n, title, closed_on) in [
+        (1u128, "closed before reach", (2026, 1, 2)),
+        (2u128, "closed within reach", (2026, 9, 19)),
+    ] {
+        let car = Job {
+            priority: Priority::Urgent,
+            opened_at: Some(t("2026-09-18T09:00:00Z")),
+            ..job(
+                "ship-a-change",
+                &Uuid::from_u128(0xC1A3_0000_0000_0000_0000_0000_0000_0000 + n).to_string(),
+                title,
+                JobStatus::Open,
+                json!({}),
+            )
+        };
+        let run = Job {
+            closed_on: NaiveDate::from_ymd_opt(closed_on.0, closed_on.1, closed_on.2),
+            ..job(
+                "agent-run",
+                &Uuid::from_u128(0xC1A3_0000_0000_0000_0000_0000_0000_00A0 + n).to_string(),
+                "reviewer run",
+                JobStatus::Closed,
+                json!({ "packet": car.id.to_string(), "step": "review",
+                        "review": { "car": car.id.to_string(), "verdict": "changes",
+                                    "reviewed_sha": H1 } }),
+            )
+        };
+        jobs.create_job_at(&car, t(NOW), &[]).await.unwrap();
+        let mut review = step(
+            &car.id,
+            "review",
+            "Open for review",
+            StepStatus::Active,
+            json!({ "hold": "trust boundary", "hold_sha": H1,
+                    "agent_run": run.id.to_string() }),
+        );
+        review.assignee_id = Some("agent-claude".into());
+        jobs.add_step_at(&review, t(NOW), &[]).await.unwrap();
+        jobs.create_job_at(&run, t(NOW), &[]).await.unwrap();
+        expected.push((
+            title,
+            json!({ "state": "delivered", "run": run.id.to_string(),
+                    "verdict": "changes", "head": H1 }),
+        ));
+    }
+
+    let (status, v) = get(&app, "operator", "/api/yard/regions").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let board = v["outranks"].as_array().expect("an answered board");
+    for (title, run) in expected {
+        let on = board
+            .iter()
+            .find(|o| o["title"] == title)
+            .unwrap_or_else(|| panic!("{title} on the board: {v}"));
+        assert_eq!(on["at"]["run"], run, "{title}: {v}");
+    }
 }
 
 /// A READY STEP NOTHING CAN DISPATCH, END TO END (backlog e2519eca).

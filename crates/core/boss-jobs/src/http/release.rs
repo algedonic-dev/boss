@@ -35,6 +35,7 @@ use super::*;
 use axum::extract::Path;
 
 use crate::car_release::{self, ExecutorRecordReader, ReleaseAsk};
+use crate::yard::HeldCarOwed;
 
 /// The rule's reads, answered from this process's own stores. These
 /// are the same rows `GET /api/workflows/{kind}/versions/{v}` and `GET
@@ -48,7 +49,7 @@ impl<R: JobsRepository + 'static, B: EventBus + 'static> ExecutorRecordReader
     for StoreReader<'_, R, B>
 {
     async fn release_actor_rows(&self) -> anyhow::Result<Vec<serde_json::Value>> {
-        let registry = self.state.release_actors.as_ref().ok_or_else(|| {
+        let registry = self.state.agents.as_ref().ok_or_else(|| {
             anyhow::anyhow!("the agents registry is not configured for release aliases")
         })?;
         registry
@@ -168,18 +169,48 @@ pub(super) async fn with_release_decisions<R: JobsRepository + 'static, B: Event
                 Err(_) => Err("the reviewer's run could not be read".to_string()),
             },
         };
-        held.release = Some(
-            car_release::decision_for(
-                &reader,
-                &car,
-                run.as_ref().map_err(Clone::clone),
-                &release_actor(user),
-                &crate::car::stamp(boss_clock_client::wall_now()),
-            )
-            .await,
-        );
+        let decision = car_release::decision_for(
+            &reader,
+            &car,
+            run.as_ref().map_err(Clone::clone),
+            &release_actor(user),
+            &crate::car::stamp(boss_clock_client::wall_now()),
+        )
+        .await;
+        held.owed = run
+            .as_ref()
+            .ok()
+            .and_then(|run| changes_owed(&car, run, &decision));
+        held.release = Some(decision);
     }
     status
+}
+
+fn changes_owed(
+    car: &serde_json::Value,
+    run: &serde_json::Value,
+    decision: &car_release::Decision,
+) -> Option<HeldCarOwed> {
+    let hold = car_release::holdable(car).ok()?;
+    crate::stranded::marked(hold.get("metadata")?, "hold")?;
+    let review = run.get("metadata")?.get(car_release::REVIEW_KEY)?;
+    let run_id = decision.review.as_deref()?;
+    if decision.verdict.as_deref() != Some("changes")
+        || run.get("kind").and_then(serde_json::Value::as_str) != Some("agent-run")
+        || review.get("car") != car.get("id")
+        || car_release::builder_run(car) == Some(run_id)
+    {
+        return None;
+    }
+
+    match car_release::reviewed_head_matches(
+        decision.head.as_deref()?,
+        decision.reviewed_sha.as_deref()?,
+    ) {
+        Some(true) => Some(HeldCarOwed::Repair),
+        Some(false) => Some(HeldCarOwed::ReReview),
+        None => None,
+    }
 }
 
 /// The car's open review step when it names a releaser: the only steps

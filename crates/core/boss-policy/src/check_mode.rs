@@ -68,7 +68,7 @@
 //! forge. Leaving `enforce` is logged at WARN by the switch, and begins
 //! the tally again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -100,6 +100,19 @@ pub const REFUSALS_PATH: &str = "/api/policy/check/refusals";
 /// counted in `overflow`, so a caller spraying identities cannot grow the
 /// service's memory without bound.
 pub const MAX_TALLY_KEYS: usize = boss_core::gate_evidence::POLICY_TALLY_KEYS;
+/// How many of those keys one SOURCE may hold (`machine_gate::source_of`:
+/// an IPv4 address, an IPv6 /64, or `unknown` for a check with no peer).
+/// Past it, a new key from that source is counted in `overflow` and the
+/// first such is stated once, naming the source. WHY (backlog 8a2b216a
+/// gap 2, the shape 93bcf490 closed in the machine gate): the key carries
+/// the caller's own `x-boss-user`, so ONE LAN caller varying it filled
+/// every key, and each other caller's refusal after that was only a
+/// number — the report-mode reading blinded by one sender. A sixteenth
+/// each means sixteen full sources before anyone else goes unnamed.
+/// Loopback is not held to it: every in-pod caller reaches the port from
+/// there, so one share for loopback would be one share for the pod (the
+/// machine gate's `held_to_a_share`, review ebc7b1cc B2).
+pub const MAX_KEYS_PER_SOURCE: usize = boss_core::gate_evidence::POLICY_KEYS_PER_SOURCE;
 /// Longest caller id or role kept in a key: both are caller text.
 const MAX_ID_CHARS: usize = 96;
 /// How often a mounted switch's tally is looked at with no check
@@ -213,6 +226,13 @@ struct Seen {
 struct Tally {
     rows: HashMap<RefusalKey, Seen>,
     overflow: u64,
+    /// Keys each source held to a share holds: at most one entry per row.
+    per_source: HashMap<String, usize>,
+    /// Sources past their share whose spill is stated: at most
+    /// MAX_TALLY_KEYS / MAX_KEYS_PER_SOURCE, since each holds a full share.
+    spilled: HashSet<String>,
+    /// Whether the whole tally's overflow is stated.
+    full: bool,
     since: DateTime<Utc>,
 }
 
@@ -221,6 +241,9 @@ impl Tally {
         Tally {
             rows: HashMap::new(),
             overflow: 0,
+            per_source: HashMap::new(),
+            spilled: HashSet::new(),
+            full: false,
             since,
         }
     }
@@ -347,9 +370,35 @@ impl CheckMode {
             return;
         }
         let since = tally.since;
+        let source = peer.map_or_else(|| "unknown".to_string(), boss_core::machine_gate::source_of);
+        let shared = !peer.is_some_and(|ip| ip.to_canonical().is_loopback());
+        if shared && tally.per_source.get(&source).copied().unwrap_or(0) >= MAX_KEYS_PER_SOURCE {
+            // Still overflow, so the tally still reads NOT clean: what this
+            // source sent past its share is named by source, not by key.
+            tally.overflow += 1;
+            if tally.spilled.insert(source.clone()) {
+                self.evidence.emit(
+                    Fact::TallyOverflowed,
+                    json!({
+                        "mode": mode,
+                        "recording_since": since,
+                        "scope": "source",
+                        "source": &source,
+                    }),
+                );
+                tracing::warn!(
+                    source = %source,
+                    "{SWITCH} tally: source {source} holds its whole share \
+                     ({MAX_KEYS_PER_SOURCE} keys); its further new keys are counted as \
+                     overflow, and the tally reads NOT clean until it begins again"
+                );
+            }
+            return;
+        }
         if tally.rows.len() >= MAX_TALLY_KEYS {
             tally.overflow += 1;
-            if tally.overflow == 1 {
+            if !tally.full {
+                tally.full = true;
                 self.evidence.emit(
                     Fact::TallyOverflowed,
                     json!({ "mode": mode, "recording_since": since, "scope": "tally" }),
@@ -372,6 +421,9 @@ impl CheckMode {
             },
             json!({ "mode": mode, "recording_since": since, "key": &key }),
         );
+        if shared {
+            *tally.per_source.entry(source).or_insert(0) += 1;
+        }
         tally.rows.insert(
             key,
             Seen {
@@ -436,16 +488,81 @@ mod tests {
         assert_eq!(r.rows[1].key.caller, "automation:jobs");
         assert_eq!(r.rows[1].key.peer, "unknown");
 
+        // From loopback, which no share holds (every in-pod caller is
+        // there): the bound left is the whole tally's.
+        let lo: Option<IpAddr> = "127.0.0.1".parse().ok();
         for i in 0..(MAX_TALLY_KEYS + 3) {
             let u = User {
                 id: format!("automation:spray-{i}"),
                 ..svc.clone()
             };
-            mode.record(Arm::Service, &u, None);
+            mode.record(Arm::Service, &u, lo);
         }
         let r = mode.refusals();
         assert_eq!(r.rows.len(), MAX_TALLY_KEYS);
         assert_eq!(r.overflow, 5);
+    }
+
+    /// Backlog 8a2b216a gap 2, the shape 93bcf490 closed in the machine
+    /// gate: the key carries the caller's own `x-boss-user`, so ONE LAN
+    /// caller varying it filled all MAX_TALLY_KEYS and every other
+    /// caller's refusal after that was only `overflow` — unnamed, the
+    /// report-mode reading blinded by one sender. A source now holds at
+    /// most MAX_KEYS_PER_SOURCE keys; past it its new keys are overflow,
+    /// stated once naming the source, and a second caller is still a row.
+    #[test]
+    fn one_source_holds_only_its_share_and_a_second_caller_keeps_its_name() {
+        let switch = Arc::new(ModeSwitch::new(SWITCH, "(test)", (Mode::Report, None)));
+        let (evidence, mut rx) = Evidence::channel(Gate::PolicyCheck, SERVICE);
+        let mode = CheckMode::over(switch).with_evidence(evidence);
+        let sprayer: Option<IpAddr> = "10.20.0.66".parse().ok();
+        for i in 0..MAX_TALLY_KEYS {
+            let u = User {
+                id: format!("automation:spray-{i}"),
+                ..User::service("jobs")
+            };
+            mode.record(Arm::Service, &u, sprayer);
+        }
+        let real: Option<IpAddr> = "10.20.0.7".parse().ok();
+        mode.record(Arm::Service, &User::service("ledger"), real);
+        // A /64 is one source: a host picks any address in it.
+        for i in 0..(MAX_KEYS_PER_SOURCE + 1) {
+            let v6: Option<IpAddr> = format!("2001:db8::{:x}", i + 1).parse().ok();
+            mode.record(Arm::Unsigned, &User::anonymous(), v6);
+        }
+
+        let r = mode.refusals();
+        let from = |peer: &str| r.rows.iter().filter(|row| row.key.peer == peer).count();
+        assert_eq!(from("10.20.0.66"), MAX_KEYS_PER_SOURCE, "{}", r.rows.len());
+        assert!(
+            r.rows
+                .iter()
+                .any(|row| row.key.caller == "automation:ledger" && row.key.peer == "10.20.0.7"),
+            "the second caller is named, not overflow"
+        );
+        assert_eq!(
+            r.rows
+                .iter()
+                .filter(|row| row.key.arm == Arm::Unsigned)
+                .count(),
+            MAX_KEYS_PER_SOURCE
+        );
+        assert_eq!(
+            r.overflow,
+            (MAX_TALLY_KEYS - MAX_KEYS_PER_SOURCE + 1) as u64,
+            "past a share is still overflow, so the tally still reads NOT clean"
+        );
+        assert_eq!(r.clean_since, None);
+
+        let spills: Vec<serde_json::Value> = stated(&mut rx)
+            .into_iter()
+            .filter(|(k, _)| k == "tally_overflowed")
+            .map(|(_, p)| p)
+            .collect();
+        assert_eq!(spills.len(), 2, "once per source: {spills:?}");
+        assert_eq!(spills[0]["scope"], "source");
+        assert_eq!(spills[0]["source"], "10.20.0.66");
+        assert_eq!(spills[1]["source"], "2001:db8::/64");
     }
 
     /// Enforce checklist F1 (review 1c2860f4 of car c81280cc): the tally
@@ -520,7 +637,7 @@ mod tests {
                 id: format!("automation:spray-{i}"),
                 ..User::service("jobs")
             };
-            mode.record(Arm::Service, &u, None);
+            mode.record(Arm::Service, &u, "127.0.0.1".parse().ok());
         }
         let r = mode.refusals();
         assert_eq!(r.overflow, 1);
@@ -594,7 +711,7 @@ mod tests {
                 id: format!("automation:spray-{i}"),
                 ..User::service("jobs")
             };
-            mode.record(Arm::Service, &u, None);
+            mode.record(Arm::Service, &u, "127.0.0.1".parse().ok());
         }
         let facts = stated(&mut rx);
         let overflowed = facts

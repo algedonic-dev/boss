@@ -19,7 +19,9 @@ use uuid::Uuid;
 
 use crate::files::error::FileError;
 use crate::files::port::{FileRepository, FileStorage};
-use crate::files::types::{FileRef, FileRefDraft, ResourceRef};
+use crate::files::types::{
+    FilePin, FileRef, FileRefDraft, PinOutcome, ResourceRef, detached_pin_refusal, pinned_refusal,
+};
 
 /// The port's list order: newest `uploaded_at` first, and a tie in id
 /// order. Both adapters stopped at `uploaded_at` until the
@@ -117,9 +119,35 @@ impl FileRepository for InMemoryFileRepository {
             return Err(FileError::NotFound(id.to_string()));
         };
         if row.deleted_at.is_none() {
+            // A pinned row is evidence and is never detached (design
+            // 6ab85352 car 3); an already-detached row stays a no-op.
+            if let Some(pin) = &row.pin {
+                return Err(FileError::Conflict(pinned_refusal(id, pin)));
+            }
             row.deleted_at = Some(at);
         }
         Ok(())
+    }
+
+    async fn pin(
+        &self,
+        id: Uuid,
+        pin: FilePin,
+        _stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<PinOutcome, FileError> {
+        pin.validate()?;
+        let mut rows = self.rows.lock().expect("poisoned");
+        let Some(row) = rows.get_mut(&id) else {
+            return Err(FileError::NotFound(id.to_string()));
+        };
+        if row.deleted_at.is_some() {
+            return Err(FileError::Conflict(detached_pin_refusal(id)));
+        }
+        if row.pin.is_some() {
+            return Ok(PinOutcome::AlreadyPinned(row.clone()));
+        }
+        row.pin = Some(pin);
+        Ok(PinOutcome::Pinned(row.clone()))
     }
 }
 

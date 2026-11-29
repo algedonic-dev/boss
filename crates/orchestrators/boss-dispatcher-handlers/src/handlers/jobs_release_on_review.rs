@@ -135,12 +135,7 @@ pub(crate) const EVENTS_LIMIT: usize = 1000;
 /// PURE: the review step to ask about, when `car` holds anything a
 /// release could lift — an open review step carrying a hold. `None` is
 /// "nothing is held": no ask, no record.
-pub(crate) fn held_review(car: &Json) -> Option<&Json> {
-    let step = car_release::review_step(car)?;
-    let open = matches!(str_at(step, "/status"), "ready" | "active");
-    let held = boss_jobs::stranded::marked(step.get("metadata").unwrap_or(&Json::Null), "hold");
-    (open && held.is_some()).then_some(step)
-}
+pub(crate) use boss_jobs::car_release::held_review;
 
 /// PURE: why the rule does not speak for `run` on `car`, when it does not:
 /// the run is not the reviewer the car's review step was dispatched to.
@@ -174,8 +169,8 @@ pub(crate) struct Placement {
     /// the write is the first of the whole history) and it is still the
     /// step's head. A review hold's writers put `hold` and `hold_sha` in
     /// one body (the auto-park green, the rerail, the conductor's
-    /// re-judge); a hand `boss hold` writes `hold` alone and binds none
-    /// (backlog 60993cda).
+    /// re-judge); a hand `boss hold` also writes `operator_stop`, retaining
+    /// any live binding without making the STOP eligible for this rule.
     pub binds: Option<String>,
 }
 
@@ -189,7 +184,8 @@ pub(crate) struct Placement {
 /// car the handler read.
 ///
 /// The record cannot tell a hold rewritten with the SAME text from the
-/// hold it replaced, so "placed" means "took its current reason".
+/// hold it replaced, so "placed" means "took its current reason". The
+/// independent operator_stop marker is refused before this history is used.
 pub(crate) fn hold_placement(events: &Json, step: &Json) -> Result<Placement, String> {
     let step_id = str_at(step, "/id");
     let rows: Vec<Json> = rows_or_refuse(events, "the car's history")?;
@@ -242,8 +238,8 @@ pub(crate) fn hold_placement(events: &Json, step: &Json) -> Result<Placement, St
 /// not: the verdict was not recorded AFTER the hold the car carries now
 /// was placed (review 3af8f7e2 N2). The rule fires on any write to the
 /// reviewer's run — its report, its age-out, a backlog after an outage —
-/// and a person's `boss hold` over a live review hold keeps `hold_sha`,
-/// so without this the door would lift a NEW hold on an OLD verdict.
+/// and an operator STOP retains its inherited `hold_sha` but independently
+/// refuses this rule regardless of reason or timestamp (8bd1bcf5, A2156).
 /// Either time unreadable is a reason too: nothing is asked on a guess.
 ///
 /// ONE VERDICT BEFORE ITS HOLD IS THAT HOLD'S (backlog 60993cda): when
@@ -259,6 +255,12 @@ pub(crate) fn hold_placement(events: &Json, step: &Json) -> Result<Placement, St
 ///
 /// `run` is the reviewer's agent-run as the jobs API serves it.
 pub(crate) fn not_after_the_hold(run: &Json, events: &Json, step: &Json) -> Option<String> {
+    if boss_jobs::car::has_operator_stop(step.get("metadata").unwrap_or(&Json::Null)) {
+        return Some(
+            "operator_stop requires an explicit authorized release; the review rule leaves it held"
+                .into(),
+        );
+    }
     let said = str_at(run, &format!("/metadata/{}/at", car_release::REVIEW_KEY));
     let verdict = match DateTime::parse_from_rfc3339(said) {
         Ok(t) => t.with_timezone(&Utc),
@@ -1599,5 +1601,72 @@ mod tests {
             Some(H1),
             "the whole history's first write binds what it carries"
         );
+    }
+    #[tokio::test]
+    async fn operator_stop_marker_survives_same_reason_old_and_new_verdicts() {
+        for newer in [false, true] {
+            let reason = "gate review";
+            let gate = json!({"hold":reason,"hold_sha":H1,"agent_run":REVIEWER});
+            let mut stop = gate.clone();
+            stop["operator_stop"] = json!(true);
+            let mut car = held_car(json!({}));
+            car["steps"][0]["metadata"] = stop.clone();
+            let history = vec![
+                step_event("2026-10-16T18:00:00Z", gate),
+                step_event("2026-10-16T19:30:00Z", stop),
+            ];
+            let mut verdict = run(REVIEWER, H1, "release");
+            if newer {
+                verdict["metadata"]["review"]["at"] = json!("2026-10-16T20:00:00Z");
+            }
+            let api = api_with(car, verdict, None, history).await;
+            fire_on_hold(&api).await.unwrap();
+            assert!(
+                api.sent(POST_RELEASE).is_empty(),
+                "STOP must be refused before asking for release"
+            );
+            assert_eq!(api.review_md()["hold"], reason);
+            assert_eq!(api.review_md()["operator_stop"], true);
+        }
+    }
+
+    /// D60 B1's actual handler sequence. The bound variant is the causal
+    /// control: falsely presenting a STOP as a review hold lifts it.
+    #[tokio::test]
+    async fn operator_stop_with_forge_evidence_is_not_an_automatic_review_release() {
+        for (falsely_bound, newer_verdict) in
+            [(true, false), (false, false), (false, true), (true, true)]
+        {
+            let stop = "operator STOP after an existing RELEASE verdict";
+            let mut md = json!({"hold":stop,"agent_run":REVIEWER,"hold_placed_at_head":H1});
+            if falsely_bound {
+                md["hold_sha"] = json!(H1);
+            }
+            let mut car = held_car(json!({}));
+            car["steps"][0]["metadata"] = md.clone();
+            let history = vec![
+                step_event("2026-10-16T18:00:00Z", json!({"agent_run":REVIEWER})),
+                step_event("2026-10-16T19:30:00Z", md),
+            ];
+            let mut verdict = run(REVIEWER, H1, "release");
+            if newer_verdict {
+                verdict["metadata"]["review"]["at"] = json!("2026-10-16T20:00:00Z");
+            }
+            let api = api_with(car, verdict, None, history).await;
+            let result = fire_on_hold(&api).await;
+            if newer_verdict && !falsely_bound {
+                assert!(
+                    api.review_md().to_string().contains("records no head"),
+                    "the actual release door must refuse the unbound STOP"
+                );
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(
+                api.sent(POST_RELEASE).len(),
+                usize::from(falsely_bound || newer_verdict)
+            );
+            assert_eq!(api.review_md().get("hold").is_some(), !falsely_bound);
+        }
     }
 }

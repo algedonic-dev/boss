@@ -411,6 +411,8 @@ fn policy_row() -> StoredPolicy {
             blip_cause_budget: 200,
             ci_host_floor_gb: 10,
             gate_queue_owner: boss_jobs::delivery::legacy_gate_queue_owner(),
+            car_gate_age_bound_mins: boss_jobs::delivery::DEFAULT_CAR_GATE_AGE_BOUND_MINS,
+            held_review_bound: boss_jobs::delivery::DEFAULT_HELD_REVIEW_BOUND,
             channels: serde_json::Value::Null,
         },
         status: "active".into(),
@@ -1047,6 +1049,71 @@ async fn a_released_hold_returns_the_car_to_the_dock() {
     assert_eq!(body["dock_source"], "station");
 }
 
+/// A SCOPED SLICE OF THE DOCK SAYS IT IS ONE (review ab677408 of car
+/// 7b37efdf, backlog 544984e5). The yard serves each caller the cars its
+/// READ_JOB scope admits, and the dock of a scoped read came from the
+/// station row exactly as a full one did, so `dock_source` is `station`
+/// for both. `boss dispatch`'s urgent-first door counts `held_cars` as
+/// the global held pile against `held_review_bound`; it read a slice as
+/// the pile, because nothing in the payload told the two apart. So the
+/// payload says which it served: `read_scope` is `all` for a caller whose
+/// scope reads every packet and `scoped` for anyone narrower — the same
+/// translated scope that decides whether the firings are read.
+#[tokio::test]
+async fn a_scoped_read_of_the_dock_says_scoped_and_a_full_one_says_all() {
+    let (app, jobs) =
+        app_with_cadence(InMemoryCadence::new(vec![depth_rule()]), vec![policy_row()]);
+    // Two held cars `emp-david` owns, and one held car someone else owns.
+    seed_held_dock(&jobs, [json!("review"), json!("review")]).await;
+    let other = Job {
+        owner_id: "emp-other".into(),
+        ..job(
+            "ship-a-change",
+            "55555555-5555-5555-5555-555555555555",
+            "C fix",
+            JobStatus::Open,
+            json!({ "branch": "feat/c" }),
+        )
+    };
+    jobs.create_job_at(&other, t(NOW), &[]).await.unwrap();
+    jobs.add_step_at(
+        &step(
+            &other.id,
+            "review",
+            "Open for review",
+            StepStatus::Ready,
+            json!({ "hold": "review" }),
+        ),
+        t(NOW),
+        &[],
+    )
+    .await
+    .unwrap();
+
+    let (status, full) = get(&app, "operator").await;
+    assert_eq!(status, StatusCode::OK, "{full}");
+    assert_eq!(full["dock_source"], "station", "{full}");
+    assert_eq!(
+        full["held_cars"].as_array().map(Vec::len),
+        Some(3),
+        "{full}"
+    );
+    assert_eq!(full["read_scope"], "all", "{full}");
+
+    let (status, slice) = get(&app, "builder").await;
+    assert_eq!(status, StatusCode::OK, "{slice}");
+    assert_eq!(
+        slice["dock_source"], "station",
+        "the slice was read from the row too"
+    );
+    assert_eq!(
+        slice["held_cars"].as_array().map(Vec::len),
+        Some(2),
+        "{slice}"
+    );
+    assert_eq!(slice["read_scope"], "scoped", "{slice}");
+}
+
 /// The dock has ONE definition — the `loading-dock` station row — and a
 /// server that cannot read it owes the operator that sentence, not an
 /// empty lane. The handler used to hand-roll the predicate as a fallback
@@ -1549,6 +1616,10 @@ async fn the_dock_recent_stranded_and_policy_all_read_from_the_record() {
     // Policy thresholds from the active row.
     assert_eq!(body["policy"]["stall_hours"], 6);
     assert_eq!(body["policy"]["max_red_trains"], 2);
+    // The bound `boss dispatch`'s urgent-first door reads beside
+    // `held_cars`, at the key `crate::owed_review::pile` reads it by
+    // (boss-cli; backlog 544984e5).
+    assert_eq!(body["policy"]["held_review_bound"], 10);
 
     // The server clock rides along so the client dates elapsed times
     // against it, not its own wallclock.
@@ -2387,6 +2458,88 @@ async fn a_held_car_lists_in_its_own_lane_with_the_reason() {
         held[0]["parked_since"].is_string(),
         "how long it has been on the dock, so a long hold reads as one"
     );
+}
+
+#[tokio::test]
+async fn a_held_car_names_what_a_recorded_changes_verdict_owes() {
+    const H1: &str = "1111111111111111111111111111111111111111";
+    const H2: &str = "2222222222222222222222222222222222222222";
+    let (app, jobs) = app_with(vec![depth_rule(), clock_rule()], vec![policy_row()]);
+    let now = t(NOW);
+    for (i, (branch, head, reviewed, expected)) in [
+        ("feat/unrepaired", H1, Some(H1), Some("repair")),
+        ("feat/repaired", H2, Some(H1), Some("re-review")),
+        ("feat/reserved-release", H1, Some(H1), Some("repair")),
+        ("feat/unbound", "", Some(H1), None),
+        ("feat/bad-head", "unreadable", Some(H1), None),
+        ("feat/active-review", H1, None, None),
+        ("feat/other-car", H1, Some(H1), None),
+        ("feat/missing-run", H1, None, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let car_id = format!("44444444-4444-4444-4444-{i:012}");
+        let run_id = format!("5eed5eed-0000-4000-8000-{i:012}");
+        let car = job(
+            "ship-a-change",
+            &car_id,
+            "A held car",
+            JobStatus::Open,
+            json!({ "branch": branch }),
+        );
+        jobs.create_job_at(&car, now, &[]).await.unwrap();
+        let mut hold = json!({ "hold": "review required", "hold_sha": head, "agent_run": run_id });
+        if branch == "feat/reserved-release" {
+            hold[boss_jobs::car::RELEASER] = json!("emp-david");
+        }
+        jobs.add_step_at(
+            &step(
+                &car.id,
+                "review",
+                "Open for review",
+                StepStatus::Active,
+                hold,
+            ),
+            now,
+            &[],
+        )
+        .await
+        .unwrap();
+
+        if branch != "feat/missing-run" {
+            let mut metadata = json!({});
+            if let Some(reviewed) = reviewed {
+                let target = if branch == "feat/other-car" {
+                    "22222222-2222-2222-2222-222222222222"
+                } else {
+                    &car_id
+                };
+                metadata["review"] = json!({
+                    "car": target, "branch": branch, "reviewed_sha": reviewed, "verdict": "changes"
+                });
+            }
+            let status = if reviewed.is_some() {
+                JobStatus::Closed
+            } else {
+                JobStatus::Open
+            };
+            jobs.create_job_at(
+                &job("agent-run", &run_id, "Review", status, metadata),
+                now,
+                &[],
+            )
+            .await
+            .unwrap();
+        }
+
+        let (status, body) = get(&app, "operator").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let held = body["held_cars"].as_array().unwrap();
+        let row = held.iter().find(|row| row["branch"] == branch).unwrap();
+        assert_eq!(row.get("owed"), expected.map(Value::from).as_ref(), "{row}");
+        assert_eq!(row["release"]["releasable"], false, "{row}");
+    }
 }
 
 /// A RELEASED hold — `hold: false`, the marker written off rather than

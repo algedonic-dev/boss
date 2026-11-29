@@ -107,6 +107,39 @@ pub fn station_window_flow(
     packets: &[WindowPacket],
     in_window: impl Fn(DateTime<Utc>) -> bool,
 ) -> WindowFlow {
+    counted(packets, in_window, |packet, moving, t, edge| {
+        there(predicate, packet, moving, t, edge)
+    })
+}
+
+/// The counts of a GROUP over its subtree (backlog 42fed52a): the
+/// DISTINCT steps that any node's predicate (each already bound) admits,
+/// or that `addressed` places inside the subtree — the two halves of the
+/// queue read's "at this station" (`http::stations::at_station`). Each
+/// step is asked once and moves at most once, so a step two children's
+/// predicates both admit crosses the group once: a sum of the children's
+/// rows would count it twice, a figure the record does not state.
+pub fn subtree_window_flow(
+    predicates: &[StationPredicate],
+    addressed: impl Fn(&WindowPacket, &Step) -> bool,
+    packets: &[WindowPacket],
+    in_window: impl Fn(DateTime<Utc>) -> bool,
+) -> WindowFlow {
+    counted(packets, in_window, |packet, moving, t, edge| {
+        addressed(packet, &moving.step)
+            || predicates
+                .iter()
+                .any(|predicate| there(predicate, packet, moving, t, edge))
+    })
+}
+
+/// Every step the window touched, asked once at its ready flip and once
+/// at its completion whether `admits` holds it there then.
+fn counted(
+    packets: &[WindowPacket],
+    in_window: impl Fn(DateTime<Utc>) -> bool,
+    admits: impl Fn(&WindowPacket, &StampedStep, DateTime<Utc>, Edge) -> bool,
+) -> WindowFlow {
     packets
         .iter()
         .flat_map(|packet| packet.steps.iter().map(move |moving| (packet, moving)))
@@ -114,12 +147,12 @@ pub fn station_window_flow(
             let arrived = moving
                 .ready_at
                 .filter(|t| in_window(*t))
-                .is_some_and(|t| there(predicate, packet, moving, t, Edge::After));
+                .is_some_and(|t| admits(packet, moving, t, Edge::After));
             let departed = moving
                 .step
                 .completed_at
                 .filter(|t| in_window(*t))
-                .is_some_and(|t| there(predicate, packet, moving, t, Edge::Before));
+                .is_some_and(|t| admits(packet, moving, t, Edge::Before));
             WindowFlow {
                 arrived: flow.arrived + u64::from(arrived),
                 departed: flow.departed + u64::from(departed),
@@ -431,6 +464,83 @@ mod tests {
         assert_eq!(
             station_window_flow(&station, &[p], window(0, 3)),
             WindowFlow::default()
+        );
+    }
+
+    /// A subtree of one predicate and no address IS that station: the
+    /// group count is the leaf count on every fixture above, so widening
+    /// a group to its subtree cannot move a leaf (backlog 42fed52a).
+    #[test]
+    fn a_subtree_of_one_predicate_counts_what_that_station_counts() {
+        let decided = StationPredicate {
+            kind: Some("design-doc".into()),
+            step: Some(StepMatch {
+                slug: Some("review".into()),
+                status_in: vec![StepStatus::Completed],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let packets = [
+            packet(
+                "backlog-item",
+                JobStatus::Open,
+                vec![
+                    stamped("triage", "task", Some(1), Some(3)),
+                    stamped("build", "task", Some(3), None),
+                ],
+            ),
+            packet(
+                "design-doc",
+                JobStatus::Open,
+                vec![
+                    stamped("review", "review-design", Some(1), Some(3)),
+                    stamped("fold", "task", Some(3), Some(4)),
+                ],
+            ),
+        ];
+        for station in [live_clause("task"), decided] {
+            assert_eq!(
+                subtree_window_flow(
+                    std::slice::from_ref(&station),
+                    |_, _| false,
+                    &packets,
+                    window(2, 5)
+                ),
+                station_window_flow(&station, &packets, window(2, 5)),
+            );
+        }
+    }
+
+    /// The group counts DISTINCT steps: one two predicates both admit,
+    /// or one a predicate admits and the address also places, moved once.
+    #[test]
+    fn a_subtree_counts_each_step_once() {
+        let gates = StationPredicate {
+            kind: Some("gate-run".into()),
+            ..Default::default()
+        };
+        let run = packet(
+            "gate-run",
+            JobStatus::Open,
+            vec![
+                stamped("launched", "trigger", Some(1), Some(2)),
+                stamped("record-verdict", "task", Some(2), Some(3)),
+            ],
+        );
+        let item = packet(
+            "backlog-item",
+            JobStatus::Open,
+            vec![stamped("build", "task", Some(2), Some(4))],
+        );
+        let both = [gates, live_clause("task")];
+        let addressed = |packet: &WindowPacket, _: &Step| packet.job.kind == "gate-run";
+        assert_eq!(
+            subtree_window_flow(&both, addressed, &[run, item], window(0, 5)),
+            WindowFlow {
+                arrived: 3,
+                departed: 3
+            }
         );
     }
 }

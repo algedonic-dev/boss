@@ -952,6 +952,7 @@ spec:
                         else empty end
                       | @tsv' "$WORK/runs.json" >"$WORK/dead-hosts.tsv" \
                       || { echo "dev pods or open agent-runs did not parse — no run can be ended by its host this pass"; : >"$WORK/dead-hosts.tsv"; }
+                    submitted_census=""
                     while IFS="$(printf '\t')" read -r run step host seen; do
                       [ -n "$run" ] || continue
                       # The shape is asked of jq's OUTPUT, never `jq -e`:
@@ -965,16 +966,86 @@ spec:
                       fi
                       . "$GATE_READERS/jobs-pages.sh"
                       job_pages_get() { api_curl -fsS -H "x-boss-user: $OBSERVER_USER" "$JOBS_API/api/jobs?$1"; }
+                      # THE CANONICAL OWNER IS READ BY KEY, NOT BY VALUE
+                      # (backlog d792f11f). A gate-run names its run twice:
+                      # the flat `agent_run` stamp, and the immutable
+                      # submission's `gate_submission.source.agent_run`.
+                      # From 2026-10-16 (#1206) this asked for the second
+                      # as `metadata={gate_submission:{source:{agent_run:..}}}`,
+                      # and the jobs API takes a flat object of string values
+                      # and refuses anything else 400
+                      # (boss_jobs::metadata_containment) — so every dead-host
+                      # run on every pass was left for the clock, and none
+                      # has carried host_gone since 2026-10-14. Run
+                      # f7b9c25b sat out twelve passes on a gone pod on
+                      # 2026-11-18 and was ended by hand.
+                      #
+                      # The source cannot be asked for by value, so EVERY
+                      # submitted gate-run is read once a pass, by key
+                      # (`metadata_has=gate_submission`, 1,458 of 6,736 on
+                      # 2026-11-20), projected to its two submission copies
+                      # (`pick=`, slim steps: 1.0 MB a page, not 4.7), and
+                      # each run's are picked out here — the census
+                      # dev-scratch-reclaim.sh has read since 7c9715b6.
+                      # Read WHOLE (read_job_pages compares rows to .total)
+                      # or not at all: a census unread, cut short, or
+                      # carrying a submission it cannot read ends NO run.
+                      if [ -z "${submitted_census:-}" ]; then
+                        if read_job_pages "kind=gate-run&metadata_has=gate_submission&pick=gate_submission,_immutable_metadata.gate_submission" \
+                              "$WORK/submitted" full=false >"$WORK/submitted.json"; then
+                          submitted_census=read
+                          echo "submitted gate-runs: read $(jq length "$WORK/submitted.json") whole"
+                          rm -f -- "$WORK"/submitted.page-*.json "$WORK/submitted.rows"
+                        else
+                          submitted_census="unread: $(cat "$WORK"/submitted.page-*.stderr 2>/dev/null | tr '\n' ' ' | cut -c1-300)"
+                        fi
+                      fi
+                      if [ "$submitted_census" != read ]; then
+                        echo "run $run: $seen, but the census of submitted gate-runs was $submitted_census — left for the clock"
+                        continue
+                      fi
+                      # THE RUNS EACH SUBMISSION NAMES, from both copies
+                      # the census carries — the recorded one and the one
+                      # the server bound immutable. Absent from the pick is
+                      # absent; a copy that is not an object with an object
+                      # source, or names a run that is not a string, is a
+                      # submission nobody can rule out, and refuses every
+                      # run's decision this pass. Measured 2026-11-20: all
+                      # 1,458 readable, 1,406 naming a run in all three
+                      # places, 52 naming none.
                       raw_query=$(jq -rn --arg run "$run" '{agent_run:$run}|tojson|@uri')
-                      source_query=$(jq -rn --arg run "$run" '{gate_submission:{source:{agent_run:$run}}}|tojson|@uri')
                       if ! read_job_pages "kind=gate-run&metadata=$raw_query" "$WORK/run-$run-legacy" >"$WORK/run-$run-legacy.json" \
-                          || ! read_job_pages "kind=gate-run&metadata=$source_query" "$WORK/run-$run-canonical" >"$WORK/run-$run-canonical.json" \
+                          || ! jq --arg run "$run" '
+                            def owner($id; $copy):
+                              if type != "object" or (.source | type) != "object"
+                              then error("submitted gate-run \($id): its \($copy) submission has no readable source")
+                              elif (.source.agent_run | type) as $t | $t != "string" and $t != "null"
+                              then error("submitted gate-run \($id): its \($copy) submission names a run that is not a string")
+                              else .source.agent_run end;
+                            [ .[] | . as $row
+                              | (if ($row.picked | type) == "object" and ($row.picked | has("gate_submission")) then $row.picked
+                                 else error("submitted gate-run \($row.id): the census did not carry its submission") end) as $p
+                              | ($p.gate_submission | owner($row.id; "recorded")) as $recorded
+                              | (if $p | has("_immutable_metadata.gate_submission")
+                                 then ($p["_immutable_metadata.gate_submission"] | owner($row.id; "bound")) else null end) as $bound
+                              | select($recorded == $run or $bound == $run) | $row.id ]
+                            ' "$WORK/submitted.json" >"$WORK/run-$run-canonical.json" 2>"$WORK/run-$run-authority.stderr" \
                           || ! jq -s --arg run "$run" -L "$GATE_READERS" '
                             include "immutable-metadata";
-                            add | group_by(.id) | map(. as $group | if all(.[]; . == $group[0]) then .[0] else error("gate changed between ownership reads") end) | map(. as $row | (.metadata | gate_source) as $source
+                            # The flat read holds the rows judged, WHOLE. A
+                            # submission naming this run that the flat read
+                            # did not return has had its stamp moved, and may
+                            # be the open gate that still owns the ending —
+                            # so it refuses, never drops out. Every row kept
+                            # is checked against the source its own
+                            # submission binds.
+                            .[0] as $flat
+                            | (.[1] - [$flat[].id]) as $moved
+                            | if $moved != [] then error("gate index disagrees with owner: \($moved | join(" ")) name the run only in their submission") else $flat end
+                            | map(. as $row | (.metadata | gate_source) as $source
                               | if $source.agent_run != $run then error("gate index disagrees with owner") else $row end)
-                            ' "$WORK/run-$run-legacy.json" "$WORK/run-$run-canonical.json" >"$WORK/run-gates.json" 2>"$WORK/run-$run-authority.stderr"; then
-                        echo "run $run: $seen, but its complete authoritative gate-runs could not be read — left for the clock"
+                            ' "$WORK/run-$run-legacy.json" "$WORK/run-$run-canonical.json" >"$WORK/run-gates.json" 2>>"$WORK/run-$run-authority.stderr"; then
+                        echo "run $run: $seen, but its complete authoritative gate-runs could not be read — left for the clock: $(cat "$WORK"/run-"$run"-legacy.page-*.stderr "$WORK/run-$run-authority.stderr" 2>/dev/null | tr '\n' ' ' | cut -c1-300)"
                         continue
                       fi
                       gating=$(jq -r '[ .[]

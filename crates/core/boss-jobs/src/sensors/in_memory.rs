@@ -151,6 +151,24 @@ impl Sensors for InMemorySensors {
         })
     }
 
+    async fn latest(&self, sensor_id: &str) -> Result<Option<Reading>, SensorsError> {
+        if !self.sensors.read().await.iter().any(|s| s.id == sensor_id) {
+            return Err(SensorsError::UnknownSensor(sensor_id.to_string()));
+        }
+        Ok(self
+            .readings
+            .read()
+            .await
+            .iter()
+            .filter(|r| r.sensor_id == sensor_id)
+            .max_by(|a, b| {
+                a.observed_at
+                    .cmp(&b.observed_at)
+                    .then_with(|| a.external_id.cmp(&b.external_id))
+            })
+            .cloned())
+    }
+
     async fn stamp(
         &self,
         sensor_id: &str,
@@ -193,20 +211,21 @@ impl Sensors for InMemorySensors {
     }
 
     async fn sweep(&self, before: DateTime<Utc>) -> Result<u64, SensorsError> {
-        // A push-only sensor's reading owes no packet, so age alone
-        // decides it; a polled sensor's reading goes only once stamped.
-        let push_only: Vec<String> = self
+        // A push-only or gauge sensor's reading owes no packet, so age
+        // alone decides it; a polled sensor's reading goes only once
+        // stamped.
+        let unowed: Vec<String> = self
             .sensors
             .read()
             .await
             .iter()
-            .filter(|s| s.is_push_only())
+            .filter(|s| super::types::owes_no_packet(&s.source))
             .map(|s| s.id.clone())
             .collect();
         let mut rows = self.readings.write().await;
         let n = rows.len();
         rows.retain(|r| {
-            !(r.observed_at < before && (r.packet_id.is_some() || push_only.contains(&r.sensor_id)))
+            !(r.observed_at < before && (r.packet_id.is_some() || unowed.contains(&r.sensor_id)))
         });
         Ok((n - rows.len()) as u64)
     }

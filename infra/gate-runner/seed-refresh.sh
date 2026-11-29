@@ -31,8 +31,14 @@
 #   refresh <head>  the staged refresh under the exclusive, non-blocking
 #                   seed lock. Exit 0 refreshed, 2 skipped because
 #                   another writer holds the lock, 3 skipped because the
-#                   seed is already at <head>, anything else failed - the
-#                   previous seed stands, or none does; never a torn one.
+#                   seed is already at <head>, 4 skipped because a trial
+#                   holds the seed. Other failures leave the previous seed,
+#                   or none; never a torn one.
+#   freeze <head> <trial>  pin the already-installed snapshot to the trial.
+#   frozen <head> <trial>  verify the trial's pin and the installed snapshot.
+#   thaw   <head> <trial>  clear only that trial's pin.
+#                   These control actions are for the trusted trial
+#                   executor, never the gate's workspace handoff.
 #   maintain        the helper container: refresh as the gate's handoff
 #                   says, bounded; then empty the workspace, bounded; then
 #                   leave ONE record line, on stdout and as this
@@ -43,6 +49,7 @@ set -uo pipefail
 
 SEED="${GATE_SEED_DIR:-/gate-seed}"
 SEED_LOCK="$SEED/.seed.lock"
+SEED_FREEZE="$SEED/.seed-freeze"
 WS="${GATE_WORKSPACE_DIR:-/gate-target}"
 HANDOFF="$WS/.seed-handoff"
 
@@ -94,10 +101,14 @@ prune_seed_binaries() { # <deps dir> — prints "pruned N binaries, M MiB"
 #     old seed is removed first because two targets (~74G each) do
 #     not fit the 120Gi volume; the cold window is the price of
 #     fitting, and it opens only on a death or a timeout mid-refresh.
-refresh_seed() { # <head> — exit 0 refreshed, 2 lock busy, 3 already current, else failed
+refresh_seed() { # <head> — exit 0 refreshed, 2 lock busy, 3 already current, 4 frozen
     local head="$1"
     (
         flock -x -n 9 || { echo "seed-refresh: another writer holds the seed lock - skipped"; exit 2; }
+        if [ -e "$SEED_FREEZE" ] || [ -L "$SEED_FREEZE" ]; then
+            echo "seed-refresh: trial freeze stands - skipped"
+            exit 4
+        fi
         if [ "$(cat "$SEED/.seed-head" 2>/dev/null || true)" = "$head" ]; then
             echo "seed-refresh: seed already at $head - not refreshed"
             exit 3
@@ -109,6 +120,52 @@ refresh_seed() { # <head> — exit 0 refreshed, 2 lock busy, 3 already current, 
         mv "$SEED/target.partial" "$SEED/target" &&
         echo "$head" > "$SEED/.seed-head"
     ) 9>>"$SEED_LOCK"
+}
+
+# A trial freezes the existing target, rather than refreshing it on an arm.
+# Taking the writer lock makes verification and recording one operation.
+# A malformed marker still stops refresh; only its exact owner can thaw a
+# valid marker. Activate only once all refreshers use this script.
+seed_freeze() {
+    local action="$1" head="$2" trial="$3" marker="$2 $3" tmp
+    (
+        flock -x -n 9 || { echo "seed-refresh: seed lock busy" >&2; exit 2; }
+        if [ -e "$SEED_FREEZE" ] || [ -L "$SEED_FREEZE" ]; then
+            if ! frozen_record_matches "$SEED_FREEZE" "$marker"; then
+                echo "seed-refresh: freeze marker unreadable or belongs to another head or trial" >&2
+                exit 1
+            fi
+            if [ "$action" = thaw ]; then
+                rm -- "$SEED_FREEZE" || exit 1
+                echo "seed-refresh: thawed $head for trial $trial"
+                exit 0
+            fi
+        elif [ "$action" != freeze ]; then
+            echo "seed-refresh: no freeze recorded for trial $trial" >&2
+            exit 1
+        fi
+        if [ ! -d "$SEED/target" ] || [ -L "$SEED/target" ] ||
+                ! frozen_record_matches "$SEED/.seed-head" "$head"; then
+            echo "seed-refresh: expected target and seed head $head are not installed" >&2
+            exit 1
+        fi
+        if [ ! -e "$SEED_FREEZE" ]; then
+            tmp=$(mktemp -- "$SEED/.seed-freeze.XXXXXXXX") || exit 1
+            if ! { printf '%s\n' "$marker" > "$tmp" && mv -T -- "$tmp" "$SEED_FREEZE"; }; then
+                rm -f -- "$tmp"
+                exit 1
+            fi
+        fi
+        echo "seed-refresh: frozen $head for trial $trial"
+    ) 9>>"$SEED_LOCK"
+}
+
+frozen_record_matches() {
+    local path="$1" expected="$2" size line
+    [ ! -L "$path" ] && [ -f "$path" ] || return 1
+    size=$(stat -c %s -- "$path") || return 1
+    [ "$size" = "$((${#expected} + 1))" ] || return 1
+    IFS= read -r -n "$size" line < "$path" && [ "$line" = "$expected" ]
 }
 
 # The bounds, from the manifest beside this container (design b4bf8bba,
@@ -131,6 +188,7 @@ outcome_of() { # <rc> <word for 0>
         0) echo "$2" ;;
         2) echo skipped:lock-busy ;;
         3) echo skipped:already-current ;;
+        4) echo skipped:frozen ;;
         124|137) echo timed-out ;;
         *) echo failed ;;
     esac
@@ -209,11 +267,19 @@ case "${1:-}" in
         [[ "${2:-}" =~ ^[0-9a-f]{40}$ ]] || { echo "seed-refresh: refresh needs a 40-hex head" >&2; exit 64; }
         refresh_seed "$2"
         ;;
+    freeze|frozen|thaw)
+        if [ "$#" -ne 3 ] || ! [[ "$2" =~ ^[0-9a-f]{40}$ &&
+                "$3" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+            echo "seed-refresh: $1 needs a 40-hex head and a trial UUID" >&2
+            exit 64
+        fi
+        seed_freeze "$1" "$2" "$3"
+        ;;
     maintain)
         maintain
         ;;
     *)
-        echo "usage: seed-refresh.sh refresh <head> | maintain" >&2
+        echo "usage: seed-refresh.sh refresh <head> | maintain | {freeze|frozen|thaw} <head> <trial>" >&2
         exit 64
         ;;
 esac

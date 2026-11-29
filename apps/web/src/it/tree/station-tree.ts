@@ -9,7 +9,7 @@
 // `station_tree_read`), the open-packet load and the open claims.
 //
 // EVERY GAP IS NAMED, NEVER FILLED. The server names what it could not
-// read (`pools_unavailable`, `hosts_unavailable`, a pool's
+// read (`pools_unavailable`, `hosts_unavailable`, `machines_unavailable`, a pool's
 // `host_unavailable`, a live node with no pool, rows outside the tree);
 // each becomes a sentence here, and an unknown capacity stays unknown —
 // never 0, never plenty.
@@ -48,6 +48,8 @@ export type TreeNode = Readonly<{
   /** The department's line code (design c4854fd4: a `line` field on the
    *  top-level row); null when the row names none. */
   line: string | null;
+  /** The automation ids provisioned here, served beside the row (the
+   *  automation rows that name this station). */
   machines: ReadonlyArray<string>;
   /** What this station holds from its parent, per pool; null where the
    *  served quantity is not a number this page can draw. */
@@ -178,7 +180,9 @@ function parseNode(raw: unknown): TreeNode {
     capacity: quantity(s.capacity),
     bays: quantity(s.bays),
     line: str(s.line),
-    machines: strs(s.machines),
+    // Beside the row, never on it: the server reads a station's machines
+    // from the automation rows that name it (backlog 096a4354).
+    machines: strs(o.machines),
     allocation: Object.fromEntries(Object.entries(alloc).map(([k, v]) => [k, quantity(v)])),
     edges: strs(s.edges),
     kind: str(s.kind),
@@ -223,6 +227,7 @@ export function parseTree(raw: unknown): StationTree {
   const gaps = [
     str(o.pools_unavailable),
     str(o.hosts_unavailable),
+    str(o.machines_unavailable),
     unreadPools > 0 ? `${unreadPools} pool row(s) this page could not read` : null,
     // A host the estate could not answer for: said here, beside the floor,
     // since the card carries nothing but its five rows.

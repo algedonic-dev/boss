@@ -46,6 +46,18 @@ pub struct DeliveryPolicyRow {
     /// rollout act after compatible writers and legacy drain are proved.
     #[serde(default = "legacy_gate_queue_owner")]
     pub gate_queue_owner: String,
+    /// Minutes a car gate may wait in the gate line before it goes
+    /// before the dock's re-gates (backlog 7c2ad89b). A waiting train
+    /// still goes first. Defaults to the column's own DEFAULT, so a row
+    /// served before the column existed reads the same bound.
+    #[serde(default = "default_car_gate_age_bound_mins")]
+    pub car_gate_age_bound_mins: i32,
+    /// Held cars at or over which a review owed on a car outranks urgent
+    /// builds at `boss dispatch`'s urgent-first door (backlog 544984e5;
+    /// design 3f6b579f D1 rule 2). Defaults to the column's own DEFAULT,
+    /// so a row served before the column existed reads the same bound.
+    #[serde(default = "default_held_review_bound")]
+    pub held_review_bound: i32,
     // NO GATE CAPACITY HERE. `gate_max_concurrent` was this row's until
     // policy v11; since item 0a78f8f8 (factory taxonomy M2) the capacity
     // is the `bays` of the `gates` equipment station
@@ -61,6 +73,34 @@ pub fn legacy_gate_queue_owner() -> String {
     "legacy".into()
 }
 
+/// The car gates' age bound a row that does not state one carries —
+/// the migration's column DEFAULT
+/// (`20261118210000-a-car-gate-past-its-bound-goes-before-the-dock.sql`)
+/// and the conductor's compiled fallback, one constant (CLAUDE.md §9a).
+/// It is also the age at which a request joins the bay line's front tier
+/// (`line_order::standing`), so it is the two hours that line measured
+/// (backlog 64d960e7): the worst wait on 2026-11-19 was 82 min, inside a
+/// burst, and an urgent re-gate must still go before such a first gate;
+/// two hours is past any burst that day yet short of a starving gate.
+pub const DEFAULT_CAR_GATE_AGE_BOUND_MINS: i32 = 120;
+
+pub fn default_car_gate_age_bound_mins() -> i32 {
+    DEFAULT_CAR_GATE_AGE_BOUND_MINS
+}
+
+/// The held-review bound a row that does not state one carries — the
+/// migration's column DEFAULT
+/// (`20261126003000-an-owed-review-outranks-urgent-past-the-held-bound.sql`),
+/// one constant (CLAUDE.md §9a). Ten is the start David decided
+/// (2026-11-26, design 3f6b579f D1 as amended): on 2026-11-25 the pile
+/// stood at 25 to 30 while no train arrived for five hours, and at 14 to
+/// 17 the evening before, when reviews ran only when an order named them.
+pub const DEFAULT_HELD_REVIEW_BOUND: i32 = 10;
+
+pub fn default_held_review_bound() -> i32 {
+    DEFAULT_HELD_REVIEW_BOUND
+}
+
 pub fn resident_gate_queue(raw: &str) -> Result<bool, String> {
     match raw {
         "legacy" => Ok(false),
@@ -72,9 +112,9 @@ pub fn resident_gate_queue(raw: &str) -> Result<bool, String> {
 }
 
 impl DeliveryPolicyRow {
-    /// Every budget, named as its column is — the eight values the table
+    /// Every budget, named as its column is — the ten values the table
     /// CHECKs above 0.
-    pub fn budgets(&self) -> [(&'static str, i32); 8] {
+    pub fn budgets(&self) -> [(&'static str, i32); 10] {
         [
             ("max_red_trains", self.max_red_trains),
             ("stall_hours", self.stall_hours),
@@ -84,6 +124,8 @@ impl DeliveryPolicyRow {
             ("skip_reason_file_budget", self.skip_reason_file_budget),
             ("blip_cause_budget", self.blip_cause_budget),
             ("ci_host_floor_gb", self.ci_host_floor_gb),
+            ("car_gate_age_bound_mins", self.car_gate_age_bound_mins),
+            ("held_review_bound", self.held_review_bound),
         ]
     }
 }

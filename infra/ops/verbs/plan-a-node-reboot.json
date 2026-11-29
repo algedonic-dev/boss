@@ -1,0 +1,18 @@
+{
+  "about": "READ-ONLY: renders what `reboot-node` WOULD do to one Talos node, worker or control plane, and does nothing (infra/forge/reboot-node.sh --plan <node>; backlog 1695feb6, David 2026-10-18 reopening design 1bc4b4ed for reboot and upgrade). It runs every check the write runs — the node is one the estate registry declares once, not retired, with a Talos role and one IPv4 address, and the cluster agrees on its address and its kind; no Longhorn volume attached on another node keeps its only healthy replica on it; and, for a control plane, every other control-plane Node reads Ready=True, the etcd membership read from every control plane that answers agrees, the node is a voting member, and without it the voting members whose etcd status answers with no errors are still a quorum — and then prints the plan: the node, its estate role and address, the Node's uid, its boot id, its cordon and Ready condition, the Talos version it runs, the one command (talosctl -n <address> reboot --wait=false, which drains nothing and consults no disruption budget: a Talos reboot stops every pod on the node through the kubelet's graceful node shutdown, so controller-owned pods are terminated and replaced under new names, review bcad9f0b), every pod the reboot stops and how the read-back judges it back — by its owner: a DaemonSet's by a Ready pod of it on the node, any other controller's by its Ready count (read now, in the bytes) wherever they run, a static pod's by its name, Longhorn's node and each volume with a healthy replica there, how many control planes answered the etcd membership and which did not, each etcd member and its health, each control plane's Ready, the count without the node, and what happens if the node does not come back (a reboot installs nothing; the way back is a hand at its console). No clock, no raft index, no database size and no restart count in the bytes; its sha256 is printed on stderr as `plan-sha256:`, and that hash is what David's passkey signs (design 17835005 q1). Every read goes through the forge's ops_kubectl and ops_talosctl doors; a read that could not look renders no plan, and a check that fails refuses one (exit 78). Timeout 300: the registry, a bounded image pull, three Node reads, the node's pods and the cluster's, Longhorn's node, replicas and volumes, and up to seven talosctl calls (version, etcd members and etcd status at each control plane), each bounded inside its container (20 s).",
+  "hosts": [
+    "forge"
+  ],
+  "argv": [
+    "infra/forge/reboot-node.sh",
+    "--plan",
+    "{1}"
+  ],
+  "params": [
+    {
+      "name": "node",
+      "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+    }
+  ],
+  "timeout": 300
+}

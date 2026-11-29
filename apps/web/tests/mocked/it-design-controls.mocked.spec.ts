@@ -16,7 +16,8 @@
 //                        left the strip with car N3 of design e765b3fc:
 //                        each board is a station's panel on the
 //                        Department Map now)
-//                         (ItTabs group `design`, each a catalogued route)
+//                         (the design station's sidebar since backlog
+//                         92bfcb04, each a catalogued route)
 //             1 per row of the decided panel, WORKING and OUT
 //                         (→ /jobs/{id}, the job detail route)
 //   buttons   1 per queue row — Review (→ the review step's full-page
@@ -77,7 +78,7 @@
 import { expect, test, type Page, type Request, type Route } from './_test';
 import { mountPage } from './_helpers';
 import { FAILURE_MARKER } from './_routes';
-import { installSmokeMocks } from './_smokeMocks';
+import { installSmokeMocks, signInWithPolicy } from './_smokeMocks';
 import { parseRoute as parseRouteAt } from '../../src/router';
 import { pagePath } from '../../src/shell/page-address';
 import type { NavItem } from '../../src/shell/nav-catalog';
@@ -125,9 +126,9 @@ const review = (id: string, status: string, questions: unknown[], resolutions: u
 const fold = (id: string, status: string, metadata: Record<string, unknown> = {}) =>
   ({ id, kind: 'task', spec_slug: 'fold', status, metadata });
 
-/// The live lens, verbatim (infra/platform/stations/design-review.toml v2).
+/// The declared lens from infra/platform/stations/design-review.toml.
 const LENS = {
-  eyebrow: 'System Model · Design review',
+  eyebrow: 'Design station',
   title: 'Design review',
   subtitle: 'Design docs waiting on a decision — the packet is the doc',
   panels: ['queue', 'decided'],
@@ -167,7 +168,7 @@ const O_DONE = 'o-done';
 const decided = () => ({
   station: 'design-decided', kind: 'group', discipline: ['recency'],
   terminal_window_days: 7,
-  lens: { eyebrow: 'System Model · Design review', title: 'Decided designs', panels: [], with_steps: true },
+  lens: { eyebrow: 'Design station', title: 'Decided designs', panels: [], with_steps: true },
   total: 3,
   data: [
     packet(W_ACTIVE, 'A design being folded'),
@@ -261,7 +262,7 @@ test.describe('/engineering/design — the route and the words it says', () => {
     await install(page);
     await mountPage(page, PATH, TITLE);
 
-    await expect(header(page).locator('.exec-eyebrow')).toHaveText('System Model · Design review');
+    await expect(header(page).locator('.exec-eyebrow')).toHaveText('Design station');
     await expect(header(page).locator('h1')).toHaveText('Design review');
     await expect(header(page).locator('p')).toHaveText('Design docs waiting on a decision — the packet is the doc');
     // Three sections, in the lens's panel order: IN, then WORKING and OUT.
@@ -399,17 +400,21 @@ test.describe('/engineering/design — the route and the words it says', () => {
 // ---------------------------------------------------------------------
 
 test.describe('/engineering/design — every control', () => {
-  test('the one tab is a catalogued route, Reviews, this page', async ({ page }) => {
+  test('the one sidebar row is a catalogued route, Design, this page', async ({ page }) => {
     await install(page);
+    // The sidebar draws rows for a signed-in role (AppShell `visible`).
+    await signInWithPolicy(page);
     await mountPage(page, PATH, TITLE);
-    const tabs = page.locator('nav.it-tabs a');
+    // The design station's sidebar: the IT tab strip's Design group (one
+    // tab, Reviews) until backlog 92bfcb04.
+    const tabs = page.locator('.shell-sidebar a.shell-nav-item');
     // Feedback and Backlog left with car N3 of design e765b3fc: the
     // feedback board is the Receiving station's panel on the Department
     // Map, the backlog board Receiving's and Marshalling's. Experiments
     // left with step 1 of design 01fa5bdf.
-    await expect(tabs).toHaveText(['Reviews']);
-    await expect(tabs.nth(0)).toHaveAttribute('aria-current', 'page');
-    await expect(page.locator('nav.it-tabs a[aria-current]')).toHaveCount(1);
+    await expect(tabs).toHaveText(['Design']);
+    await expect(tabs.nth(0)).toHaveClass(/shell-nav-item-active/);
+    await expect(page.locator('.shell-sidebar a.shell-nav-item-active')).toHaveCount(1);
 
     // Each tab's target is read from the one catalogue, never a second list.
     const catalogued = new Set(Object.values(ROUTE_CATALOG).map((n) => pagePath(n as NavItem, ADDRESSES) ?? `unplaced:${n.id}`));
@@ -424,7 +429,7 @@ test.describe('/engineering/design — every control', () => {
       if (h === PATH) continue;
       await tabs.nth(i).click();
       await expect(page).toHaveURL(new RegExp(`${esc(h)}$`));
-      await expect(page.locator('nav.it-tabs a[aria-current="page"]')).toHaveAttribute('href', h);
+      await expect(page.locator('.shell-sidebar a.shell-nav-item-active')).toHaveAttribute('href', h);
       await page.goBack();
       await expect(page).toHaveURL(new RegExp(`${esc(PATH)}$`));
       await expect(header(page).locator('h1')).toHaveText('Design review');
@@ -589,16 +594,16 @@ test.describe('/engineering/design — empty, failed and malformed reads', () =>
     await expect(page.getByText('Nothing is waiting on a decision.', { exact: false })).toHaveCount(0);
   });
 
-  test('CURRENT, U3 (UNFILED): a failed read shows the fallback header, whose eyebrow now says IT (839a7f0f) and whose subtitle names the deleted corpus', async ({ page }) => {
+  test('a failed read still names the Design station and describes the review queue', async ({ page }) => {
     await install(page, { queue: (r) => json(r, 'down', 503) });
     await mountPage(page, PATH, TITLE);
-    await expect(header(page).locator('.exec-eyebrow')).toHaveText('IT · Design review');
+    await expect(header(page).locator('.exec-eyebrow')).toHaveText('Design station');
     await expect(header(page).locator('h1')).toHaveText('Design review');
-    await expect(header(page).locator('p')).toHaveText('Open questions and ADRs');
+    await expect(header(page).locator('p')).toHaveText('Design documents waiting for review');
     expect(FALLBACK_HEADER).toEqual({
-      eyebrow: 'IT · Design review',
+      eyebrow: 'Design station',
       title: 'Design review',
-      subtitle: 'Open questions and ADRs',
+      subtitle: 'Design documents waiting for review',
     });
   });
 

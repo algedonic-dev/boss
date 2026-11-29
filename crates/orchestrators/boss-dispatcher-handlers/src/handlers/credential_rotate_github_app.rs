@@ -116,6 +116,7 @@ use super::credential_issuer::{
     GitHubAppIssuer, InstallationScope, SecretStore, github_id, github_repo, github_repo_name,
 };
 use super::credential_rotate_forgejo::last_eight;
+use super::credential_subject::{judge_event, judge_packet};
 
 /// The handler's registered name — the `handler = "…"` of both rules.
 pub const HANDLER: &str = "credential.rotate.github-app-installation";
@@ -577,7 +578,11 @@ impl CredentialRotateGitHubApp {
         }
     }
 
-    async fn fetch_steps(&self, job_id: &str) -> Result<HashMap<String, StepView>, HandlerError> {
+    async fn fetch_steps(
+        &self,
+        job_id: &str,
+        credential_id: &str,
+    ) -> Result<HashMap<String, StepView>, HandlerError> {
         let url = format!("{}/api/jobs/{job_id}", self.jobs());
         let resp = self
             .client
@@ -597,6 +602,7 @@ impl CredentialRotateGitHubApp {
             .json()
             .await
             .map_err(|e| HandlerError::Downstream(format!("{url}: {e}")))?;
+        judge_packet(&body, credential_id)?;
         Ok(body
             .get("steps")
             .and_then(JsonValue::as_array)
@@ -738,8 +744,9 @@ impl CredentialRotateGitHubApp {
             )));
         }
         let ev = StepEvent::from_payload(&ctx.event_payload)?;
+        judge_event(&ev, d.credential_id)?;
         let rule = ctx.rule_name.as_str();
-        let steps = self.fetch_steps(ev.job_id).await?;
+        let steps = self.fetch_steps(ev.job_id, d.credential_id).await?;
         let step_done = |slug: &str| steps.get(slug).is_some_and(|s| s.status == "completed");
         if ["issue", "install", "verify", "revoke"]
             .iter()

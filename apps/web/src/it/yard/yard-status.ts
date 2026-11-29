@@ -127,6 +127,8 @@ export type HeldCar = Readonly<{
   /** Why it cannot board. A bare `hold: true` reads "no reason
    *  recorded" — the same words the held-green lane uses. */
   reason: string;
+  /** Work named by the yard when the reviewed and held heads are known. */
+  owed?: HeldCarOwed;
   /** What a release of this car rests on, and the release door's own
    *  answer, asked when the status was read (backlog ed8e5c85). `null`
    *  when the server stated none: a red re-gate, a car this viewer
@@ -140,6 +142,27 @@ export type HeldCar = Readonly<{
    *  refused it, or on an older server. */
   auto_release?: AutoRelease | null;
 }>;
+
+type HeldCarOwed = 'repair' | 're-review';
+
+const heldCarOwedLabels: Record<HeldCarOwed, string> = {
+  're-review': 'awaiting re-review',
+  repair: 'awaiting repair',
+};
+
+export function heldCarOwed(car: HeldCar): string | null {
+  return car.owed ? heldCarOwedLabels[car.owed] : null;
+}
+
+export function heldCarOwedSummary(cars: readonly HeldCar[]): string {
+  return Object.entries(heldCarOwedLabels)
+    .map(([kind, label]) => {
+      const count = cars.filter(car => car.owed === kind).length;
+      return count > 0 ? `${count} ${label}` : '';
+    })
+    .filter(Boolean)
+    .join(', ');
+}
 
 /** `boss_jobs::yard::AutoRelease`: the rule that releases a held car on
  *  its reviewer's verdict, saying why it did not. */
@@ -614,6 +637,7 @@ function parseHeldCar(raw: unknown): HeldCar {
   return {
     ...parseDockCar(raw),
     reason,
+    ...(o.owed === 'repair' || o.owed === 're-review' ? { owed: o.owed } : {}),
     release: parseReleaseDecision(o.release),
     auto_release: parseAutoRelease(o.auto_release),
   };

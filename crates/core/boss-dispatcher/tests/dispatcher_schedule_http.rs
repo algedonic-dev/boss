@@ -117,6 +117,7 @@ fn state(pool: sqlx::PgPool, policy: Arc<dyn PolicyClient>) -> HttpState {
         pool,
         authored_rules_dir: None,
         cascade: Arc::new(Cascade::default()),
+        handler_names: Some(Arc::new(["tenant.registered".into()].into())),
         policy,
         clock: Arc::new(boss_clock_client::FixedClockClient::new(
             boss_clock_client::ClockNow {
@@ -317,6 +318,21 @@ const RULE_READS: [&str; 3] = [
     "/api/dispatcher/rules/auto-park-on-gate-green/versions/1",
 ];
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rule_feed_carries_the_configured_handler_names() {
+    let db = TestDb::new().await;
+    let app = router(state(db.pool.clone(), policy()));
+    let (status, body) = get_at(&app, RULE_READS[0], Some("operator")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        v["handler_names"],
+        serde_json::json!(["tenant.registered"]),
+        "{v}"
+    );
+    assert_eq!(v["handler_emits"], serde_json::json!({}), "{v}");
+}
+
 /// THE SCOPE RULE, APPLIED TO THE RULE READS (backlog 493cebf3). Until
 /// then `GET /api/dispatcher/rules` and its version reads asked nothing,
 /// so any gateway session — a basic guest that reads no packets among
@@ -346,6 +362,7 @@ async fn a_caller_who_reads_no_packets_reads_no_rules() {
         );
         assert_eq!(v["rules"], serde_json::json!([]), "{who}: {v}");
         assert_eq!(v["handler_emits"], serde_json::json!({}), "{who}: {v}");
+        assert!(v["handler_names"].is_null(), "{who}: {v}");
         assert_eq!(v["system_edges"], serde_json::json!([]), "{who}: {v}");
 
         for uri in &RULE_READS[1..] {

@@ -72,7 +72,7 @@ use std::collections::BTreeMap;
 
 use boss_core::actor::ActorId;
 use boss_core::agent::{AgentLoad, BudgetDecision, Cost, Window};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -153,6 +153,17 @@ pub struct RateCardRow {
     pub cache_read_usd_micros_per_mtok: Option<u64>,
     #[serde(default)]
     pub cache_write_usd_micros_per_mtok: Option<u64>,
+    #[serde(default)]
+    pub cache_write_one_hour: Option<CacheWriteOneHourRate>,
+}
+
+/// Provider rate for the one-hour billing class. The card names the
+/// dated official source separately from the five-minute write rate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheWriteOneHourRate {
+    pub usd_micros_per_mtok: u64,
+    pub source: String,
+    pub observed_on: NaiveDate,
 }
 
 /// Parts per million, the unit [`RateCardRow::blended_input_share_ppm`]
@@ -419,6 +430,11 @@ pub struct NewAgentRun {
     /// Anything else the reporter wants kept — worktree, host, the
     /// scope it was given. Free-form on purpose; a field that earns a
     /// column can graduate later.
+    ///
+    /// A prospective metered report can include `cache_write_lifetimes`
+    /// as explicit null for unclassified writes, or an object with
+    /// `five_minute_tokens` and `one_hour_tokens` that sum to the
+    /// metered write total. The recorder owns `cache_write_lifetime_pricing`.
     #[serde(default)]
     pub detail: serde_json::Value,
 }
@@ -628,6 +644,10 @@ impl From<AgentRun> for AgentRunView {
 pub fn price_run(card: &[RateCardRow], run: &NewAgentRun) -> Option<(u64, String)> {
     let model = run.model()?;
     let row = card.iter().find(|r| r.model == model)?;
+    price_from_row(row, run).map(|micros| (micros, row.model.clone()))
+}
+
+fn price_from_row(row: &RateCardRow, run: &NewAgentRun) -> Option<u64> {
     let micros = match run.tokens {
         TokenUsage::Split { input, output } => rounded_div(
             u128::from(input) * u128::from(row.input_usd_micros_per_mtok)
@@ -642,13 +662,51 @@ pub fn price_run(card: &[RateCardRow], run: &NewAgentRun) -> Option<(u64, String
             cache_write,
             cache_read,
             output,
-        } => rounded_div(
-            u128::from(input) * u128::from(row.input_usd_micros_per_mtok)
-                + u128::from(cache_write) * u128::from(row.cache_write_usd_micros_per_mtok?)
-                + u128::from(cache_read) * u128::from(row.cache_read_usd_micros_per_mtok?)
-                + u128::from(output) * u128::from(row.output_usd_micros_per_mtok),
-            PPM,
-        ),
+        } => {
+            let counts = [
+                (input, row.input_usd_micros_per_mtok),
+                (output, row.output_usd_micros_per_mtok),
+            ];
+            let base = counts
+                .into_iter()
+                .try_fold(0_u128, |total, (tokens, rate)| {
+                    total.checked_add(u128::from(tokens) * u128::from(rate))
+                })?;
+            let lifetimes = cache_write_lifetimes(run).ok()?;
+            let legacy = matches!(lifetimes, CacheWriteLifetimes::Legacy);
+            let cache = match lifetimes {
+                CacheWriteLifetimes::Legacy => {
+                    // Keep the four-count reporter's historical floor until
+                    // its writer switches to the prospective record shape.
+                    let read = token_rate(cache_read, Some(row.cache_read_usd_micros_per_mtok?))?;
+                    let write =
+                        token_rate(cache_write, Some(row.cache_write_usd_micros_per_mtok?))?;
+                    read.checked_add(write)?
+                }
+                CacheWriteLifetimes::Unclassified => return None,
+                CacheWriteLifetimes::Classified(counts) => {
+                    let read = token_rate(cache_read, row.cache_read_usd_micros_per_mtok)?;
+                    let five_minute = token_rate(
+                        counts.five_minute_tokens,
+                        row.cache_write_usd_micros_per_mtok,
+                    )?;
+                    let one_hour = token_rate(
+                        counts.one_hour_tokens,
+                        row.cache_write_one_hour
+                            .as_ref()
+                            .map(|rate| rate.usd_micros_per_mtok),
+                    )?;
+                    read.checked_add(five_minute)?.checked_add(one_hour)?
+                }
+            };
+            let micros = rounded_div(base.checked_add(cache)?, PPM);
+            // A new exact charge must fit Postgres's recorded value.
+            // Do not leave an event carrying an amount the row clipped.
+            if !legacy && micros > i64::MAX as u128 {
+                return None;
+            }
+            micros
+        }
         // The declared blend, through the same accessor a surface
         // shows, so the figure a reader checks by hand is the figure
         // charged.
@@ -658,13 +716,97 @@ pub fn price_run(card: &[RateCardRow], run: &NewAgentRun) -> Option<(u64, String
         ),
         TokenUsage::Unreported => return None,
     };
-    Some((u64::try_from(micros).unwrap_or(u64::MAX), row.model.clone()))
+    Some(u64::try_from(micros).unwrap_or(u64::MAX))
+}
+
+fn token_rate(tokens: u64, rate: Option<u64>) -> Option<u128> {
+    if tokens == 0 {
+        return Some(0);
+    }
+    Some(u128::from(tokens) * u128::from(rate?))
+}
+
+const CACHE_WRITE_LIFETIMES_KEY: &str = "cache_write_lifetimes";
+pub(super) const CACHE_WRITE_PRICING_KEY: &str = "cache_write_lifetime_pricing";
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ClassifiedCacheWrites {
+    five_minute_tokens: u64,
+    one_hour_tokens: u64,
+}
+
+pub(super) enum CacheWriteLifetimes {
+    Legacy,
+    Unclassified,
+    Classified(ClassifiedCacheWrites),
+}
+
+pub(super) fn cache_write_lifetimes(run: &NewAgentRun) -> Result<CacheWriteLifetimes, String> {
+    let Some(value) = run.detail.get(CACHE_WRITE_LIFETIMES_KEY) else {
+        return Ok(CacheWriteLifetimes::Legacy);
+    };
+    let TokenUsage::Metered {
+        input,
+        cache_write,
+        cache_read,
+        output,
+    } = run.tokens
+    else {
+        return Err("cache_write_lifetimes requires metered cache_write_tokens".into());
+    };
+    let total = [input, cache_write, cache_read, output]
+        .into_iter()
+        .map(u128::from)
+        .sum::<u128>();
+    if total > i64::MAX as u128 {
+        return Err("metered token total exceeds the recorded range".into());
+    }
+    if value.is_null() {
+        return Ok(CacheWriteLifetimes::Unclassified);
+    }
+    let counts: ClassifiedCacheWrites = ClassifiedCacheWrites::deserialize(value)
+        .map_err(|error| format!("invalid cache_write_lifetimes: {error}"))?;
+    if counts
+        .five_minute_tokens
+        .checked_add(counts.one_hour_tokens)
+        != Some(cache_write)
+    {
+        return Err("cache_write_lifetimes counts must sum to cache_write_tokens".into());
+    }
+    Ok(CacheWriteLifetimes::Classified(counts))
+}
+
+/// Put the selected rates beside the newly priced run so a rebuild
+/// carries forward the charging evidence even after the card changes.
+pub(super) fn price_and_capture(
+    card: &[RateCardRow],
+    run: &mut NewAgentRun,
+) -> Option<(u64, String)> {
+    let model = run.model()?;
+    let row = card.iter().find(|row| row.model == model)?;
+    let micros = price_from_row(row, run)?;
+    if let Some(detail) = run.detail.as_object_mut()
+        && detail.contains_key(CACHE_WRITE_LIFETIMES_KEY)
+    {
+        detail.insert(
+            CACHE_WRITE_PRICING_KEY.into(),
+            serde_json::json!({
+                "input_usd_micros_per_mtok": row.input_usd_micros_per_mtok,
+                "output_usd_micros_per_mtok": row.output_usd_micros_per_mtok,
+                "cache_read_usd_micros_per_mtok": row.cache_read_usd_micros_per_mtok,
+                "cache_write_usd_micros_per_mtok": row.cache_write_usd_micros_per_mtok,
+                "cache_write_one_hour": row.cache_write_one_hour,
+            }),
+        );
+    }
+    Some((micros, row.model.clone()))
 }
 
 /// Nearest-integer division, half up. `divisor` is a non-zero constant
 /// at every call site.
 fn rounded_div(numerator: u128, divisor: u128) -> u128 {
-    (numerator + divisor / 2) / divisor
+    numerator / divisor + u128::from(numerator % divisor >= divisor / 2)
 }
 
 /// What to select. Every field is AND-ed; `None` means "don't filter".
@@ -956,6 +1098,7 @@ mod tests {
                 blended_input_share_ppm: None,
                 cache_read_usd_micros_per_mtok: None,
                 cache_write_usd_micros_per_mtok: None,
+                cache_write_one_hour: None,
             },
             RateCardRow {
                 model: "haiku-4-5".into(),
@@ -965,6 +1108,7 @@ mod tests {
                 blended_input_share_ppm: None,
                 cache_read_usd_micros_per_mtok: None,
                 cache_write_usd_micros_per_mtok: None,
+                cache_write_one_hour: None,
             },
             // The one row that declares a blend, as the migration
             // seeds it: the model 99 of the last 100 recorded runs ran
@@ -983,6 +1127,7 @@ mod tests {
                 // run on them unpriced rather than half-priced.
                 cache_read_usd_micros_per_mtok: Some(500_000),
                 cache_write_usd_micros_per_mtok: Some(6_250_000),
+                cache_write_one_hour: None,
             },
         ]
     }

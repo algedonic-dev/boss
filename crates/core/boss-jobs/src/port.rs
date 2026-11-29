@@ -5,11 +5,13 @@
 use async_trait::async_trait;
 use boss_core::job::{Job, JobId, JobStatus, Priority, Step, StepId, StepStatus};
 use boss_core::partition::Partition;
-use chrono::{DateTime, Utc};
-use serde::Serialize;
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, thiserror::Error)]
 pub enum JobsError {
+    #[error("recovery hold refused: {0}")]
+    RecoveryHold(String),
     #[error("resource claim refused: {0}")]
     ResourceRefused(crate::flow_resources::Refusal),
     #[error("immutable metadata refused: {0}")]
@@ -93,6 +95,13 @@ pub enum JobsError {
         "step {id} changed since this write read it — the row is no longer the version the write was computed from"
     )]
     StepChanged { id: StepId },
+    /// A step write judged on ANOTHER step of the packet being open
+    /// ([`JobsRepository::update_step_while_open_at`]) found that step
+    /// no longer open under the write's lock — completed, skipped, or
+    /// not a step of this packet at all (`status` = `absent`). Nothing
+    /// is written or recorded (backlog 130ecb26; [`crate::while_open`]).
+    #[error("step {watched} is {status}, so the write judged on it being open was refused")]
+    WatchedStepClosed { watched: StepId, status: String },
     #[error("signer metadata authority no longer holds: {reason}")]
     SignerWriteRefused { reason: String },
     #[error("step {id} first record {key} is immutable")]
@@ -140,8 +149,8 @@ pub enum JobsError {
     /// and the write grows the packet, or is over the event bound
     /// itself (backlog 4f8783fb, design 6ab85352). Judged under the row
     /// lock, before anything is staged; nothing is written, and the
-    /// door answers 413 naming the size, the budget, the bound and the
-    /// repair door.
+    /// door answers 413 naming the size, the budget, the bound
+    /// and the reviewed recovery dependency.
     #[error("{0}")]
     OverBudget(crate::packet_budget::Refusal),
 }
@@ -203,7 +212,8 @@ impl StepVersion {
 /// a column the row freezes — the columns the whole-row write keeps
 /// under its terminal CASE (Pg) or copies back (in-memory): status,
 /// completion date, who and when, metadata, the authored fields, and
-/// what was completed (title, holder, notes; backlog 42e7c6b9).
+/// what was completed (title, holder, notes and the embedded job link;
+/// backlogs 42e7c6b9 and a5956b1a).
 ///
 /// A write that would is refused rather than written (backlog
 /// 6ec22d71): the row would keep its values, but the write's
@@ -224,6 +234,7 @@ pub fn terminal_write_moves_frozen(row: &Step, write: &Step) -> bool {
         || row.title != write.title
         || row.assignee_id != write.assignee_id
         || row.notes != write.notes
+        || row.embedded_job != write.embedded_job
 }
 
 /// What [`JobsRepository::create_job_with_steps_at`] did with the id it
@@ -247,6 +258,75 @@ pub enum Admission {
     /// The id already named a packet: no job, no step and no event was
     /// written.
     AlreadyAdmitted,
+}
+
+pub(crate) fn require_open_admission(job: &Job) -> Result<(), JobsError> {
+    if job.status != JobStatus::Open {
+        return Err(JobsError::Storage(
+            "open-subject admission requires an open packet".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The NEW row and its uncommitted birth fact must carry one admission
+/// instant (7d1f0662). Existing ids are answered before this function:
+/// neither legacy rows nor recorded events are back-filled here.
+pub(crate) fn admission_birth(
+    job: &Job,
+    steps: &[Step],
+    now: DateTime<Utc>,
+    job_events: &[boss_core::event::Event],
+    step_events: &[boss_core::event::Event],
+) -> Result<(Job, Vec<boss_core::event::Event>), JobsError> {
+    // The documented bare-job convenience has no fact to normalize.
+    // Preserve its unknown stamp; it is not an audited graph admission.
+    if steps.is_empty() && job_events.is_empty() && step_events.is_empty() {
+        return Ok((job.clone(), Vec::new()));
+    }
+    let invalid = |why: &str| JobsError::Storage(format!("admission birth: {why}"));
+    let mut births = job_events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| event.kind == crate::events::JOB_CREATED);
+    let (index, birth) = births
+        .next()
+        .ok_or_else(|| invalid("exactly one JOB_CREATED fact is required"))?;
+    if births.next().is_some() {
+        return Err(invalid("exactly one JOB_CREATED fact is required"));
+    }
+    let payload = birth
+        .payload
+        .as_object()
+        .ok_or_else(|| invalid("JOB_CREATED payload must be an object"))?;
+    let mut fact: Job = serde_json::from_value(birth.payload.clone())
+        .map_err(|_| invalid("JOB_CREATED payload must be a replayable job"))?;
+    let fact_at = fact.opened_at;
+    let at = job.opened_at.unwrap_or(now);
+    if fact_at.is_some_and(|fact_at| fact_at != at) {
+        return Err(invalid(
+            "JOB_CREATED opened_at contradicts the admitted row",
+        ));
+    }
+    let mut admitted = job.clone();
+    admitted.opened_at = Some(at);
+    fact.opened_at = Some(at);
+    if fact != admitted {
+        return Err(invalid("JOB_CREATED contradicts the admitted row"));
+    }
+    let mut events = job_events.to_vec();
+    if fact_at.is_none() {
+        // Copy every opaque field and the original envelope. A matching
+        // explicit JSON timestamp is retained verbatim, not reserialized.
+        let mut payload = payload.clone();
+        payload.insert(
+            "opened_at".into(),
+            serde_json::to_value(at)
+                .map_err(|_| invalid("JOB_CREATED opened_at cannot be encoded"))?,
+        );
+        events[index].payload = serde_json::Value::Object(payload);
+    }
+    Ok((admitted, events))
 }
 
 /// Metadata keys that describe the DELIVERY a create body arrived on,
@@ -334,6 +414,28 @@ pub fn admission_differences(
     .collect()
 }
 
+pub(crate) fn validate_job_list_request(
+    filter: &JobFilter,
+    limit: i64,
+    offset: i64,
+) -> Result<(), JobsError> {
+    if limit < 0 || offset < 0 {
+        return Err(JobsError::Storage(format!(
+            "job list limit and offset must be nonnegative (limit {limit}, offset {offset})"
+        )));
+    }
+    if filter
+        .metadata_contains
+        .as_ref()
+        .is_some_and(|value| !value.is_object())
+    {
+        return Err(JobsError::Storage(
+            "metadata_contains must be a JSON object".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Optional filters for listing jobs.
 #[derive(Debug, Clone, Default)]
 pub struct JobFilter {
@@ -342,6 +444,9 @@ pub struct JobFilter {
     /// clock, admission date, step title/slug or Job close date.
     /// A missing completion timestamp does not match.
     pub step_completed_since: Option<chrono::DateTime<chrono::Utc>>,
+    /// Match packets with a ready, unassigned actual step of this slug.
+    /// Step eligibility, page identities and total describe one snapshot.
+    pub unassigned_ready_step: Option<String>,
     pub kind: Option<String>,
     /// Prefix match on `kind`. Used by the UI for nav buckets that
     /// span related registry kinds (e.g. `refurb-used` + `refurb-oem-new`
@@ -414,8 +519,8 @@ pub struct JobFilter {
     /// watchlist filtered only in memory would page through the whole
     /// company's newest packets to find one person's.
     ///
-    /// Flat string-valued objects only — that is the whole of what
-    /// `metadata_equals` expresses.
+    /// The document must be a JSON object. The station's `metadata_equals`
+    /// filter and the HTTP query use flat string-valued objects.
     pub metadata_contains: Option<serde_json::Value>,
     /// Jobs whose `metadata` carries this top-level key, whatever its
     /// value — the JSONB existence shape (`metadata ? $n`). The
@@ -720,6 +825,53 @@ pub struct CycleTimeDays {
     pub p90: Option<f64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobFlowDay {
+    pub day: NaiveDate,
+    pub filed: i64,
+    pub closed: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobFlowReport {
+    pub kind: String,
+    pub partition: String,
+    pub days: Vec<JobFlowDay>,
+}
+
+/// Count changes to backlog size on the recorded days. Admission
+/// stamps are UTC and immutable. Old rows use their recorded opening
+/// date, and closure uses the close event's replayed date, independent
+/// of when the same packet was filed. Cancellation is not closure.
+pub fn job_flow_from_jobs(jobs: &[Job], since: NaiveDate, through: NaiveDate) -> Vec<JobFlowDay> {
+    let mut days: std::collections::BTreeMap<_, _> = since
+        .iter_days()
+        .take_while(|day| *day <= through)
+        .map(|day| {
+            (
+                day,
+                JobFlowDay {
+                    day,
+                    filed: 0,
+                    closed: 0,
+                },
+            )
+        })
+        .collect();
+    for job in jobs {
+        let filed = job.opened_at.map_or(job.opened_on, |at| at.date_naive());
+        if let Some(day) = days.get_mut(&filed) {
+            day.filed += 1;
+        }
+        if job.status == JobStatus::Closed
+            && let Some(day) = job.closed_on.and_then(|closed| days.get_mut(&closed))
+        {
+            day.closed += 1;
+        }
+    }
+    days.into_values().collect()
+}
+
 /// `percentile_cont` over an already-sorted slice — the same
 /// continuous-percentile arithmetic Postgres runs, mirrored here so
 /// the default (in-memory) report and the SQL override agree to the
@@ -929,6 +1081,11 @@ pub struct AssignmentRow {
     /// does.
     #[serde(default)]
     pub red_trains: u32,
+    /// Validated recovery facts only; no packet metadata or authority.
+    pub recovery_window: Option<crate::recovery_hold::Observation>,
+    /// The current packet block as a short blocker id and optional step slug.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_on: Option<String>,
     pub step: Step,
 }
 
@@ -949,6 +1106,8 @@ impl AssignmentRow {
             partition: job.partition,
             tags: job.tags.clone(),
             red_trains: crate::yard::red_trains_of(&job.metadata),
+            recovery_window: crate::recovery_hold::observation(&job.metadata),
+            blocked_on: crate::block::describe(&job.metadata),
             step,
         }
     }
@@ -1329,6 +1488,16 @@ pub(crate) fn node_declared_event_with_disk(
 /// overloads pass no events (test-path ergonomics).
 #[async_trait]
 pub trait JobsRepository: Send + Sync {
+    /// Complete current reservation ledger, or an explicit unavailable result.
+    /// Adapters must read the same facts as their claim writer in one snapshot.
+    async fn resource_occupancy(
+        &self,
+        _station: Option<&str>,
+    ) -> Result<crate::resource_occupancy::Reading, JobsError> {
+        Err(JobsError::Storage(
+            "current reservation ledger read unsupported".into(),
+        ))
+    }
     async fn bind_resource_identity_at(
         &self,
         _step: &StepId,
@@ -1442,6 +1611,13 @@ pub trait JobsRepository: Send + Sync {
     /// Admit a job WITH its materialized steps: the job row, every
     /// step row, the caller's job events and one STEP_CREATED per
     /// step commit in ONE transaction, or none of them do.
+    /// A new audited graph requires exactly one matching JOB_CREATED.
+    /// Its missing `opened_at` and the row's are normalized from this
+    /// call's trusted `now` (or the explicit row stamp), before any write;
+    /// contradictory or malformed birth facts refuse the whole graph.
+    /// Existing ids remain no-ops, including legacy unknown instants.
+    /// The bare convenience with all three lists empty is unchanged:
+    /// no event or admission instant is invented for it (7d1f0662).
     ///
     /// This is the honest shape of admission (backlog f2ba226e). Until
     /// 2026-09-16 the handler committed the job through
@@ -1515,6 +1691,31 @@ pub trait JobsRepository: Send + Sync {
         job_events: &[boss_core::event::Event],
         step_events: &[boss_core::event::Event],
     ) -> Result<Admission, JobsError>;
+
+    /// Admit an open packet only if no open packet already has its job
+    /// kind and subject ID (the identity of the publish guard, backlog
+    /// 66304b06). A match suppresses the entire graph and outbox write
+    /// and returns `None`. An existing packet under the requested ID
+    /// retains ordinary admission's replay result.
+    ///
+    /// Competing calls to this operation serialize the guard and graph
+    /// write for that identity. Ordinary admission does not take this
+    /// fence. Callers must qualify the pinned rule, authorize admission,
+    /// and put every competing producer through this operation before
+    /// enabling a guarded filing. The repository does not grant access
+    /// to matching packets.
+    async fn create_job_if_no_open_subject_at(
+        &self,
+        _job: &Job,
+        _steps: &[Step],
+        _now: DateTime<Utc>,
+        _job_events: &[boss_core::event::Event],
+        _step_events: &[boss_core::event::Event],
+    ) -> Result<Option<Admission>, JobsError> {
+        Err(JobsError::Storage(
+            "open-subject admission is unsupported by this adapter".into(),
+        ))
+    }
 
     async fn get_job(&self, id: &JobId) -> Result<Option<Job>, JobsError>;
 
@@ -1836,6 +2037,90 @@ pub trait JobsRepository: Send + Sync {
         ))
     }
 
+    /// Translate a source packet into its successor in ONE transaction
+    /// (design 429cf74a, backlog f375ae85): the source's rows and all of
+    /// its steps are read under the adapter's write fence and judged by
+    /// [`crate::packet_translation::decide`]; on `Translate` the
+    /// successor graph is admitted (with the request's events), every
+    /// step the decision moved is written with its `jobs.step.updated`,
+    /// and the source is closed with its JOB_UPDATED and whatever
+    /// `markers` builds from the closed row — all committed together, or
+    /// nothing. A refusal or a replay writes nothing.
+    ///
+    /// The fence must hold off the step door and the close door for the
+    /// whole decision, so an approval either commits first (and the
+    /// basis refuses) or finds its step skipped (and its own version
+    /// compare refuses). The in-memory and Pg adapters implement it;
+    /// an adapter that does not is a refusal, never a fallback to
+    /// separate writes. No HTTP door or live caller is enabled here.
+    /// Both adapters refuse a new translation if source or successor has no recorded
+    /// `opened_at` instant: its historical replay fallback would otherwise
+    /// change that absence into a timestamp. It never guesses those instants;
+    /// existing raw-admission repair is tracked separately (7d1f0662).
+    /// `prepare_until` is the caller's original absolute preparation deadline,
+    /// never part of the logical translation or its replay identity. Pg spends
+    /// it across transaction acquisition, declarations, fences and writes,
+    /// resetting SQL timeouts before dispatching COMMIT. COMMIT completion is
+    /// not bounded by this deadline; an uncertain commit needs reconciliation.
+    /// A returned [`crate::packet_translation::Error::NotWritten`] guarantees
+    /// this call dispatched no COMMIT. It does not settle an earlier
+    /// `CommitUnknown` for the same logical request: that original identity
+    /// still requires reconciliation. An interrupted call with no answer
+    /// proves neither result. No storage-error text establishes the phase.
+    async fn translate_packet_at(
+        &self,
+        request: &crate::packet_translation::Request,
+        stamp: &boss_core::publisher::EventStamp,
+        prepare_until: tokio::time::Instant,
+        markers: &(dyn for<'j> Fn(&'j Job) -> Vec<boss_core::event::Event> + Send + Sync),
+    ) -> Result<crate::packet_translation::Outcome, crate::packet_translation::Error> {
+        let _ = (request, stamp, prepare_until, markers);
+        Err(crate::packet_translation::Error::NotWritten(
+            JobsError::Storage("packet translation is unsupported by this adapter".into()),
+        ))
+    }
+
+    /// Execute an immutable INTERNAL materialized translation command.
+    /// The original actor-bound receipt is resolved under the same fence
+    /// before judging a new write; exact replay returns historical state
+    /// without facts or readiness wakes. A different command/actor over a
+    /// legacy raw translation cannot adopt its partial witness.
+    ///
+    /// No HTTP admission/policy/field-writer equivalence is provided here.
+    /// A future wire door must reconcile its original body before fresh
+    /// materialization. Error phases and cancellation uncertainty are the
+    /// same as `translate_packet_at`, including an earlier CommitUnknown
+    /// remaining unsettled by this call's NotWritten.
+    async fn translate_packet_command_at(
+        &self,
+        command: &crate::packet_translation::command::Command,
+        stamp: &boss_core::publisher::EventStamp,
+        prepare_until: tokio::time::Instant,
+        markers: &(dyn for<'j> Fn(&'j Job) -> Vec<boss_core::event::Event> + Send + Sync),
+    ) -> Result<crate::packet_translation::command::CommandOutcome, crate::packet_translation::Error>
+    {
+        let _ = (command, stamp, prepare_until, markers);
+        Err(crate::packet_translation::Error::NotWritten(
+            JobsError::Storage(
+                "packet translation commands are unsupported by this adapter".into(),
+            ),
+        ))
+    }
+
+    /// Read an original command receipt; absence never establishes that
+    /// an interrupted or earlier CommitUnknown call dispatched no write.
+    async fn packet_translation_receipt(
+        &self,
+        source: &JobId,
+        actor: &str,
+        command_id: uuid::Uuid,
+    ) -> Result<Option<crate::packet_translation::command::Receipt>, JobsError> {
+        let _ = (source, actor, command_id);
+        Err(JobsError::Storage(
+            "packet translation receipt read is unsupported".into(),
+        ))
+    }
+
     /// Append one entry to the Job's reserved `corrections` list
     /// (`crate::corrections`, design 4105b020), atomically against the
     /// row as it stands, and return the post-append Job with the index
@@ -1969,25 +2254,6 @@ pub trait JobsRepository: Send + Sync {
         since: DateTime<Utc>,
     ) -> Result<Vec<crate::station_flow::FlowCell>, JobsError>;
 
-    /// Everything the log holds about ONE job, oldest first: every
-    /// recorded event whose payload names the job (step events under
-    /// `job_id`, the job's own lifecycle events under `id`). The
-    /// per-packet audit read (c17871fe) — the provenance the log already
-    /// holds, one read from the step. `limit` keeps the NEWEST rows:
-    /// a long history answers with its most recent `limit` events in
-    /// the order they happened.
-    /// Complete oldest-first immutable history through an exact audit sequence.
-    /// More than the bound is an error, never a truncated proof.
-    async fn historical_events(
-        &self,
-        _job_id: &JobId,
-        _upto: i64,
-        _limit: i64,
-    ) -> Result<Vec<crate::move_diagnosis::HistoricalEvent>, JobsError> {
-        Err(JobsError::Storage(
-            "bounded historical events unavailable".into(),
-        ))
-    }
     /// THE SET OF PACKET IDS A NARROWED SCOPE ADMITS RIGHT NOW, the map
     /// cache's authorization binding (review run 94784c1a of car
     /// dc7a2a00, F1). `None` for `All`, whose set is everything; an error
@@ -2004,27 +2270,14 @@ pub trait JobsRepository: Send + Sync {
     ) -> Result<Option<std::collections::BTreeSet<String>>, JobsError> {
         Err(JobsError::Storage("scope census unavailable".into()))
     }
-    /// One consistent native audit snapshot, identities resolved from an immutable diagnosis.
-    async fn move_admission_snapshot(
-        &self,
-        _diagnosis: &crate::move_diagnosis::Diagnosis,
-    ) -> Result<crate::move_admission::Snapshot, JobsError> {
-        Err(JobsError::Storage(
-            "native admission snapshot unavailable".into(),
-        ))
-    }
-    /// Immutable publications/retirements of ONE station through an audit sequence.
-    async fn historical_station_events(
-        &self,
-        _name: &str,
-        _upto: i64,
-        _limit: i64,
-    ) -> Result<Vec<crate::move_diagnosis::HistoricalEvent>, JobsError> {
-        Err(JobsError::Storage(
-            "historical station publications unavailable".into(),
-        ))
-    }
 
+    /// Everything the log holds about ONE job, oldest first: every
+    /// recorded event whose payload names the job (step events under
+    /// `job_id`, the job's own lifecycle events under `id`). The
+    /// per-packet audit read (c17871fe) — the provenance the log already
+    /// holds, one read from the step. `limit` keeps the NEWEST rows:
+    /// a long history answers with its most recent `limit` events in
+    /// the order they happened.
     async fn events_for_job(
         &self,
         job_id: &JobId,
@@ -2082,6 +2335,8 @@ pub trait JobsRepository: Send + Sync {
         stamp: &boss_core::publisher::EventStamp,
     ) -> Result<Job, JobsError>;
 
+    /// Draw a page of the matching jobs and return the total before pagination.
+    /// A zero limit draws no rows. Negative limits and offsets are rejected.
     async fn list_jobs(
         &self,
         filter: &JobFilter,
@@ -2209,6 +2464,30 @@ pub trait JobsRepository: Send + Sync {
         now: DateTime<Utc>,
         events: &[boss_core::event::Event],
     ) -> Result<(), JobsError>;
+
+    /// [`JobsRepository::update_step_if_unchanged_at`], landing only while
+    /// step `open` — another step of the SAME packet — is still Pending,
+    /// Ready or Active, judged under the same lock as the write: the
+    /// watched row is held for the write's transaction, so a completion
+    /// of it either committed first (refused,
+    /// [`JobsError::WatchedStepClosed`], nothing written) or waits for
+    /// this write to commit (backlog 130ecb26; [`crate::while_open`]).
+    ///
+    /// An adapter that cannot hold the watched row under its write
+    /// refuses, never falls back to the unjudged write.
+    async fn update_step_while_open_at(
+        &self,
+        step: &Step,
+        read: StepVersion,
+        open: &StepId,
+        now: DateTime<Utc>,
+        events: &[boss_core::event::Event],
+    ) -> Result<(), JobsError> {
+        let _ = (step, read, open, now, events);
+        Err(JobsError::Storage(
+            "adapter cannot judge a watched step under its write".into(),
+        ))
+    }
 
     /// Merge `patch`'s top-level keys into the Step's `metadata`,
     /// atomically, touching no other field. Same contract as
@@ -2482,7 +2761,32 @@ pub trait JobsRepository: Send + Sync {
         displaceable: &[String],
         stamp: &boss_core::publisher::EventStamp,
         events: &[boss_core::event::Event],
-    ) -> Result<Step, JobsError>;
+    ) -> Result<Step, JobsError> {
+        self.claim_step_displacing_with_intent_at(step_id, actor, displaceable, None, stamp, events)
+            .await
+    }
+
+    /// Source qualification of the named claim for design 11c82c25.
+    /// `Some` supplies a typed choice from an already authorized claim
+    /// caller. Judge it against the committed parent under the claim locks
+    /// at the server's claim stamp and record that choice with the stored step.
+    /// `None` preserves the legacy named-claim contract until a door is
+    /// qualified to supply an intent. The wire reader maps omission to
+    /// `Some(Ordinary)` at that future door.
+    async fn claim_step_displacing_with_intent_at(
+        &self,
+        step_id: &StepId,
+        actor: &str,
+        displaceable: &[String],
+        intent: Option<crate::recovery_hold::ClaimIntent>,
+        stamp: &boss_core::publisher::EventStamp,
+        events: &[boss_core::event::Event],
+    ) -> Result<Step, JobsError> {
+        let _ = (step_id, actor, displaceable, intent, stamp, events);
+        Err(JobsError::Storage(
+            "adapter does not support named claims with typed recovery intent".into(),
+        ))
+    }
 
     /// Append one sign-off stamp atomically. Stamps are
     /// append-only and owned by this path — the generic step UPDATE
@@ -2722,6 +3026,26 @@ pub trait JobsRepository: Send + Sync {
         };
         let (jobs, _total) = self.list_jobs(&filter, i64::MAX, 0).await?;
         Ok(terminal_report_from_jobs(&jobs, since))
+    }
+
+    /// Daily packet inflow and closure for the caller's visible kind and
+    /// partition, over an inclusive window. The report retains zero days.
+    async fn job_daily_flow(
+        &self,
+        kind: &str,
+        partition: Option<Partition>,
+        scope: &JobScope,
+        since: NaiveDate,
+        through: NaiveDate,
+    ) -> Result<Vec<JobFlowDay>, JobsError> {
+        let filter = JobFilter {
+            kind: Some(kind.to_string()),
+            partition,
+            scope: scope.clone(),
+            ..Default::default()
+        };
+        let (jobs, _) = self.list_jobs(&filter, i64::MAX, 0).await?;
+        Ok(job_flow_from_jobs(&jobs, since, through))
     }
 
     /// The most recently CLOSED packet of `kind` — the newest terminal

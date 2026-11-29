@@ -1,0 +1,54 @@
+# ---------------------------------------------------------------------------
+# drafting — the backlog items waiting for a design that nobody had drafted
+# (backlog c4ab4e11; David, 2026-11-26, backlog burn-down initiative 4, the
+# design queue). Its address is /algedonic/engineering/design/drafting,
+# derived from `parent` and stored nowhere.
+#
+# WHY. Measured 2026-11-26 23:10Z at origin/main 0f25659a: 128 open
+# backlog items stood at `draft-design`, ready and unassigned, the oldest
+# since 2026-09-21, and no station held one. `design` is a container,
+# `design-review` and `design-decided` read design-doc packets, and `build`
+# reads the build step; the steps showed only in the platform-admin role
+# lenses, which no seat pulls. So triage routed items to design and nothing
+# drafted them. David, 2026-11-25: work should not wait on a role but sit in
+# a station queue where it can be worked. This row is that queue; the seat
+# that works it is the coordinator, by the rule written in its own rules
+# document (infra/platform/documents/coordinator-rules.md, "Draft the
+# designs nobody drafts"), held to this row's name by
+# the_coordinator_pulls_draft_runs_from_the_drafting_station_by_its_written_rule.
+#
+# A GENERIC station of the tree, standing, a queue of Engineering's design
+# stage beside design-review. It allocates nothing: the analyst runs it
+# feeds borrow their robot slots up the line, as every robot claim does.
+#
+# BACKLOG-ITEM ONLY, deliberately. A station predicate matches exactly ONE
+# Job kind (StationPredicate.kind), and user-feedback v10 carries a
+# draft-design step too. Matching the step slug alone would drop the kind
+# boundary, so this first car holds backlog-item's and leaves
+# user-feedback's for a reviewed decision on how a station holds a second
+# kind (backlog c4ab4e11 build_blocker, 2026-11-27). page-audit declares no
+# draft-design step.
+#
+# Its queue is the default discipline, priority then age, over the open
+# backlog items whose `draft-design` step is ready or being drafted.
+# To change this station, bump `version`; `id` never changes.
+# ---------------------------------------------------------------------------
+
+[[station]]
+name = "drafting"
+version = 1
+status = "active"
+title = "Drafting — items waiting for their design to be drafted"
+kind = "group"
+discipline = ["priority", "age"]
+id = "c087d294-20de-4811-904a-d41375b7f615"
+parent = "cc856b32-3667-4e70-b6cd-667f6fe89007"
+mode = "standing"
+
+[station.predicate]
+kind = "backlog-item"
+status = "open"
+
+[station.predicate.step]
+slug = "draft-design"
+status_in = ["ready", "active"]

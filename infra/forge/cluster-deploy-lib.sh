@@ -184,15 +184,77 @@ deposit_config_source() {
     mv "$tmp" "$output"
 }
 
+# moving_pulls_if_absent FILE...
+#   Print `FILE: IMAGE` for every container that declares
+#   `imagePullPolicy: IfNotPresent` over a MOVING reference — untagged or
+#   `:latest`, the two the API server itself defaults to `Always`.
+#   Nothing printed = every such container names a tag or digest a node
+#   can answer from its own store without running a stale build.
+#
+#   WHY (review f2dbaa66 of car 507392c5, backlog dafb35b4). IfNotPresent
+#   is right on an immutable reference and wrong on a moving one: a node
+#   holding an older `:latest` runs it and never asks the registry. The
+#   conductor declared IfNotPresent over its committed `:latest`
+#   placeholder on the promise that the converge always rewrites the
+#   tag, and the stamp-less arm below (first converge, a recovered host)
+#   does not. One manifest's promise is not a mechanism; this is.
+#
+#   Read per container, by indentation: a `- ` item opens a block, and
+#   `image:` / `imagePullPolicy:` count only at that block's own key
+#   depth, in either order, so a sibling's or a nested list's keys are
+#   never attributed to it. Comments and blank lines are skipped.
+moving_pulls_if_absent() {
+    awk -v q="'" '
+    function judge(i,   img, n, seg) {
+        if (pol[i] != "IfNotPresent" || ref[i] == "") return
+        img = ref[i]
+        if (img ~ /@sha256:/) return
+        n = split(img, seg, "/")
+        if (seg[n] !~ /:/ || seg[n] ~ /:latest$/) print file ": " img
+    }
+    function close_above(d) { while (top > 0 && depth[top] > d) { judge(top); top-- } }
+    function key(d, s,   k, v) {
+        if (top == 0 || depth[top] != d) return
+        if (!match(s, /^[A-Za-z][A-Za-z0-9_]*:/)) return
+        k = substr(s, 1, RLENGTH - 1); v = substr(s, RLENGTH + 1)
+        sub(/[ \t]+#.*$/, "", v); gsub(/^[ \t]+/, "", v); gsub(/[ \t]+$/, "", v)
+        gsub(/"/, "", v); gsub(q, "", v)
+        if (k == "image") ref[top] = v
+        else if (k == "imagePullPolicy") pol[top] = v
+    }
+    FNR == 1 { close_above(-1); file = FILENAME }
+    /^[ \t]*#/ || /^[ \t]*$/ { next }
+    /^---/ { close_above(-1); next }
+    {
+        match($0, /^ */); d = RLENGTH; s = substr($0, d + 1)
+        close_above(d)
+        if (s == "-" || substr(s, 1, 2) == "- ") {
+            top++; depth[top] = d + 2; ref[top] = ""; pol[top] = ""
+            key(d + 2, substr(s, 3))
+        } else {
+            key(d, s)
+        }
+    }
+    END { close_above(-1) }
+    ' "$@"
+}
+
 # manifests_with_image SRC_DIR DST_DIR REGISTRY TAG
 #   Copy the manifests, rewriting the boss image tag to TAG so the
 #   apply carries the build that is already converged. TAG "none"
-#   (first ever converge) leaves the files untouched.
+#   (first ever converge, or a host whose stamp is gone) leaves the
+#   files untouched — so a committed placeholder is what that apply
+#   runs, and the refusal below is what keeps it immutable.
 #
 #   REFUSES, before it copies anything, a directory it could only partly
 #   apply: a converge that applies 20 of 21 manifests and exits 0 claims
 #   a convergence it did not perform. Refusing is self-clearing (rename
 #   the file to `.yaml`) and loud, where the old behaviour was silent.
+#
+#   REFUSES, after the rewrite and before any apply, a staged container
+#   that would pull a moving tag only if absent (moving_pulls_if_absent),
+#   on BOTH arms, and removes what it staged: the runner is `set -e`, so
+#   the converge stops with nothing applied and no stamp written.
 manifests_with_image() {
     local src="$1" dst="$2" registry="$3" tag="$4" ignored
     ignored=$(manifests_the_converge_ignores "$src")
@@ -205,11 +267,21 @@ manifests_with_image() {
     fi
     mkdir -p "$dst"
     cp "$src"/*.yaml "$dst"/ || return 1
-    [ "$tag" = "none" ] && return 0
-    local f
-    for f in "$dst"/*.yaml; do
-        sed -i -E "s#(image: ${registry}):[A-Za-z0-9._-]+#\1:${tag}#g" "$f"
-    done
+    local f moving
+    if [ "$tag" != "none" ]; then
+        for f in "$dst"/*.yaml; do
+            sed -i -E "s#(image: ${registry}):[A-Za-z0-9._-]+#\1:${tag}#g" "$f"
+        done
+    fi
+    moving=$(moving_pulls_if_absent "$dst"/*.yaml) || return 1
+    if [ -n "$moving" ]; then
+        echo "cluster-deploy-runner: REFUSING to stage $src with stamp $tag — these containers declare imagePullPolicy: IfNotPresent over a moving tag, so a node holding an older build under it would run that build without asking the registry:" >&2
+        printf '%s\n' "$moving" | sed 's/^/  /' >&2
+        echo "  Name an immutable build (a short-sha tag or @sha256 digest), or drop the policy so the API server defaults it to Always." >&2
+        echo "  Nothing was staged: the converge applies nothing and writes no stamp." >&2
+        for f in "$src"/*.yaml; do rm -f "$dst/${f##*/}"; done
+        return 1
+    fi
 }
 
 # image_boots DOCKER IMAGE
@@ -898,12 +970,28 @@ _tenant_url_from_remote() {
     printf '%s\n' "$1" | sed -E "s#[^/:]+/[^/]+(\.git)?/?\$#$2.git#"
 }
 # tenant_repo_url REPO TENANT_REPO — the URL for TENANT_REPO, derived
-#   from REPO's forgejo remote; rc 2 (nothing printed) when REPO has no
-#   such remote — CANNOT DERIVE, never a guess.
+#   from REPO's forgejo remote. On failure stdout is empty and stderr
+#   names the reason. Returns 2 for a missing remote and 1 for an unreadable
+#   or empty URL. Git's output may carry credentials, so report its status
+#   without copying stderr (backlog 13a886fc).
 tenant_repo_url() {
-    local url
-    url=$(git -C "$1" remote get-url forgejo 2>/dev/null) || return 2
-    [ -n "$url" ] || return 2
+    local url rc=0
+    url=$(git -C "$1" remote get-url forgejo 2>/dev/null) || rc=$?
+    case "$rc" in
+        0) ;;
+        2)
+            printf 'tenant_repo_url: checkout has no forgejo remote\n' >&2
+            return 2
+            ;;
+        *)
+            printf 'tenant_repo_url: git could not read the forgejo remote (exit %s)\n' "$rc" >&2
+            return 1
+            ;;
+    esac
+    if [ -z "$url" ]; then
+        printf 'tenant_repo_url: the forgejo remote has an empty URL\n' >&2
+        return 1
+    fi
     _tenant_url_from_remote "$url" "$2"
 }
 # redact_url — a filter: the userinfo of every URL on stdin replaced by

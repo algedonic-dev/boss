@@ -8,6 +8,7 @@
 
 import { expect, test, type Page, type Route } from './_test';
 import { servePeopleRows } from './_smokeMocks';
+import { assignmentPage } from './_assignmentPage';
 
 const EMP = { id: 'emp-david', name: 'David', email: 'd@a', role: 'platform-admin',
   department: 'it', hire_date: '2023-01-01', status: 'active', location: 'loc-hq',
@@ -31,11 +32,9 @@ async function mocks(page: Page, drained: { yes: boolean }) {
   await page.route(/\/api\/session$/, (r) =>
     json(r, { username: 'david', employee_id: 'emp-david', role: 'platform-admin' }));
   await page.route(/\/api\/jobs\/assignments/, (r) =>
-    json(r, {
-      data: drained.yes
+    json(r, assignmentPage(r.request().url(), drained.yes
         ? [grab('b', 'ship-a-change')]
-        : [grab('a', 'approval'), grab('b', 'ship-a-change')],
-    }));
+        : [grab('a', 'approval'), grab('b', 'ship-a-change')])));
   await page.route(/\/claim$/, (r) => {
     drained.yes = true;
     return json(r, {});
@@ -45,7 +44,7 @@ async function mocks(page: Page, drained: { yes: boolean }) {
 test('draining the filtered protocol leaves the way out standing', async ({ page }) => {
   const drained = { yes: false };
   await mocks(page, drained);
-  await page.goto('/');
+  await page.goto('/me');
 
   // Filter to approval: only its packet stays on the board.
   await page.getByRole('button', { name: 'approval (1)' }).click();

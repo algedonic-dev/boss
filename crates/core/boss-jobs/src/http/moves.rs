@@ -133,12 +133,11 @@ pub(super) async fn yard_moves<R: JobsRepository + 'static, B: EventBus + 'stati
             feed.store.since(q.since.unwrap_or(0), limit).await?,
             feed.store.latest_seq().await?,
             feed.store.crossings(since).await?,
-            feed.store.correction_entries().await?,
-            feed.store.correction_conservation(since).await?,
+            feed.store.history(since).await?,
         ))
     };
     match read.await {
-        Ok((moves, latest_seq, crossings, corrections, history)) => {
+        Ok((moves, latest_seq, crossings, history)) => {
             let dispositions: Vec<_> = moves
                 .iter()
                 .map(|row| {
@@ -146,18 +145,12 @@ pub(super) async fn yard_moves<R: JobsRepository + 'static, B: EventBus + 'stati
                     // (backlog 3976779c): a row another mover wrote is its
                     // own status, never `active`.
                     use crate::moves::Disposition;
-                    let status = match Disposition::of(&corrections, row) {
-                        Disposition::Superseded(id) => {
-                            serde_json::json!({"status":"superseded","correction_id":id})
-                        }
+                    let status = match Disposition::of(row) {
                         Disposition::SupersededMover(version) => serde_json::json!({
                             "status": "superseded-mover",
                             "mover_version": version,
                         }),
                         Disposition::Active => serde_json::json!({"status":"active"}),
-                        Disposition::Unknown(why) => {
-                            serde_json::json!({"status":"unknown","why":why})
-                        }
                     };
                     serde_json::json!({"original_seq":row.seq,"disposition":status})
                 })
@@ -174,7 +167,6 @@ pub(super) async fn yard_moves<R: JobsRepository + 'static, B: EventBus + 'stati
             Json(serde_json::json!({
                 "moves": moves,
                 "latest_seq": latest_seq,
-                "corrections": corrections,
                 "dispositions": dispositions,
                 "history": history,
                 "window_hours": window_hours,

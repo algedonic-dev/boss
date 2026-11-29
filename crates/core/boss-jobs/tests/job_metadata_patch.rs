@@ -80,6 +80,43 @@ fn allow_update() -> Arc<dyn PolicyClient> {
 }
 
 #[tokio::test]
+async fn scratch_cannot_acquire_a_durable_binding() {
+    let (app, jobs) = build_app(allow_update());
+    let user = filer("emp-1");
+    let job = job_with_metadata(
+        "00000000-0000-0000-0000-000000000092",
+        &user.id,
+        serde_json::json!({}),
+    );
+    jobs.create_job(&job).await.unwrap();
+    for binding in ["immutable_keys", "guarded_keys"] {
+        let command = serde_json::json!({
+            "contract_version": 2,
+            "idempotency_key": Uuid::new_v4(),
+            "expected": {"scratch.checkpoint": {"present": false}},
+            "patch": {"scratch.checkpoint": "pending"},
+            (binding): ["scratch.checkpoint"],
+        });
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/jobs/{}/metadata/conditional", job.id))
+                    .header("content-type", "application/json")
+                    .header("x-boss-user", serde_json::to_string(&user).unwrap())
+                    .body(Body::from(command.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("scratch.*"));
+    }
+}
+
+#[tokio::test]
 async fn a_conditional_command_commits_one_exact_original_receipt() {
     let (app, jobs) = build_app(Arc::new(
         FakePolicyClient::builder()

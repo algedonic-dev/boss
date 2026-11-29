@@ -13,23 +13,22 @@
 //! create event's actor. `boss job file` began stamping `opened_by` on
 //! the same day (item_source.rs), which covered one door of many: `boss
 //! ops`, the dispatcher's spawns, the web and every other caller of
-//! `POST /api/jobs` still filed without it.
+//! `POST /api/jobs` still filed without it. The CLI stopped supplying the
+//! key once admission could stamp the canonical actor (backlog 443eedc9).
 //!
 //! THE RULE. Admission stamps the key on every packet, whatever the door,
 //! from the same actor the `jobs.job.created` event names — so the packet
 //! and its log agree, and a rule reads back as the log spells it
-//! (`automation:rule:<name>`). The key is server-owned: a body naming a
-//! different filer is refused (it is claiming a filing it did not make;
-//! naming its own signer, as `boss job file` does, is admitted), the job
-//! PUT carries the stored value forward, and the metadata PATCH refuses
-//! the key.
+//! (`automation:rule:<name>`). Admission accepts an explicit value that
+//! matches the signed actor and refuses any other filer. The job PUT
+//! carries the stored value forward, and the metadata PATCH refuses the key.
 
 use boss_core::actor::ActorId;
 use serde_json::{Map, Value, json};
 
-/// The job-metadata key the filer is recorded under. The same key `boss
-/// job file` already wrote (`boss-cli` item_source.rs `OPENED_BY_KEY`),
-/// so the packets it filed read the same as every packet filed since.
+/// The job-metadata key admission stamps with the signed actor.
+/// The CLI omits this key from its filing request unless supplied in
+/// `--metadata`, which admission validates.
 pub const OPENED_BY_KEY: &str = "opened_by";
 
 /// The refusal the generic job metadata PATCH answers an `opened_by` key

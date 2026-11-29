@@ -619,9 +619,10 @@ async fn every_rotation_phase_kind_is_declared_in_event_kinds() {
     let mut expected: Vec<String> = RotationPhase::ALL
         .iter()
         .map(|p| p.event_kind().to_string())
-        .chain(std::iter::once(
+        .chain([
             boss_jobs::credentials::types::CREDENTIAL_DECLARED.to_string(),
-        ))
+            boss_jobs::credentials::types::CREDENTIAL_RETIRED.to_string(),
+        ])
         .collect();
     expected.sort();
     assert_eq!(declared, expected);
@@ -722,4 +723,162 @@ async fn a_consumer_naming_the_deleted_attach_door_is_corrected_in_place() {
     // Idempotent: a second run changes nothing.
     sqlx::raw_sql(&sql).execute(&db.pool).await.unwrap();
     assert_eq!(consumers("boss-machine-token").await, after);
+}
+
+/// Backlog eb88a82a: a retire through the port stamps `retired_at` and
+/// stages ONE `credential.retired` on the outbox in the same
+/// transaction; a second retire stages nothing; and after the
+/// projection is lost, the rebuild from `audit_log` reproduces the
+/// retirement at the fact's own instant — the replay the migration-era
+/// retirement could never have.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retire_lands_one_fact_and_a_rebuild_reproduces_it() {
+    use boss_jobs::credentials::rebuild::rebuild_credentials;
+    let db = TestDb::new().await;
+    let repo = declared(&db).await;
+    let s = stamp();
+    let done = repo
+        .retire("boss-credential-broker-root", "nothing reads it", &s)
+        .await
+        .unwrap();
+    assert!(done.recorded);
+    let retired_at = done.row.retired_at.expect("the row reads retired");
+    assert_eq!(
+        retired_at.timestamp_micros(),
+        s.timestamp.timestamp_micros(),
+        "the row and the fact share one instant"
+    );
+    let again = repo
+        .retire("boss-credential-broker-root", "again", &stamp())
+        .await
+        .unwrap();
+    assert!(!again.recorded);
+    assert_eq!(again.row.retired_at, Some(retired_at));
+    let facts: Vec<(String, serde_json::Value)> = sqlx::query_as(
+        "SELECT kind, payload FROM event_outbox WHERE kind = 'credential.retired' ORDER BY id",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(facts.len(), 1, "one fact per retirement, none for a re-ask");
+    assert_eq!(facts[0].1["credential_id"], "boss-credential-broker-root");
+    assert_eq!(facts[0].1["reason"], "nothing reads it");
+    assert!(matches!(
+        repo.retire("ghost", "x", &s).await,
+        Err(CredentialsError::UnknownCredential(id)) if id == "ghost"
+    ));
+    let live = repo.get("boss-dev-forge-token").await.unwrap().unwrap();
+    assert_eq!(live.retired_at, None, "only the named row is retired");
+
+    let before = repo.list().await.unwrap();
+    sqlx::query("INSERT INTO audit_log(event_id,timestamp,source,kind,payload) SELECT event_id,timestamp,source,kind,payload FROM event_outbox ORDER BY id").execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE event_outbox SET delivered_at=NOW()")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM credentials")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(rebuild_credentials(&db.pool).await.unwrap(), 3);
+    assert_eq!(
+        repo.list().await.unwrap(),
+        before,
+        "the rebuild reproduces it"
+    );
+    assert_eq!(
+        rebuild_credentials(&db.pool).await.unwrap(),
+        3,
+        "a second rebuild is identical"
+    );
+    assert_eq!(repo.list().await.unwrap(), before);
+}
+
+/// The seed door never revives a retired id: a declaration naming it
+/// keeps the row retired, leaves no `credential.declared`, and is
+/// named in the batch's `kept_retired`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declaration_naming_a_retired_id_keeps_it_retired() {
+    let db = TestDb::new().await;
+    let repo = declared(&db).await;
+    let s = stamp();
+    repo.retire("boss-dev-forge-token", "retired", &s)
+        .await
+        .unwrap();
+    let out = repo
+        .publish("acme", &declarations(), &seed_stamp())
+        .await
+        .unwrap();
+    assert_eq!((out.received, out.inserted), (2, 0));
+    assert_eq!(out.kept_retired, vec!["boss-dev-forge-token".to_string()]);
+    let row = repo.get("boss-dev-forge-token").await.unwrap().unwrap();
+    assert_eq!(
+        row.retired_at.map(|t| t.timestamp_micros()),
+        Some(s.timestamp.timestamp_micros())
+    );
+    let declared: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM event_outbox WHERE kind='credential.declared'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(declared, 2, "the first declaration's two, nothing more");
+}
+
+/// The one retirement that predates the door: `dauld-github-token`,
+/// in the shape the live instance holds it (the 20260930234959 rewrite
+/// applied to a declared row), reads retired at 2026-09-30 after THE
+/// MIGRATION FILE runs — and a row whose notes say nothing of the kind
+/// stays live, and a second run changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dauld_row_reads_retired_after_the_migration() {
+    const RETIRED_BY_PROSE: &str =
+        "infra/postgres/schema/20260930234959-the-personal-github-token-is-retired.sql";
+    const MIGRATION: &str =
+        "infra/postgres/schema/20261121202353-a-retired-credential-has-a-retired-state.sql";
+    let read = |path: &str| {
+        std::fs::read_to_string(boss_testing::repo_root().join(path))
+            .unwrap_or_else(|e| panic!("read {path}: {e}"))
+    };
+    let db = TestDb::new().await;
+    for id in ["dauld-github-token", "a-live-token"] {
+        sqlx::query(
+            "INSERT INTO credentials (id, kind, issuer, principal, consumers, \
+             storage_location, rotation_policy, notes) \
+             VALUES ($1, 'github-fine-grained-pat', 'github', 'a person', \
+             '[{\"kind\":\"verb\",\"location\":\"boss publish\"}]'::jsonb, \
+             'a file on the forge host', 'on-demand', 'minted by hand')",
+        )
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    sqlx::raw_sql(&read(RETIRED_BY_PROSE))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let repo = PgCredentials::new(db.pool.clone());
+    assert_eq!(
+        repo.get("dauld-github-token")
+            .await
+            .unwrap()
+            .unwrap()
+            .retired_at,
+        None,
+        "before this car the retirement was prose only"
+    );
+    let sql = read(MIGRATION);
+    sqlx::raw_sql(&sql).execute(&db.pool).await.unwrap();
+    let dauld = repo.get("dauld-github-token").await.unwrap().unwrap();
+    assert_eq!(
+        dauld.retired_at.map(|t| t.to_rfc3339()),
+        Some("2026-09-30T00:00:00+00:00".to_string())
+    );
+    assert!(dauld.notes.starts_with("RETIRED 2026-09-30"));
+    assert_eq!(
+        repo.get("a-live-token").await.unwrap().unwrap().retired_at,
+        None
+    );
+    sqlx::raw_sql(&sql).execute(&db.pool).await.unwrap();
+    assert_eq!(repo.get("dauld-github-token").await.unwrap(), Some(dauld));
 }

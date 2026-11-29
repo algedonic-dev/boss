@@ -6,6 +6,110 @@ use std::process::{Command, Output};
 
 const READER: &str = "infra/gate-runner/test-targets.py";
 
+#[test]
+fn pin_artifact_qualification_is_exact_and_fails_closed() {
+    use serde_json::{Value, json};
+
+    let scratch = boss_testing::scratch_dir("pin-artifact-qualification");
+    let root = scratch.as_path();
+    let target_dir = root.join("target");
+    let capture = |package: &str, artifact: &str, fresh| {
+        json!({
+            "reason": "compiler-artifact",
+            "package_id": format!("path+file://{}/{package}#1.0.0", root.display()),
+            "target": {"name": "shared", "kind": ["test"], "src_path": root.join(package).join("tests/shared.rs")},
+            "profile": {"test": true},
+            "executable": target_dir.join("debug/deps").join(artifact),
+            "features": ["same-crate-local-feature"],
+            "fresh": fresh,
+        })
+    };
+    let a = capture("alpha", "shared-1111111111111111", false);
+    let b = capture("beta", "shared-2222222222222222", false);
+    let metadata = json!({
+        "workspace_root": root,
+        "target_directory": target_dir,
+        "workspace_members": [&a["package_id"], &b["package_id"]],
+        "packages": [
+            {"name": "alpha", "id": &a["package_id"], "targets": [&a["target"]]},
+            {"name": "beta", "id": &b["package_id"], "targets": [&b["target"]]},
+        ],
+    });
+    std::fs::write(root.join("metadata.json"), metadata.to_string()).unwrap();
+    // The actual gate catalog has separate rows for pins sharing a target.
+    std::fs::write(
+        root.join("catalog"),
+        "alpha test:shared pin_one\nalpha test:shared pin_two\nbeta test:shared pin_three\n",
+    )
+    .unwrap();
+    let write_capture = |name, mut records: Vec<Value>, success| {
+        records.push(json!({"reason": "build-finished", "success": success}));
+        let jsonl = records.iter().map(Value::to_string).collect::<Vec<_>>();
+        std::fs::write(root.join(name), jsonl.join("\n") + "\n").unwrap();
+    };
+    write_capture("grouped.jsonl", vec![a.clone(), b.clone()], true);
+    let mut a_fresh = a.clone();
+    a_fresh["fresh"] = json!(true);
+    let mut b_fresh = b.clone();
+    b_fresh["fresh"] = json!(true);
+    write_capture("alpha.jsonl", vec![a_fresh.clone()], true);
+    write_capture("beta.jsonl", vec![b_fresh.clone()], true);
+    let run = || {
+        let out = Command::new("python3")
+            .args(["-I", "-B"])
+            .arg(repo_root().join("infra/gate-runner/qualify-pin-artifacts.py"))
+            .args([
+                "catalog",
+                "metadata.json",
+                "grouped.jsonl",
+                "alpha=alpha.jsonl",
+                "beta=beta.jsonl",
+            ])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        let data: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|err| panic!("{err}: {}", String::from_utf8_lossy(&out.stderr)));
+        (out.status.code().unwrap(), data)
+    };
+    let (code, qualified) = run();
+    assert_eq!(code, 0, "{qualified}");
+    assert_eq!(qualified["state"], "reused");
+    assert_eq!(qualified["targets"].as_array().unwrap().len(), 2);
+
+    let changed = capture("alpha", "shared-3333333333333333", true);
+    let new_build = capture("alpha", "shared-1111111111111111", false);
+    for (records, success, state, cause) in [
+        (vec![changed], true, "not-reused", "executable-changed"),
+        (vec![new_build], true, "not-reused", "not-fresh"),
+        (vec![], true, "unavailable", "missing"),
+        (
+            vec![a_fresh.clone(), a_fresh.clone()],
+            true,
+            "unavailable",
+            "duplicate",
+        ),
+        (
+            vec![a_fresh.clone(), b_fresh],
+            true,
+            "unavailable",
+            "unexpected",
+        ),
+        (
+            vec![a_fresh],
+            false,
+            "unavailable",
+            "did not finish successfully",
+        ),
+    ] {
+        write_capture("alpha.jsonl", records, success);
+        let (code, report) = run();
+        assert_ne!(code, 0, "{report}");
+        assert_eq!(report["state"], state);
+        assert!(report.to_string().contains(cause), "{report}");
+    }
+}
+
 fn read_membership(root: &std::path::Path) -> Output {
     Command::new("python3")
         .arg(repo_root().join(READER))

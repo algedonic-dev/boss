@@ -115,8 +115,11 @@ pub(crate) fn read_areas(repo: &Path) -> Result<Vec<Area>> {
 // invariants from the worktree a builder stands in, and want exactly it.
 
 /// The variable naming a checkout to read the list from when the verb
-/// is not run inside one. The pod's `boss` shim sets it to the checkout
-/// the shim belongs to (infra/dev/boss), unless the caller already did.
+/// is not run inside one. With dev isolation on, the published door
+/// (infra/dev/control-tools.py) sets it to its own generation, which
+/// ships the list, and never passes on the caller's (backlog 05e0bccd);
+/// without isolation, the pod's `boss` shim sets it to the checkout the
+/// shim belongs to (infra/dev/boss), unless the caller already did.
 pub(crate) const TREE_ENV: &str = "BOSS_TREE";
 
 /// The checkout this binary was compiled from — the last place looked.
@@ -189,7 +192,10 @@ pub(crate) fn locate(places: &[Place]) -> Result<PathBuf> {
     }
     anyhow::bail!(
         "REFUSED — no {REGISTRY} to read the trust areas from. Looked in, in order:\n{}\n  \
-         Run the verb from a checkout, or name one: {TREE_ENV}=<checkout> boss …",
+         Run the verb from a checkout. With dev isolation on, the published door sets \
+         ${TREE_ENV} to its own generation — never the caller's — so a miss there means that \
+         generation ships no {REGISTRY} (backlog 05e0bccd); without dev isolation, name one: \
+         {TREE_ENV}=<checkout> boss …",
         misses.join("\n")
     )
 }
@@ -427,6 +433,76 @@ pub(crate) fn gate_refusal(hold: Option<&str>, marked: &[(&str, String, Mark)]) 
     ))
 }
 
+/// A BUNDLE NEVER MIXES TRUST AREAS (backlog c6e4d75e, David
+/// 2026-11-26): "A trust-boundary item may only share a car with items
+/// in the SAME trust area (the bundle is held and reviewed adversarially
+/// as a whole). The trust-area check takes the union of the members'
+/// areas." `members` is every item the car names, with its flag;
+/// `marked` is every mark the gate read. `None` when there is nothing to
+/// refuse.
+///
+/// THE UNION COUNTS TWO NON-AREAS AS AREAS OF THEIR OWN: an unmarked
+/// member, and a mark that names no area. An unmarked item beside a
+/// marked one would ride the bundle's adversarial review judged against
+/// a boundary its change does not cross, or cross a different one
+/// nobody named; a mark with no area cannot be shown to be the same
+/// area. Either is one `boss mark` from passing, if its change crosses
+/// the boundary — and a split car if it does not. A car of one item is
+/// no bundle: its mark is the hold [`gate_refusal`] already enforces.
+pub(crate) fn bundle_area_refusal(
+    members: &[(&str, &str)],
+    marked: &[(&str, String, Mark)],
+) -> Option<String> {
+    let mut ids: Vec<&str> = members.iter().map(|(_, id)| *id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.len() < 2 || marked.is_empty() {
+        return None;
+    }
+    let area_of = |m: &Mark| match m.area.as_deref() {
+        Some(a) => a.to_string(),
+        None => "(no area recorded)".to_string(),
+    };
+    // One line per member, and one for a mark read off a packet that is
+    // not a member (the design a `--park-design` car builds).
+    let mut lines: Vec<(String, String)> = members
+        .iter()
+        .map(|(flag, id)| {
+            let area = marked
+                .iter()
+                .find(|(_, mid, _)| mid == id)
+                .map_or_else(|| "unmarked".to_string(), |(_, _, m)| area_of(m));
+            (format!("{flag} {id}"), area)
+        })
+        .collect();
+    lines.extend(
+        marked
+            .iter()
+            .filter(|(_, mid, _)| !members.iter().any(|(_, id)| id == mid))
+            .map(|(flag, mid, m)| (format!("{flag} {mid}"), area_of(m))),
+    );
+    let union: std::collections::BTreeSet<&str> =
+        lines.iter().map(|(_, area)| area.as_str()).collect();
+    if union.len() == 1 && marked.iter().all(|(_, _, m)| m.area.is_some()) {
+        return None;
+    }
+    let rows: Vec<String> = lines
+        .iter()
+        .map(|(named, area)| format!("  {named} — {area}"))
+        .collect();
+    Some(format!(
+        "boss gate: REFUSED — this car carries {} items and they are not in one trust area \
+         ({}):\n{}\n  A trust-boundary item shares a car only with items marked in the SAME \
+         area, because the bundle is held and reviewed adversarially as ONE (backlog \
+         c6e4d75e). Split the car — gate each area's items as a car of their own — or, if an \
+         unmarked item's change crosses the same boundary, mark it first: `boss mark <item> \
+         --trust-boundary <area> --trust-reason '<why>'`, an area {REGISTRY} lists.",
+        ids.len(),
+        union.into_iter().collect::<Vec<_>>().join(", "),
+        rows.join("\n"),
+    ))
+}
+
 /// `boss gate`'s OTHER refusal: a `--hold` that neither rule requires —
 /// option A (backlog bd331d38; David, 2026-10-09: "Go with option A for
 /// the review hold").
@@ -587,6 +663,16 @@ mod tests {
         ] {
             assert!(err.contains(must), "the refusal must name {must}: {err}");
         }
+        // Its advice must be true where the verb is refused most: with
+        // dev isolation on, the published door hands the CLI its own
+        // generation as the tree and drops a caller's, so "name one"
+        // alone sent analysts to a fix that cannot work (05e0bccd).
+        assert!(
+            err.contains("the published door")
+                && err.contains("never the caller's")
+                && err.contains("without dev isolation"),
+            "the refusal must say where naming a tree works and where it does not: {err}"
+        );
         let err = locate(&places(&cwd, Some("".into()), &built))
             .expect_err("empty is unset")
             .to_string();
@@ -778,6 +864,98 @@ mod tests {
         assert!(why.contains(KEY), "how to lift a wrong mark: {why}");
         assert_eq!(gate_refusal(Some("adversarial review"), &named), None);
         assert_eq!(gate_refusal(None, &[]), None);
+    }
+
+    /// THE PACKET (backlog c6e4d75e): a trust-boundary item shares a car
+    /// only with items marked in the SAME area, judged on the union of the
+    /// members' areas, where "unmarked" and "a mark naming no area" are
+    /// each an area of their own — the bundle is held and reviewed
+    /// adversarially as ONE, and a member outside its area would ride that
+    /// review unjudged against its own boundary.
+    #[test]
+    fn a_trust_boundary_item_shares_a_car_only_within_its_own_area() {
+        const OTHER: &str = "5994de6d-0000-4000-8000-000000000001";
+        const THIRD: &str = "cab50f4c-0000-4000-8000-000000000002";
+        let area = |a: Option<&str>| Mark {
+            area: a.map(str::to_string),
+            reason: Some("crosses it".into()),
+        };
+        let members = [
+            ("--park-backlog-item", ITEM),
+            ("--park-also-answers", OTHER),
+        ];
+        // Nothing marked: no trust boundary to keep, whatever the size.
+        assert_eq!(bundle_area_refusal(&members, &[]), None);
+        // Every member in one area: the bundle is that area's, held whole.
+        let same = vec![
+            (
+                "--park-backlog-item",
+                ITEM.to_string(),
+                area(Some("credentials")),
+            ),
+            (
+                "--park-also-answers",
+                OTHER.to_string(),
+                area(Some("credentials")),
+            ),
+        ];
+        assert_eq!(bundle_area_refusal(&members, &same), None);
+        // A car of ONE item is no bundle, marked or not.
+        assert_eq!(bundle_area_refusal(&members[..1], &same[..1]), None);
+
+        // Two areas: refused, naming each member and its area.
+        let mixed = vec![
+            (
+                "--park-backlog-item",
+                ITEM.to_string(),
+                area(Some("credentials")),
+            ),
+            (
+                "--park-also-answers",
+                OTHER.to_string(),
+                area(Some("policy")),
+            ),
+        ];
+        let why = bundle_area_refusal(&members, &mixed).expect("two areas refused");
+        assert!(why.contains("REFUSED"), "{why}");
+        assert!(
+            why.contains(ITEM) && why.contains("credentials"),
+            "names the first member and its area: {why}"
+        );
+        assert!(
+            why.contains(OTHER) && why.contains("policy"),
+            "names the second member and its area: {why}"
+        );
+        assert!(why.contains("c6e4d75e"), "{why}");
+
+        // A marked member beside an unmarked one: the union holds an area
+        // and no area, so it is two, and the unmarked member is named.
+        let three = [
+            ("--park-backlog-item", ITEM),
+            ("--park-also-answers", OTHER),
+            ("--park-also-answers", THIRD),
+        ];
+        let why = bundle_area_refusal(&three, &same).expect("an unmarked member refused");
+        assert!(why.contains(THIRD) && why.contains("unmarked"), "{why}");
+        assert!(
+            why.contains("boss mark"),
+            "the door that puts it in the area, if its change crosses it: {why}"
+        );
+
+        // A mark that names no area cannot be shown to be the same area.
+        let blind = vec![
+            (
+                "--park-backlog-item",
+                ITEM.to_string(),
+                area(Some("credentials")),
+            ),
+            ("--park-also-answers", OTHER.to_string(), area(None)),
+        ];
+        let why = bundle_area_refusal(&members, &blind).expect("an arealess mark refused");
+        assert!(
+            why.contains(OTHER) && why.contains("no area recorded"),
+            "{why}"
+        );
     }
 
     #[test]

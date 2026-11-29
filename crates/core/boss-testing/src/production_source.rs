@@ -136,6 +136,104 @@ pub fn without_comments(source: &str) -> String {
     out
 }
 
+/// The files among `files` that are whole-file test modules: declared
+/// `mod <name>;` under `#[cfg(test)]` by the file that is their parent,
+/// or declared bare by a file that is one itself, so a submodule of a
+/// test module is test code end to end (backlog 8a2b216a gap 1).
+///
+/// WHY. [`production_text`] blanks a `#[cfg(test)]` ITEM, and a
+/// `#[cfg(test)] mod tests;` is an item in the parent — the file it
+/// pulls in carries no attribute of its own, so a scan reading that file
+/// alone read it as production (it reddened gate f838420a on a test that
+/// set the machine-token header by hand). The fact sits in the parent,
+/// so this reads it there, as `infra/lint/lib/test-file.sh` does for the
+/// shell lints — over the parsed file, not a line grammar.
+///
+/// Rust's own resolution: a crate root (`lib.rs`, `main.rs`, a file
+/// directly under `bin/`) or a `mod.rs` declares its modules beside
+/// itself, any other `<dir>/<stem>.rs` in `<dir>/<stem>/`, each as
+/// `<name>.rs` or `<name>/mod.rs`; a `#[path]` is read from the parent's
+/// directory. Top-level declarations only: one inside an inline module
+/// is the inline module's region, which [`production_text`] already
+/// blanks when that module is `#[cfg(test)]`. A file that does not parse
+/// declares nothing here — the scan that reads it says so itself.
+pub fn whole_file_test_modules(
+    files: &[std::path::PathBuf],
+) -> std::collections::BTreeSet<std::path::PathBuf> {
+    let declared: Vec<(&std::path::PathBuf, Vec<std::path::PathBuf>, bool)> = files
+        .iter()
+        .flat_map(|file| {
+            declarations(file)
+                .into_iter()
+                .map(move |(children, gated)| (file, children, gated))
+        })
+        .collect();
+    let mut test = std::collections::BTreeSet::new();
+    loop {
+        let before = test.len();
+        for (parent, children, gated) in &declared {
+            if *gated || test.contains(*parent) {
+                test.extend(children.iter().filter(|c| c.is_file()).cloned());
+            }
+        }
+        if test.len() == before {
+            return test;
+        }
+    }
+}
+
+/// Each top-level `mod <name>;` in `file`: the paths it may resolve to,
+/// and whether it is declared under `#[cfg(test)]`.
+fn declarations(file: &std::path::Path) -> Vec<(Vec<std::path::PathBuf>, bool)> {
+    let Some(parsed) = std::fs::read_to_string(file)
+        .ok()
+        .and_then(|src| syn::parse_file(&src).ok())
+    else {
+        return Vec::new();
+    };
+    let Some(dir) = file.parent() else {
+        return Vec::new();
+    };
+    let name = |p: &std::path::Path| p.file_name().and_then(|n| n.to_str()).map(str::to_string);
+    let owns_dir = matches!(name(file).as_deref(), Some("lib.rs" | "main.rs" | "mod.rs"))
+        || name(dir).as_deref() == Some("bin");
+    let base = match file.file_stem() {
+        Some(stem) if !owns_dir => dir.join(stem),
+        _ => dir.to_path_buf(),
+    };
+    parsed
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            syn::Item::Mod(m) if m.content.is_none() => Some(m),
+            _ => None,
+        })
+        .map(|m| {
+            let at = m.attrs.iter().find_map(|a| match &a.meta {
+                syn::Meta::NameValue(nv) if nv.path.is_ident("path") => match &nv.value {
+                    syn::Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Str(s),
+                        ..
+                    }) => Some(dir.join(s.value())),
+                    _ => None,
+                },
+                _ => None,
+            });
+            let module = m.ident.to_string();
+            let children = at.map_or_else(
+                || {
+                    vec![
+                        base.join(format!("{module}.rs")),
+                        base.join(&module).join("mod.rs"),
+                    ]
+                },
+                |p| vec![p],
+            );
+            (children, crate::leaked_policy::has_cfg_test(&m.attrs))
+        })
+        .collect()
+}
+
 struct TestItems {
     /// 1-based inclusive line ranges of the test items found.
     ranges: Vec<(usize, usize)>,

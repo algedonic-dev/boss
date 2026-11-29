@@ -33,6 +33,19 @@ use std::process::{Command, Output};
 
 const SCRIPT: &str = "infra/forge/node-converge.sh";
 
+#[test]
+fn saved_install_disk_observation_refuses_an_unproved_match() {
+    let result = Command::new("python3")
+        .arg(repo_root().join("infra/forge/tests/install-disk-observation-test.py"))
+        .output()
+        .expect("the install disk observation fixture runs");
+    assert!(
+        result.status.success(),
+        "install disk observation fixture: {}",
+        text(&result)
+    );
+}
+
 /// The stand-in behind both doors. State under $STUB_STATE: `ip-<node>`
 /// its InternalIP, `cp-<node>` a control-plane label, `mc-<ip>.yaml` the
 /// live machine config `get machineconfig` answers, `dry1-<ip>` /
@@ -1230,6 +1243,125 @@ fn a_partly_live_node_narrows_before_any_dry_run_of_the_whole_declaration() {
     let hits = effect_lines(&out);
     assert_eq!(hits.len(), 1, "one effect line: {out}");
     assert!(hits[0].contains("the 2 entries it applied"), "{hits:?}");
+}
+
+/// A NULL INSTALL SELECTOR NEVER REACHES THE WHOLE-DECLARATION DRY RUN
+/// (review 5948916a). On a fresh node every declared entry reads ABSENT,
+/// so the plan dry-runs the WHOLE canonical declaration, null selector
+/// and all. The class door is what keeps a declared `diskSelector:` null
+/// out of that patch, beside an admitted image-GC pair or not: it names
+/// the selector and opens no door. Control on the same node: the exact
+/// model beside the same pair passes the door and its whole declaration
+/// is dry-run, so the refusal is the null's, not the fixture's.
+#[test]
+fn review_5948916a_a_null_install_selector_is_refused_before_the_whole_declaration_dry_run() {
+    let n = Node::new("rv5948916a-null-selector");
+    // DECL's image-GC pair, beside the selector under one `machine:`.
+    let gc = "  kubelet:\n    extraConfig:\n      imageGCHighThresholdPercent: 50\n      imageGCLowThresholdPercent: 40\n";
+    let sha = n.declare(
+        "w-1",
+        &format!(
+            "machine:\n  install:\n    diskSelector:\n      model: Samsung SSD 980 PRO 1TB\n{gc}"
+        ),
+    );
+    let (plan, _) = n.plan("w-1", &sha);
+    assert!(
+        !plan.contains("narrowed")
+            && plan.contains("ABSENT     machine.install.diskSelector.model"),
+        "control: the exact model rides the whole declaration:\n{plan}"
+    );
+    let whole = whole_declaration(&n);
+    assert_eq!(
+        n.read_state("dry-patches"),
+        format!("{whole}\n=====\n{whole}\n=====\n"),
+        "control: the whole declaration's two dry runs"
+    );
+
+    let n = Node::new("rv5948916a-null-selector-refused");
+    let sha = n.declare(
+        "w-1",
+        &format!("machine:\n  install:\n    diskSelector:\n{gc}"),
+    );
+    let o = n.run(&["--plan", "w-1", &sha], &[]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(78), "{out}");
+    assert!(
+        out.contains("machine.install.diskSelector"),
+        "names the null selector: {out}"
+    );
+    assert!(n.argv().is_empty(), "no door opened for it: {}", n.argv());
+    assert!(
+        n.read_state("dry-patches").is_empty(),
+        "nothing was dry-run: {}",
+        n.read_state("dry-patches")
+    );
+}
+
+/// A RETAINED LIVE SELECTOR FIELD BLOCKS THE PLAN (review d97c162a,
+/// finding 1). Talos selects the install disk by every field its
+/// diskSelector carries, so with a live `size: 2TB` the declared model
+/// alone is not what an install would select by. Narrowing to the
+/// entries ABSENT live would add the model BESIDE the size, or apply the
+/// image-GC pair past it, and the read-back would have called the node
+/// converged. The extra field reads DRIFT, so the plan refuses before
+/// any dry run, naming it, and the live selector is left as found for
+/// an explicit repair. Control on the same declaration: the exact live
+/// model narrows to the GC pair and the plan renders.
+#[test]
+fn review_d97c162a_an_extra_live_install_selector_field_refuses_the_plan() {
+    let gc = "  kubelet:\n    extraConfig:\n      imageGCHighThresholdPercent: 50\n      imageGCLowThresholdPercent: 40\n";
+    let decl = format!(
+        "machine:\n  install:\n    diskSelector:\n      model: Samsung SSD 980 PRO 1TB\n{gc}"
+    );
+    // w-1 live with an install section whose selector holds `fields`.
+    let live = |fields: &str| -> String {
+        let base = live_config("w-1", "");
+        assert_eq!(base.matches("        network:\n").count(), 1, "{base}");
+        base.replace(
+            "        network:\n",
+            &format!(
+                "        install:\n            disk: /dev/nvme0n1\n            diskSelector:\n{fields}        network:\n"
+            ),
+        )
+    };
+    let model = "                model: Samsung SSD 980 PRO 1TB\n";
+
+    let n = Node::new("rvd97c162a-exact-selector");
+    let sha = n.declare("w-1", &decl);
+    n.state("mc-10.20.0.14.yaml", &live(model));
+    dry_for(&n, "gc", GC_ONLY, &dry_run(NO_REBOOT, GC_DIFF), None);
+    whole_declaration_refused(&n);
+    let (plan, _) = n.plan("w-1", &sha);
+    assert!(
+        plan.contains("MATCH      machine.install.diskSelector.model") && plan.contains("narrowed"),
+        "control: the exact model narrows to the GC pair:\n{plan}"
+    );
+
+    for (case, fields) in [
+        (
+            "model-and-size",
+            format!("{model}                size: 2TB\n"),
+        ),
+        ("size-only", "                size: 2TB\n".to_string()),
+    ] {
+        let n = Node::new(&format!("rvd97c162a-{case}"));
+        let sha = n.declare("w-1", &decl);
+        n.state("mc-10.20.0.14.yaml", &live(&fields));
+        dry_for(&n, "gc", GC_ONLY, &dry_run(NO_REBOOT, GC_DIFF), None);
+        let o = n.run(&["--plan", "w-1", &sha], &[]);
+        let out = text(&o);
+        assert_eq!(o.status.code(), Some(78), "{case}: {out}");
+        assert!(
+            out.contains("DRIFT machine.install.diskSelector.size"),
+            "{case}: names the extra live field: {out}"
+        );
+        assert!(
+            n.read_state("dry-patches").is_empty(),
+            "{case}: nothing was dry-run: {}",
+            n.read_state("dry-patches")
+        );
+        assert!(!n.has("applied-10.20.0.14"), "{case}: nothing applied");
+    }
 }
 
 #[test]

@@ -7,7 +7,9 @@
 //! - GET    /api/files            — list for a (target_kind, target_id)
 //! - GET    /api/files/{id}       — download bytes
 //! - DELETE /api/files/{id}       — soft-delete (event + row, bytes
-//!   GC'd later by the Session 3 sweep)
+//!   GC'd later by the Session 3 sweep); refused 409 on a pinned row
+//! - POST   /api/files/{id}/pin   — pin a file a packet references as
+//!   evidence (201 pinned now; 200 the first pin it already had)
 //!
 //! Per design Q4 (write-then-check): the upload streams + hashes the
 //! body first, then policy-checks, then writes the row + emits the
@@ -49,6 +51,18 @@ pub const LARGE_DOWNLOAD_THRESHOLD_BYTES: i64 = 8 * 1024 * 1024;
 /// constant (CLAUDE.md §9a). Raising it is an edit here; the verb
 /// follows.
 pub const UPLOAD_BODY_LIMIT_BYTES: usize = 2_097_152;
+
+/// How the 409 opens when an upload's bytes are already held under an
+/// attachment the upload may not reuse — another target's, or a detached
+/// one (`reuse_presented`): the table keeps one row per stored object.
+///
+/// A writer tells THIS refusal from every other by it (backlog 4f8783fb,
+/// review 17c64e1a B1): `boss job patch` then keeps that value inline
+/// rather than fail a write origin/main accepted. Spelled once, here,
+/// and read by the writer, so the two cannot drift (CLAUDE.md §9a).
+pub fn held_elsewhere_refusal(sha256: &str) -> String {
+    format!("duplicate object_key for sha256 {sha256}:")
+}
 
 /// TTL for a presigned GET URL on the large-file download path.
 /// Short — the URL leaks scope by construction; the requesting user
@@ -95,6 +109,7 @@ pub fn router(state: FilesApiState) -> Router {
             get(list).post(upload.layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT_BYTES))),
         )
         .route("/api/files/{id}", get(download).delete(soft_delete))
+        .route("/api/files/{id}/pin", post(pin))
         // Session 4 — large-file path. Both routes use `_`-prefixed
         // names so they can never collide with a Uuid that parses to
         // the same literal under /api/files/{id}.
@@ -173,6 +188,7 @@ fn err(e: FileError) -> Response {
         FileError::NotFound(s) => (StatusCode::NOT_FOUND, s).into_response(),
         FileError::Validation(s) => (StatusCode::BAD_REQUEST, s).into_response(),
         FileError::DuplicateObject(s) => (StatusCode::CONFLICT, s).into_response(),
+        FileError::Conflict(s) => (StatusCode::CONFLICT, s).into_response(),
         FileError::Repository(s) => (StatusCode::INTERNAL_SERVER_ERROR, s).into_response(),
         FileError::Storage(s) => (StatusCode::INTERNAL_SERVER_ERROR, s).into_response(),
         FileError::Unsupported(s) => (StatusCode::NOT_IMPLEMENTED, s).into_response(),
@@ -373,10 +389,10 @@ async fn reuse_presented(
         (
             StatusCode::CONFLICT,
             format!(
-                "duplicate object_key for sha256 {}: these bytes are already held by an \
-                 attachment this upload may not reuse — a reuse answers only a live attachment \
-                 on the target named, whose stored bytes verify",
-                presented.sha256
+                "{} these bytes are already held by an attachment this upload may not reuse — \
+                 a reuse answers only a live attachment on the target named, whose stored \
+                 bytes verify",
+                held_elsewhere_refusal(&presented.sha256)
             ),
         )
             .into_response()
@@ -731,6 +747,59 @@ async fn soft_delete(
     StatusCode::NO_CONTENT.into_response()
 }
 
+/// The reference a pin records: which packet's metadata names the
+/// bytes, and under which key.
+#[derive(Deserialize)]
+struct PinBody {
+    packet: String,
+    key: String,
+}
+
+/// Pin a file as evidence (design 6ab85352 car 3, backlog 4f8783fb).
+/// The writer that wrote a `$evidence` reference into a packet calls
+/// this after that write commits; the pin is signed by the caller and
+/// stamped by the clock. It asks READ on the file's own target — the
+/// answer carries the row — and UPDATE on the referencing packet, the
+/// Job whose evidence it is.
+async fn pin(
+    State(state): State<Arc<FilesApiState>>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<PinBody>,
+) -> Response {
+    let row = match state.repo.get(id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return (StatusCode::NOT_FOUND, "file not found").into_response(),
+        Err(e) => return err(e),
+    };
+    if let Err(resp) = check_policy(&state, &user, Access::Read, &row.target).await {
+        return resp;
+    }
+    let packet = ResourceRef {
+        kind: ResourceKind::Job,
+        id: body.packet.clone(),
+    };
+    if let Err(resp) = check_policy(&state, &user, Access::Update, &packet).await {
+        return resp;
+    }
+    let stamp = crate::events::event_stamp(&state.publisher).await;
+    let file_pin = crate::files::types::FilePin {
+        packet: body.packet,
+        key: body.key,
+        pinned_by: user.id.clone(),
+        pinned_at: stamp.timestamp,
+    };
+    match state.repo.pin(id, file_pin, &stamp).await {
+        Ok(crate::files::types::PinOutcome::Pinned(row)) => {
+            (StatusCode::CREATED, Json(row)).into_response()
+        }
+        Ok(crate::files::types::PinOutcome::AlreadyPinned(row)) => {
+            (StatusCode::OK, Json(row)).into_response()
+        }
+        Err(e) => err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! The upload door's body limit, measured against the router itself.
@@ -1056,6 +1125,91 @@ mod tests {
         let (status, body) = upload_as(&s.app, "agent-a", "job-1", "a.txt", BRIEF).await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert!(!body.contains(&original.id.to_string()), "{body}");
+    }
+
+    // ---- Evidence pins (design 6ab85352 car 3, backlog 4f8783fb) ----
+
+    fn pin_req(id: Uuid, actor: &str, body: serde_json::Value) -> Request<Body> {
+        Request::post(format!("/api/files/{id}/pin"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-boss-user", user_header(actor))
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    /// The writer that put a `$evidence` reference in a packet pins the
+    /// bytes through this door: 201 with the row carrying the pin, signed
+    /// by the caller; a retry answers 200 with the SAME first pin; and a
+    /// detach of the pinned row is then refused 409 naming the packet and
+    /// the key, with the row still listed on its target.
+    #[tokio::test]
+    async fn a_pin_through_the_door_holds_the_bytes_against_a_detach() {
+        let s = store();
+        let (_, body) = upload_as(&s.app, "agent-a", "job-1", "a.txt", BRIEF).await;
+        let original = row_of(&body);
+        let reference = serde_json::json!({"packet": "job-1", "key": "receipt"});
+
+        let (status, body) = send(&s.app, pin_req(original.id, "agent-w", reference.clone())).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let pinned = row_of(&body);
+        let pin = pinned.pin.clone().expect("the row carries its pin");
+        assert_eq!(
+            (pin.packet.as_str(), pin.key.as_str()),
+            ("job-1", "receipt")
+        );
+        assert_eq!(pin.pinned_by, "agent-w");
+
+        let retry = serde_json::json!({"packet": "job-2", "key": "other"});
+        let (status, body) = send(&s.app, pin_req(original.id, "agent-z", retry)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(row_of(&body), pinned, "the first pin is kept");
+
+        let del = Request::delete(format!("/api/files/{}", original.id))
+            .header("x-boss-user", user_header("agent-a"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = send(&s.app, del).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body.contains("job-1") && body.contains("receipt") && body.contains("pinned"),
+            "{body}"
+        );
+        let job_1 = ResourceRef {
+            kind: ResourceKind::Job,
+            id: "job-1".into(),
+        };
+        assert_eq!(s.repo.list_for(&job_1).await.unwrap(), vec![pinned]);
+    }
+
+    /// A pin naming no key is refused 400 and pins nothing; an unknown
+    /// file answers 404.
+    #[tokio::test]
+    async fn a_pin_without_its_reference_or_its_file_is_refused() {
+        let s = store();
+        let (_, body) = upload_as(&s.app, "agent-a", "job-1", "a.txt", BRIEF).await;
+        let original = row_of(&body);
+        let (status, body) = send(
+            &s.app,
+            pin_req(
+                original.id,
+                "agent-w",
+                serde_json::json!({"packet": "job-1", "key": ""}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(s.repo.get(original.id).await.unwrap().unwrap().pin, None);
+
+        let (status, body) = send(
+            &s.app,
+            pin_req(
+                Uuid::new_v4(),
+                "agent-w",
+                serde_json::json!({"packet": "job-1", "key": "k"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     }
 
     /// Allows every Update and denies every Read: a caller who may attach

@@ -1,0 +1,86 @@
+# ---------------------------------------------------------------------------
+# record-an-automation-tier — the platform owner's passkey approval of
+# recording one read tier on one held automation row (backlog fdc9901d,
+# design 308ccde1 Q1, David 2026-11-14).
+#
+# WHY IT EXISTS. An automation row's `access_tier` is read authority:
+# `recorded_reader` turns a recorded `auditor` into an Auditor caller.
+# Q1 decided that RECORDING one is a passkey act — approved on the
+# website with the owner's passkey over a plan naming the row, its old
+# tier and its new tier — while a REVOKE narrows and runs on the tier
+# door alone. Until this row the door, `POST /api/automations/{id}/tier`,
+# refused every record, because there was no approval for it to judge.
+#
+# THE PACKET IS THE APPROVAL, AND THE DOOR READS IT FROM THE RECORD. The
+# filer names the plan — `automation_id`, `old_tier` (`none`: a record
+# lands only on a row that records no tier), `new_tier` and `why` — and
+# `approve` carries those words, so the owner's passkey stamp, which
+# binds step_shape_hash(title, metadata), signs exactly them. The door
+# (`boss_jobs::agents::tier_approval::judge`, in the write's own
+# transaction) records only when `approve` is completed `approved`, its
+# assurance is presence, its newest platform-admin stamp is a presence
+# stamp with its nonce by an approver the publish verb names
+# (infra/ops/verbs/publish-workflow.json `approvers`), over the step's
+# CURRENT shape and not voided, no live stamp is anyone else's, and the
+# plan is the request against the row as it stands under its lock. It
+# then SPENDS the approval (table automation_tier_approvals, keyed by
+# this packet's id) beside the write and its automation.tier.recorded
+# fact, so one approval records one tier once.
+#
+# NO STEP HERE WRITES THE TIER. The packet closes `approved` when the
+# owner signs; the record is the door's, sent by `boss automations tier
+# <id> auditor --why <text> --approval <this packet>`, and its fact names
+# this packet. An unsigned packet, a declined one, or a plan edited after
+# the ceremony records nothing.
+# ---------------------------------------------------------------------------
+
+[[workflow]]
+kind = "record-an-automation-tier"
+label = "Record an automation read tier"
+category = "platform"
+subject_kinds = ["custom"]
+owning_team = "platform"
+description = "The platform owner's passkey approval of recording one read tier on one held automation row (backlog fdc9901d, design 308ccde1 Q1). The filer names the row, its old tier (none), the new tier and why; approve carries exactly those words, and the owner's passkey signs them. The tier door, POST /api/automations/{id}/tier, records only on this packet: approve completed approved by a named approver's presence stamp over its current shape, the plan equal to the request and the row, and the approval not spent before. It writes access_tier alone, spends the approval and states automation.tier.recorded naming this packet, in one transaction. A revoke needs no packet."
+# department stays until boss_jobs::department reads the station owner.
+metadata = { owner = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5", department = "it", owner_role = "platform-admin" }
+metadata_schema = { type = "object", required = ["automation_id", "old_tier", "new_tier", "why"], properties = { automation_id = { type = "string", description = "The exact held automation row, automation:<slug>." }, old_tier = { type = "string", enum = ["none"], description = "The tier the row records now: none, since a record lands only on a row with no tier." }, new_tier = { type = "string", enum = ["auditor"], description = "The tier to record: auditor, the one tier an automation row may record." }, why = { type = "string", description = "Why the row is granted this read authority; the door's fact carries the request's own why beside this packet's id." } } }
+
+[[workflow.step]]
+title = "filed"
+kind = "trigger"
+ready_when = "true"
+title_template = "Asked: record {metadata.new_tier} on {metadata.automation_id}"
+metadata_defaults = { trigger_kind = "operator", trigger_name = "an-automation-needs-a-read-tier" }
+
+[[workflow.step]]
+title = "approve"
+kind = "sign-off"
+ready_when = "steps.filed.done"
+assurance_required = "presence"
+sign_offs_required = ["platform-admin"]
+title_template = "Approve recording access tier {metadata.new_tier} on {metadata.automation_id} (now {metadata.old_tier})"
+authority_role = "platform-admin"
+metadata_defaults = { human_only = true, human_presentation = { ask = "Decide whether this automation row may read at the named tier", why_person = "Your passkey grants read authority to one automation row; an agent may ask for it, never grant it.", action = "Read the row, the old and new tier and the reason, then approve or reject", after = "Approval lets the tier door record exactly this tier on exactly this row once, while it still records the old tier; it grants nothing else, and a revoke needs no approval.", evidence = "current-step" }, automation_id = "{metadata.automation_id}", old_tier = "{metadata.old_tier}", new_tier = "{metadata.new_tier}", why = "{metadata.why}", procedure = "YOUR PASSKEY SIGNS THIS STEP'S CONTENT, and you type nothing: the filer named every word. `automation_id` is the row, `old_tier` the tier it records now and `new_tier` the read tier it would record. Approve only a grant you mean. The tier door then records that tier on that row ONCE, and refuses if the row no longer records `old_tier`, if this step was edited after you signed, if anyone but a named approver stamped it, or if this approval was already spent. Reject to close it declined." }
+fields = [
+  { name = "automation_id", field_type = "string", required = true, filled_by = "filer" },
+  { name = "old_tier", field_type = "string", required = true, filled_by = "filer" },
+  { name = "new_tier", field_type = "string", required = true, filled_by = "filer" },
+  { name = "why", field_type = "string", required = true, filled_by = "filer" },
+  { name = "decision", field_type = "approved|rejected", required = true },
+]
+
+[[workflow.step]]
+title = "approved"
+kind = "outcome"
+ready_when = "steps.approve.done AND steps.approve.metadata.decision = \"approved\""
+title_template = "Approved: the tier door may record {metadata.new_tier} on {metadata.automation_id} once"
+metadata_defaults = { outcome_kind = "completed" }
+terminal = { outcome = "approved" }
+
+[[workflow.step]]
+title = "declined"
+kind = "outcome"
+ready_when = "steps.approve.done AND steps.approve.metadata.decision != \"approved\""
+title_template = "Declined: no tier is recorded"
+metadata_defaults = { outcome_kind = "aborted" }
+terminal = { outcome = "declined" }

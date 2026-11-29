@@ -51,7 +51,7 @@ use axum::http::{Request, StatusCode};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use boss_core::port::EventBus;
 use boss_core::publisher::DomainPublisher;
-use boss_jobs::http::{JobsApiState, PresenceKey, router};
+use boss_jobs::http::{FixtureGatewayVerifier, JobsApiState, router};
 use boss_jobs::owner_resolution::RosterLookup;
 use boss_jobs::registry::WorkflowSpec;
 use boss_jobs::{InMemoryJobs, InMemoryWorkflows, WorkflowRegistry};
@@ -172,7 +172,7 @@ fn fixture(live: WorkflowSpec, estate: Estate) -> Fixture {
         )
     };
     if estate.session_key {
-        state.presence_key = Some(Arc::new(PresenceKey::fixed(KEY.to_vec())));
+        state.gateway_verifier = Some(Arc::new(FixtureGatewayVerifier::new(KEY.to_vec())));
     }
     Fixture {
         app: router(state),

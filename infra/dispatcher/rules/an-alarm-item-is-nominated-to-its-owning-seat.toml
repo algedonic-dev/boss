@@ -1,0 +1,52 @@
+# An alarm's item lands as a ready step NOMINATED to the actor seated at
+# the station that owns the concern (backlog 3eb9526b; design 3f6b579f
+# slice 5, "Alarms have a reader", decided by David 2026-11-25).
+#
+# THE CASE. "Detection was not the gap; the reader was"
+# (a-factory-idle-past-an-hour-alarms-the-owner.toml, after the
+# 2026-11-17 stall). Every alarm rule files a backlog item whose
+# `triage` step is ready for the role platform-admin and nobody's; a
+# role-only ready step pages nobody, and the only reader was a
+# coordinator session that had stopped. Measured on the record: the
+# /work floor alarm dd89f9b1 urgent and unread from 2026-10-22, and
+# every one of the 23 factory-idle items filed through 2026-11-25 with
+# `triage` assigned to nobody.
+#
+# THE ARGS ARE THE DECLARATION:
+#   - station, "algedonic": the station whose seat reads the item. It is
+#     the station the backlog-item protocol names as its owner
+#     (`metadata.owner`, the root of the tree), and the agents registry
+#     seats an agent there through its row's `stations` — the field
+#     `boss dispatch --next` pulls from. Exactly one seated agent is
+#     nominated; none or several nominate nobody and say so in the
+#     journal, because one concern has one reader.
+#   - lanes: the input lanes the machine filers stamp (`common::with_lane`):
+#     telemetry for the watches, pipeline failure for the chore reds
+#     (dd89f9b1 is one) and the failed ops verbs. A person's report is not
+#     an alarm and is left at its station.
+#
+# ONLY THE FIRST STEP. `triage` is the item's first open step, ready the
+# moment it is filed; the route it chooses (build, design, verify) stays
+# at its station for a pull seat, as every other build does.
+[[rule]]
+name = "an-alarm-item-is-nominated-to-its-owning-seat"
+why = """
+A CROSS-REGISTRY REACTOR: which actor reads an alarm is a fact of the
+agents registry (the seat at a station), which no backlog-item protocol
+row can read at admission, and a Workflow's audience names a role, not
+the one seat of a station. Measured 2026-11-25 (design 3f6b579f, backlog
+3eb9526b): alarms filed as role-only ready steps paged nobody, dd89f9b1
+stood urgent and unread for a month and /work reached the gate's own
+12 GB floor. It routes nothing else: it nominates only an open item
+filed in a declared alarm lane, only its still-ready unheld triage step,
+only to the one agent the registry seats at the named station, with the
+nomination_requested record boss step nominate writes, and it writes no
+automatic_assignment key (the_dispatcher_nominates_nobody, e1eaf72b).
+The step's role still decides who may claim and complete it.
+"""
+version = 1
+on_event = "step.ready.task"
+when = 'workflow_kind = "backlog-item" AND spec_slug = "triage"'
+[[rule.do]]
+handler = "jobs.nominate_station_seat"
+args = { station = "\"algedonic\"", lanes = "\"telemetry/monitoring,pipeline-failure\"" }

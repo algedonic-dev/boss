@@ -438,25 +438,6 @@ export function loadEntryDetail(entryId: string | null): Promise<LedgerEntryDeta
 // Mutations
 // ---------------------------------------------------------------------------
 
-/// The ledger records the signed caller as the locker; the page sent the
-/// literal 'operator' until backlog 975c228f, which the Periods table
-/// then showed as "Locked by".
-export async function lockPeriod(id: string): Promise<string> {
-  const resp = await fetch(`${API_BASE}/periods/${id}/lock`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({}),
-  });
-  if (!resp.ok) throw new Error(`lock failed: ${resp.status} ${await resp.text()}`);
-  const body = (await resp.json()) as { checksum: string };
-  return body.checksum;
-}
-
-export async function unlockPeriod(id: string): Promise<void> {
-  const resp = await fetch(`${API_BASE}/periods/${id}/unlock`, { method: 'POST' });
-  if (!resp.ok) throw new Error(`unlock failed: ${resp.status} ${await resp.text()}`);
-}
-
 export async function createManualEntry(input: ManualEntryInput): Promise<ManualEntryResponse> {
   const resp = await fetch(`${API_BASE}/journal-entries`, {
     method: 'POST',

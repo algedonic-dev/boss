@@ -176,6 +176,7 @@ print(f"verbs: the kind floor is {' '.join(kinds)}; the object pattern names one
 # unbounded subcommand.
 LIB="cluster-node-lib.sh"
 CONVERGE="infra/forge/node-converge.sh"
+REBOOT="infra/forge/reboot-node.sh"
 def script_text(spec):
     a0=spec["argv"][0]
     p=a0 if a0.startswith("/") else os.path.join(repo, a0)
@@ -217,6 +218,28 @@ for n in nodev:
             (calls and all(c in (("get","machineconfig"),("patch","machineconfig")) for c in calls)) \
                 or sys.exit(f"FAIL: node verb {n}'s script hands talosctl something other than get/patch machineconfig: {calls}")
             s.get("requires_approval") is True or sys.exit(f"FAIL: node verb {n} changes a node's machine config and must run only under a passkey-signed plan")
+        elif s["argv"][0]==REBOOT:
+            # reboot-node (backlog 1695feb6, David 2026-10-18 reopening
+            # design 1bc4b4ed for reboot) may act on a control plane, so
+            # it is bounded as node-converge is — a Talos node before any
+            # door, the cluster agreeing on its kind — plus the act: the
+            # ONE talosctl call aimed at the node that changes anything is
+            # `reboot --wait=false`, the graceful default mode (never
+            # --mode, which reaches force and powercycle); every other
+            # call is a read (version, etcd members, etcd status).
+            g=code.find("node_require_talos ")
+            (g >= 0 and d >= 0 and g < d) or sys.exit(f"FAIL: node verb {n}'s script does not refuse a non-Talos node (node_require_talos) before it opens a door (node_door)")
+            "node_agree_cluster " in code or sys.exit(f"FAIL: node verb {n}'s script does not hold the registry's kind of node to the cluster's (node_agree_cluster)")
+            "--mode" in code and sys.exit(f"FAIL: node verb {n}'s script passes --mode — the graceful default is the only reboot this verb runs")
+            calls=re.findall(r'\$T\s+-n\s+"\$[A-Za-z_0-9]+"\s+(\S+)(?:\s+([a-z=-]+))?', code)
+            reads={("version",""),("etcd","members"),("etcd","status")}
+            (calls and all(c in reads or c==("reboot","--wait=false") for c in calls)) \
+                or sys.exit(f"FAIL: node verb {n}'s script hands talosctl something other than reboot --wait=false and its reads: {calls}")
+            [c for c in calls if c[0]=="reboot"]==[("reboot","--wait=false")] \
+                or sys.exit(f"FAIL: node verb {n}'s script must call talosctl reboot exactly once, as reboot --wait=false: {calls}")
+            '-n "$NODE_ADDRESS" reboot --wait=false' in code \
+                or sys.exit(f"FAIL: node verb {n}'s reboot is not aimed at the registry's address ($NODE_ADDRESS)")
+            s.get("requires_approval") is True or sys.exit(f"FAIL: node verb {n} reboots a node and must run only under a passkey-signed plan")
         else:
             g=code.find("node_require_worker ")
             (g >= 0 and d >= 0 and g < d) or sys.exit(f"FAIL: node verb {n}'s script does not refuse a non-worker (node_require_worker) before it opens a door (node_door)")
@@ -235,13 +258,22 @@ for n in nodev:
         "--force" in code and sys.exit(f"FAIL: node verb {n}'s script passes --force somewhere")
     for p in ps[1:]:
         if p["name"]=="resource":
-            set(p.get("one_of") or ["<pattern>"]) <= {"machinestatus","disks","volumestatus","discoveredvolumes"} \
+            # systemdisk (backlog 25d682bd, design ae40927c): the disk Talos
+            # installed to, a disk id and a device path, no key.
+            set(p.get("one_of") or ["<pattern>"]) <= {"machinestatus","disks","volumestatus","discoveredvolumes","systemdisk"} \
                 or sys.exit(f"FAIL: node verb {n}'s resource must be a one_of of read-only status resources (never machineconfig or secrets), got {p.get('one_of') or p.get('pattern')}")
 sd=v["shutdown-node"]
 sd.get("requires_approval") is True and sd.get("plan_verb")=="plan-a-node-shutdown" \
     or sys.exit("FAIL: shutdown-node takes a node down and must run only under a passkey-signed plan-a-node-shutdown")
 "--plan" in v["plan-a-node-shutdown"]["argv"] and "plan-a-node-shutdown" not in mutating \
     or sys.exit("FAIL: plan-a-node-shutdown must be the read-only --plan render")
+rb=v["reboot-node"]
+rb.get("requires_approval") is True and rb.get("plan_verb")=="plan-a-node-reboot" \
+    or sys.exit("FAIL: reboot-node reboots a node and must run only under a passkey-signed plan-a-node-reboot")
+"--plan" in v["plan-a-node-reboot"]["argv"] and "plan-a-node-reboot" not in mutating \
+    or sys.exit("FAIL: plan-a-node-reboot must be the read-only --plan render")
+[p["name"] for p in rb["params"]]==["node","plan_sha256"] \
+    or sys.exit(f"FAIL: reboot-node must take exactly node and plan_sha256 — one node per request — got {[p['name'] for p in rb['params']]}")
 nc=v["node-converge"]
 nc.get("requires_approval") is True and nc.get("plan_verb")=="plan-a-node-converge" \
     or sys.exit("FAIL: node-converge changes a node's machine config and must run only under a passkey-signed plan-a-node-converge")
@@ -282,8 +314,9 @@ env -i PATH="$PATH" bash -n "$repo/infra/forge/rollback-to.sh" || fail "rollback
 # behaviour is boss-testing/tests/node_maintenance_verbs_sh.rs (and, for
 # prove-gate-volume, backlog ae59464b, prove_gate_volume_sh.rs; for
 # retire-user-volume, backlog 412d504c, retire_user_volume_sh.rs; for
-# wipe-a-partition, backlog c98e3425, wipe_a_partition_sh.rs).
-for s in cluster-node-lib.sh cordon-node.sh shutdown-node.sh talos-get.sh talos-read-diskstats.sh node-status.sh node-disk-usage.sh node-converge.sh prove-gate-volume.sh retire-user-volume.sh wipe-a-partition.sh; do
+# wipe-a-partition, backlog c98e3425, wipe_a_partition_sh.rs; for
+# reboot-node, backlog 1695feb6, node_reboot_sh.rs).
+for s in cluster-node-lib.sh cordon-node.sh shutdown-node.sh talos-get.sh talos-read-diskstats.sh node-status.sh node-disk-usage.sh node-converge.sh prove-gate-volume.sh retire-user-volume.sh wipe-a-partition.sh reboot-node.sh; do
     env -i PATH="$PATH" bash -n "$repo/infra/forge/$s" || fail "$s does not parse"
     grep -qE '\$HOME' <<<"$(grep -vE '^\s*#' "$repo/infra/forge/$s")" && fail "$s reads \$HOME (the ops runner has none)"
 done

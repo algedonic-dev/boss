@@ -10,7 +10,6 @@
 2	src/auth/AuthAdminPage.svelte
 5	src/auth/LoginPage.svelte
 1	src/finance/FinancePage.svelte
-1	src/it/ItTabs.svelte
 2	src/jobs/StepDag.svelte
 1	src/steps/ApprovalSurface.svelte
 4	src/steps/GenericSurface.svelte

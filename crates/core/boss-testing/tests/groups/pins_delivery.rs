@@ -5,6 +5,12 @@ mod converge_hold_sh;
 mod every_rebuild_step_takes_its_lock;
 #[path = "../every_service_mounts_the_machine_gate.rs"]
 mod every_service_mounts_the_machine_gate;
+#[path = "../isolation_fixture.rs"]
+mod isolation_fixture;
+#[path = "../lighter_ci.rs"]
+mod lighter_ci;
+#[path = "../probe_collected_car_py.rs"]
+mod probe_collected_car_py;
 #[path = "../the_break_glass_patch_is_image_only.rs"]
 mod the_break_glass_patch_is_image_only;
 #[path = "../the_brewery_marketing_assets_seed_says_only_what_happened.rs"]

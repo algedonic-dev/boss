@@ -20,6 +20,8 @@ mod builder_rules_name_the_gates_web_suite;
 mod builder_rules_name_the_recurring_failure_classes;
 #[path = "../ci_runs_once_per_train.rs"]
 mod ci_runs_once_per_train;
+#[path = "../company_outcomes_registry.rs"]
+mod company_outcomes_registry;
 #[path = "../converge_build_log_sh.rs"]
 mod converge_build_log_sh;
 #[path = "../every_converge_tick_observes_the_connector.rs"]

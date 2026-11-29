@@ -1,0 +1,188 @@
+# Design 27c94d85, car 1 (f75cebe0): hardware follows a measured need,
+# after using existing capacity well. The company-wide subject is
+# custom:estate-capacity, including an ad hoc review, so one open review
+# suppresses its weekly twin and the cadence sweep can name the hold.
+# David is the current human platform-admin. Human-only role steps use
+# that registry assignment; platform protocols never hardcode a person.
+# No payment mechanism, cloud provisioner or ledger posting is added.
+# `department` stays beside `owner` (the v2 word) because the
+# department join, boss_jobs::department::declared, still reads it
+# for IT's readiness and the jobs department filter (repair run
+# dc8cf1aa, 2026-11-24: the first gate failed without it).
+
+[[workflow]]
+kind = "capacity-review"
+label = "Capacity review"
+category = "platform"
+subject_kinds = ["custom"]
+metadata = { owner = "9660c60f-eb47-4405-ae08-fcbb30c71e5f", department = "it", owner_role = "platform-admin" }
+description = "A weekly review of the company's estate capacity, filed about estate-capacity. Measure one binding constraint, use existing hardware first, compare candidates against the role requirements and available ledger balance, and ask the human platform owner before any purchase. David owns those human decisions today. Cloud is a comparison only. The purchase is the person's act outside BOSS; this protocol authorizes no automatic spending. Bring-up uses existing doors and proof remeasures the original constraint."
+
+[[workflow.step]]
+title = "opened"
+kind = "trigger"
+ready_when = "true"
+title_template = "Capacity review opened"
+metadata_defaults = { trigger_kind = "periodic", trigger_name = "weekly-capacity-review" }
+
+[[workflow.step]]
+title = "measure"
+kind = "task"
+ready_when = "steps.opened.done"
+title_template = "Name the one binding capacity constraint"
+audience = { role = "platform-admin" }
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 2, effort = "high" }
+fields = [
+  { name = "needs_report", field_type = "non-empty-string", required = true },
+  { name = "binding_constraint", field_type = "non-empty-string", required = true },
+  { name = "sources", field_type = "array", required = true, item_keys = ["source", "as_of", "evidence"] },
+  { name = "trend", field_type = "non-empty-string", required = true },
+]
+[workflow.step.metadata_defaults]
+human_only = false
+procedure = '''
+Read the estate registry (/api/estate/*), boss orient REGIONS and THIRDS, gate receipts, and dev-build controller refusal records. Keep source packet ids, read times and original evidence. Cover gate bay occupancy and queue wait, worker refusals and placeable slots, per-node CPU/memory/disk, disk_tight and replica health alarms, and build/gate durations. Compare each figure with the previous completed capacity-review; say when no comparable earlier figure exists.
+
+Name ONE binding constraint with numbers and units, never a hardware wish. Missing measurements are unknown, not zero or a pass. Use the existing reads until the dedicated needs-report read exists; do not invent an endpoint. Record unavailable reads and leave this step pending if they prevent a supported conclusion.
+'''
+
+[[workflow.step]]
+title = "use-first"
+kind = "task"
+ready_when = "steps.measure.done"
+title_template = "Can existing hardware answer the constraint?"
+audience = { role = "platform-admin" }
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 2, effort = "high" }
+fields = [
+  { name = "route", field_type = "use-first|scan", required = true },
+  { name = "reason", field_type = "non-empty-string", required = true },
+  { name = "fix_packets", field_type = "array", required = true },
+]
+metadata_defaults = { human_only = false, procedure = "Test whether software, configuration, placement or use of existing equipment can remove the measured constraint. If so, file the fixes as backlog packets, record their ids in fix_packets and route use-first: this review ends with NO hardware proposal. Otherwise route scan and explain, from the measurements, why the hardware we already have cannot answer the need. An empty fix_packets array belongs only to scan; do not record an unfiled fix as delivered." }
+
+[[workflow.step]]
+title = "scan"
+kind = "task"
+ready_when = "steps.use-first.done AND steps.use-first.metadata.route = \"scan\""
+title_template = "Compare hardware within the available balance"
+audience = { role = "platform-admin" }
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 3, effort = "high" }
+fields = [
+  { name = "balance_read", field_type = "non-empty-string", required = true },
+  { name = "role_requirements_read", field_type = "non-empty-string", required = true },
+  { name = "scan", field_type = "non-empty-string", required = true },
+  { name = "refusals", field_type = "array", required = true },
+]
+metadata_defaults = { human_only = false, procedure = "Read the AVAILABLE seed balance from the ledger with its currency, as-of time and source receipt; never type a remembered seed amount or treat a missing balance as money available. Read the role requirements registry for the proposed role. If either required read is unavailable, record the blocker and leave this step incomplete; the later ledger and role-registry cars supply these reads, not an invented URL. Search current public sources for used and new hardware within that balance. Date and link each source. Include drives, NIC, delivery and power in total cost; state assumptions and name each refusal against the role requirements. Price cloud as a comparison only: do not provision cloud hardware. Retain the scan and refusals for propose." }
+
+[[workflow.step]]
+title = "propose"
+kind = "task"
+ready_when = "steps.scan.done"
+title_template = "Rank a supported proposal, or none"
+audience = { role = "platform-admin" }
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 2, effort = "high" }
+fields = [
+  { name = "recommendation", field_type = "candidate|none", required = true },
+  { name = "candidates", field_type = "array", required = true, item_keys = ["rank", "specs", "price", "total_cost", "currency", "included_parts", "source_url", "read_at", "role", "expected_change", "placement"] },
+  { name = "balance_read", field_type = "non-empty-string", required = true },
+  { name = "rationale", field_type = "non-empty-string", required = true },
+]
+metadata_defaults = { human_only = false, procedure = "Return a ranked candidates array from the dated scan. Each element's required fields are nonempty strings: rank, specs, price, total_cost, currency, included_parts (drives, NIC, delivery and power), source_url, read_at, role, expected_change in the ONE measured constraint, and placement in the estate. Re-read the available ledger balance and retain its receipt in balance_read. Recommend candidate only for a nonempty ranked list whose first candidate meets the role requirements and fits the measured available balance. Otherwise recommend none, use an empty candidates array and explain why. Never turn an unavailable balance or requirements registry into a proposal. Proposing neither spends money nor authorizes a purchase." }
+
+[[workflow.step]]
+title = "decide"
+kind = "task"
+ready_when = "steps.propose.done AND steps.propose.metadata.recommendation = \"candidate\""
+title_template = "The human owner decides whether to purchase"
+audience = { role = "platform-admin" }
+fields = [
+  { name = "decision", field_type = "approved|declined|deferred", required = true },
+  { name = "reason", field_type = "non-empty-string", required = true },
+]
+metadata_defaults = { human_only = true, human_presentation = { ask = "Approve, decline or defer the proposed capacity purchase", why_person = "David approves every purchase; agents have no spending authority.", action = "Read the measurement, use-first finding, ranked candidates and ledger balance, then record your decision", after = "Only approval allows the human purchase step; declining or deferring ends this review.", evidence = "current-step" }, procedure = "The human platform owner, David today, decides. Read the original constraint, the use-first finding, role requirements, dated candidates, full cost and available ledger balance. Approve only the supported first-ranked candidate within that balance. Record approved, declined or deferred and the reason. No agent may complete or sign this step, and no cloud provisioning is authorized. A deferred review ends with that outcome; the weekly cadence can ask again next week." }
+
+[[workflow.step]]
+title = "purchase"
+kind = "task"
+ready_when = "steps.decide.done AND steps.decide.metadata.decision = \"approved\""
+title_template = "The human makes the approved purchase and records its receipt"
+audience = { role = "platform-admin" }
+fields = [
+  { name = "vendor", field_type = "non-empty-string", required = true },
+  { name = "order_reference", field_type = "non-empty-string", required = true },
+  { name = "price_paid", field_type = "non-empty-string", required = true },
+  { name = "currency", field_type = "non-empty-string", required = true },
+  { name = "expected_arrival", field_type = "date", required = true },
+  { name = "serials", field_type = "array", required = true },
+]
+metadata_defaults = { human_only = true, human_presentation = { ask = "Make the approved purchase and record what was paid", why_person = "David makes every purchase; BOSS has no spending mechanism.", action = "Read the approved candidate, make the purchase yourself, then enter vendor, order reference, price paid, currency, expected arrival and known serials", after = "The receipt permits placement and bring-up through existing doors; it is not proof of installed capacity.", evidence = "current-step" }, procedure = "This is David's human act, not a payment call an agent can make. Purchase only the approved first-ranked item. Record the vendor receipt's order reference, exact decimal price_paid as a string, currency and expected arrival as YYYY-MM-DD. List vendor-provided serials; an empty list means the vendor has not supplied them yet, and bring-up must read them from the delivered device. Retain the receipt for the later ledger-posting integration: the paid amount is an expense, not a guessed balance deduction. Until that integration exists, do not claim an automatic ledger posting or a balance changed by this step." }
+
+[[workflow.step]]
+title = "place-and-bring-up"
+kind = "task"
+ready_when = "steps.purchase.done"
+title_template = "Declare the placement and bring the hardware up through doors"
+audience = { role = "platform-admin" }
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 2, effort = "high" }
+fields = [
+  { name = "estate_declaration", field_type = "non-empty-string", required = true },
+  { name = "bring_up_packets", field_type = "array", required = true },
+  { name = "device_identity", field_type = "non-empty-string", required = true },
+]
+metadata_defaults = { human_only = false, procedure = "Record the planned placement in the estate registry before arrival, naming its car or registry receipt. On arrival read stable serial/by-id identity from the actual device. Bring it up only through the existing node-converge, add-longhorn-disk and estate-observer doors or their recorded successor; requests needing a passkey stay on their own packets for the conductor to batch to David. Never hand-stop, kill, delete or provision equipment. Record the original door packet ids and readbacks. Declaration and component health alone are not delivered capacity; prove must remeasure actual work." }
+
+[[workflow.step]]
+title = "prove"
+kind = "task"
+ready_when = "steps.place-and-bring-up.done"
+title_template = "Measure whether the purchase moved the original constraint"
+audience = { role = "platform-admin" }
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 2, effort = "high" }
+fields = [
+  { name = "before", field_type = "non-empty-string", required = true },
+  { name = "after", field_type = "non-empty-string", required = true },
+  { name = "proof_packets", field_type = "array", required = true },
+  { name = "result", field_type = "moved|unchanged|worse", required = true },
+]
+metadata_defaults = { human_only = false, procedure = "Repeat the measurement that identified the ONE binding constraint at measure, on comparable actual workload and units. Keep original source packet ids and before/after values, including gate or worker outcomes rather than component health alone. Record moved, unchanged or worse and explain the effect honestly. A purchase that did not help is still a measured result; an unavailable after-read is not proof and keeps this step open. The later ledger integration owns expense posting and the next available-balance read; do not invent either from this receipt." }
+
+[[workflow.step]]
+title = "use-first-closed"
+kind = "outcome"
+ready_when = "steps.use-first.done AND steps.use-first.metadata.route = \"use-first\""
+title_template = "Existing hardware first; no hardware proposal"
+metadata_defaults = { outcome_kind = "completed" }
+terminal = { outcome = "use-first" }
+
+[[workflow.step]]
+title = "not-proposed"
+kind = "outcome"
+ready_when = "steps.propose.done AND NOT (steps.propose.metadata.recommendation = \"candidate\")"
+title_template = "No supported hardware proposal"
+metadata_defaults = { outcome_kind = "completed" }
+terminal = { outcome = "not-proposed" }
+
+[[workflow.step]]
+title = "not-approved"
+kind = "outcome"
+ready_when = "steps.decide.done AND NOT (steps.decide.metadata.decision = \"approved\") AND NOT (steps.decide.metadata.decision = \"deferred\")"
+title_template = "Review ended without purchase approval"
+metadata_defaults = { outcome_kind = "withdrawn" }
+terminal = { outcome = "not-approved" }
+
+[[workflow.step]]
+title = "deferred"
+kind = "outcome"
+ready_when = "steps.decide.done AND steps.decide.metadata.decision = \"deferred\""
+title_template = "Purchase decision deferred"
+metadata_defaults = { outcome_kind = "withdrawn" }
+terminal = { outcome = "deferred" }
+
+[[workflow.step]]
+title = "proved"
+kind = "outcome"
+ready_when = "steps.prove.done"
+title_template = "Capacity purchase effect measured"
+metadata_defaults = { outcome_kind = "completed" }
+terminal = { outcome = "proved" }

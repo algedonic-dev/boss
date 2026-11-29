@@ -3,7 +3,7 @@
 //! HTTP reads may prepare authorization, but only the repository transaction
 //! decides whether that prepared packet is still the eligible head.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use boss_core::job::{Job, JobStatus, Step, StepStatus};
 use serde_json::Value;
@@ -1296,7 +1296,22 @@ fn validate_guarded_tree_protocols(
 pub struct TreePullInputs {
     pub stations: Vec<StationSpec>,
     pub protocols: Vec<WorkflowSpec>,
+    /// The packets the pulling caller DECLINED in this request, because
+    /// its own dispatch door refused each one after an earlier claim of
+    /// this pull (backlog 96d3dd84): they do not compete for the head. The
+    /// caller's door is the one judgement of why; this list only narrows
+    /// what one request may take, it never admits a step the executor
+    /// could not otherwise claim. Bounded by [`MAX_DECLINED`], and copied
+    /// onto the receipt as `declined` so the narrowing is on the record.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub declined: BTreeSet<uuid::Uuid>,
 }
+
+/// How many packets one station pull may decline (backlog 96d3dd84): the
+/// receipt copies the list, so it is bounded, and a pull that has passed
+/// over this many carried packets stops and says so rather than walking
+/// the whole queue one claim at a time.
+pub const MAX_DECLINED: usize = 16;
 
 /// Every additional input the tree selector uses must be consumed again
 /// under the same owners as the legacy selector, before any claim commits.
@@ -1415,6 +1430,18 @@ impl PullExecutor {
         let Some(settings) = crate::agent_spec::projected(&step.metadata) else {
             return false;
         };
+        // Only a registered robot has a model. Its dispatch would refuse
+        // an unheld review after claiming it, repeatedly putting the same
+        // step back at the head of its pull (backlog 68d70af5).
+        if self.model.is_some()
+            && crate::car::is_unheld_preboarding_review(
+                &job.kind,
+                step.spec_slug.as_deref(),
+                &step.metadata,
+            )
+        {
+            return false;
+        }
         if reviews_its_own_build(job, step, |id| self.is(id)).is_some() {
             return false;
         }
@@ -1473,8 +1500,9 @@ pub(crate) fn head_in_tree(
     packets: &[(Job, Vec<Step>)],
     inputs: &TreePullInputs,
     executor: &PullExecutor,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<(Job, Step)>, JobsError> {
-    competitors_in_tree(station, scope, active, packets, inputs, executor)
+    competitors_in_tree(station, scope, active, packets, inputs, executor, now)
         .map(|competitors| competitors.into_iter().next())
 }
 
@@ -1488,11 +1516,13 @@ fn competitors_in_tree(
     packets: &[(Job, Vec<Step>)],
     inputs: &TreePullInputs,
     executor: &PullExecutor,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<(Job, Step)>, JobsError> {
     let id = station.id.as_deref().ok_or_else(|| {
         JobsError::SelectionConflict("tree selection requires a declared station id".into())
     })?;
-    let inside = crate::station_tree::subtree(&inputs.stations, id)
+    // Membership only, so no automation rows (backlog 096a4354).
+    let inside = crate::station_tree::subtree(&inputs.stations, &[], id)
         .map_err(JobsError::SelectionConflict)?
         .into_iter()
         .flat_map(|node| node.station.id.into_iter().chain([node.station.name]))
@@ -1505,7 +1535,16 @@ fn competitors_in_tree(
                 "duplicate selection packet".into(),
             ));
         }
-        if job.status != JobStatus::Open || !scope.admits(job) {
+        if job.status != JobStatus::Open
+            || !scope.admits(job)
+            || recovery_waits(job, steps, now)
+            || waits(job)
+        {
+            continue;
+        }
+        // Declined by this pull's caller (backlog 96d3dd84): it competes
+        // for nothing, so the next eligible packet heads the pull.
+        if inputs.declined.contains(job.id.inner().as_uuid()) {
             continue;
         }
         let protocol = inputs
@@ -1564,18 +1603,32 @@ fn competitors_in_tree(
     Ok(in_queue_order(station, candidates))
 }
 
+/// Does `job` wait on another packet, or on one step of it — the block
+/// `boss block` records (backlog e6416efa)? Neither pull takes a step of
+/// a waiting packet: urgent-first already passed over one, and the pull
+/// behind `boss dispatch --next` did not, so a seat would have taken a
+/// blocked urgent build at the head of its station (9 open items stood
+/// blocked with a ready unheld build on 2026-11-28, 8 urgent). It stays
+/// in its station; the dispatcher's wake clears the edge to `""`, and
+/// the next pull takes it as ready work with no order.
+fn waits(job: &Job) -> bool {
+    crate::block::waits_on(&job.metadata).is_some()
+}
+
 /// The candidates ordered by the station's discipline — the one ordering
 /// the queue reader uses, so the head is always the first of them.
 fn in_queue_order(station: &StationSpec, candidates: Vec<(Job, Step)>) -> Vec<(Job, Step)> {
     let mut ordered: Vec<_> = candidates.iter().map(|(job, _)| job.clone()).collect();
-    // The step each would claim is the one the queue reader judges a
-    // returned repair by (backlog 205ce78a).
-    let returned: std::collections::BTreeSet<String> = candidates
+    // The step each would claim is the one the queue reader judges owed
+    // work by — a returned repair (backlog 205ce78a) or a review owed on a
+    // car (backlog 544984e5).
+    let owed: BTreeMap<String, crate::station_queue::Owed> = candidates
         .iter()
-        .filter(|(_, step)| crate::station_queue::returned_repair(step))
-        .map(|(job, _)| job.id.to_string())
+        .filter_map(|(job, step)| {
+            crate::station_queue::owed(job, step).map(|o| (job.id.to_string(), o))
+        })
         .collect();
-    crate::station_queue::order_returns_first(&station.discipline, &mut ordered, &returned);
+    crate::station_queue::order_owed_first(&station.discipline, &mut ordered, &owed);
     let mut by_id: BTreeMap<String, (Job, Step)> = candidates
         .into_iter()
         .map(|candidate| (candidate.0.id.to_string(), candidate))
@@ -1593,8 +1646,44 @@ pub fn head(
     scope: &JobScope,
     active: &BTreeMap<String, WorkflowSpec>,
     packets: &[(Job, Vec<Step>)],
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<(Job, Step)>, JobsError> {
-    competitors(station, scope, active, packets).map(|competitors| competitors.into_iter().next())
+    competitors(station, scope, active, packets, now)
+        .map(|competitors| competitors.into_iter().next())
+}
+
+/// AN ORDINARY PULL IS AN ORDINARY CLAIM (design 11c82c25, approved by
+/// emp-david on e729dff8 2026-11-24; backlog 85940e9c). A packet whose
+/// recorded recovery window is still waiting, or cannot be established,
+/// does not compete for a station's head: a pull that took its READY
+/// triage made it ACTIVE, the machine read that as work taking the item
+/// and ended the hold, and a triage could then close it inside its
+/// window. The judgment is the canonical claim reader's at the instant
+/// the caller names, so the door's prepare and the adapters'
+/// revalidation ask one question. Nothing is written and no queue row is
+/// hidden: the packet competes again once its window elapses or the
+/// machine ends the hold.
+///
+/// A ROUTE TO REAL WORK IS NOT WAITING (review 42570324 B1, 2026-11-26).
+/// The completion fence admits a person routing the packet to real work
+/// inside the window — choosing work is not deciding the window elapsed
+/// (`recovery_hold::real_work_disposition`) — so once a step of the
+/// packet is completed with such a route, the step it opened is work to
+/// hand out. Passed over, it sat unpulled for up to seven days and the
+/// machine's retraction then withdrew it as `stale` at the deadline. The
+/// pass-over guards only the packet no person has routed yet.
+fn recovery_waits(job: &Job, steps: &[Step], now: chrono::DateTime<chrono::Utc>) -> bool {
+    let routed = steps.iter().any(|step| {
+        step.status == StepStatus::Completed
+            && crate::recovery_hold::real_work_disposition(step.metadata.get("disposition"))
+    });
+    !routed
+        && crate::recovery_hold::admit_claim(
+            &job.metadata,
+            now,
+            crate::recovery_hold::ClaimIntent::Ordinary,
+        )
+        .is_err()
 }
 
 /// Every packet that competed for the head of a station pull, in queue
@@ -1604,6 +1693,7 @@ fn competitors(
     scope: &JobScope,
     active: &BTreeMap<String, WorkflowSpec>,
     packets: &[(Job, Vec<Step>)],
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<(Job, Step)>, JobsError> {
     let clause = station.predicate.step.as_ref();
     if clause.is_none() && station.id.is_none() {
@@ -1624,7 +1714,11 @@ fn competitors(
                 "duplicate selection packet".into(),
             ));
         }
-        if job.status != JobStatus::Open || !scope.admits(job) {
+        if job.status != JobStatus::Open
+            || !scope.admits(job)
+            || recovery_waits(job, steps, now)
+            || waits(job)
+        {
             continue;
         }
         let resolved = crate::agent_spec::resolved_steps(steps, active.get(&job.kind));
@@ -1704,8 +1798,45 @@ pub fn same_definition(left: &StationSpec, right: &StationSpec) -> bool {
 pub const COMPETITOR_DIGEST_OF: &str = "v3: count is how many packets competed for the head, head included; admitted_by is the read scope every one of them passed when it was read. No digest of their ids, revisions or order is kept: no stored revision can be recomputed from the log";
 
 impl SelectionContext {
-    pub fn revalidate(&self, packets: &[(Job, Vec<Step>)]) -> Result<(), JobsError> {
-        self.revalidated_competitors(packets).map(|_| ())
+    /// The id of the tree station this selection's claim stands at, where
+    /// its resources are judged (backlog 30c1efe8): the receipt's
+    /// `claim_station` on a tree selection, else the station pulled from
+    /// when it stands in the tree. None is no station: the claim door
+    /// refuses a billed claim with none (review 87c07f9c B1) rather than
+    /// let the adapters judge it at the root. The selection door builds a
+    /// tree selection for every station row with an id
+    /// (`http::stations`), so the `station.id` arm is reached only by a
+    /// context built without the door.
+    pub(crate) fn claim_station_id(&self) -> Option<String> {
+        let Some(tree) = &self.tree_selection else {
+            return self.station.id.clone();
+        };
+        let protocol = tree.inputs.protocols.iter().find(|row| {
+            row.kind == self.validated_job.kind
+                && row.version == self.validated_job.workflow_version
+        });
+        let resolved = crate::agent_spec::resolved(
+            &self.validated_step,
+            self.active_workflows.get(&self.validated_job.kind),
+        );
+        crate::station_tree::resolve_claim_station(
+            &tree.inputs.stations,
+            protocol,
+            &self.validated_job,
+            &resolved,
+        )
+        .and_then(|resolution| resolution.station.id.clone())
+    }
+
+    /// `now` is the claim's own instant, its stamp: the head is judged
+    /// under the adapter's lock at the time the claim records (design
+    /// 11c82c25), not at the door's earlier prepare.
+    pub fn revalidate(
+        &self,
+        packets: &[(Job, Vec<Step>)],
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), JobsError> {
+        self.revalidated_competitors(packets, now).map(|_| ())
     }
 
     /// Revalidate the head over the population the transaction read, and
@@ -1729,8 +1860,9 @@ impl SelectionContext {
     pub fn revalidated_evidence(
         &self,
         packets: &[(Job, Vec<Step>)],
+        now: chrono::DateTime<chrono::Utc>,
     ) -> Result<serde_json::Map<String, Value>, JobsError> {
-        let competing = self.revalidated_competitors(packets)?;
+        let competing = self.revalidated_competitors(packets, now)?;
         let head = packets
             .iter()
             .find(|(job, _)| job.id == self.validated_job.id)
@@ -1759,6 +1891,7 @@ impl SelectionContext {
     fn revalidated_competitors(
         &self,
         packets: &[(Job, Vec<Step>)],
+        now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<(Job, Step)>, JobsError> {
         let competing = match &self.tree_selection {
             Some(tree) => competitors_in_tree(
@@ -1768,8 +1901,15 @@ impl SelectionContext {
                 packets,
                 &tree.inputs,
                 &tree.executor,
+                now,
             )?,
-            None => competitors(&self.station, &self.scope, &self.active_workflows, packets)?,
+            None => competitors(
+                &self.station,
+                &self.scope,
+                &self.active_workflows,
+                packets,
+                now,
+            )?,
         };
         if competing.first() != Some(&(self.validated_job.clone(), self.validated_step.clone())) {
             return Err(JobsError::SelectionConflict(
@@ -1886,6 +2026,12 @@ impl SelectionContext {
             if let Some(reason) = resolution.reason {
                 receipt["station_resolution_reason"] = serde_json::json!(reason);
             }
+            // What the caller narrowed this pull by is on its record
+            // (backlog 96d3dd84); absent when it declined nothing, as
+            // every receipt before it.
+            if !tree.inputs.declined.is_empty() {
+                receipt["declined"] = serde_json::json!(tree.inputs.declined);
+            }
         }
         let deadline = self
             .native_authority
@@ -1918,6 +2064,245 @@ pub fn replay(
 #[cfg(test)]
 mod tree_pull_tests {
     use super::*;
+    use crate::recovery_hold::{HELD_DAYS, HOLD_ENDED, RECOVERED_AT};
+
+    /// The instant a pull is judged at: the deadline of the window below.
+    fn at() -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339("2026-11-29T03:30:00.881332489Z")
+            .unwrap()
+            .into()
+    }
+
+    /// The recorded window of the watches measured on 85940e9c.
+    fn held(job: &mut Job) {
+        job.metadata = serde_json::json!({
+            RECOVERED_AT: "2026-11-22T03:30:00.881332489Z",
+            HELD_DAYS: 7,
+        });
+    }
+
+    #[test]
+    fn an_ordinary_pull_skips_a_waiting_recovery_window_until_its_exact_deadline() {
+        let (station, mut first, first_step) = fixture();
+        held(&mut first);
+        first.priority = boss_core::job::Priority::Urgent;
+        let (_, behind, _) = fixture();
+        let mut behind_step = Step::new(behind.id, "task", "Work", 0);
+        behind_step.spec_slug = first_step.spec_slug.clone();
+        behind_step.status = StepStatus::Ready;
+        behind_step.metadata = first_step.metadata.clone();
+        let packets = [
+            (first.clone(), vec![first_step.clone()]),
+            (behind.clone(), vec![behind_step]),
+        ];
+        let pulled = |now| {
+            head(&station, &JobScope::All, &BTreeMap::new(), &packets, now)
+                .unwrap()
+                .map(|(job, _)| job.id)
+        };
+        let before = at() - chrono::Duration::nanoseconds(1);
+        assert_eq!(
+            pulled(before),
+            Some(behind.id),
+            "the held urgent packet is passed over, the work behind it is not"
+        );
+        assert_eq!(
+            pulled(at()),
+            Some(first.id),
+            "the window ends at its deadline"
+        );
+        let alone = [(first.clone(), vec![first_step])];
+        assert!(
+            head(&station, &JobScope::All, &BTreeMap::new(), &alone, before)
+                .unwrap()
+                .is_none(),
+            "a held packet alone is an empty pull, never a refused one"
+        );
+    }
+
+    #[test]
+    fn an_ordinary_pull_skips_an_unknown_window_and_takes_relapse_and_ended_holds() {
+        let (station, mut job, step) = fixture();
+        let pulled = |job: &Job| {
+            head(
+                &station,
+                &JobScope::All,
+                &BTreeMap::new(),
+                &[(job.clone(), vec![step.clone()])],
+                at(),
+            )
+            .unwrap()
+            .is_some()
+        };
+        for unknown in [
+            serde_json::json!({HELD_DAYS: 7}),
+            serde_json::json!({RECOVERED_AT: "unread", HELD_DAYS: 7}),
+            serde_json::json!({RECOVERED_AT: "2026-11-22T00:00:00Z", HELD_DAYS: "7"}),
+            serde_json::json!({RECOVERED_AT: "2026-11-22T00:00:00Z", HELD_DAYS: 7, HOLD_ENDED: "x"}),
+        ] {
+            job.metadata = unknown.clone();
+            assert!(!pulled(&job), "unknown timing is not expiry: {unknown}");
+        }
+        for ordinary in [
+            serde_json::json!({}),
+            serde_json::json!({RECOVERED_AT: "legacy note"}),
+            serde_json::json!({RECOVERED_AT: null, HELD_DAYS: null, HOLD_ENDED: null}),
+            serde_json::json!({RECOVERED_AT: "2026-11-28T00:00:00Z", HELD_DAYS: null,
+                HOLD_ENDED: "`build` is active"}),
+        ] {
+            job.metadata = ordinary.clone();
+            assert!(pulled(&job), "no recorded window holds it: {ordinary}");
+        }
+    }
+
+    #[test]
+    fn a_tree_pull_skips_a_waiting_recovery_window_and_revalidation_agrees() {
+        let (root, mut job, step, inputs, executor) = tree_fixture();
+        held(&mut job);
+        let packets = [(job.clone(), vec![step.clone()])];
+        let before = at() - chrono::Duration::nanoseconds(1);
+        let pulled = |now| {
+            head_in_tree(
+                &root,
+                &JobScope::All,
+                &BTreeMap::new(),
+                &packets,
+                &inputs,
+                &executor,
+                now,
+            )
+            .unwrap()
+        };
+        assert!(pulled(before).is_none());
+        assert_eq!(pulled(at()).map(|(_, s)| s.id), Some(step.id));
+        // A head selected at the deadline is refused if the adapter's own
+        // instant reads the window still waiting: one question, two reads.
+        let context = SelectionContext {
+            native_authority: None,
+            actor_observation: None,
+            prepared_policy: None,
+            definition_fence: None,
+            request_id: uuid::Uuid::new_v4(),
+            station: root.clone(),
+            scope: JobScope::All,
+            active_workflows: BTreeMap::new(),
+            tree_selection: Some(TreeSelection {
+                inputs: inputs.clone(),
+                executor: executor.clone(),
+            }),
+            validated_job: job.clone(),
+            validated_step: step.clone(),
+        };
+        assert!(context.revalidate(&packets, at()).is_ok());
+        assert!(matches!(
+            context.revalidate(&packets, before),
+            Err(JobsError::SelectionConflict(_))
+        ));
+    }
+
+    /// A triage a person completed on this packet, with `disposition`.
+    fn triaged(job: &Job, disposition: Option<&str>) -> Step {
+        let mut triage = Step::new(job.id, "task", "Triage", 0);
+        triage.spec_slug = Some("triage".into());
+        triage.status = StepStatus::Completed;
+        if let Some(disposition) = disposition {
+            triage.metadata = serde_json::json!({"disposition": disposition});
+        }
+        triage
+    }
+
+    /// WORK A PERSON ROUTED INSIDE THE WINDOW IS PULLED (review 42570324
+    /// B1, car b44c0e94). The completion fence admits a real-work route
+    /// inside a waiting window ("choosing real work is distinct from
+    /// deciding that a window elapsed"), so the step that route opens is
+    /// work to hand out. Passed over, it waited out the whole window
+    /// unpulled and the machine then withdrew it as `stale` at the
+    /// deadline. Every real-work route is pulled; a packet whose triage
+    /// has chosen none is still passed over.
+    #[test]
+    fn an_ordinary_pull_takes_the_step_a_real_work_route_opened_inside_the_window() {
+        let (station, mut job, mut routed) = fixture();
+        held(&mut job);
+        routed.sort_order = 1;
+        routed.spec_slug = Some("build".into());
+        let before = at() - chrono::Duration::nanoseconds(1);
+        let pulled = |triage: Step| {
+            head(
+                &station,
+                &JobScope::All,
+                &BTreeMap::new(),
+                &[(job.clone(), vec![triage, routed.clone()])],
+                before,
+            )
+            .unwrap()
+            .map(|(_, step)| step.id)
+        };
+        for route in ["build", "verify", "design"] {
+            assert_eq!(
+                pulled(triaged(&job, Some(route))),
+                Some(routed.id),
+                "a `{route}` route chosen inside the window is work to hand out"
+            );
+        }
+        assert_eq!(
+            pulled(triaged(&job, None)),
+            None,
+            "a completed triage with no recorded route chose no real work"
+        );
+        assert_eq!(
+            pulled(triaged(&job, Some("stale"))),
+            None,
+            "a withdrawal is not a real-work route"
+        );
+        let mut skipped = triaged(&job, Some("build"));
+        skipped.status = StepStatus::Skipped;
+        assert_eq!(
+            pulled(skipped),
+            None,
+            "a route is chosen by completing a step, not by skipping one"
+        );
+    }
+
+    #[test]
+    fn a_tree_pull_takes_a_routed_step_inside_the_window_and_revalidation_agrees() {
+        let (root, mut job, mut routed, inputs, executor) = tree_fixture();
+        held(&mut job);
+        routed.sort_order = 1;
+        let triage = triaged(&job, Some("build"));
+        let packets = [(job.clone(), vec![triage, routed.clone()])];
+        let before = at() - chrono::Duration::nanoseconds(1);
+        let selected = head_in_tree(
+            &root,
+            &JobScope::All,
+            &BTreeMap::new(),
+            &packets,
+            &inputs,
+            &executor,
+            before,
+        )
+        .unwrap();
+        assert_eq!(selected.map(|(_, s)| s.id), Some(routed.id));
+        let context = SelectionContext {
+            native_authority: None,
+            actor_observation: None,
+            prepared_policy: None,
+            definition_fence: None,
+            request_id: uuid::Uuid::new_v4(),
+            station: root.clone(),
+            scope: JobScope::All,
+            active_workflows: BTreeMap::new(),
+            tree_selection: Some(TreeSelection {
+                inputs: inputs.clone(),
+                executor: executor.clone(),
+            }),
+            validated_job: job.clone(),
+            validated_step: routed.clone(),
+        };
+        assert!(
+            context.revalidate(&packets, before).is_ok(),
+            "the adapter's revalidation asks the door's question"
+        );
+    }
 
     fn fixture() -> (StationSpec, Job, Step) {
         let now = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
@@ -1958,6 +2343,7 @@ mod tree_pull_tests {
             &JobScope::All,
             &BTreeMap::new(),
             &[(job, vec![step.clone()])],
+            at(),
         );
         assert_eq!(
             selected
@@ -1972,12 +2358,15 @@ mod tree_pull_tests {
 
     /// The pull agrees with the queue (backlog 205ce78a): a build a
     /// CHANGES verdict returned to its station is the head ahead of an
-    /// OLDER fresh build of the same priority, and an urgent fresh build
-    /// is still the head ahead of it.
+    /// OLDER fresh build of the same priority. Since backlog 544984e5
+    /// (design 3f6b579f D1 rule 3) a CHANGES repair on a standard item
+    /// ranks urgent, so it heads an urgent fresh build too — the pull the
+    /// 2026-11-25 cohort's repairs waited on — while a red dock re-gate's
+    /// repair keeps its item's rank and the urgent build heads it.
     #[test]
     fn a_pull_takes_a_returned_repair_before_older_fresh_work_of_its_priority() {
         let (station, fresh, fresh_step) = fixture();
-        let packet = |priority, opened: chrono::NaiveDate, note: bool| {
+        let packet = |priority, opened: chrono::NaiveDate, note: Option<&str>| {
             let mut job = fresh.clone();
             job.id = boss_core::job::JobId::new();
             job.priority = priority;
@@ -1985,24 +2374,36 @@ mod tree_pull_tests {
             let mut step = fresh_step.clone();
             step.id = boss_core::job::StepId::new();
             step.job_id = job.id;
-            if note {
-                step.metadata[crate::station_queue::RETURNED_FOR_CHANGES] =
-                    serde_json::json!({"review": "5eed5eed"});
+            if let Some(key) = note {
+                step.metadata[key] = serde_json::json!({"review": "5eed5eed"});
             }
             (job, vec![step])
         };
         let later = fresh.opened_on + chrono::Days::new(3);
-        let returned = packet(boss_core::job::Priority::Standard, later, true);
+        let changes = Some(crate::station_queue::RETURNED_FOR_CHANGES);
+        let returned = packet(boss_core::job::Priority::Standard, later, changes);
         let pulled = |packets: &[(Job, Vec<Step>)]| {
-            head(&station, &JobScope::All, &BTreeMap::new(), packets)
+            head(&station, &JobScope::All, &BTreeMap::new(), packets, at())
                 .unwrap()
                 .map(|(job, _)| job.id)
         };
         let both = [(fresh.clone(), vec![fresh_step.clone()]), returned.clone()];
         assert_eq!(pulled(&both), Some(returned.0.id), "the repair first");
-        let urgent = packet(boss_core::job::Priority::Urgent, later, false);
+        let urgent = packet(boss_core::job::Priority::Urgent, later, None);
         let all = [both[0].clone(), returned, urgent.clone()];
-        assert_eq!(pulled(&all), Some(urgent.0.id), "priority still first");
+        assert_eq!(
+            pulled(&all),
+            Some(all[1].0.id),
+            "a CHANGES repair ranks a level up, ahead of the urgent build"
+        );
+        let red = Some(crate::station_queue::RETURNED_FOR_RED);
+        let red = packet(boss_core::job::Priority::Standard, later, red);
+        let reds = [both[0].clone(), red, urgent.clone()];
+        assert_eq!(
+            pulled(&reds),
+            Some(urgent.0.id),
+            "a red re-gate's repair keeps its item's rank"
+        );
     }
 
     #[test]
@@ -2017,6 +2418,7 @@ mod tree_pull_tests {
             &JobScope::All,
             &BTreeMap::new(),
             &[(job, vec![second, first.clone()])],
+            at(),
         )
         .expect("a tree station routes steps, not an ambiguous projected clause");
         assert_eq!(selected.map(|(_, step)| step.id), Some(first.id));
@@ -2050,6 +2452,7 @@ mod tree_pull_tests {
         let inputs = TreePullInputs {
             stations: vec![root.clone(), child],
             protocols: vec![protocol],
+            declined: Default::default(),
         };
         let executor = PullExecutor {
             ids: vec!["agent-test".into()],
@@ -2070,6 +2473,7 @@ mod tree_pull_tests {
             &[(job, vec![step.clone()])],
             &inputs,
             &executor,
+            at(),
         )
         .expect("declared tree and pinned address are readable");
         assert_eq!(selected.map(|(_, step)| step.id), Some(step.id));
@@ -2088,6 +2492,7 @@ mod tree_pull_tests {
                 &[(job.clone(), vec![step.clone()])],
                 &inputs,
                 &executor,
+                at(),
             )
             .expect("root fallback uses the declared tree");
             assert_eq!(picked.map(|(_, step)| step.id), expected);
@@ -2101,12 +2506,20 @@ mod tree_pull_tests {
                 &[(job, vec![step])],
                 &inputs,
                 &executor,
+                at(),
             )
             .unwrap()
             .is_none(),
             "an invalid explicit address never falls back"
         );
     }
+
+    // The declined-packet pin lives on the HTTP door, not here
+    // (stations_http.rs,
+    // a_tree_pull_passes_over_a_declined_packet_and_records_it): review
+    // 4e473be1 B1 measured that this module's private selector seam
+    // changes signature under held car b44c0e94, so a pin on it broke
+    // the assembled tree while both cars' own gates stayed green.
 
     #[test]
     fn tree_selection_skips_steps_the_executor_cannot_dispatch() {
@@ -2143,6 +2556,7 @@ mod tree_pull_tests {
                 &[(job, vec![step])],
                 &inputs,
                 &executor,
+                at(),
             )
             .expect("ineligible work is not an unreadable queue");
             if selected.is_some() {
@@ -2153,6 +2567,248 @@ mod tree_pull_tests {
             wrongly_selected.is_empty(),
             "tree pull selected ineligible work: {wrongly_selected:?}"
         );
+    }
+
+    #[test]
+    fn a_released_legacy_step_needs_its_agent_block_on_each_tree_pull() {
+        let (root, job, mut step, inputs, executor) = tree_fixture();
+        let settings = crate::agent_spec::projected(&step.metadata).unwrap();
+        step.metadata = serde_json::json!({});
+        let mut active = inputs.protocols[0].clone();
+        active.version += 1;
+        active.steps[0].agent = Some(settings.clone());
+        let mut workflows = BTreeMap::from([(job.kind.clone(), active)]);
+        let packets = [(job.clone(), vec![step.clone()])];
+        let select = |workflows: &BTreeMap<String, WorkflowSpec>| {
+            head_in_tree(
+                &root,
+                &JobScope::All,
+                workflows,
+                &packets,
+                &inputs,
+                &executor,
+                at(),
+            )
+            .unwrap()
+            .map(|(_, step)| step.id)
+        };
+        assert_eq!(select(&workflows), Some(step.id));
+
+        // A claim handed back leaves the same unassigned ready step.
+        // The active row changed after that first selection.
+        let next = workflows.get_mut(&job.kind).unwrap();
+        next.version += 1;
+        next.steps[0].agent = None;
+        assert_eq!(select(&workflows), None);
+
+        let next = workflows.get_mut(&job.kind).unwrap();
+        next.version += 1;
+        next.steps[0].agent = Some(settings);
+        assert_eq!(select(&workflows), Some(step.id));
+    }
+
+    /// A BLOCKED PACKET IS NOT PULLED (backlog e6416efa). `boss block X
+    /// --on Y[:step]` records `waiting_on` on X, and urgent-first passed
+    /// over it, but the native pull behind `boss dispatch --next` did
+    /// not read the edge: measured 2026-11-28 02:55Z, 9 open items stood
+    /// blocked with a READY unheld `build`, 8 of them urgent, so a pull
+    /// seat would have taken a blocked urgent build at the head of its
+    /// station. Both selectors skip it, a whole-packet block and a
+    /// step-level one alike, and an urgent blocked packet does not head
+    /// the station over standard work that can run. A cleared block (the
+    /// wake's `""`) is ready work again — the re-offer IS the clear.
+    #[test]
+    fn a_blocked_packet_is_passed_over_by_both_pulls_until_its_block_clears() {
+        const BLOCKER: &str = "b13b8de9-0000-4000-8000-000000000001";
+        let (root, job, step, inputs, executor) = tree_fixture();
+        let (station, flat_job, flat_step) = fixture();
+        let blocked = |job: &Job, metadata: Value| {
+            let mut job = job.clone();
+            job.id = boss_core::job::JobId::new();
+            job.priority = boss_core::job::Priority::Urgent;
+            job.metadata = metadata;
+            job
+        };
+        let again = |step: &Step, job: &Job| {
+            let mut step = step.clone();
+            step.id = boss_core::job::StepId::new();
+            step.job_id = job.id;
+            step
+        };
+        for (said, metadata, pulled) in [
+            (
+                "a whole-packet block",
+                crate::block::block_patch(BLOCKER, None, "after it closes", "a", "t"),
+                false,
+            ),
+            (
+                "a step-level block",
+                crate::block::block_patch(BLOCKER, Some("merged"), "after it lands", "a", "t"),
+                false,
+            ),
+            (
+                "a hand-written edge",
+                serde_json::json!({ "waiting_on": BLOCKER }),
+                false,
+            ),
+            (
+                "a cleared block",
+                serde_json::json!({ "waiting_on": "" }),
+                true,
+            ),
+        ] {
+            let tree_waiter = blocked(&job, metadata.clone());
+            let tree_step = again(&step, &tree_waiter);
+            let tree = head_in_tree(
+                &root,
+                &JobScope::All,
+                &BTreeMap::new(),
+                &[
+                    (job.clone(), vec![step.clone()]),
+                    (tree_waiter.clone(), vec![tree_step]),
+                ],
+                &inputs,
+                &executor,
+                chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+            )
+            .expect("a blocked packet is not an unreadable queue")
+            .map(|(job, _)| job.id);
+            let flat_waiter = blocked(&flat_job, metadata);
+            let flat_waiter_step = again(&flat_step, &flat_waiter);
+            let flat = head(
+                &station,
+                &JobScope::All,
+                &BTreeMap::new(),
+                &[
+                    (flat_job.clone(), vec![flat_step.clone()]),
+                    (flat_waiter.clone(), vec![flat_waiter_step]),
+                ],
+                chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+            )
+            .expect("a blocked packet is not an unreadable queue")
+            .map(|(job, _)| job.id);
+            let (tree_want, flat_want) = if pulled {
+                (tree_waiter.id, flat_waiter.id)
+            } else {
+                (job.id, flat_job.id)
+            };
+            assert_eq!(tree, Some(tree_want), "tree pull, {said}");
+            assert_eq!(flat, Some(flat_want), "station pull, {said}");
+        }
+    }
+
+    #[test]
+    fn a_native_tree_pull_leaves_unheld_reviews_for_boarding() {
+        use crate::car::{HOLD_SHA, LANDED_REVIEW_SLUG, REVIEW_SLUG};
+
+        let (root, next, next_step, mut inputs, executor) = tree_fixture();
+        let mut car = Job::new(
+            crate::regions::CAR_KIND,
+            boss_core::job::Subject::new("custom", "fixture-car"),
+            "Urgent car",
+            "emp-owner",
+            boss_core::job::Priority::Urgent,
+            next.opened_on,
+        );
+        car.status = JobStatus::Open;
+        let mut protocol = inputs.protocols[0].clone();
+        protocol.kind = car.kind.clone();
+        protocol.steps[0].title = REVIEW_SLUG.into();
+        let mut landed = protocol.steps[0].clone();
+        landed.title = LANDED_REVIEW_SLUG.into();
+        protocol.steps.push(landed);
+        inputs.protocols.push(protocol);
+
+        let mut review = Step::new(car.id, "task", "Review", 0);
+        review.status = StepStatus::Ready;
+        review.metadata = next_step.metadata.clone();
+        review.metadata["agent_profile"] = serde_json::json!("reviewer");
+        review.metadata[crate::station_tree::AT_KEY] = serde_json::json!(root.id);
+
+        for (slug, hold, selects_review) in [
+            (REVIEW_SLUG, serde_json::Value::Null, false),
+            (REVIEW_SLUG, serde_json::json!(false), false),
+            (REVIEW_SLUG, serde_json::json!("  "), false),
+            (REVIEW_SLUG, serde_json::json!("trust boundary"), true),
+            (LANDED_REVIEW_SLUG, serde_json::Value::Null, true),
+        ] {
+            review.spec_slug = Some(slug.into());
+            review.metadata["hold"] = hold.clone();
+            // Old head/release evidence can remain when the live hold is lifted.
+            review.metadata[HOLD_SHA] = serde_json::json!("previous-head");
+            review.metadata[crate::car::RELEASE] = serde_json::json!({});
+            let population = [
+                (car.clone(), vec![review.clone()]),
+                (next.clone(), vec![next_step.clone()]),
+            ];
+            let selected = head_in_tree(
+                &root,
+                &JobScope::All,
+                &BTreeMap::new(),
+                &population,
+                &inputs,
+                &executor,
+                at(),
+            )
+            .unwrap()
+            .map(|(_, step)| step.id);
+            let expected = if selects_review {
+                review.id
+            } else {
+                next_step.id
+            };
+            assert_eq!(selected, Some(expected), "{slug}, hold {hold}");
+            // The owner taking a step at the dock still sees the unheld car.
+            let ordinary = head(&root, &JobScope::All, &BTreeMap::new(), &population, at())
+                .unwrap()
+                .map(|(_, step)| step.id);
+            assert_eq!(ordinary, Some(review.id), "{slug}, hold {hold}");
+        }
+
+        review.spec_slug = Some(REVIEW_SLUG.into());
+        review.metadata["hold"] = serde_json::json!(false);
+        let context = SelectionContext {
+            native_authority: None,
+            actor_observation: None,
+            prepared_policy: None,
+            definition_fence: None,
+            request_id: uuid::Uuid::new_v4(),
+            station: root.clone(),
+            scope: JobScope::All,
+            active_workflows: BTreeMap::new(),
+            tree_selection: Some(TreeSelection {
+                inputs: inputs.clone(),
+                executor,
+            }),
+            validated_job: next.clone(),
+            validated_step: next_step.clone(),
+        };
+        let mut population = [(car.clone(), vec![review.clone()]), (next, vec![next_step])];
+        assert!(context.revalidate(&population, at()).is_ok());
+        population[0].1[0].metadata["hold"] = serde_json::json!("a hold arrived");
+        assert!(
+            context.revalidate(&population, at()).is_err(),
+            "a newly held review changes the head"
+        );
+
+        let person = PullExecutor {
+            ids: vec!["emp-reviewer".into()],
+            roles: vec!["engineering-agent".into()],
+            ..Default::default()
+        };
+        inputs.protocols[1].steps[0].executor = Some("role:engineering-agent".into());
+        let selected = head_in_tree(
+            &root,
+            &JobScope::All,
+            &BTreeMap::new(),
+            &[(car, vec![review.clone()])],
+            &inputs,
+            &person,
+            at(),
+        )
+        .unwrap()
+        .map(|(_, step)| step.id);
+        assert_eq!(selected, Some(review.id), "existing human tree selection");
     }
 }
 

@@ -10,7 +10,9 @@
 //!   replaying these in audit_log id order. One exception carries a
 //!   delta instead of a row: `JOB_CLOSED_OVER_BOUND`, the close of a
 //!   packet too large for one event, which names the digest of the row
-//!   it leaves.
+//!   it leaves. And `JOB_EVIDENCE_EXTERNALISED` carries the row with a
+//!   fact beside it — the keys the repair door moved to the file store,
+//!   which the rebuild checks against the originals they replaced.
 //! - **Marker events** are informational signals for downstream
 //!   consumers (dispatcher rule registry, UI badges, integrations).
 //!   They duplicate state already in the sibling state event but
@@ -34,6 +36,17 @@ pub const STEP_UPDATED: &str = "jobs.step.updated";
 /// (`crate::packet_budget::close_event`): 044b189b, ~984 KB, stood open
 /// with every step terminal because its close re-emitted the whole row.
 pub const JOB_CLOSED_OVER_BOUND: &str = "jobs.job.closed_over_bound";
+/// A packet's large values moved to the file store by the repair door
+/// (design 6ab85352 point 5, backlog 4f8783fb). A state event carrying
+/// the WHOLE shrunken row, as [`JOB_UPDATED`] does, plus
+/// [`crate::externalise::MOVED_KEY`], the metadata keys it moved, each
+/// now holding the `{"$evidence": …}` reference to its original. The
+/// rebuild applies the row as it applies [`JOB_UPDATED`] and judges it
+/// with [`crate::externalise::judge`] against the row the log built
+/// before it: each reference must name exactly the bytes of the value
+/// it replaced, and no other key may move. The originals stay byte for
+/// byte in the earlier state events.
+pub const JOB_EVIDENCE_EXTERNALISED: &str = "jobs.job.evidence_externalised";
 /// The executor kind a claim's `STEP_UPDATED` fact records for the
 /// step's new HOLDER — `person`, `robot` or `automaton` (factory
 /// taxonomy M1, backlog 3ff2ef60). Beside `_actor` in the `_` family
@@ -43,6 +56,44 @@ pub const JOB_CLOSED_OVER_BOUND: &str = "jobs.job.closed_over_bound";
 /// The holder, not the signer: a claim made FOR someone records the
 /// kind of the one it was made for, while `_actor` names who made it.
 pub const EXECUTOR_KIND_KEY: &str = "_executor_kind";
+const CLAIM_INTENT_KEY: &str = "_claim_intent";
+
+/// Prepare the step state carried by a claim's [`STEP_UPDATED`] event.
+/// An explicit intent belongs beside the signed actor, outside editable
+/// step metadata. Ordinary claims retain their existing event shape.
+///
+/// The claim transaction owns authorization and admission. A writer that
+/// admits explicit intent must supply it here and propagate encoding errors.
+pub(crate) fn claim_fact_payload(
+    step: &boss_core::job::Step,
+    intent: crate::recovery_hold::ClaimIntent,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let mut payload = serde_json::to_value(step)?;
+    set_claim_fact_intent(&mut payload, intent)?;
+    Ok(payload)
+}
+
+pub(crate) fn set_claim_fact_intent(
+    payload: &mut serde_json::Value,
+    intent: crate::recovery_hold::ClaimIntent,
+) -> Result<(), serde_json::Error> {
+    use crate::recovery_hold::ClaimIntent;
+    use serde::ser::Error as _;
+
+    let envelope = payload
+        .as_object_mut()
+        .ok_or_else(|| serde_json::Error::custom("claim fact is not a step object"))?;
+    match intent {
+        ClaimIntent::Ordinary => {
+            envelope.remove(CLAIM_INTENT_KEY);
+        }
+        ClaimIntent::ResumeRecovery => {
+            envelope.insert(CLAIM_INTENT_KEY.into(), serde_json::to_value(intent)?);
+        }
+    }
+    Ok(())
+}
+
 /// The station a claim made through the per-step door
 /// (`POST /api/jobs/{id}/steps/{sid}/claim`) took its step from, on that
 /// claim's own `STEP_UPDATED` fact (backlog 2682c418) — the station the
@@ -455,6 +506,48 @@ pub fn cadence_registry_event(
 mod payload_tests {
     use super::step_state_payload;
     use boss_core::job::{JobId, Step};
+
+    #[test]
+    fn ordinary_claim_fact_preserves_the_step_payload_without_promoting_metadata() {
+        let mut step = Step::new(JobId::new(), "task", "Take work", 0);
+        step.metadata = serde_json::json!({"_claim_intent": "resume_recovery"});
+        let payload =
+            super::claim_fact_payload(&step, crate::recovery_hold::ClaimIntent::Ordinary).unwrap();
+        assert_eq!(payload, serde_json::to_value(&step).unwrap());
+        assert!(payload.get("_claim_intent").is_none());
+    }
+
+    #[test]
+    fn explicit_recovery_claim_fact_keeps_its_intent_through_the_claim_rewrite() {
+        use crate::recovery_hold::ClaimIntent;
+        use boss_core::job::StepStatus;
+        use boss_core::publisher::EventStamp;
+
+        let mut step = Step::new(JobId::new(), "task", "Take work", 0);
+        step.status = StepStatus::Active;
+        step.metadata = serde_json::json!({"_claim_intent": "untrusted metadata"});
+        let payload = super::claim_fact_payload(&step, ClaimIntent::ResumeRecovery).unwrap();
+        assert_eq!(payload["_claim_intent"], "resume_recovery");
+        assert_eq!(
+            serde_json::from_value::<Step>(payload.clone()).unwrap(),
+            step
+        );
+
+        let stamp = EventStamp::new("jobs", "emp-builder".parse().unwrap());
+        let fact = stamp.event(super::STEP_UPDATED, payload);
+        step.metadata["reservation_example"] = serde_json::json!("stored by claim");
+        let rewritten =
+            crate::flow_resources::state_events(std::slice::from_ref(&fact), &step, &stamp)
+                .unwrap();
+        assert_eq!(rewritten.len(), 1);
+        assert_eq!(rewritten[0].id, fact.id);
+        assert_eq!(rewritten[0].payload["_actor"], fact.payload["_actor"]);
+        assert_eq!(rewritten[0].payload["_claim_intent"], "resume_recovery");
+        assert_eq!(
+            serde_json::from_value::<Step>(rewritten[0].payload.clone()).unwrap(),
+            step
+        );
+    }
 
     #[test]
     fn state_payloads_carry_the_marker_key() {

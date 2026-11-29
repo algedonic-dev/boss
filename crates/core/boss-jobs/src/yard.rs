@@ -542,6 +542,8 @@ fn train_channel(md: &Value) -> Option<&str> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DockCar {
     pub id: String,
+    /// Display headline. A recorded green re-gate can narrow its scope
+    /// while the packet's opening title remains available on the car.
     pub title: String,
     pub branch: Option<String>,
     /// The car's `opened_on` — parked-since, date-level. The finer
@@ -562,7 +564,7 @@ pub struct DockCar {
 pub fn dock_car(job: &Job) -> DockCar {
     DockCar {
         id: job.id.to_string(),
-        title: job.title.clone(),
+        title: crate::car::regate_title(&job.metadata).unwrap_or_else(|| job.title.clone()),
         branch: meta_str(&job.metadata, "branch").map(str::to_string),
         parked_since: job.opened_on.to_string(),
         red_trains: red_trains_of(&job.metadata),
@@ -633,6 +635,10 @@ pub struct HeldCar {
     /// and on a payload from an older server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<crate::car_release::Decision>,
+    /// The work identified by a recorded CHANGES verdict at a known
+    /// reviewed and held head (backlog 8493ca22).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owed: Option<HeldCarOwed>,
     /// The release rule's own record of why it LEFT this car held — the
     /// door's refusal as the door said it, written once on the review
     /// step as [`crate::car::AUTO_RELEASE`] (backlog 60993cda). A held
@@ -641,6 +647,13 @@ pub struct HeldCar {
     /// the rule never refused this car, and on an older payload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_release: Option<AutoRelease>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HeldCarOwed {
+    Repair,
+    ReReview,
 }
 
 /// The release rule's refusal record on a held car's review step
@@ -798,6 +811,7 @@ pub fn dock_lanes(dock_cars: &[(Job, Vec<Step>)]) -> (Vec<DockCar>, Vec<HeldCar>
                 reason,
                 kind,
                 release: None,
+                owed: None,
                 auto_release: car_auto_release(steps),
             }),
             None => parked.push(dock_car(job)),
@@ -1959,12 +1973,20 @@ pub fn train_eta(
 pub struct PolicyThresholds {
     pub stall_hours: Option<i32>,
     pub max_red_trains: Option<i32>,
+    /// Held cars at or over which a review owed on a car outranks urgent
+    /// builds at `boss dispatch`'s urgent-first door (backlog 544984e5).
+    /// Served here, beside `held_cars`, so the door reads the pile and the
+    /// bound from one answer. Absent on an older payload → `None`, which
+    /// the door reads as unread, never as a bound.
+    #[serde(default)]
+    pub held_review_bound: Option<i32>,
 }
 
 pub fn policy_thresholds(policy: Option<&DeliveryPolicyRow>) -> PolicyThresholds {
     PolicyThresholds {
         stall_hours: policy.map(|p| p.stall_hours),
         max_red_trains: policy.map(|p| p.max_red_trains),
+        held_review_bound: policy.map(|p| p.held_review_bound),
     }
 }
 
@@ -2171,7 +2193,7 @@ const FAILED_LINE_CHARS: usize = 200;
 
 // Kept equal to the inline runner's RE_ERROR by the test below: the
 // runner is delivered as one ConfigMap file, so it cannot import Rust.
-const ERROR_LINE_PATTERN: &str = r"^\s*(error(\[E\d{4}\])?|Error|ERROR)[: ]";
+const ERROR_LINE_PATTERN: &str = r"^\s*(?:[0-9]+\s+)?(error(\[E\d{4}\])?|Error|ERROR)[: ]";
 
 /// WHY the red gate-run failed, in one line: the first line of the
 /// failed check's `fails_excerpt` that reads as the failure. Since #372
@@ -3129,6 +3151,22 @@ pub const TRAIN_WINDOW: i64 = 60;
 /// last two days, so this window is about half a busy day — which is
 /// why a held green is read by its HOLD, never by its place in here.
 pub const GATE_RUN_WINDOW: i64 = 60;
+
+/// WHICH SLICE OF THE RECORD THE PAYLOAD READ (review ab677408 of car
+/// 7b37efdf, backlog 544984e5). `/api/yard/status` serves each caller the
+/// packets its READ_JOB scope admits, and a scoped dock is read from the
+/// station row exactly as a full one is, so `dock_source` cannot tell them
+/// apart. `read_scope` does: [`READ_SCOPE_ALL`] when the translated scope
+/// reads every packet (`JobScope::All`), [`READ_SCOPE_SCOPED`] otherwise.
+/// A count read off a lane — `boss dispatch`'s held pile — is a fact about
+/// the yard only under `all`; under `scoped` it is a fact about a slice.
+/// Named once here so the handler that writes it and the CLI that reads it
+/// cannot spell it two ways (CLAUDE.md §9a).
+pub const READ_SCOPE_KEY: &str = "read_scope";
+/// [`READ_SCOPE_KEY`]'s value for a caller whose scope reads every packet.
+pub const READ_SCOPE_ALL: &str = "all";
+/// [`READ_SCOPE_KEY`]'s value for a caller served only its own slice.
+pub const READ_SCOPE_SCOPED: &str = "scoped";
 
 /// How many recent trains the status carries. Enough to read a trend in
 /// arrivals/cancellations without turning the surface into a history log
@@ -5476,6 +5514,49 @@ mod tests {
     }
 
     #[test]
+    fn both_dock_lanes_show_the_scope_of_a_recorded_green_regate() {
+        let mut cars = [
+            car("fix/free", review(json!({}))),
+            car("fix/held", review(json!({"hold":"needs review"}))),
+        ];
+        for (job, _) in &mut cars {
+            job.title = "Keep the write guard and freeze the completion date".into();
+            job.metadata["regate_summary"] =
+                json!("Keep the write guard. The completion-date pin was removed.");
+            job.metadata["regate_receipt"] = json!("{\"verdict\":\"green\"}");
+        }
+        let (dock, held) = dock_lanes(&cars);
+        assert_eq!(dock[0].title, "Keep the write guard");
+        assert_eq!(held[0].car.title, "Keep the write guard");
+        assert!(cars.iter().all(|(job, _)| {
+            job.title == "Keep the write guard and freeze the completion date"
+        }));
+    }
+
+    #[test]
+    fn a_dock_headline_needs_both_current_prose_and_a_green_regate_receipt() {
+        for metadata in [
+            json!({}),
+            json!({"regate_summary":"New scope"}),
+            json!({"regate_summary":"New scope","regate_receipt":"unreadable"}),
+            json!({"regate_summary":"New scope","regate_receipt":{"verdict":"red"}}),
+            json!({"regate_summary":" \n ","regate_receipt":{"verdict":"green"}}),
+        ] {
+            let mut job = train(vec![], metadata);
+            job.kind = "ship-a-change".into();
+            job.title = "Original headline".into();
+            assert_eq!(dock_car(&job).title, job.title);
+        }
+
+        let mut job = train(
+            vec![],
+            json!({"regate_summary":"  Narrow scope\nMore detail.","regate_receipt":{"verdict":"green"}}),
+        );
+        job.kind = "ship-a-change".into();
+        assert_eq!(dock_car(&job).title, "Narrow scope");
+    }
+
+    #[test]
     fn policy_thresholds_surface_the_registry_numbers() {
         let policy = DeliveryPolicyRow {
             name: "train-conductor".into(),
@@ -5489,17 +5570,21 @@ mod tests {
             blip_cause_budget: 200,
             ci_host_floor_gb: 10,
             gate_queue_owner: crate::delivery::legacy_gate_queue_owner(),
+            car_gate_age_bound_mins: crate::delivery::DEFAULT_CAR_GATE_AGE_BOUND_MINS,
+            held_review_bound: crate::delivery::DEFAULT_HELD_REVIEW_BOUND,
             channels: serde_json::Value::Null,
         };
         let t = policy_thresholds(Some(&policy));
         assert_eq!(t.stall_hours, Some(6));
         assert_eq!(t.max_red_trains, Some(2));
+        assert_eq!(t.held_review_bound, Some(10), "backlog 544984e5");
         // None policy → all None, never a fabricated default.
         assert_eq!(
             policy_thresholds(None),
             PolicyThresholds {
                 stall_hours: None,
-                max_red_trains: None
+                max_red_trains: None,
+                held_review_bound: None,
             }
         );
     }
@@ -6630,6 +6715,42 @@ mod tests {
     }
 
     #[test]
+    fn a_timestamped_machine_error_precedes_its_wrapper_in_the_failed_line() {
+        let log = std::fs::read_to_string(
+            boss_testing::repo_root()
+                .join("crates/core/boss-testing/tests/fixtures/svelte-machine-dd305699.txt"),
+        )
+        .unwrap();
+        let warning = log.lines().find(|line| line.contains(" WARNING ")).unwrap();
+        let diagnostic = log
+            .lines()
+            .find(|line| line.starts_with("1795425023932 ERROR "))
+            .unwrap();
+        let wrapper = log
+            .lines()
+            .find(|line| line.starts_with("error: script "))
+            .unwrap();
+        let excerpt = format!("{warning}\n{diagnostic}\n{wrapper}");
+        let steps = vec![step(
+            "record-verdict",
+            "Record the receipt",
+            StepStatus::Completed,
+            json!({"receipt":serde_json::to_string(&json!({
+                "verdict":"failed", "checks":[{"name":"svelte-check","result":"fail"}],
+                "fails_excerpt":{"svelte-check":excerpt}
+            })).unwrap()}),
+        )];
+        let line = failed_line(&steps).unwrap();
+        assert!(
+            line.starts_with("1795425023932 ERROR \"src/me/myday-read.test.ts\" 144:32"),
+            "the yard must name the same diagnostic as the runner, not its wrapper: {line}"
+        );
+        assert!(line.contains("No overload matches this call"), "{line}");
+        assert_eq!(line.chars().count(), FAILED_LINE_CHARS + 1);
+        assert!(line.ends_with('…'));
+    }
+
+    #[test]
     fn compiler_error_pattern_matches_the_runners_definition() {
         let runner =
             std::fs::read_to_string(boss_testing::repo_root().join("infra/gate-runner/run.sh"))
@@ -6642,6 +6763,7 @@ mod tests {
             "error: unused",
             " Error: failed",
             "ERROR failed",
+            "1795425023932 ERROR \"src/me/myday-read.test.ts\" 144:32 \"No overload matches this call\"",
         ] {
             assert!(re.is_match(line), "{line}");
         }
@@ -6650,6 +6772,7 @@ mod tests {
             "error[E12345]: mismatch",
             "error[lint]: mismatch",
             "note: error[E0308]: mismatch",
+            "1795425023924 WARNING \"src/warn.svelte\" 1:2 \"mentions ERROR without failing\"",
         ] {
             assert!(!re.is_match(line), "{line}");
         }
@@ -7329,6 +7452,8 @@ mod tests {
             blip_cause_budget: 200,
             ci_host_floor_gb: 10,
             gate_queue_owner: crate::delivery::legacy_gate_queue_owner(),
+            car_gate_age_bound_mins: crate::delivery::DEFAULT_CAR_GATE_AGE_BOUND_MINS,
+            held_review_bound: crate::delivery::DEFAULT_HELD_REVIEW_BOUND,
             channels: serde_json::Value::Null,
         };
 
@@ -7413,6 +7538,8 @@ mod tests {
             blip_cause_budget: 200,
             ci_host_floor_gb: 10,
             gate_queue_owner: crate::delivery::legacy_gate_queue_owner(),
+            car_gate_age_bound_mins: crate::delivery::DEFAULT_CAR_GATE_AGE_BOUND_MINS,
+            held_review_bound: crate::delivery::DEFAULT_HELD_REVIEW_BOUND,
             channels: serde_json::Value::Null,
         };
         let status = |gate_bays| {
@@ -7454,6 +7581,8 @@ mod tests {
             blip_cause_budget: 200,
             ci_host_floor_gb: 10,
             gate_queue_owner: crate::delivery::legacy_gate_queue_owner(),
+            car_gate_age_bound_mins: crate::delivery::DEFAULT_CAR_GATE_AGE_BOUND_MINS,
+            held_review_bound: crate::delivery::DEFAULT_HELD_REVIEW_BOUND,
             channels: serde_json::Value::Null,
         };
         let status = build_status(YardInputs {

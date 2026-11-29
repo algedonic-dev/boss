@@ -3,10 +3,11 @@
 use super::*;
 use crate::field_writer::CredentialedCaller;
 use crate::field_writer::SIGNER_WRITER;
-use boss_core::session_claims::{VerifiedSession, unique_cookie, verify};
+use boss_core::gateway_verifier::{VerifiedGatewaySession, VerifyError};
+use boss_core::session_claims::unique_cookie;
 
 pub(super) struct Signer {
-    session: VerifiedSession,
+    session: VerifiedGatewaySession,
     pub user: boss_policy_client::User,
 }
 
@@ -116,27 +117,32 @@ async fn verify_request<R: JobsRepository, B: EventBus>(
     let value = unique_cookie(cookies)
         .map_err(|_| "ambiguous session cookie")?
         .ok_or("no gateway session cookie")?;
-    let key = state
-        .presence_key
+    let verifier = state
+        .gateway_verifier
         .as_deref()
-        .ok_or("session verifier unavailable")?
-        .get()
-        .await
         .ok_or("session verifier unavailable")?;
-    let session = verify(value, key, boss_core::presence::now_epoch())
-        .map_err(|_| "gateway session did not verify")?;
-    let wire = session.claims();
+    let session = verifier
+        .session(value, boss_core::presence::now_epoch())
+        .await
+        .map_err(|error| match error {
+            VerifyError::InvalidCredential => "gateway session did not verify",
+            VerifyError::Unavailable => "session verifier unavailable",
+        })?;
+    let claims = session.claims();
+    if claims.expiry <= boss_core::presence::now_epoch() {
+        return Err("gateway session did not verify");
+    }
     let user = boss_policy_client::User {
-        id: session.policy_id().into(),
-        role: session.effective_role().into(),
-        access_tier: if session.access_tier() == "operator" {
+        id: claims.policy_id.clone(),
+        role: claims.role.clone(),
+        access_tier: if claims.access_tier == "operator" {
             boss_policy_client::AccessTier::Operator
         } else {
             boss_policy_client::AccessTier::User
         },
-        department: wire.department.clone(),
-        territory_account_ids: wire.territory_account_ids.clone(),
-        direct_report_ids: wire.direct_report_ids.clone(),
+        department: claims.department.clone(),
+        territory_account_ids: claims.territory_account_ids.clone(),
+        direct_report_ids: claims.direct_report_ids.clone(),
     };
     if !user.ambient_actor().is_some_and(|actor| actor.is_human()) {
         return Err("the authenticated session is not a person signer");

@@ -55,6 +55,7 @@ tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+boss-jobs = { path = "../../core/boss-jobs", features = ["test-support"] }
 boss-testing = { path = "../../core/boss-testing", features = ["postgres"] }
 http-body-util = "0.1"
 tower = { workspace = true }

@@ -1623,6 +1623,7 @@ fn the_shipped_approval_verbs_hold_the_contract_and_the_disk_verb_reaches_its_pl
         ("commission-a-disk", "plan-a-disk-commission"),
         ("shutdown-node", "plan-a-node-shutdown"),
         ("node-converge", "plan-a-node-converge"),
+        ("reboot-node", "plan-a-node-reboot"),
         ("set-volume-replicas", "plan-a-volume-replica-change"),
         ("retire-volume-replica", "plan-a-volume-replica-retirement"),
         (

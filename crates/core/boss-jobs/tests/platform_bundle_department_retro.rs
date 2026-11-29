@@ -11,10 +11,13 @@
 //! here by step name (CLAUDE.md §9a — a fact that lives twice gets an
 //! equality test).
 
+use boss_core::job::{JobId, StepId, StepStatus, Subject};
 use boss_jobs::car::{PROOF_ATTEMPT, PROOF_OWED};
 use boss_jobs::corrections::CORRECTIONS_KEY;
-use boss_jobs::registry::{WorkflowSpec, platform_bundle_path};
+use boss_jobs::protocol_conversion::convertibility_for_packet;
+use boss_jobs::registry::{WorkflowSpec, materialize_steps, platform_bundle_path, reevaluate};
 use boss_jobs::seed_loader::load_workflows;
+use serde_json::json;
 
 /// The collect step's procedure text.
 fn collect_procedure() -> String {
@@ -265,7 +268,7 @@ fn bundled(kind: &str) -> WorkflowSpec {
 }
 
 /// The steps a department retro walks are protocol-retro's steps —
-/// same titles, same kinds, same `ready_when` gates, same two
+/// same titles, same kinds, same `ready_when` gates, same
 /// terminals. Only the words on them (procedures, fields) speak of a
 /// department rather than the pipeline.
 #[test]
@@ -297,9 +300,107 @@ fn a_department_retro_walks_the_same_steps_as_the_protocol_retro() {
     );
     assert_eq!(
         dept.steps.len(),
-        8,
-        "opened / collect / analyze / gaps / report / review / recorded / cancelled"
+        9,
+        "opened / collect / analyze / gaps / report / review / recorded / cancelled / superseded"
     );
+}
+
+/// A RETRO CLOSES WHEN THE NEXT ONE OPENS (design 47c74967 Q4, backlog
+/// 21679131). Run through the readiness engine on the row as shipped, for
+/// both kinds the weekly rule opens: the two markers together open the
+/// withdrawn `superseded` terminal, one alone does not, and a retro whose
+/// review is completed is recorded instead. The two kinds' gates are held
+/// equal above, and a packet with no marker stays at its work.
+#[test]
+fn both_retro_kinds_are_superseded_by_two_markers_until_they_are_reviewed() {
+    for kind in ["department-retro", "protocol-retro"] {
+        let spec = bundled(kind);
+        let terminal = spec
+            .steps
+            .iter()
+            .find(|s| s.title == "superseded")
+            .unwrap_or_else(|| panic!("{kind} declares what closes it when the next one opens"));
+        assert_eq!(terminal.kind, "outcome");
+        assert_eq!(terminal.metadata_defaults["outcome_kind"], "withdrawn");
+        assert_eq!(terminal.terminal.as_ref().unwrap().outcome, "superseded");
+        assert!(
+            terminal.fields.iter().all(|f| !f.required),
+            "a required field would leave the marker waiting on a person"
+        );
+
+        let both = json!({"superseded_by": "next", "supersession_translation": "why"});
+        let cases = [
+            (json!({}), "opened", false),
+            (json!({"superseded_by": "next"}), "opened", false),
+            (json!({"supersession_translation": "why"}), "opened", false),
+            (
+                json!({"superseded_by": "", "supersession_translation": "why"}),
+                "opened",
+                false,
+            ),
+            (both.clone(), "opened", true),
+            (both.clone(), "collect", true),
+            (both.clone(), "report", true),
+            (both, "review", false),
+        ];
+        for (metadata, done_to, opens) in cases {
+            let subject = Subject::new("custom", "finance");
+            let mut steps = materialize_steps(
+                &spec,
+                &subject,
+                JobId::new(),
+                &json!({"department": "finance"}),
+                StepId::new,
+            );
+            let last = spec.steps.iter().position(|s| s.title == done_to).unwrap();
+            for step in &mut steps[..=last] {
+                step.status = StepStatus::Completed;
+            }
+            reevaluate(&spec, &mut steps, &subject, &metadata);
+            let status = steps
+                .iter()
+                .find(|s| s.spec_slug.as_deref() == Some("superseded"))
+                .unwrap()
+                .status;
+            assert_eq!(
+                status == StepStatus::Ready,
+                opens,
+                "{kind} done to {done_to} with {metadata}: {status:?}"
+            );
+        }
+    }
+}
+
+/// The retros opened before the exit existed reach it through
+/// `boss job convert`: the terminal is appended, so a retro standing at
+/// any work step, its review not done, moves onto the version that
+/// declares it with no obstacle (47 department retros stood at collect or
+/// analyze on 2026-11-28, backlog 21679131).
+#[test]
+fn a_retro_pinned_before_the_exit_converts_onto_it_from_any_work_step() {
+    for kind in ["department-retro", "protocol-retro"] {
+        let to = bundled(kind);
+        let mut from = to.clone();
+        from.steps.retain(|s| s.title != "superseded");
+        for done_to in ["opened", "collect", "analyze", "gaps", "report"] {
+            let last = from.steps.iter().position(|s| s.title == done_to).unwrap();
+            let at = from
+                .steps
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let status = match i.cmp(&(last + 1)) {
+                        std::cmp::Ordering::Less => StepStatus::Completed,
+                        std::cmp::Ordering::Equal => StepStatus::Ready,
+                        std::cmp::Ordering::Greater => StepStatus::Pending,
+                    };
+                    (s.title.clone(), status)
+                })
+                .collect();
+            let verdict = convertibility_for_packet(&from, &to, &at);
+            assert!(verdict.is_automatic(), "{kind} at {done_to}: {verdict:?}");
+        }
+    }
 }
 
 /// The parameter: a packet of this kind names its department, and the

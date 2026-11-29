@@ -40,7 +40,13 @@
 //! freezes it there, so a write cannot delete it and then write the
 //! record. The merge door is the one writer of step metadata (a step
 //! PUT carrying metadata is refused, e39a9d2a), so it is the one door
-//! that asks.
+//! that asks while the step is open.
+//!
+//! THE RESERVATION OUTLIVES THE STEP'S CLOSE (backlog 8839d18e). Once
+//! the step is closed its record is written beside it, through the
+//! corrections door (`crate::corrections`), and that door asks the
+//! same question of the field a correction names
+//! ([`refused_correction`]).
 
 use serde_json::Value;
 
@@ -86,10 +92,43 @@ pub fn refused_keys(
     keys
 }
 
+/// PURE: the declared field a CORRECTION signed by `actor` may not
+/// target — `field` as a one-key list, or empty when the step declares
+/// no writer, the signer is the declared writer, the signer is not
+/// machine-shaped, or `field` is not one of the step's declared fields.
+/// For a withdrawal, `field` is the field of the entry withdrawn.
+///
+/// WHY (backlog 8839d18e). The merge door asks [`refused_keys`] only
+/// while the step is open, and the corrections door accepts an entry
+/// only once it is closed, so the reservation ended at exactly the
+/// moment a correction became possible: an agent could append a second
+/// `public_key` beside the deposit-key `install` step the broker's rule
+/// wrote, and the enrolling person is told to compare against that
+/// field. The entry is not the record, but every reader is handed it
+/// beside the record, so it is the writer's to make.
+pub fn refused_correction(
+    stored: &Value,
+    fields: &[boss_core::job::StepField],
+    field: Option<&str>,
+    actor: &str,
+) -> Vec<String> {
+    let (Some(writer), Some(field)) = (declared(stored), field) else {
+        return Vec::new();
+    };
+    if actor == writer
+        || !crate::owner_resolution::is_automation_shaped(actor)
+        || !fields.iter().any(|f| f.name == field)
+    {
+        return Vec::new();
+    }
+    vec![field.to_string()]
+}
+
 /// The sentence a refusal carries as its `rule`.
-pub const RULE: &str = "metadata.written_by = <actor>: while the step is open, its declared \
-                        fields are that actor's record; another automation or agent session \
-                        may not write them, and a person may";
+pub const RULE: &str = "metadata.written_by = <actor>: the step's declared fields are that \
+                        actor's record — while the step is open, and in a correction appended \
+                        beside it once it is closed; another automation or agent session may \
+                        not write them, and a person may";
 
 /// The refusal: names the step, the signer, the declared writer, the
 /// keys refused and the door, so the caller learns what to do without
@@ -170,6 +209,27 @@ mod tests {
         assert!(refused_keys(&stored(), &note, &fields, "agent-claude").is_empty());
         // An unchanged re-send changes nothing, so it is not refused.
         assert!(refused_keys(&with_plan(), &with_plan(), &fields, "agent-claude").is_empty());
+    }
+
+    #[test]
+    fn a_correction_of_a_declared_field_is_refused_to_another_machine_only() {
+        let fields = [field("plan")];
+        let stored = with_plan();
+        assert_eq!(
+            refused_correction(&stored, &fields, Some("plan"), "agent-claude"),
+            vec!["plan".to_string()]
+        );
+        // The declared writer, and a person, are never refused.
+        assert!(refused_correction(&stored, &fields, Some("plan"), RUNNER).is_empty());
+        assert!(refused_correction(&stored, &fields, Some("plan"), "emp-david").is_empty());
+        // A key the step holds but does not declare is not reserved.
+        assert!(
+            refused_correction(&stored, &fields, Some("outcome_kind"), "agent-claude").is_empty()
+        );
+        // No field named (the door's own 422 speaks), or no declaration.
+        assert!(refused_correction(&stored, &fields, None, "agent-claude").is_empty());
+        let bare = json!({"plan": "p"});
+        assert!(refused_correction(&bare, &fields, Some("plan"), "agent-claude").is_empty());
     }
 
     #[test]

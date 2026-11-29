@@ -39,6 +39,14 @@
 //! the conductor's runtime image (`debian:bookworm-slim`) installs, by
 //! a test that runs git against a recording proxy.
 //!
+//! NO HOOK. git hands its whole environment to every hook it runs, and a
+//! hook here is tree code (`infra/git-hooks/pre-push` runs the pre-flight
+//! of the tree being pushed), so a hook of a git built here could read
+//! the header out of `GIT_CONFIG_VALUE_n`, and any `GIT_CONFIG_*` the
+//! parent exported (backlog 954b9a08). So every git this module builds
+//! runs none: see [`NO_HOOKS`]. What a hook would have checked, the gate
+//! checks.
+//!
 //! Best-effort by design: no token file, or an empty one, means the
 //! command runs anonymous and fails loudly at the next remote op rather
 //! than silently pretending to be configured.
@@ -98,7 +106,21 @@ pub(crate) fn forge_auth_from(token_file: &str, forge_url: &str) -> Option<Forge
     })
 }
 
-/// A `git` command carrying the forge credential, if there is one.
+/// The switches that leave a git no hook to run: the directory every
+/// hook is looked up in, and `core.fsmonitor`, the one hook git reads
+/// from a path of its own. On argv and not among the `GIT_CONFIG_*`
+/// entries because git reads those before `GIT_CONFIG_PARAMETERS`, so a
+/// parent's `git -c core.hooksPath=…` would put its hooks back; git
+/// appends argv's `-c` after the parent's, and the last one wins.
+const NO_HOOKS: [&str; 4] = [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+];
+
+/// A `git` command carrying the forge credential, if there is one, and
+/// running no hook either way.
 pub(crate) fn command() -> Command {
     command_with(forge_auth().as_ref())
 }
@@ -108,6 +130,7 @@ pub(crate) fn command() -> Command {
 /// without writing the process environment (backlog cb3d8952).
 pub(crate) fn command_with(auth: Option<&ForgeAuth>) -> Command {
     let mut cmd = Command::new("git");
+    cmd.args(NO_HOOKS);
     if let Some(auth) = auth {
         let base = std::env::var("GIT_CONFIG_COUNT")
             .ok()
@@ -116,6 +139,22 @@ pub(crate) fn command_with(auth: Option<&ForgeAuth>) -> Command {
         apply_at(&mut cmd, auth, base);
     }
     cmd
+}
+
+/// [`command`] for a push to `url`, which carries the credential only to
+/// a remote that could be asked for it. git starts a path remote's
+/// `receive-pack` as its own child and that repository's hooks under it:
+/// it drops the `GIT_CONFIG_COUNT` and the `-c`s above on the way, but
+/// leaves each `GIT_CONFIG_VALUE_n` (measured with git 2.39.5, backlog
+/// 954b9a08). The header is read only over http, so nothing is lost.
+pub(crate) fn command_to(url: &str) -> Command {
+    command_with(forge_auth().filter(|_| is_http(url)).as_ref())
+}
+
+/// Whether git reaches `url` over http, where the header can be used.
+fn is_http(url: &str) -> bool {
+    let url = url.trim_start().to_ascii_lowercase();
+    url.starts_with("http://") || url.starts_with("https://")
 }
 
 /// Put `auth` on `cmd` as the `n`-th and `n+1`-th `GIT_CONFIG_*`
@@ -235,6 +274,106 @@ mod tests {
             .find(|(k, _)| *k == name)
             .and_then(|(_, v)| v)
             .map(|v| v.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn only_an_http_remote_is_one_the_header_can_be_for() {
+        for url in ["http://f/r.git", " HTTPS://f/r.git\n"] {
+            assert!(is_http(url), "{url:?}");
+        }
+        for url in [
+            "",
+            "/srv/r.git",
+            "file:///srv/r.git",
+            "ssh://f/r",
+            "httpd/r",
+        ] {
+            assert!(!is_http(url), "{url:?}");
+        }
+    }
+
+    /// Backlog 954b9a08. The hooks are planted in the clone's own config
+    /// (and as its fsmonitor), and named again by a parent's `git -c`,
+    /// the one channel an entry in `GIT_CONFIG_*` would lose to. Each
+    /// records its name and whether the synthetic token is in its
+    /// environment, never a value. The control is a plain git handed the
+    /// header, which proves both hooks run here and read it.
+    #[test]
+    fn a_git_built_here_runs_no_hook() {
+        const TOKEN: &str = "synthetic-hook-credential";
+        let f = token_file(TOKEN);
+        let auth = forge_auth_from(f.path().to_str().unwrap(), "http://forge.test").unwrap();
+        let root = boss_testing::scratch_dir("git-auth-no-hook");
+        let (repo, hooks, seen) = (root.join("repo"), root.join("hooks"), root.join("seen"));
+        boss_testing::create_dir(&repo);
+        boss_testing::create_dir(&hooks);
+        for hook in ["pre-commit", "fsmonitor"] {
+            boss_testing::write_exec(
+                &hooks.join(hook),
+                &format!(
+                    "#!/bin/sh\nt=no\ncase \"$(env)\" in *{TOKEN}*) t=yes ;; esac\n\
+                     echo \"{hook} token=$t\" >> '{}'\n",
+                    seen.display()
+                ),
+            );
+        }
+        let hooks = hooks.to_str().unwrap();
+        let in_repo = |mut cmd: Command| {
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env(
+                    "GIT_CONFIG_PARAMETERS",
+                    format!("'core.hooksPath'='{hooks}'"),
+                )
+                .envs(["AUTHOR", "COMMITTER"].map(|w| (format!("GIT_{w}_NAME"), "t")))
+                .envs(["AUTHOR", "COMMITTER"].map(|w| (format!("GIT_{w}_EMAIL"), "t@t")))
+                .arg("-C")
+                .arg(&repo);
+            cmd
+        };
+        let ok = |mut cmd: Command| assert!(cmd.output().unwrap().status.success());
+        let run = |cmd: Command, args: &[&str]| {
+            let mut cmd = in_repo(cmd);
+            cmd.args(args);
+            ok(cmd);
+        };
+        run(Command::new("git"), &["init", "-q"]);
+        run(Command::new("git"), &["config", "core.hooksPath", hooks]);
+        let fsmonitor = format!("{hooks}/fsmonitor");
+        run(
+            Command::new("git"),
+            &["config", "core.fsmonitor", &fsmonitor],
+        );
+        let acts: [&[&str]; 2] = [&["status"], &["commit", "-q", "--allow-empty", "-m", "c"]];
+
+        let _ = fs::remove_file(&seen);
+        for act in acts {
+            let mut control = Command::new("git");
+            apply_at(&mut control, &auth, 0);
+            run(control, act);
+        }
+        let control = fs::read_to_string(&seen).unwrap_or_default();
+        for hook in ["pre-commit", "fsmonitor"] {
+            assert!(
+                control.contains(&format!("{hook} token=yes")),
+                "the fixture's {hook} does not run with the header, so it can catch nothing: \
+                 {control}"
+            );
+        }
+
+        for auth in [Some(&auth), None] {
+            let _ = fs::remove_file(&seen);
+            for act in acts {
+                run(command_with(auth), act);
+            }
+            let ran = fs::read_to_string(&seen).unwrap_or_default();
+            assert_eq!(
+                ran,
+                "",
+                "a git built here ran a hook (auth {})",
+                auth.is_some()
+            );
+        }
     }
 
     /// Accept one connection, record its request head, answer 404 so the

@@ -118,6 +118,91 @@ fn gated_station() -> StationSpec {
     s
 }
 
+#[tokio::test]
+async fn a_role_queue_names_the_executor_of_its_matching_step() {
+    let check = |slug: &str, role: &str, agent: bool, human_only: bool| StepSpec {
+        title: slug.into(),
+        kind: "checklist".into(),
+        ready_when: "true".into(),
+        title_template: slug.into(),
+        authority_role: Some(role.into()),
+        agent: agent.then(|| boss_jobs::agent_spec::AgentSpec {
+            executor_provenance: Default::default(),
+            profile: "analyst".into(),
+            model: "opus-5-5".into(),
+            budget_usd: 2.0,
+            effort: boss_jobs::agent_spec::Effort::Medium,
+        }),
+        metadata_defaults: serde_json::json!({ "human_only": human_only }),
+        ..Default::default()
+    };
+    let mut workflow = car_kind();
+    workflow.steps = vec![
+        check("review", "platform-admin", true, false),
+        check("inspect", "platform-admin", false, false),
+        check("approve", "platform-admin", true, true),
+        StepSpec {
+            assurance_required: Some(boss_core::job::Assurance::Presence),
+            ..check("presence", "platform-admin", true, false)
+        },
+        StepSpec {
+            sign_offs_required: vec!["platform-admin".into()],
+            ..check("sign", "platform-admin", true, false)
+        },
+        StepSpec {
+            ready_when: "steps.review.done".into(),
+            ..check("pending", "platform-admin", true, false)
+        },
+        check("elsewhere", "head-brewer", true, false),
+    ];
+    let (app, _) = app_with_workflow(workflow);
+    let id = post_car(&app, "test/role-work", "standard", "2026-11-28", false).await;
+    let (status, queue) = get_json(
+        &app,
+        "/api/stations/q.platform-admin.checklist/queue",
+        "emp-ceo",
+        "ceo",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(queue["total"], 1);
+    let role_steps = queue["role_steps"][&id].as_array().expect("matched steps");
+    let executors = |name: &str| {
+        role_steps
+            .iter()
+            .find(|step| step["spec_slug"] == name)
+            .map(|step| step["expected_executor"].clone())
+    };
+    assert_eq!(executors("review"), Some("agent".into()));
+    assert_eq!(executors("inspect"), Some("unspecified".into()));
+    assert_eq!(executors("approve"), Some("person".into()));
+    assert_eq!(executors("presence"), Some("person".into()));
+    assert_eq!(executors("sign"), Some("person".into()));
+    assert_eq!(executors("pending"), None);
+    assert_eq!(executors("elsewhere"), None);
+    assert!(role_steps.iter().all(|step| step["step_id"].is_string()));
+
+    let (status, rows) = get_json(
+        &app,
+        "/api/jobs/assignments?roles=platform-admin",
+        "emp-ceo",
+        "ceo",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let assignments = rows["data"].as_array().expect("assignments");
+    for role_step in role_steps {
+        let assignment = assignments
+            .iter()
+            .find(|row| row["step"]["id"] == role_step["step_id"])
+            .expect("same step in assignments");
+        assert_eq!(
+            assignment["step"]["expected_executor"],
+            role_step["expected_executor"]
+        );
+    }
+}
+
 /// The filer's watchlist: the platform's one per-actor station row
 /// (118-watchlist-station.sql). One row, every actor — `@me` binds to
 /// whoever is asking — and a terminal window so a packet's outcome is
@@ -760,6 +845,118 @@ async fn the_load_states_how_many_distinct_packets_its_depths_hold() {
     assert_eq!(row("my-watchlist")["also_elsewhere"], 0);
 }
 
+/// A row whose station reads a step counts the members READY at that
+/// step, and says since when the longest-waiting of them has been ready
+/// (backlog 84d94505: how many folds are ready, and how old the oldest
+/// is). It is the step's own wait, where `oldest_age_days` is the
+/// packet's: a car opened in August whose review went ready today has
+/// waited no days there. An ACTIVE step is a member and not a ready one,
+/// and a station whose predicate names no step reads no ready count.
+#[tokio::test]
+async fn a_load_row_counts_the_ready_steps_and_dates_the_oldest() {
+    let (app, jobs) = app();
+    post_car(&app, "feat/a", "standard", "2026-08-01", false).await;
+    let worked = post_car(&app, "feat/b", "standard", "2026-08-02", false).await;
+    let worked = boss_core::job::JobId::from_uuid(worked.parse().unwrap());
+    let mut review = jobs
+        .list_steps(&worked)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.spec_slug.as_deref() == Some("review"))
+        .unwrap();
+    review.status = boss_core::job::StepStatus::Active;
+    jobs.update_step(&review).await.unwrap();
+
+    let (status, v) = get_json(&app, "/api/stations/load", "emp-ceo", "ceo").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let row = |name: &str| {
+        v["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["station"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {name} row in {v}"))
+    };
+    let dock = row("test-dock");
+    assert_eq!(dock["depth"], 2, "both cars stand at the dock");
+    assert_eq!(dock["ready_steps"], 1, "and one review is ready: {dock}");
+    let (_, lens) = get_json(&app, "/api/jobs/queue-age", "emp-ceo", "ceo").await;
+    let since = lens["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["status"] == "ready" && r["spec_slug"] == "review")
+        .unwrap_or_else(|| panic!("the lens dates the ready review: {lens}"))["since"]
+        .clone();
+    assert_eq!(dock["oldest_ready_since"], since, "the lens's own instant");
+    assert_eq!(dock["oldest_ready_age_days"], 0, "the step's wait: {dock}");
+    assert!(
+        dock["oldest_age_days"].as_i64().is_some_and(|d| d != 0),
+        "the packet's age is the other figure: {dock}"
+    );
+    assert!(row("my-watchlist")["ready_steps"].is_null());
+    assert!(row("my-watchlist")["oldest_ready_since"].is_null());
+}
+
+/// The ready ages are a read like the steps: one that fails fails the
+/// load, and is not a station whose oldest ready step is unknown.
+#[tokio::test]
+async fn a_failed_queue_age_read_fails_the_load() {
+    let (app, jobs) = app();
+    jobs.fail_queue_age();
+    let resp = get_text(&app, "/api/stations/load").await;
+    assert_eq!(resp.0, StatusCode::INTERNAL_SERVER_ERROR, "{}", resp.1);
+}
+
+/// The load counts alarm-filed backlog items as their own figure
+/// (design 47c74967 D3, backlog 40cbb7ec). `depth` stays the queue an
+/// agent reads at the station; `alarms` is how many of its members an
+/// alarm rule filed, and `depth_less_alarms` the backlog left, so a
+/// firing watch never reads as the backlog growing. The filing rule
+/// decides, never the title.
+#[tokio::test]
+async fn the_load_counts_alarm_filed_items_apart_from_the_backlog() {
+    let (app, jobs) = app();
+    let filed = |title: &str, by: &str, lane: &str| {
+        let mut j = filed_packet("emp-ceo", title, 1, None);
+        j.kind = "backlog-item".into();
+        j.metadata["opened_by"] = serde_json::json!(by);
+        j.metadata["input_channel"] = serde_json::json!(lane);
+        j
+    };
+    let rule = "automation:rule:an-unheld-ready-review-past-its-bound-is-alarmed";
+    for j in [
+        filed("a quiet title", rule, "telemetry/monitoring"),
+        filed(
+            "UNHELD REVIEW: named by hand",
+            "agent-claude",
+            "telemetry/monitoring",
+        ),
+        filed("a rule's ordinary work", rule, "roadmap"),
+    ] {
+        jobs.create_job(&j).await.unwrap();
+    }
+    let (status, v) = get_json(&app, "/api/stations/load", "emp-ceo", "ceo").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let row = |name: &str| {
+        v["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["station"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {name} row in {v}"))
+    };
+    let mine = row("my-watchlist");
+    assert_eq!(mine["depth"], 3, "the queue is whole: {mine}");
+    assert_eq!(mine["alarms"], 1, "{mine}");
+    assert_eq!(mine["depth_less_alarms"], 2, "{mine}");
+    let dock = row("test-dock");
+    assert_eq!((&dock["depth"], &dock["alarms"]), (&0.into(), &0.into()));
+}
+
 /// Each load row names the Workflow kind its station's predicate holds,
 /// apart from the station's own kind — so the Department Map can link a
 /// siding to the per-kind drill-down at /it/operate/bottlenecks
@@ -1219,6 +1416,221 @@ async fn station_claim_next_selects_priority_and_conserves_the_owned_receipt() {
     assert_eq!(old_steps[0].status, boss_core::job::StepStatus::Ready);
     assert_eq!(urgent_steps[0].status, boss_core::job::StepStatus::Active);
     assert_eq!(urgent_steps[0].assignee_id.as_deref(), Some("emp-ceo"));
+}
+
+#[tokio::test]
+async fn consecutive_robot_station_pulls_leave_an_unheld_review_ready() {
+    use boss_core::job::{Priority, Step, StepStatus, Subject};
+    use boss_jobs::agents::{AgentInput, AgentsRegistry, InMemoryAgents};
+    use boss_jobs::car::{LANDED_REVIEW_SLUG, REVIEW_SLUG};
+
+    const ROBOT: &str = "agent-selector";
+    const MODEL: &str = "gpt-6.1-sol";
+    let agents = Arc::new(InMemoryAgents::new().with_rate_card([MODEL]));
+    let stamp = boss_core::publisher::EventStamp::new(
+        "test",
+        boss_core::actor::ActorId::automation("registry-writer"),
+    );
+    agents
+        .publish(
+            &[AgentInput {
+                factory_rotation: Some(true),
+                id: ROBOT.into(),
+                display_name: "Selector".into(),
+                default_model: MODEL.into(),
+                model_class: None,
+                role: Some("ceo".into()),
+                department: None,
+                hourly_budget_usd_micros: None,
+                max_concurrent_runs: None,
+                stations: None,
+                aliases: vec![],
+            }],
+            boss_core::publish::PublishMode::Take,
+            &stamp,
+        )
+        .await
+        .unwrap();
+
+    let mut workflow = car_kind();
+    workflow.kind = boss_jobs::regions::CAR_KIND.into();
+    workflow.metadata = serde_json::json!({"owner": "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"});
+    workflow.steps.push(StepSpec {
+        title: LANDED_REVIEW_SLUG.into(),
+        ..workflow.steps[0].clone()
+    });
+    let (app, jobs) = app_with_workflow_and_agents(workflow, Some(agents));
+    let mut steps = Vec::new();
+    for (title, slug, priority) in [
+        ("At the dock", REVIEW_SLUG, Priority::Urgent),
+        ("First landed car", LANDED_REVIEW_SLUG, Priority::Standard),
+        ("Second landed car", LANDED_REVIEW_SLUG, Priority::Scheduled),
+    ] {
+        let mut job = Job::new(
+            boss_jobs::regions::CAR_KIND,
+            Subject::new("custom", title),
+            title,
+            "emp-ceo",
+            priority,
+            stamp.timestamp.date_naive(),
+        );
+        job.status = JobStatus::Open;
+        let mut step = Step::new(job.id, "task", title, 0);
+        step.status = StepStatus::Ready;
+        step.spec_slug = Some(slug.into());
+        step.metadata = serde_json::json!({
+            "agent_profile": "reviewer", "agent_model": MODEL,
+            "agent_budget_usd": 5.0, "agent_effort": "high",
+        });
+        jobs.create_job(&job).await.unwrap();
+        jobs.add_step(&step).await.unwrap();
+        steps.push(step);
+    }
+    let unheld = &steps[0];
+    let event_count = jobs.recorded_events().len();
+    for expected in &steps[1..] {
+        let request_id = uuid::Uuid::new_v4();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/api/stations/engineering/claim-next")
+                    .header("content-type", "application/json")
+                    .header("x-boss-user", user_header(ROBOT, "ceo"))
+                    .body(Body::from(
+                        serde_json::json!({"request_id": request_id}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let receipt: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(receipt["request_id"], serde_json::json!(request_id));
+        assert_eq!(
+            receipt["selected"]["step_id"],
+            serde_json::json!(expected.id),
+            "selected {}, expected {}",
+            receipt["validated"]["step"]["title"],
+            expected.title
+        );
+        let claimed = jobs.get_step(&expected.id).await.unwrap().unwrap();
+        assert_eq!(claimed.status, StepStatus::Active);
+        assert_eq!(claimed.assignee_id.as_deref(), Some(ROBOT));
+        assert_eq!(
+            jobs.get_step(&unheld.id).await.unwrap().as_ref(),
+            Some(unheld)
+        );
+    }
+    let events = jobs.recorded_events();
+    let updated_steps: Vec<_> = events[event_count..]
+        .iter()
+        .filter(|event| event.kind == boss_jobs::events::STEP_UPDATED)
+        .map(|event| &event.payload["id"])
+        .collect();
+    assert_eq!(
+        updated_steps,
+        [
+            &serde_json::json!(steps[1].id),
+            &serde_json::json!(steps[2].id)
+        ]
+    );
+}
+
+/// AN ORDINARY PULL LEAVES A WAITING RECOVERY WINDOW WHERE IT IS (design
+/// 11c82c25, backlog 85940e9c). An urgent alarm the machine holds open for
+/// its relapse window heads the queue, and a pull that took its READY step
+/// made it ACTIVE, which the machine reads as work taking the item: the
+/// hold ended and a triage closed it inside its window. The pull now takes
+/// the work behind it, an empty station answers 204 rather than a refusal,
+/// and the same packet is pulled once its recorded window has elapsed.
+#[tokio::test]
+async fn station_claim_next_passes_over_a_waiting_recovery_window_and_takes_an_elapsed_one() {
+    let (app, jobs) = app_with_agents(Some(Arc::new(boss_jobs::agents::InMemoryAgents::new())));
+    let held = post_car(&app, "held-urgent", "urgent", "2026-10-04", false).await;
+    let behind = post_car(&app, "older-standard", "standard", "2026-10-01", false).await;
+    let held_id = boss_core::job::JobId::from_uuid(held.parse().unwrap());
+    let mut job = jobs.get_job(&held_id).await.unwrap().unwrap();
+    let recovered = chrono::Utc::now() - chrono::Duration::hours(1);
+    job.metadata["recovered_at"] = serde_json::json!(recovered.to_rfc3339());
+    job.metadata["held_days"] = serde_json::json!(7);
+    jobs.update_job(&job).await.unwrap();
+    let first = uuid::Uuid::new_v4();
+    assert_eq!(
+        claim_next_status(&app, "test-dock", first).await,
+        StatusCode::CREATED
+    );
+    let receipt = jobs.station_claim_receipt(first).await.unwrap().unwrap();
+    assert_eq!(receipt["selected"]["job_id"], behind);
+    let step = jobs.list_steps(&held_id).await.unwrap().remove(0);
+    assert_eq!(step.status, boss_core::job::StepStatus::Ready);
+    assert_eq!(step.assignee_id, None);
+    assert_eq!(
+        claim_next_status(&app, "test-dock", uuid::Uuid::new_v4()).await,
+        StatusCode::NO_CONTENT,
+        "a station holding only a waiting window is empty, not refused"
+    );
+    let step = jobs.list_steps(&held_id).await.unwrap().remove(0);
+    assert_eq!(step.status, boss_core::job::StepStatus::Ready);
+    let mut job = jobs.get_job(&held_id).await.unwrap().unwrap();
+    job.metadata["recovered_at"] =
+        serde_json::json!((recovered - chrono::Duration::days(7)).to_rfc3339());
+    jobs.update_job(&job).await.unwrap();
+    assert_eq!(
+        claim_next_status(&app, "test-dock", uuid::Uuid::new_v4()).await,
+        StatusCode::CREATED,
+        "an elapsed window competes again"
+    );
+    let step = jobs.list_steps(&held_id).await.unwrap().remove(0);
+    assert_eq!(step.status, boss_core::job::StepStatus::Active);
+}
+
+/// A ROUTED STEP INSIDE THE WINDOW IS WORK TO HAND OUT (review 42570324
+/// B1, car b44c0e94). A person triaged the held alarm to `build` inside
+/// its window, which the completion fence admits, so its routed step is
+/// READY. Passed over, it sat unpulled for up to seven days and the
+/// machine then withdrew it as `stale` at the deadline. The pull takes it
+/// ahead of the work behind it, as it would any urgent packet's.
+#[tokio::test]
+async fn station_claim_next_takes_a_step_routed_inside_a_waiting_recovery_window() {
+    let (app, jobs) = app_with_agents(Some(Arc::new(boss_jobs::agents::InMemoryAgents::new())));
+    let held = post_car(&app, "routed-urgent", "urgent", "2026-10-04", false).await;
+    post_car(&app, "older-standard", "standard", "2026-10-01", false).await;
+    let held_id = boss_core::job::JobId::from_uuid(held.parse().unwrap());
+    let mut job = jobs.get_job(&held_id).await.unwrap().unwrap();
+    job.metadata["recovered_at"] =
+        serde_json::json!((chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339());
+    job.metadata["held_days"] = serde_json::json!(7);
+    jobs.update_job(&job).await.unwrap();
+    let mut triage = boss_core::job::Step::new(held_id, "task", "Triage", 1);
+    triage.spec_slug = Some("triage".into());
+    triage.status = boss_core::job::StepStatus::Completed;
+    triage.metadata = serde_json::json!({"disposition": "build"});
+    jobs.add_step(&triage).await.unwrap();
+    let request = uuid::Uuid::new_v4();
+    assert_eq!(
+        claim_next_status(&app, "test-dock", request).await,
+        StatusCode::CREATED
+    );
+    let receipt = jobs.station_claim_receipt(request).await.unwrap().unwrap();
+    assert_eq!(
+        receipt["selected"]["job_id"], held,
+        "the routed urgent packet heads the pull, the window notwithstanding"
+    );
+    let routed = jobs
+        .list_steps(&held_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|step| step.spec_slug.as_deref() == Some("review"))
+        .unwrap();
+    assert_eq!(routed.status, boss_core::job::StepStatus::Active);
 }
 
 #[tokio::test]
@@ -2090,5 +2502,155 @@ async fn a_read_grant_revoked_after_selection_read_cannot_leave_a_selection_clai
             .await
             .unwrap()
             .is_none()
+    );
+}
+
+/// A pull's `declined` list (backlog 96d3dd84) narrows only the tree
+/// selector, so a projected station refuses it rather than hand back the
+/// packet the caller asked it to pass over; and the list is bounded,
+/// because the receipt copies it. Either refusal claims nothing.
+#[tokio::test]
+async fn a_declined_list_is_refused_where_no_tree_selector_reads_it_and_past_its_bound() {
+    let (app, jobs) = app();
+    let car = post_car(&app, "declined-elsewhere", "standard", "2026-10-04", false).await;
+    let ask = |declined: Vec<String>| {
+        let app = app.clone();
+        async move {
+            let request_id = uuid::Uuid::new_v4();
+            let response = app
+                .oneshot(
+                    Request::post("/api/stations/test-dock/claim-next")
+                        .header("content-type", "application/json")
+                        .header("x-boss-user", user_header("emp-ceo", "ceo"))
+                        .body(Body::from(
+                            serde_json::json!({"request_id": request_id, "declined": declined})
+                                .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+    };
+    let (status, body) = ask(vec![car.clone()]).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body.contains("narrows only a tree station's pull"),
+        "{body}"
+    );
+    let too_many = (0..=boss_jobs::station_claim::MAX_DECLINED)
+        .map(|_| uuid::Uuid::new_v4().to_string())
+        .collect();
+    let (status, body) = ask(too_many).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let steps = jobs
+        .list_steps(&boss_core::job::JobId::from_uuid(car.parse().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(steps[0].status, boss_core::job::StepStatus::Ready);
+    // The request every caller sent before the field still selects.
+    let (status, body) = ask(Vec::new()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+/// THE PULL PASSES OVER WHAT ITS CALLER'S DOOR REFUSED, AND SAYS SO
+/// (backlog 96d3dd84). Measured 2026-11-27: `boss dispatch --next` was
+/// handed item 78576624 at least five times between 13:17Z and 14:35Z,
+/// and each time the dispatch door refused it ALREADY A CAR (car
+/// f2331744, held for review), handed the claim back, and pulled
+/// nothing, so the seat could pull no work at all. At a tree station a
+/// packet the request DECLINES does not compete, so the next eligible
+/// one is claimed, and the receipt — the only record of why the pull
+/// passed one over — names what it declined. A request declining
+/// nothing selects the oldest as before and its receipt carries no
+/// `declined` key. Pinned on the HTTP door rather than the selector's
+/// private seam, whose signature held car b44c0e94 changes (review
+/// 4e473be1 B1); this test also reads the hand-off from the request
+/// into the selector and the receipt's copy of it (B2).
+#[tokio::test]
+async fn a_tree_pull_passes_over_a_declined_packet_and_records_it() {
+    const ENGINEERING: &str = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5";
+    let mut workflow = car_kind();
+    workflow.metadata = serde_json::json!({ "owner": ENGINEERING });
+    // The tree pull takes only a step an executor can be dispatched
+    // onto, which is a step carrying an agent block.
+    workflow.steps[0].agent = Some(boss_jobs::agent_spec::AgentSpec {
+        profile: "builder".into(),
+        model: "opus-5-5".into(),
+        budget_usd: 5.0,
+        effort: boss_jobs::agent_spec::Effort::High,
+        executor_provenance: Default::default(),
+    });
+    let (app, jobs) = app_with_workflow(workflow);
+    let older = post_car(&app, "carried-older", "standard", "2026-10-01", false).await;
+    let newer = post_car(&app, "eligible-newer", "standard", "2026-10-04", false).await;
+    let pull = |declined: Vec<String>| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::post("/api/stations/engineering/claim-next")
+                        .header("content-type", "application/json")
+                        .header("x-boss-user", user_header("emp-ceo", "ceo"))
+                        .body(Body::from(
+                            serde_json::json!({
+                                "request_id": uuid::Uuid::new_v4(),
+                                "declined": declined,
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_else(|_| {
+                    serde_json::Value::String(String::from_utf8_lossy(&body).into_owned())
+                }),
+            )
+        }
+    };
+    let step_of = |id: &str| {
+        let jobs = jobs.clone();
+        let id = boss_core::job::JobId::from_uuid(id.parse().unwrap());
+        async move { jobs.list_steps(&id).await.unwrap().remove(0) }
+    };
+
+    let (status, receipt) = pull(vec![older.clone()]).await;
+    assert_eq!(status, StatusCode::CREATED, "{receipt}");
+    assert_eq!(
+        receipt["selected"]["job_id"], newer,
+        "the declined packet does not compete, so the next one heads the pull: {receipt}"
+    );
+    assert_eq!(
+        receipt["declined"],
+        serde_json::json!([older]),
+        "the receipt names the packet the pull passed over: {receipt}"
+    );
+    assert_eq!(
+        step_of(&older).await.status,
+        boss_core::job::StepStatus::Ready,
+        "a declined packet is left exactly as it was"
+    );
+    assert_eq!(
+        step_of(&newer).await.assignee_id.as_deref(),
+        Some("emp-ceo")
+    );
+
+    let (status, receipt) = pull(Vec::new()).await;
+    assert_eq!(status, StatusCode::CREATED, "{receipt}");
+    assert_eq!(
+        receipt["selected"]["job_id"], older,
+        "declining nothing selects the oldest, as every pull before the field: {receipt}"
+    );
+    assert!(
+        receipt.get("declined").is_none(),
+        "a receipt that declined nothing carries no declined key: {receipt}"
     );
 }

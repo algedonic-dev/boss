@@ -1,0 +1,29 @@
+# David's ranked outcomes for the launch of hosted BOSS (2026-11-29,
+# design ca40acd4 Q1). Rank determines the display order.
+# The slug is the value already carried on backlog items as
+# metadata.company_outcome. Keep that identity when changing rank.
+# The qualifying protocols and their observation periods are pending.
+
+[[outcome]]
+slug = "public-front-door"
+title = "Secure the public website"
+rank = 1
+owners = ["engineering", "operations"]
+
+[[outcome]]
+slug = "marketing-owns-www"
+title = "Marketing owns the www landing page"
+rank = 2
+owners = ["marketing"]
+
+[[outcome]]
+slug = "product-owns-catalog"
+title = "Product owns the SKUs and catalog"
+rank = 3
+owners = ["product"]
+
+[[outcome]]
+slug = "wired-and-measured"
+title = "Connect launch work to compliance and improvement"
+rank = 4
+owners = ["engineering", "operations", "finance"]

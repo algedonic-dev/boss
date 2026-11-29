@@ -152,8 +152,27 @@ pub enum StepRun {
     /// dispatch` writes; a hand-filed run spelling neither (28ab195a
     /// carries `review.car`) is no run here.
     NoRun,
+    /// No open run names it, and the run its `agent_run` edge names
+    /// recorded a review of THIS packet whose verdict read the head the
+    /// step stands at now (backlog 06a6a11a): the reviewer's work is
+    /// done and nothing is owed to it. A `release` waits on boarding, a
+    /// `changes` on its repair. Measured 2026-11-09 and again 2026-11-17:
+    /// a held car's reviewer recorded its verdict, reported and closed
+    /// as its protocol asks, the review step stays ACTIVE for the
+    /// conductor to complete at boarding, and the board printed the car
+    /// `STALLED: claimed, no open run` — the words of an abandoned claim.
+    /// A verdict at another head is no verdict here, and the claim reads
+    /// [`StepRun::NoRun`] again. A label only: it releases nothing.
+    Delivered {
+        run: String,
+        /// The verdict as the run recorded it, `release` or `changes`.
+        verdict: String,
+        /// The head the verdict read, which is the step's head now.
+        head: String,
+    },
     /// The runs, or which holders are agents, were not read for this
-    /// caller — never a guess either way.
+    /// caller, or the run the step's `agent_run` edge names failed its
+    /// read ([`NamedRuns::unread`]) — never a guess either way.
     Unread,
 }
 
@@ -169,9 +188,31 @@ impl StepRun {
 pub struct Runs<'a> {
     /// The `agent-run` packets, each OPEN one with its steps — every
     /// one, never a page of them: a run missing from a cut page would
-    /// read as a claim with no run. Closed runs may ride along and are
-    /// passed over.
+    /// read as a claim with no run. Closed runs may ride along (the top
+    /// board's runs closed within reach): none is the run working a
+    /// claim, and each is read for a delivered verdict exactly as the
+    /// by-id rows in `named` are, since `named` skips them.
     pub open: &'a [(Job, Vec<Step>)],
+    /// The runs a claimed step's `agent_run` edge names that `open` does
+    /// not carry, read by id whatever their status ([`named_runs`]), so a
+    /// reviewer that recorded its verdict and closed is still read
+    /// (backlog 06a6a11a).
+    pub named: &'a NamedRuns,
+}
+
+/// What the by-id read of the runs claims name answered: the runs it
+/// found, and the ids whose read FAILED. The two absences differ in
+/// kind (review run 5839100c, CHANGES at 85beb6d2): a run read and not
+/// found is a claim that outlived its run, [`StepRun::NoRun`], while a
+/// run whose read failed is [`StepRun::Unread`] — never `NoRun`, which
+/// the board prints STALLED, the false alarm a delivered current-head
+/// review raised before this read existed, back under a storage fault.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NamedRuns {
+    /// The runs read, any status.
+    pub runs: Vec<Job>,
+    /// The ids whose read failed.
+    pub unread: Vec<boss_core::job::JobId>,
 }
 
 /// Every id an agent acts as: the agents registry's ids and their
@@ -375,14 +416,6 @@ pub fn claim_run(
     let Some(runs) = runs else {
         return Some(StepRun::Unread);
     };
-    // A step with no spec slug cannot be dispatched, so no run names it.
-    let slug = step.spec_slug.as_deref();
-    let md = |j: &Job, k: &str| {
-        j.metadata
-            .get(k)
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-    };
     // Every open run naming this packet and step. One building outranks
     // one starting, which outranks one never started; within a reading,
     // newest first, so the run reported is the latest attempt.
@@ -394,17 +427,114 @@ pub fn claim_run(
     let mut on: Vec<(&Job, StepRun)> = runs
         .open
         .iter()
-        .filter(|(j, _)| {
-            j.status == boss_core::job::JobStatus::Open
-                && md(j, "packet").as_deref() == Some(packet)
-                && slug.is_some()
-                && md(j, "step").as_deref() == slug
-        })
+        .filter(|(j, _)| j.status == boss_core::job::JobStatus::Open && run_names(j, packet, step))
         .map(|(j, steps)| (j, reading(j, steps, now)))
         .collect();
     on.sort_by_key(|(j, r)| (rank(r), std::cmp::Reverse(admitted_at(j))));
-    Some(on.into_iter().next().map_or(StepRun::NoRun, |(_, r)| r))
+    // NO OPEN RUN IS NOT WORK OWED (backlog 06a6a11a): a reviewer that
+    // recorded its verdict at this head and closed is done.
+    Some(match on.into_iter().next() {
+        Some((_, r)) => r,
+        None => delivered(packet, step, &runs).unwrap_or(StepRun::NoRun),
+    })
 }
+
+/// Whether a dispatched run names this packet and step. A step with no
+/// spec slug cannot be dispatched.
+pub(crate) fn run_names(run: &Job, packet: &str, step: &Step) -> bool {
+    step.spec_slug.as_deref().is_some_and(|slug| {
+        run.metadata["packet"].as_str() == Some(packet)
+            && run.metadata["step"].as_str() == Some(slug)
+    })
+}
+
+/// [`StepRun::Delivered`]: the run the step's `agent_run` edge names,
+/// when it recorded a review of `packet` (`car_release::REVIEW_KEY`, the
+/// record `boss review` writes) whose verdict read the head the step
+/// stands at NOW — `hold_sha`, which the conductor rewrites when it holds
+/// a moved head again, else the release record's `sha`. A dispatched run
+/// is held to the packet and step it was opened on, as the release door
+/// holds it (`car_release::vouches`). Any fact missing is `None`, and the
+/// claim reads no run, as it did before this was read — except the run
+/// itself when its read FAILED: that is [`StepRun::Unread`], never a
+/// guess either way ([`NamedRuns`]).
+///
+/// THE RUN IS LOOKED UP IN BOTH READS (review run 4286c5d0, CHANGES at
+/// 182ebc74, finding 1): the by-id rows and every row `open` carries.
+/// The top board's `open` carries the runs closed within reach, and
+/// [`named_runs`] skips each id `open` carries, so a reviewer that closed
+/// TODAY was in neither place this looked: it read `no-run`, printed
+/// STALLED, for the whole reach window, and `delivered` only once it aged
+/// out. A run is one row whichever read answered it.
+fn delivered(packet: &str, step: &Step, runs: &Runs<'_>) -> Option<StepRun> {
+    fn text<'v>(v: &'v serde_json::Value, pointer: &str) -> Option<&'v str> {
+        v.pointer(pointer)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+    let edge = text(&step.metadata, &format!("/{AGENT_RUN_KEY}"))?;
+    let names = |id: &boss_core::job::JobId| id.to_string().eq_ignore_ascii_case(edge);
+    if runs.named.unread.iter().any(names) {
+        return Some(StepRun::Unread);
+    }
+    let run = runs
+        .named
+        .runs
+        .iter()
+        .chain(runs.open.iter().map(|(j, _)| j))
+        .find(|j| names(&j.id))?;
+    if run.kind != crate::agent_budget::RUN_KIND {
+        return None;
+    }
+    if let Some(on) = text(&run.metadata, "/packet")
+        && (!on.eq_ignore_ascii_case(packet)
+            || text(&run.metadata, "/step") != step.spec_slug.as_deref())
+    {
+        return None;
+    }
+    let review = run.metadata.get(crate::car_release::REVIEW_KEY)?;
+    if !text(review, "/car")?.eq_ignore_ascii_case(packet) {
+        return None;
+    }
+    let verdict = text(review, "/verdict").filter(|v| crate::car_release::VERDICTS.contains(v))?;
+    let head = text(&step.metadata, &format!("/{}", crate::car::HOLD_SHA))
+        .or_else(|| text(&step.metadata, &format!("/{}/sha", crate::car::RELEASE)))?;
+    (text(review, "/reviewed_sha")? == head).then(|| StepRun::Delivered {
+        run: run.id.to_string(),
+        verdict: verdict.to_string(),
+        head: head.to_string(),
+    })
+}
+
+/// The runs the ACTIVE steps in `steps` name on their `agent_run` edge
+/// that `open` does not carry: what a reader reads by id beside the open
+/// runs and hands to [`claim_run`] as [`Runs::named`] (backlog 06a6a11a).
+/// Each once, in a stable order; an edge that is not a uuid names
+/// nothing. Bounded by the steps handed in — a page of claims, never the
+/// run log.
+pub fn named_runs<'a>(
+    steps: impl IntoIterator<Item = &'a Step>,
+    open: &[(Job, Vec<Step>)],
+) -> Vec<boss_core::job::JobId> {
+    let carried: std::collections::BTreeSet<String> =
+        open.iter().map(|(j, _)| j.id.to_string()).collect();
+    steps
+        .into_iter()
+        .filter(|s| s.status == StepStatus::Active)
+        .filter_map(|s| s.metadata.get(AGENT_RUN_KEY)?.as_str())
+        .filter_map(|edge| uuid::Uuid::parse_str(edge.trim()).ok())
+        .filter(|id| !carried.contains(&id.to_string()))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .map(boss_core::job::JobId::from_uuid)
+        .collect()
+}
+
+/// The step-metadata key naming the run a step was dispatched to — the
+/// edge `boss dispatch` writes (`car_release::dispatched_reviewer` reads
+/// the same key on a car's review step).
+const AGENT_RUN_KEY: &str = "agent_run";
 
 /// How far one run has got. Building once its `building` step was
 /// claimed (active) or has finished. Otherwise it was briefed and not
@@ -722,7 +852,10 @@ mod tests {
         let board = outranks(
             &packets,
             Some(&[]),
-            Some(Runs { open: &open }),
+            Some(Runs {
+                open: &open,
+                named: &NamedRuns::default(),
+            }),
             Some(&agents),
             t(NOW),
         );
@@ -768,6 +901,198 @@ mod tests {
             json!({ "state": "never-started", "run": never.0.id.to_string(), "age_minutes": 37 * 60 })
         );
         assert_eq!(wire("human")["at"]["run"], serde_json::Value::Null);
+    }
+
+    /// A DELIVERED CURRENT-HEAD REVIEW IS NOT A STALLED CLAIM (backlog
+    /// 06a6a11a). Measured 2026-11-17 on car 4bfaa1f9: its review step
+    /// ACTIVE on agent-codex, naming run 950a5222, which had recorded
+    /// CHANGES at the branch's head, reported and closed — and the board
+    /// said `STALLED: claimed, no open run`, the words of an abandoned
+    /// claim. The run the step's `agent_run` edge names is read by id
+    /// whatever its status, and its verdict counts only at the head the
+    /// step stands at now: `hold_sha`, else the release's `sha`. A
+    /// verdict at an older head, a closed run that recorded none, a
+    /// review of another car, and a named run read and not found all
+    /// stay `no-run`, so abandonment still reads STALLED. A named run
+    /// whose read FAILED is `unread` (review run 5839100c): not stalled,
+    /// and not delivered either, though the run did record a verdict.
+    #[test]
+    fn a_delivered_current_head_review_is_not_a_stalled_claim() {
+        const H1: &str = "1111111111111111111111111111111111111111";
+        const H2: &str = "2222222222222222222222222222222222222222";
+        let car = |title: &str| held(title, "review", StepStatus::Active, "agent-codex");
+        // A reviewer run on `on`'s review step, CLOSED, recording `review`.
+        let reviewer = |on: &Job, review: serde_json::Value| {
+            let (mut r, _) = run(on, "review", "2026-09-27T09:00:00Z", StepStatus::Completed);
+            r.status = JobStatus::Closed;
+            if !review.is_null() {
+                r.metadata["review"] = review;
+            }
+            r
+        };
+        let review = |on: &Job, verdict: &str, sha: &str| {
+            let car = on.id.to_string();
+            json!({ "car": car, "verdict": verdict, "reviewed_sha": sha })
+        };
+        let edge = |c: &mut (Job, Vec<Step>), r: &Job, md: serde_json::Value| {
+            c.1[0].metadata = md;
+            c.1[0].metadata["agent_run"] = json!(r.id.to_string());
+        };
+
+        let mut changes = car("changes at the head");
+        let r_changes = reviewer(&changes.0, review(&changes.0, "changes", H1));
+        edge(
+            &mut changes,
+            &r_changes,
+            json!({ "hold": "area policy", "hold_sha": H1 }),
+        );
+
+        let mut released = car("released at the head");
+        let r_release = reviewer(&released.0, review(&released.0, "release", H1));
+        edge(
+            &mut released,
+            &r_release,
+            json!({ "hold_sha": H1,
+                    "release": { "sha": H1, "review": r_release.id.to_string(), "verdict": "release" } }),
+        );
+
+        // The conductor re-held it at H2: the verdict at H1 is no verdict.
+        let mut moved = car("moved past its verdict");
+        let r_moved = reviewer(&moved.0, review(&moved.0, "changes", H1));
+        edge(
+            &mut moved,
+            &r_moved,
+            json!({ "hold": "re-review", "hold_sha": H2 }),
+        );
+
+        let held_at_h1 = || json!({ "hold": "h", "hold_sha": H1 });
+        let mut silent = car("closed with no verdict");
+        let r_silent = reviewer(&silent.0, serde_json::Value::Null);
+        edge(&mut silent, &r_silent, held_at_h1());
+
+        let mut foreign = car("verdict on another car");
+        let r_foreign = reviewer(&foreign.0, review(&changes.0, "changes", H1));
+        edge(&mut foreign, &r_foreign, held_at_h1());
+
+        let mut missing = car("named run not found");
+        let r_missing = reviewer(&missing.0, review(&missing.0, "changes", H1));
+        edge(&mut missing, &r_missing, held_at_h1());
+
+        // Its run recorded CHANGES at the head; its read failed.
+        let mut unread = car("named run read failed");
+        let r_unread = reviewer(&unread.0, review(&unread.0, "changes", H1));
+        edge(&mut unread, &r_unread, held_at_h1());
+
+        // Its reviewer closed within reach, so it rides in `open` and the
+        // by-id read skips it (review run 4286c5d0, finding 1).
+        let mut carried = car("closed within reach");
+        let r_carried = reviewer(&carried.0, review(&carried.0, "changes", H1));
+        edge(&mut carried, &r_carried, held_at_h1());
+        let open = vec![(r_carried.clone(), vec![])];
+
+        let packets = vec![
+            changes.clone(),
+            released.clone(),
+            moved.clone(),
+            silent.clone(),
+            foreign.clone(),
+            missing.clone(),
+            unread.clone(),
+            carried.clone(),
+        ];
+        let named = NamedRuns {
+            runs: vec![
+                r_changes.clone(),
+                r_release.clone(),
+                r_moved,
+                r_silent,
+                r_foreign,
+            ],
+            unread: vec![r_unread.id],
+        };
+        let agents: std::collections::BTreeSet<String> =
+            std::iter::once("agent-codex".to_string()).collect();
+        let board = outranks(
+            &packets,
+            Some(&[]),
+            Some(Runs {
+                open: &open,
+                named: &named,
+            }),
+            Some(&agents),
+            t(NOW),
+        );
+        let run_of = |title: &str| {
+            board
+                .iter()
+                .find(|o| o.title == title)
+                .and_then(|o| o.at.as_ref())
+                .expect("a workable step")
+                .run
+                .clone()
+        };
+        let delivered = |r: &Job, verdict: &str| {
+            Some(StepRun::Delivered {
+                run: r.id.to_string(),
+                verdict: verdict.into(),
+                head: H1.into(),
+            })
+        };
+        assert_eq!(
+            run_of("changes at the head"),
+            delivered(&r_changes, "changes")
+        );
+        assert_eq!(
+            run_of("released at the head"),
+            delivered(&r_release, "release")
+        );
+        assert_eq!(
+            run_of("closed within reach"),
+            delivered(&r_carried, "changes"),
+            "a closed run carried in `open` is judged like a by-id one"
+        );
+        for title in [
+            "moved past its verdict",
+            "closed with no verdict",
+            "verdict on another car",
+            "named run not found",
+        ] {
+            assert_eq!(run_of(title), Some(StepRun::NoRun), "{title}");
+            assert!(run_of(title).is_some_and(|r| r.stalled()), "{title}");
+        }
+        assert_eq!(run_of("named run read failed"), Some(StepRun::Unread));
+        assert!(!run_of("named run read failed").is_some_and(|r| r.stalled()));
+        assert!(!run_of("changes at the head").is_some_and(|r| r.stalled()));
+        assert!(!run_of("released at the head").is_some_and(|r| r.stalled()));
+
+        // The wire every reader parses.
+        let wire = serde_json::to_value(
+            board
+                .iter()
+                .find(|o| o.title == "changes at the head")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            wire["at"]["run"],
+            json!({ "state": "delivered", "run": r_changes.id.to_string(),
+                    "verdict": "changes", "head": H1 })
+        );
+
+        // What a reader reads by id: each active step's edge, once, less
+        // the runs the open read already carries.
+        let open = vec![(r_release.clone(), vec![])];
+        let mut ready = changes.1[0].clone();
+        ready.status = StepStatus::Ready;
+        ready.metadata["agent_run"] = silent.1[0].metadata["agent_run"].clone();
+        let mut junk = changes.1[0].clone();
+        junk.metadata["agent_run"] = json!("not-a-uuid");
+        let steps = [&changes.1[0], &changes.1[0], &released.1[0], &ready, &junk];
+        assert_eq!(
+            named_runs(steps, &open),
+            vec![r_changes.id],
+            "a repeat, a carried run, a ready step and a non-uuid name nothing more"
+        );
     }
 
     /// THE RUN READING SAYS HOW ITS PACKET WAS CHOSEN (backlog
@@ -816,7 +1141,10 @@ mod tests {
         let board = outranks(
             &[by_queue, by_name, unrecorded],
             Some(&[]),
-            Some(Runs { open: &open }),
+            Some(Runs {
+                open: &open,
+                named: &NamedRuns::default(),
+            }),
             Some(&agents),
             t(NOW),
         );
@@ -905,7 +1233,10 @@ mod tests {
         let board = outranks(
             &[fresh, late, legacy, retried],
             Some(&[]),
-            Some(Runs { open: &open }),
+            Some(Runs {
+                open: &open,
+                named: &NamedRuns::default(),
+            }),
             Some(&agents),
             t(NOW),
         );

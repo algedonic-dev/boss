@@ -100,6 +100,20 @@ only in `~/talos-homelab/v2` on a laptop, applied by hand with
   the volume reads `waiting` until the file names its serial — never a
   new disk taking the system of record's volume. The file's comment has
   why serial and not wwid.
+- **w-1 and w-3, since 2026-11-25** — `machine.install.diskSelector`
+  with one field, the system disk's exact `model` (backlog `25d682bd`,
+  design `ae40927c`): `Samsung SSD 980 PRO 1TB` on w-1, whose two 1 TB
+  NVMe disks are exactly one size, and `SSDSC2BB480G7R` on w-3. A live
+  install section that names a kernel device installs onto whatever
+  disk enumerates there, so a reinstall after a flip would wipe the
+  other disk. The model matches one disk, and a model matching none
+  makes the install refuse. It is the one install key the check reads
+  and a converge may write (`model` alone, no glob character); the
+  kernel name, wipe and image stay outside every class. Every node the
+  estate registry lists with more than one drive declares it, and
+  `talos_check_declared_sh.rs` holds that pin. Declared before it was
+  applied: each reads `ABSENT` until node-converge applies it, narrowed
+  to the selector alone.
 - **every node but w-2** — `machine.registries.mirrors` for
   `10.20.0.15:3000`, the forge's registry every image in the cluster is
   pulled through.
@@ -126,8 +140,12 @@ secrets stay under `/etc/boss-ops` on the cluster-operator host
 `netboot.toml` declares ONE Talos schematic and version, with the
 sha256 of its netboot kernel and initramfs and the Image Factory's metal
 kernel args (backlog `ee31ab73`, 2026-10-19). The forge serves it ONLY to
-the NICs listed in its `netboot_macs` — every other PXE client gets no
-answer, and an empty list answers nobody, so an installed node that tries
+the NICs authorized by completed, verified platform-admin sign-offs on
+open `join-a-node` packets. The one-minute refresh reads the packet-backed
+allowlist for both DHCP and iPXE; an empty list or a source refusal answers
+nobody. Claim `apply`, then retain the actual served script showing the
+MAC retired before configuring or rebooting the node. Every other PXE
+client gets no answer, so an installed node that tries
 the network first still boots its disk (review `bcff47dd` N1, backlog
 `8cf6faf7`) — proxy-DHCP (no leases, no DNS), TFTP for iPXE,
 HTTP for the script and the pair — through `infra/forge/netboot.sh`,
@@ -205,7 +223,11 @@ talosctl -n <address> patch machineconfig --mode=no-reboot --patch @<fragment>.y
 ```
 
 The listed classes apply live: `files`, `extraMounts`, `extraConfig`,
-`registries`, `nodeAnnotations` and `UserVolumeConfig`. A kubelet
+`registries`, `nodeAnnotations` and `UserVolumeConfig`. The sixth,
+`install.diskSelector`, is read only when Talos installs or upgrades,
+so applying it changes nothing running; that Talos takes it in
+`no-reboot` mode beside a live `install.disk` is unmeasured until the
+first plan's dry run says so (backlog `25d682bd`). A kubelet
 configuration change restarts the kubelet; running pods survive;
 **no reboot**. `--mode=no-reboot` makes that a constraint rather than an
 expectation: the default `auto` REBOOTS the node if Talos judges the
@@ -274,7 +296,11 @@ it does and refuses, in order:
   `node.longhorn.io/default-node-tags` is admitted; the check reads
   other keys but does not authorize applying them. In particular,
   Longhorn's default-disks annotation can create disks and is not
-  admitted by this door;
+  admitted by this door. Under `install`, only `diskSelector.model` is
+  admitted (`INSTALL_SELECTOR_KEYS`), an exact string with no glob
+  character, because Talos matches `model` as a glob and a size, type
+  or bus path matches both of w-1's 1 TB disks or moves with a slot; the
+  kernel name, `wipe` and `image` are never written by this door;
 - `talosctl patch machineconfig --mode=no-reboot --dry-run`, whose
   summary must read "Applied configuration without a reboot" and whose
   diff must change something — so an applied plan is never run twice;
@@ -343,7 +369,12 @@ it does and refuses, in order:
   files' comments, is text. The check prints every value as JSON, so no
   live value can start a line of its own.
 
-Reboot, upgrade, reset and etcd membership never become verbs.
+Reboot, upgrade, reset and etcd membership are never THIS verb. Design
+`1bc4b4ed` said they never become verbs at all; David reopened that on
+2026-10-18 for reboot and upgrade (backlog `1695feb6`), and a reboot is
+now `reboot-node` under a signed `plan-a-node-reboot`
+(`infra/forge/reboot-node.sh`), which refuses a control plane whose
+reboot would break etcd's quorum.
 
 **When the append rule bites, the live entries are not the problem.**
 Applying a whole declaration file is not idempotent for a list Talos's

@@ -136,9 +136,18 @@ async function mountWith(
     jobId: 'job-1',
     onUpdate() {},
   });
-  for (let i = 0; i < 10; i++) await Promise.resolve();
-  // A by-reference exhibit's fetch and digest settle on later turns.
-  await new Promise((r) => setTimeout(r, 30));
+  // Both rendered and refused file exhibits replace the loading status.
+  const deadline = performance.now() + 2_000;
+  while (
+    walk(container).some(
+      (node) =>
+        node.className === 'srd-exhibit-meta' &&
+        allText(node).includes('loading from the file store…'),
+    )
+  ) {
+    if (performance.now() >= deadline) throw new Error('File-backed exhibits did not settle');
+    await Bun.sleep(5);
+  }
   return { container, renderedMarkdown };
 }
 
@@ -324,7 +333,11 @@ describe('a by-reference exhibit on the review-design surface', () => {
     const { fetchImpl } = serving(BIG);
     const { container } = await mountWith(
       byRef({ sha256: undefined, size_bytes: undefined }),
-      fetchImpl,
+      async (url, init) => {
+        // Force the response past the old mount helper's 30 ms sleep.
+        await Bun.sleep(100);
+        return fetchImpl(url, init);
+      },
     );
     expect(walk(container).filter((n) => n.tagName === 'IFRAME').length).toBe(1);
     expect(allText(container)).toContain('sha256 NOT checked');

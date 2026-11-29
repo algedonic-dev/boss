@@ -41,6 +41,13 @@ pub(super) struct ListJobsQuery {
     /// An invalid timestamp is refused by query deserialization; no
     /// domain-clock or date-only fallback can answer this predicate.
     step_completed_since: Option<chrono::DateTime<chrono::Utc>>,
+    /// Exact slug of a ready step with no assignee on the packet. The
+    /// selected identities and total are read from one snapshot, before
+    /// the ordinary step enrichment. Claiming uses the claim door.
+    unassigned_ready_step: Option<String>,
+    /// Aggregate byte-budget counts for one authorized open-job page.
+    #[serde(default)]
+    budget_cohort: bool,
     limit: Option<i64>,
     offset: Option<i64>,
     kind: Option<String>,
@@ -388,6 +395,52 @@ pub(super) async fn list_jobs<R: JobsRepository + 'static, B: EventBus + 'static
     // (`JobScope::from_predicate`), so every packet read surface
     // passes through one policy path.
     let scope = JobScope::from_predicate(&user, &predicate);
+    if q.budget_cohort {
+        if matches!(scope, JobScope::None) {
+            return (StatusCode::FORBIDDEN, "budget_cohort: job read denied").into_response();
+        }
+        if !matches!(q.status, None | Some(JobStatus::Open))
+            || q.terminal == Some(true)
+            || q.closed_within.is_some()
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                "budget_cohort: use open jobs without a terminal retention window",
+            )
+                .into_response();
+        }
+        if q.lane
+            || q.origin
+            || q.full
+            || q.failed_verbs
+            || q.human_required_view
+            || q.pick.is_some()
+            || q.step_pick.is_some()
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                "budget_cohort: row display options are unavailable for aggregate counts",
+            )
+                .into_response();
+        }
+    }
+    if let Some(slug) = q.unassigned_ready_step.as_deref() {
+        if slug.is_empty() || slug.trim() != slug || slug.chars().any(char::is_control) {
+            return (
+                StatusCode::BAD_REQUEST,
+                "unassigned_ready_step: expected a nonempty step slug without surrounding whitespace or control characters",
+            )
+                .into_response();
+        }
+        // A batch reader needs to distinguish an empty scope from a denied read.
+        if matches!(scope, JobScope::None) {
+            return (
+                StatusCode::FORBIDDEN,
+                "unassigned_ready_step: job read denied",
+            )
+                .into_response();
+        }
+    }
     let kinds = match kind_set_from_query(q.kinds.as_deref(), "kinds") {
         Ok(value) => value,
         Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
@@ -435,13 +488,14 @@ pub(super) async fn list_jobs<R: JobsRepository + 'static, B: EventBus + 'static
 
     let filter = JobFilter {
         step_completed_since: q.step_completed_since,
+        unassigned_ready_step: q.unassigned_ready_step,
         kind: q.kind,
         kinds,
         excluded_kinds,
         oldest_first,
         kind_prefix: q.kind_prefix,
         department,
-        status: q.status,
+        status: q.budget_cohort.then_some(JobStatus::Open).or(q.status),
         owner_id: q.owner_id,
         subject_id: q.subject_id,
         waiting_on: q.waiting_on,
@@ -453,19 +507,71 @@ pub(super) async fn list_jobs<R: JobsRepository + 'static, B: EventBus + 'static
         partition,
         ..Default::default()
     };
-    let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    // Whole-row events can approach a MiB each. Bound the diagnostic
+    // independently of the display page and fetch one extra visible row
+    // to determine coverage from the page's own snapshot.
+    const BUDGET_COHORT_LIMIT: i64 = 32;
+    let max_limit = if q.budget_cohort {
+        BUDGET_COHORT_LIMIT
+    } else {
+        MAX_LIMIT
+    };
+    let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, max_limit);
     let offset = q.offset.unwrap_or(0).max(0);
+    let fetch_limit = limit + i64::from(q.budget_cohort);
 
     // Scope is applied in the adapter — the returned `total` is the
     // DB-wide count of jobs matching the filter AND the caller's
     // policy scope, and every row in `jobs` is already visible to
     // them. No post-filter pass needed.
-    let (jobs, total) = match state.jobs.list_jobs(&filter, limit, offset).await {
+    let (jobs, total) = match state.jobs.list_jobs(&filter, fetch_limit, offset).await {
         Ok(r) => r,
+        Err(e) if q.budget_cohort => {
+            tracing::warn!(error = %e, "packet budget page read failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "budget_cohort: open-job page could not be read",
+            )
+                .into_response();
+        }
         Err(e) => {
             return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
         }
     };
+
+    if q.budget_cohort {
+        use crate::packet_budget::{BUDGET, NEAR_BUDGET, WARN_AT, count_current_job_updates};
+
+        let actor = user
+            .ambient_actor()
+            .unwrap_or_else(|| boss_core::actor::ActorId::Automation("platform".into()));
+        let stamp = state.publisher.stamp_with_actor(actor).await;
+        let examined = jobs.len().min(limit as usize);
+        let has_more = jobs.len() > examined;
+        let counts = match count_current_job_updates(jobs.into_iter().take(examined), &stamp) {
+            Ok(counts) => counts,
+            Err(e) => {
+                tracing::warn!(error = %e, "packet budget page measurement failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "budget_cohort: open-job page could not be measured",
+                )
+                    .into_response();
+            }
+        };
+        return Json(serde_json::json!({
+            "event_kind": events::JOB_UPDATED,
+            "status": "open",
+            "budget_bytes": BUDGET,
+            "near_budget_from_bytes": NEAR_BUDGET,
+            "warning_band_from_bytes": WARN_AT,
+            "page": {"offset": offset, "limit": limit, "examined": examined, "has_more": has_more},
+            "warning_band": counts.warning_band,
+            "near_budget": counts.near_budget,
+            "at_or_over_budget": counts.at_or_over_budget,
+        }))
+        .into_response();
+    }
 
     // Enrich each job with its steps so the list view can show progress.
     // THIS IS A WIRE CONTRACT, NOT A CONVENIENCE (backlog d0ee20f8):
@@ -574,6 +680,9 @@ pub(super) async fn list_jobs<R: JobsRepository + 'static, B: EventBus + 'static
         "offset": offset,
         "full": q.full,
     });
+    if let Some(slug) = filter.unassigned_ready_step {
+        envelope["unassigned_ready_step"] = serde_json::json!(slug);
+    }
     if q.human_required_view {
         // Even an empty answer qualifies its schema; an old API ignoring
         // the flag must never become a confident empty human-work board.
@@ -623,6 +732,14 @@ pub(super) struct AssignmentsQuery {
     /// it is refused, never silently one read or the other.
     #[serde(rename = "for")]
     for_whom: Option<String>,
+    /// `held=own`, beside `for=me` only: the viewer's ids and aliases
+    /// alone, without the roles they hold, and the answer's `for` block
+    /// says so (`held: "own"`, `roles: []`). The urgent-first door counts
+    /// only the caller's own rows, and paging the role half — 1452 rows
+    /// for agent-claude-b on 2026-11-21, written between pages — refused
+    /// every dispatch (backlog fa402f71). The echo lets a reader tell
+    /// this answer from an older server's, which ignores the key.
+    held: Option<String>,
     limit: Option<i64>,
     /// Explicit viewer paging. Pages attest one complete, bounded,
     /// scope-filtered queue snapshot; legacy reads keep their cut flag.
@@ -631,6 +748,9 @@ pub(super) struct AssignmentsQuery {
 
 /// The one value `for=` takes.
 const FOR_ME: &str = "me";
+
+/// The one value `held=` takes.
+const HELD_OWN: &str = "own";
 
 /// Pull surface for the "human-powered state machine" dispatcher:
 /// the open, workable steps (Ready | Active) an executor can act on
@@ -677,6 +797,25 @@ pub(super) async fn list_assignments<R: JobsRepository + 'static, B: EventBus + 
                 .into_response();
         }
     };
+    // `held=own` narrows `for=me` to the viewer's own rows; anything
+    // else is refused, never silently the whole queue (backlog fa402f71).
+    let me = match (q.held.as_deref(), me) {
+        (None, me) => me,
+        (Some(HELD_OWN), Some((mut own, agents))) => {
+            own.roles.clear();
+            Some((own, agents))
+        }
+        (Some(other), _) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "held={other:?} is refused: the one value is held=own, and only beside for=me"
+                ),
+            )
+                .into_response();
+        }
+    };
+    let held_own = q.held.is_some();
     // A limit is on the rows the caller is HANDED: a caller whose scope
     // cuts rows asks the store for the ceiling and takes its limit from
     // what survives the cut, or the limit is spent on rows it never sees
@@ -727,6 +866,11 @@ pub(super) async fn list_assignments<R: JobsRepository + 'static, B: EventBus + 
                     Err(refusal) => return refusal,
                 };
                 let (rows, total, truncated) = cut_to(rows, limit, saturated);
+                let now = state.clock.try_now().await.ok().map(|reading| reading.now);
+                let rows: Vec<_> = rows
+                    .iter()
+                    .map(|row| assignment_window_json(row, now))
+                    .collect();
                 Json(serde_json::json!({ "data": rows, "total": total, "truncated": truncated }))
                     .into_response()
             }
@@ -807,6 +951,10 @@ pub(super) async fn list_assignments<R: JobsRepository + 'static, B: EventBus + 
         Ok(rows) => rows,
         Err(refusal) => return refusal,
     };
+    // The explanation participates in page identity, but the sampling
+    // instant does not: ordinary clock ticks keep a stable snapshot;
+    // expiry or an unread clock must not silently mix different views.
+    let recovery_now = state.clock.try_now().await.ok().map(|reading| reading.now);
     let (rows, total, truncated, paging) = if let Some(offset) = q.offset {
         if saturated || rows.len() as i64 > BULK_ASSIGNED_LIMIT {
             return (
@@ -826,7 +974,15 @@ pub(super) async fn list_assignments<R: JobsRepository + 'static, B: EventBus + 
         });
         let total = rows.len();
         use sha2::{Digest, Sha256};
-        let bytes = match serde_json::to_vec(&rows) {
+        let recovery_readings: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                row.recovery_window
+                    .as_ref()
+                    .map(|window| window.reading(recovery_now))
+            })
+            .collect();
+        let bytes = match serde_json::to_vec(&(&rows, recovery_readings)) {
             Ok(bytes) => bytes,
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         };
@@ -865,20 +1021,31 @@ pub(super) async fn list_assignments<R: JobsRepository + 'static, B: EventBus + 
                 // (backlog 1927aca5).
                 super::regions::read_whole_open_runs(&state, crate::port::JobScope::All).await
             };
+            // The runs the claims name by edge, closed ones included, so
+            // a reviewer that delivered and closed is not read as gone
+            // (backlog 06a6a11a); one whose read failed reads unread.
+            let named = match &runs {
+                Some(open) => {
+                    super::regions::read_named_runs(&state, rows.iter().map(|r| &r.step), open)
+                        .await
+                }
+                None => crate::outranks::NamedRuns::default(),
+            };
             let now = boss_clock_client::now_from(&state.clock).await;
-            Some((runs, agents.clone(), now))
+            Some((runs, named, agents.clone(), now))
         }
         _ => None,
     };
     let data: Vec<serde_json::Value> = rows
         .iter()
         .map(|r| {
-            let mut v = assignment_row_json(r, &state.step_registry);
-            if let Some((runs, agents, now)) = &claims {
+            let mut v = assignment_row_json(r, &state.step_registry, recovery_now);
+            if let Some((runs, named, agents, now)) = &claims {
                 let reading = crate::outranks::claim_run(
                     &r.job_id.to_string(),
                     &r.step,
-                    runs.as_deref().map(|open| crate::outranks::Runs { open }),
+                    runs.as_deref()
+                        .map(|open| crate::outranks::Runs { open, named }),
                     agents.as_ref(),
                     *now,
                 );
@@ -908,6 +1075,9 @@ pub(super) async fn list_assignments<R: JobsRepository + 'static, B: EventBus + 
     // your alias)" from the answer rather than guess it.
     if let Some((me, _)) = &me {
         body["for"] = serde_json::to_value(me).unwrap_or_default();
+        if held_own {
+            body["for"]["held"] = serde_json::Value::from(HELD_OWN);
+        }
     }
     Json(body).into_response()
 }
@@ -1065,26 +1235,75 @@ fn cut_to(
 /// the reader's job is to treat an unknown contract as needing a
 /// person, which is the safe direction — it puts the packet in front
 /// of somebody instead of filing it under "an agent will get it".
+fn assignment_window_json(
+    row: &crate::port::AssignmentRow,
+    now: Option<chrono::DateTime<chrono::Utc>>,
+) -> serde_json::Value {
+    let mut v = serde_json::to_value(row).unwrap_or_default();
+    v["recovery_window"] = row
+        .recovery_window
+        .as_ref()
+        .map(|window| window.reading(now))
+        .unwrap_or(serde_json::Value::Null);
+    v
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum ExpectedExecutor {
+    Person,
+    Agent,
+    Automation,
+    Unspecified,
+}
+
+/// The executor declared by the recorded step. A role is authority to
+/// act. An unmarked checklist under that role does not identify who
+/// moves it, even when its kind has a human completion contract.
+pub(super) fn expected_executor(
+    step: &boss_core::job::Step,
+    kind: Option<&crate::step_registry::StepType>,
+) -> ExpectedExecutor {
+    use crate::step_registry::Completion;
+    use boss_core::job::Assurance;
+
+    let presence = step.assurance_required == Some(Assurance::Presence)
+        || kind.is_some_and(|kind| kind.assurance_floor == Assurance::Presence);
+    let sign_off = !step.sign_offs_required.is_empty()
+        || kind.is_some_and(|kind| !kind.sign_offs_required.is_empty());
+    if crate::human_only::declared(&step.metadata) || presence || sign_off {
+        ExpectedExecutor::Person
+    } else if crate::agent_spec::agent_takes(&step.metadata) {
+        ExpectedExecutor::Agent
+    } else if kind.is_some_and(|kind| kind.completion == Completion::Agent) {
+        ExpectedExecutor::Automation
+    } else {
+        ExpectedExecutor::Unspecified
+    }
+}
+
 fn assignment_row_json(
     row: &crate::port::AssignmentRow,
     steps: &crate::step_registry::StepRegistry,
+    now: Option<chrono::DateTime<chrono::Utc>>,
 ) -> serde_json::Value {
-    let mut v = serde_json::to_value(row).unwrap_or_default();
-    v["step"]["completion"] = serde_json::to_value(steps.get(&row.step.kind).map(|t| t.completion))
-        .unwrap_or(serde_json::Value::Null);
+    let mut v = assignment_window_json(row, now);
+    let kind = steps.get(&row.step.kind);
+    v["step"]["completion"] =
+        serde_json::to_value(kind.map(|t| t.completion)).unwrap_or(serde_json::Value::Null);
     // The second registry fact the queues split on (291a73a7, option
     // c): is completing this step a DECISION? Same null-when-unknown
     // contract as `completion`, and the same safe direction for the
     // reader — an unknown kind is treated as a decision for a person.
     v["step"]["decision_shaped"] =
-        serde_json::to_value(steps.get(&row.step.kind).map(|t| t.decision_shaped))
-            .unwrap_or(serde_json::Value::Null);
+        serde_json::to_value(kind.map(|t| t.decision_shaped)).unwrap_or(serde_json::Value::Null);
     // The third, and the only one read off the STEP rather than its
     // kind (backlog 1dd6d7ad): does the step's own agent block hand it
     // to an agent? A `checklist` is human by kind, yet the publish
     // review step carrying an analyst block read to David as his.
     v["step"]["agent_takes"] =
         serde_json::Value::Bool(crate::agent_spec::agent_takes(&row.step.metadata));
+    v["step"]["expected_executor"] = serde_json::json!(expected_executor(&row.step, kind));
     v
 }
 
@@ -1139,6 +1358,81 @@ pub(super) async fn jobs_summary<R: JobsRepository + 'static, B: EventBus + 'sta
             }))
             .into_response()
         }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct JobsDailyFlowQuery {
+    kind: String,
+    partition: Option<String>,
+    days: Option<i64>,
+    through: Option<chrono::NaiveDate>,
+}
+
+/// What one kind took in and closed on each of `days` UTC days ending
+/// `through` (default 7, at most 31, ending today), counted under the
+/// scope the list takes its rows under (backlog eaa23544: on 2026-11-26
+/// the backlog took about 50 filings a day and no surface put the day's
+/// closures beside them).
+///
+/// POLICY ANSWERS BEFORE THE QUERY IS JUDGED, which is why the query
+/// arrives as a `Result`: as a plain extractor a missing `kind` was a
+/// 400 to a caller nobody had asked about, and gate-run 15672ed7 refused
+/// the route for it.
+pub(super) async fn jobs_daily_flow<R: JobsRepository + 'static, B: EventBus + 'static>(
+    State(state): State<Arc<JobsApiState<R, B>>>,
+    CurrentUser(user): CurrentUser,
+    query: Result<Query<JobsDailyFlowQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let scope = match job_read_scope(&state, &user).await {
+        Ok(scope) => scope,
+        Err(refusal) => return refusal,
+    };
+    let scope = JobScope::from_predicate(
+        &user,
+        &boss_policy_client::scope_to_predicate(&scope, &user),
+    );
+    let Query(q) = match query {
+        Ok(q) => q,
+        Err(rejection) => {
+            return (StatusCode::BAD_REQUEST, rejection.body_text()).into_response();
+        }
+    };
+    let partition = match partition_from_query(q.partition.as_deref(), None) {
+        Ok(partition) => partition,
+        Err(why) => return (StatusCode::BAD_REQUEST, why).into_response(),
+    };
+    let days = q.days.unwrap_or(7);
+    if !(1..=31).contains(&days) || q.kind.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "daily-flow needs a kind and 1 to 31 days",
+        )
+            .into_response();
+    }
+    let through = q
+        .through
+        .unwrap_or_else(|| boss_clock_client::wall_now().date_naive());
+    let Some(since) = through.checked_sub_signed(chrono::Duration::days(days - 1)) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "daily-flow window is outside the date range",
+        )
+            .into_response();
+    };
+    match state
+        .jobs
+        .job_daily_flow(&q.kind, partition, &scope, since, through)
+        .await
+    {
+        Ok(days) => Json(crate::port::JobFlowReport {
+            kind: q.kind,
+            partition: partition.map_or("all", |p| p.as_str()).to_owned(),
+            days,
+        })
+        .into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
@@ -1205,6 +1499,7 @@ pub(super) async fn jobs_live<R: JobsRepository + 'static, B: EventBus + 'static
     // Latest 12 open Jobs as a "what's running right now" feed.
     let filter = JobFilter {
         step_completed_since: None,
+        unassigned_ready_step: None,
         kind: None,
         kind_prefix: None,
         kinds: None,
@@ -1291,6 +1586,12 @@ pub(super) struct CreateJobQuery {
     /// that asked for no steps would silently get them.
     #[serde(default = "default_materialize_steps")]
     materialize_steps: bool,
+    /// Admit only if no open packet of this kind already names this
+    /// subject, under the repository's one fence
+    /// (`crate::open_subject`, backlog 66304b06). Absent is `false`;
+    /// a protocol that declares the fence takes it either way.
+    #[serde(default)]
+    if_no_open_subject: bool,
 }
 
 fn default_materialize_steps() -> bool {
@@ -1305,6 +1606,7 @@ impl CreateJobQuery {
     pub(super) fn admitting_steps() -> Self {
         Self {
             materialize_steps: default_materialize_steps(),
+            if_no_open_subject: false,
         }
     }
 }
@@ -1319,13 +1621,12 @@ impl CreateJobQuery {
 pub(super) fn persist_error_response(e: impl std::fmt::Display) -> Response {
     let msg = e.to_string();
     // A write the packet budget or the event bound refused (backlog
-    // 4f8783fb): the packet is too large for this write, not the store
-    // broken, and the text already names the size, the budget, the bound
-    // and the repair door. On 6cd6c935 this answered 500.
+    // 4f8783fb) returns 413. The refusal text names the reviewed recovery dependency
+    // alongside the size, the budget and the bound. On 6cd6c935 this answered 500.
     if msg.starts_with(crate::packet_budget::REFUSAL_PREFIX) {
         return (StatusCode::PAYLOAD_TOO_LARGE, msg).into_response();
     }
-    if msg.starts_with("immutable metadata refused:") {
+    if msg.starts_with("immutable metadata refused:") || msg.starts_with("recovery hold refused:") {
         (StatusCode::CONFLICT, msg).into_response()
     } else if msg.contains("job edge") && msg.contains("unresolvable") {
         (StatusCode::BAD_REQUEST, edge_guidance(msg)).into_response()
@@ -1747,6 +2048,23 @@ pub(super) async fn create_job<R: JobsRepository + 'static, B: EventBus + 'stati
             .into_response();
     }
 
+    // A FENCED ADMISSION ADMITS AN OPEN PACKET (backlog 66304b06). The
+    // fence asks whether an OPEN packet already names the subject; a
+    // draft does not occupy (the live guard counts open only), so a
+    // caller asking the fence for a draft would be told it was guarded
+    // while nothing was. Refused before anything is read or written.
+    if q.if_no_open_subject && job.status != JobStatus::Open {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({
+                "error": "if_no_open_subject admits an open packet only",
+                "status": job.status,
+                "hint": "file it open, or drop if_no_open_subject: a draft does not occupy its subject",
+            })),
+        )
+            .into_response();
+    }
+
     // WHO FILED IT is the actor that signed this create (backlog
     // 958edca6). The owner below is resolved to a responsible human
     // (Q7), so without this stamp the packet credited that human with
@@ -1756,8 +2074,9 @@ pub(super) async fn create_job<R: JobsRepository + 'static, B: EventBus + 'stati
     // refused here, before anything is read or written. Stamped only
     // after the already-admitted check, so a re-send is compared on the
     // keys it SENT (558396ff).
-    let actor = user
-        .ambient_actor()
+    let admitting_actor = user.ambient_actor();
+    let actor = admitting_actor
+        .clone()
         .unwrap_or_else(|| boss_core::actor::ActorId::Automation("platform".into()));
     if let Err(refusal) = crate::opened_by::check(&job.metadata, &actor, &user.id) {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(refusal.body())).into_response();
@@ -1868,9 +2187,10 @@ pub(super) async fn create_job<R: JobsRepository + 'static, B: EventBus + 'stati
     }
 
     // THE ADMISSION INSTANT, server-owned (backlog 6c2eba00, design
-    // f2cdff23). Stamped here and only here: the adapters keep the
-    // column out of every UPDATE, so a later PUT cannot move when the
-    // packet arrived, and a body that supplies its own value is
+    // f2cdff23). HTTP stamps it before building the birth event; direct
+    // audited repository admission normalizes the same pair (7d1f0662).
+    // The adapters keep the column out of every UPDATE, so a later PUT
+    // cannot move when the packet arrived. A body-supplied value is
     // overwritten — the same ownership `workflow_version` and the
     // experiment arm take a few lines down.
     //
@@ -2143,9 +2463,16 @@ pub(super) async fn create_job<R: JobsRepository + 'static, B: EventBus + 'stati
             // honest.
             Some(state.step_registry.as_ref()),
         );
-        // ...and that includes WHEN: the day above, the instant here,
-        // from the one `now` (backlog 4d088a7e).
-        crate::registry::stamp_born_completions(steps, now)
+        // One clock read dates the completion (4d088a7e). Its actor is
+        // the identified signer of this admission (1dd54d17). The
+        // event fallback can name the service without proving who
+        // completed the trigger.
+        crate::registry::stamp_born_completions(
+            steps,
+            now,
+            admitting_actor.as_ref(),
+            state.step_registry.as_ref(),
+        )
     });
 
     // Filer fields validate at ADMISSION — the flip side of
@@ -2249,17 +2576,46 @@ pub(super) async fn create_job<R: JobsRepository + 'static, B: EventBus + 'stati
     // audit_log.timestamp, so live and replay must read the same
     // instant. Business dates (opened_on, `{day}` tokens) keep the
     // authoritative clock's `now`.
-    match state
-        .jobs
-        .create_job_with_steps_at(
-            &job,
-            &steps,
-            job_stamp.timestamp,
-            &[job_event],
-            &step_events,
-        )
-        .await
-    {
+    //
+    // FENCED when the caller asks or the protocol declares it (backlog
+    // 66304b06, `crate::open_subject`): the open-subject question and
+    // this whole write happen under one fence, so the clock's filing and
+    // an early one cannot both pass a read and both admit. An occupied
+    // subject writes nothing and is refused naming what occupies it.
+    let fenced = job.status == JobStatus::Open
+        && (q.if_no_open_subject
+            || kind_spec
+                .as_ref()
+                .is_some_and(|spec| crate::open_subject::declared(&spec.metadata)));
+    let admitted = if fenced {
+        match state
+            .jobs
+            .create_job_if_no_open_subject_at(
+                &job,
+                &steps,
+                job_stamp.timestamp,
+                &[job_event],
+                &step_events,
+            )
+            .await
+        {
+            Ok(Some(admission)) => Ok(admission),
+            Ok(None) => return refuse_an_occupied_subject(&state, &job).await,
+            Err(e) => Err(e),
+        }
+    } else {
+        state
+            .jobs
+            .create_job_with_steps_at(
+                &job,
+                &steps,
+                job_stamp.timestamp,
+                &[job_event],
+                &step_events,
+            )
+            .await
+    };
+    match admitted {
         Ok(crate::port::Admission::Admitted) => {}
         // Another admission under this id passed the existence check
         // with this one and reached the adapter first (backlog
@@ -2354,9 +2710,54 @@ pub(super) async fn create_job<R: JobsRepository + 'static, B: EventBus + 'stati
         );
     }
 
+    // A fenced 201 says so: a caller that asked for the fence verifies
+    // this, because an older server ignores the query parameter and
+    // would have admitted unfenced (backlog 66304b06).
+    let answer = if fenced {
+        serde_json::json!({ "id": job_id.to_string(), "admission": crate::open_subject::ADMITTED })
+    } else {
+        serde_json::json!({ "id": job_id.to_string() })
+    };
+    (StatusCode::CREATED, Json(answer)).into_response()
+}
+
+/// The 409 a fenced admission answers when an open packet of the same
+/// kind already names the subject (backlog 66304b06). Nothing was
+/// written. The open packet(s) are read after the fence answered, to
+/// NAME what occupies the subject; the refusal itself is the fence's,
+/// never this read's — an empty or failed read still refuses.
+async fn refuse_an_occupied_subject<R: JobsRepository, B: EventBus>(
+    state: &JobsApiState<R, B>,
+    job: &Job,
+) -> Response {
+    let filter = crate::port::JobFilter {
+        kind: Some(job.kind.clone()),
+        status: Some(JobStatus::Open),
+        subject_id: Some(job.subject.id.clone()),
+        ..Default::default()
+    };
+    let open = match state.jobs.list_jobs(&filter, 20, 0).await {
+        Ok((jobs, _)) => serde_json::json!(
+            jobs.iter()
+                .filter(|j| j.subject.id == job.subject.id)
+                .map(|j| j.id.to_string())
+                .collect::<Vec<_>>()
+        ),
+        Err(e) => serde_json::json!(format!("unread: {e}")),
+    };
     (
-        StatusCode::CREATED,
-        Json(serde_json::json!({ "id": job_id.to_string() })),
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "error": format!(
+                "an open {} packet already names subject {}; nothing was admitted",
+                job.kind, job.subject.id
+            ),
+            "code": crate::open_subject::OCCUPIED,
+            "kind": job.kind,
+            "subject": job.subject.id,
+            "open": open,
+            "hint": "act on the open packet, or file again once it has closed",
+        })),
     )
         .into_response()
 }
@@ -2998,6 +3399,20 @@ pub(super) async fn update_job<R: JobsRepository + 'static, B: EventBus + 'stati
         &existing.metadata,
         crate::priority::PRIORITY_CHANGES_KEY,
     );
+    // And a recorded `profile`, which the claim decides the bill by and
+    // the metadata PATCH holds to its first value (backlog e9f84298). A
+    // row recording none is left to the body, as a first record.
+    if existing
+        .metadata
+        .get(crate::resources::RUN_PROFILE_KEY)
+        .is_some_and(|stored| !stored.is_null())
+    {
+        crate::corrections::carry_forward_key(
+            &mut job.metadata,
+            &existing.metadata,
+            crate::resources::RUN_PROFILE_KEY,
+        );
+    }
     // And a run's hand-off to the gate, whose one writer is the merge
     // door that verifies it against the gate's own record (backlog
     // a99dd722): a body that sets it keeps the stored one.
@@ -3006,6 +3421,25 @@ pub(super) async fn update_job<R: JobsRepository + 'static, B: EventBus + 'stati
         &existing.metadata,
         crate::gate_handoff::KEY,
     );
+    // The recovery machine writes these together through metadata merge.
+    // A whole-row body built before recovery could clear the window with
+    // an unrelated edit, before a later completion sees the hold (85940e9c).
+    let recovery_read = [
+        crate::recovery_hold::RECOVERED_AT,
+        crate::recovery_hold::HELD_DAYS,
+        crate::recovery_hold::HOLD_ENDED,
+    ]
+    .map(|key| {
+        crate::corrections::carry_forward_key(&mut job.metadata, &existing.metadata, key);
+        (
+            key.to_owned(),
+            existing
+                .metadata
+                .get(key)
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+        )
+    });
     // And an owed proof's payment, whose one writer is the credentialed
     // runner (backlog 82946cd9): a body built without it keeps the stored
     // one — omission is not a write — and a body that moves it is judged
@@ -3126,6 +3560,7 @@ pub(super) async fn update_job<R: JobsRepository + 'static, B: EventBus + 'stati
     // hand-off moved is refused and nothing is written.
     let write_expects = {
         let mut expect = payment_read.unwrap_or_default();
+        expect.extend(recovery_read);
         expect.insert(
             crate::gate_handoff::KEY.to_owned(),
             existing
@@ -3160,6 +3595,39 @@ pub(super) async fn update_job<R: JobsRepository + 'static, B: EventBus + 'stati
         )
             .into_response();
     }
+    // NOR DOES A DRAFT OF A ONE-OPEN-PER-SUBJECT PROTOCOL PROMOTE HERE
+    // (backlog 66304b06). A draft does not occupy its subject, so this
+    // whole-row write turning it open would be an admission the fence
+    // never saw — a second open packet beside the one the fence keeps.
+    // Judged on the version the packet is PINNED to; a registry that
+    // cannot answer refuses, because the fence is not assumed absent.
+    if old_status == JobStatus::Draft
+        && job.status == JobStatus::Open
+        && let Some(reg) = state.kind_registry.as_ref()
+    {
+        let declared = match reg
+            .get_version(&existing.kind, existing.workflow_version)
+            .await
+        {
+            Ok(spec) => crate::open_subject::declared(&spec.metadata),
+            Err(crate::registry::WorkflowError::NotFound(_)) => false,
+            Err(e) => {
+                return (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response();
+            }
+        };
+        if declared {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": "a draft of a one-open-per-subject protocol does not promote to open",
+                    "job_id": job_id.to_string(),
+                    "kind": existing.kind,
+                    "hint": "file it open through POST /api/jobs, which admits under the open-subject fence",
+                })),
+            )
+                .into_response();
+        }
+    }
     // NOR DOES ITS END STATE FLIP (backlog 570e72bd). Closed to
     // cancelled needed only Update, and cancelled back to closed
     // re-emitted JOB_CLOSED below — so the pair re-fired every close
@@ -3174,6 +3642,34 @@ pub(super) async fn update_job<R: JobsRepository + 'static, B: EventBus + 'stati
                 "stored_status": old_status,
                 "requested_status": job.status,
                 "hint": crate::job_outcome::REOPEN_HINT,
+            })),
+        )
+            .into_response();
+    }
+    // A FINISHED PACKET HOLDS NO SCRATCH (backlog 4f8783fb, 2026-11-24;
+    // `crate::scratch`). The write that finishes it here — the hand close
+    // or a cancel — purges the area as the step-driven close does, and
+    // its state event below carries the purged row. A whole-row write
+    // onto a packet already finished that would add or change a scratch
+    // key is refused, as the merge door refuses one: it would never be
+    // purged.
+    let finishes_here =
+        !was_terminal && matches!(job.status, JobStatus::Closed | JobStatus::Cancelled);
+    if finishes_here && let serde_json::Value::Object(md) = &job.metadata {
+        job.metadata = serde_json::Value::Object(crate::scratch::purged(md.clone()).0);
+    }
+    if was_terminal
+        && job.metadata.as_object().is_some_and(|md| {
+            md.iter()
+                .any(|(k, v)| crate::scratch::is_scratch(k) && existing.metadata.get(k) != Some(v))
+        })
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": crate::scratch::FINISHED_REFUSAL,
+                "job_id": job_id.to_string(),
+                "stored_status": old_status,
             })),
         )
             .into_response();
@@ -3329,8 +3825,8 @@ pub(super) async fn update_job<R: JobsRepository + 'static, B: EventBus + 'stati
     {
         Ok(()) => {}
         // The row moved under a precondition this write carried — the
-        // owed-proof payment it judged (backlog 87fe090d), or the gate
-        // hand-off it read (backlog a99dd722). Nothing
+        // owed-proof payment it judged (backlog 87fe090d), gate hand-off
+        // (backlog a99dd722), or recovery window (backlog 85940e9c). Nothing
         // was written; re-sent, the body is judged on the row as it is.
         Err(e @ crate::port::JobsError::JobChanged { .. }) => {
             return (
@@ -3925,6 +4421,32 @@ async fn patch_job_metadata_inner<R: JobsRepository + 'static, B: EventBus + 'st
         return (StatusCode::FORBIDDEN, "job is outside your scope").into_response();
     }
 
+    // A PACKET'S `profile` IS WRITTEN ONCE (backlog e9f84298): the claim
+    // decides the bill by it, so its claimant may not rewrite it after.
+    // Judged on the row as read, after the scope check so the stored
+    // value is never shown to a caller outside it; the plain and the
+    // conditional door alike, since both arrive here.
+    let profile_first_record = match patch.get(crate::resources::RUN_PROFILE_KEY) {
+        None => false,
+        Some(sent) => {
+            let stored = existing.metadata.get(crate::resources::RUN_PROFILE_KEY);
+            if crate::resources::profile_write_refused(stored, sent) {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "error": crate::resources::PROFILE_PATCH_REFUSAL,
+                        "job_id": job_id.to_string(),
+                        "refused_keys": [crate::resources::RUN_PROFILE_KEY],
+                        "stored": stored,
+                        "sent": sent,
+                    })),
+                )
+                    .into_response();
+            }
+            stored.is_none_or(serde_json::Value::is_null)
+        }
+    };
+
     // A RUN'S HAND-OFF TO THE GATE IS THE GATE'S OWN RECORD (backlog
     // a99dd722; adversarial finding 1 of run 77fa2b8e). The cap stops
     // counting a run that carries it, so a record a client typed would
@@ -3973,6 +4495,21 @@ async fn patch_job_metadata_inner<R: JobsRepository + 'static, B: EventBus + 'st
     }
 
     if let Some(command) = conditional.as_ref() {
+        // Scratch is purged on close. A new durable binding would make
+        // its lifetime contradict the packet's close contract. Keep this
+        // check after receipt lookup so original retries remain readable.
+        if command
+            .immutable_keys
+            .iter()
+            .chain(&command.guarded_keys)
+            .any(|key| crate::scratch::is_scratch(key))
+        {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "scratch.* is purged at close and cannot acquire an immutable or guarded binding",
+            )
+                .into_response();
+        }
         // Whether a gate attempt id is FRESH is the repository's to judge,
         // under the row lock and after its replay check (backlog
         // 301b9060): a history read here, before the lock, missed an id
@@ -4142,7 +4679,13 @@ async fn patch_job_metadata_inner<R: JobsRepository + 'static, B: EventBus + 'st
     // (finding B of the review of car 06973644). Every other packet
     // merges against the row as it stands — no decision here reads its
     // other keys, and the conductor's markers must not queue on it.
-    let judged_on = (existing.kind == crate::experiments::EXPERIMENT_KIND).then_some(&existing);
+    //
+    // A first `profile` record lands the same way: it was judged on a
+    // row that held none, and merged onto a row a second first record
+    // reached in between it would replace that one (backlog e9f84298).
+    // A refused merge answers 409 and the re-send is judged afresh.
+    let judged_on = (existing.kind == crate::experiments::EXPERIMENT_KIND || profile_first_record)
+        .then_some(&existing);
     let mut receipt = None;
     let mut applied = true;
     let result = if let Some(command) = conditional.as_ref() {
@@ -4194,6 +4737,19 @@ async fn patch_job_metadata_inner<R: JobsRepository + 'static, B: EventBus + 'st
                     "job_id": job_id.to_string(),
                     "hint": "nothing was written; send the same patch again — the \
                              door judges the row afresh",
+                })),
+            )
+                .into_response();
+        }
+        // The one refusal a merge gives a finished row: a scratch key
+        // written after the close (backlog 4f8783fb, `crate::scratch`).
+        Err(crate::port::JobsError::TerminalJob { status, .. }) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": crate::scratch::FINISHED_REFUSAL,
+                    "job_id": job_id.to_string(),
+                    "stored_status": status,
                 })),
             )
                 .into_response();

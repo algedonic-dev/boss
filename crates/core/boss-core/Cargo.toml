@@ -13,6 +13,7 @@ thiserror = { workspace = true }
 toml = { workspace = true }
 async-trait = { workspace = true }
 anyhow = { workspace = true }
+boss-ports = { path = "../boss-ports" }
 tracing = { workspace = true }
 tokio = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -34,6 +35,7 @@ axum = { workspace = true }
 # blocking half, for the seed and publish walks (design 6805c764 car 2).
 # Off by default so a service that never blocks does not build it.
 blocking = ["reqwest/blocking"]
+test-support = []
 
 [dev-dependencies]
 proptest = "1"
@@ -46,7 +48,8 @@ tracing-subscriber = { workspace = true }
 # review 12a4ee82 B1: the inline copy here had lost the ceiling).
 # boss-testing depends on boss-core in turn; cargo admits the cycle for
 # a dev-only edge, and an integration test links the one boss-core lib
-# both sides name. The lib's own `#[cfg(test)]` units do not use it.
+# both sides name. The lib's own `#[cfg(test)]` units use only its
+# `log_capture` (backlog 8a2b216a gap 3), which names no boss-core type.
 boss-testing = { path = "../boss-testing" }
 # The paused clock: gate evidence's end is bounded inside END_GRACE,
 # and its tests run that grace without waiting it out (backlog 9f1e4063).

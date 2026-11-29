@@ -16,17 +16,20 @@
 # the forge's ops_kubectl door and reads its log back.
 #
 # WHAT IS HELD EQUAL, and by what (CLAUDE.md §9a). The claim and its two
-# mounts, the uid/gid/fsGroup, the image and its pull secret are the
-# `gate` container's in gate-runner.yaml; the three paths the script
+# mounts, the uid/gid/fsGroup and the pull secret are the `gate`
+# container's in gate-runner.yaml (the image is not held: it is read); the three paths the script
 # compares are the arguments run.sh's own call of gate_disk_guard passes;
 # the marker is that function's "$2/.gate-volume". Each is read out of
 # those files by crates/core/boss-testing/tests/prove_gate_volume_sh.rs,
 # never typed there, so a proof cannot vouch for a layout the gate does
 # not use.
 #
-# ONE SUBSTITUTION. $GATE_PROOF_NODE is the verb's node, filled in by the
-# script after the estate registry and the cluster have agreed it is a
-# worker; nothing else here comes from a caller.
+# TWO SUBSTITUTIONS, ONE FROM A CALLER. $GATE_PROOF_NODE is the verb's
+# node, filled in by the script after the estate registry and the cluster
+# have agreed it is a worker; nothing else here comes from a caller.
+# $GATE_PROOF_IMAGE is the gate container's image, read by the script off
+# the line after `- name: gate` in gate-runner.yaml in the same checkout
+# (backlog dafb35b4), so the digest the gate pins lives in one file.
 #
 # A FIXED NAME. The name is gate-volume-proof, so the API server itself
 # refuses a second proof while one stands (AlreadyExists). A FINISHED one
@@ -82,9 +85,11 @@ spec:
       containers:
         - name: proof
           # The gate container's own image: resident on the build node
-          # because every gate pulls it, GNU coreutils (cp --reflink,
-          # stat -c, cmp, df), and held equal to gate-runner.yaml's.
-          image: 10.20.0.15:3000/david/boss-ci:rust1.96
+          # because every gate runs it, GNU coreutils (cp --reflink,
+          # stat -c, cmp, df). Filled in by the verb from gate-runner.yaml's
+          # gate line at apply, so it is spelled once: a copy here was left
+          # on the old tag when that line moved to a digest (dafb35b4).
+          image: $GATE_PROOF_IMAGE
           securityContext:
             allowPrivilegeEscalation: false
             runAsUser: 65534

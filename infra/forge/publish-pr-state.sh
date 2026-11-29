@@ -33,6 +33,8 @@
 #     reading is frozen at the moment it completed; this is what the PR
 #     says NOW, and it is what lets the region call a red PR red (#244's
 #     reading recorded its Gate in_progress, and the Gate then failed);
+#     show the check names from the retained annotation reading when it
+#     names the same PR, head, and check run (backlog 6f139767);
 #   * when CLOSED WITHOUT A MERGE, `unmerged_reason`, from what the
 #     record already holds: superseded by a newer publish PR (the verb's
 #     own `pr_superseded`), closed over checks judged real, closed with
@@ -50,7 +52,7 @@
 # GITHUB_API, MIRROR_SLUG, workdir; and the caller's say / fail.
 
 publish_pr_states() {
-    local read_by="$1" listed listed_total row pr_job pr_url pr_number head
+    local read_by="$1" listed listed_total row pr_job pr_url pr_number head observed_head
     # A caller that never asked for the header would send the writes
     # below without the token whether or not its host holds one; say so
     # rather than be tallied, and later refused, unexplained.
@@ -66,6 +68,33 @@ publish_pr_states() {
     # Everything the record holds that the reason is chosen from rides
     # the row, so the reason is read, not re-derived later.
     jq -c 'def step($slug): ((.steps // []) | map(select(.spec_slug == $slug)) | .[0]) // {};
+        def array: if type == "array" then . else [] end;
+        # The structured names and the annotation witness are written
+        # together by read-publish-checks. Their join must be unique.
+        # Keep only bounded names here, since the row is passed in argv.
+        def retained_gate_details($url):
+            (.code_scanning | objects) as $scan
+            | select($scan.pr_url == $url and ($scan.head | type) == "string")
+            | ($scan.failing | array | map(objects)) as $failures
+            | (.failing_annotations | array | map(objects)) as $annotations
+            | {head: $scan.head, checks: ([
+                $failures[] as $check
+                | select($check.name | type == "string")
+                | [($check.failed_checks | array | .[]) | objects | .name | strings
+                    | gsub("[[:cntrl:]]"; " ") | select(length > 0)] as $names
+                | select($names | length > 0)
+                | select([$failures[] | select(.name == $check.name)] | length == 1)
+                | [$annotations[] | select(.check == $check.name)] as $recorded
+                | select($recorded | length == 1)
+                | $recorded[0]
+                | select(.conclusion == $check.conclusion and (.id | type) == "number"
+                         and (.read | type) == "number" and .read > 0 and .error == null)
+                | {id, check, conclusion, declared,
+                   names: (
+                       ($names[:5] | map(if length > 80 then .[:79] + "…" else . end))
+                       + (if ($names | length) > 5 then ["…"] else [] end)
+                   )}
+            ][:8])};
         (if type == "object" and has("data") then .data else . end)
         | .[] | . as $j
         | (step("open-pr").metadata // {}) as $open
@@ -79,6 +108,7 @@ publish_pr_states() {
            real: ([(step("judge-checks").metadata.dispositions // [])[]
                    | select(.disposition == "real") | .rule] | join("; ")),
            conclusion: (step("read-checks").metadata.conclusion // ""),
+           retained: (($j.metadata | retained_gate_details($url)) // {}),
            failing: (if ($was.failing // "") != "" then $was.failing
                      else (step("read-checks").metadata.failing // "") end)}' \
         "$workdir/prs-published" > "$workdir/prs-unsettled" 2>"$workdir/prs-err" \
@@ -109,6 +139,7 @@ publish_pr_states() {
         # change nothing a person can do.
         echo '{}' > "$workdir/prs-checks"
         if [ "$(jq -r '.state // ""' "$workdir/prs-pr" 2>/dev/null)" = "open" ]; then
+            observed_head=$(jq -r '.head.sha // ""' "$workdir/prs-pr")
             head=$(jq -r --arg s "$(printf '%s' "$row" | jq -r '.snapshot')" '.head.sha // $s' "$workdir/prs-pr")
             case "${head:-empty}" in
                 empty|*[!0-9a-f]*)
@@ -117,11 +148,21 @@ publish_pr_states() {
                     if curl -q -fsS -H "accept: application/vnd.github+json" \
                             "$GITHUB_API/repos/$MIRROR_SLUG/commits/$head/check-runs?per_page=100" \
                             > "$workdir/prs-runs" 2>"$workdir/prs-err" \
-                        && jq -c --arg head "$head" '
+                        && jq -c --arg head "$head" --arg observed_head "$observed_head" --argjson row "$row" '
+                            def retained_names($run):
+                                if $observed_head == "" or $row.retained.head != $observed_head then ""
+                                else [
+                                    $row.retained.checks[]?
+                                    | select(.id == $run.id and .check == $run.name
+                                             and .conclusion == $run.conclusion
+                                             and .declared == ($run.output.annotations_count // 0))
+                                    | .names
+                                ] | if length == 1 then " (failed: \(.[0] | join(", ")))" else "" end
+                                end;
                             [.check_runs[]?] as $r
                             | [$r[] | select(.status == "completed"
                                             and ((.conclusion // "none") | IN("success", "neutral", "skipped") | not))
-                                    | "\(.name): \(.conclusion // "none")"] as $failing
+                                    | "\(.name): \(.conclusion // "none")\(retained_names(.))"] as $failing
                             | [$r[] | select(.status != "completed") | .name] as $running
                             | {head: $head,
                                checks: (if ($r | length) == 0 then "none"

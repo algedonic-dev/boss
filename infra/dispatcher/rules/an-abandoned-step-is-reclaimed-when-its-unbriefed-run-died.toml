@@ -1,0 +1,35 @@
+# THE RECLAIM FOR A RUN THAT DIED AT `briefed` (backlog 130ecb26).
+#
+# `agent-run-dies-when-briefed-never-finishes` ends a run stuck at
+# `briefed` READY / `building` PENDING on its `died` terminal, writing
+# `result = died` there, because `building` behind an open `briefed`
+# cannot be completed. The reclaim reads ONE step per rule (`run_step`),
+# and the building reclaim reads `building` — still pending on such a
+# run, so to that rule it is "still open", never dead, and the work step
+# the run claimed would stay claimed by a dead run forever. This is that
+# reclaim aimed at the `died` terminal: every other arg is the building
+# reclaim's, pinned equal by platform_bundle_agent_run.rs, so the two
+# facts at two bounds (dead, then two hours later free) and every guard
+# that protects a slow-but-alive executor carry over unchanged.
+#
+# Neither rule acts twice. A run that died at `building` completes its
+# `died` terminal as a marker with no `result`, so this rule reads it as
+# not dead; a run that died here never completed `building`, so the
+# building reclaim reads it as not dead. The death instant is the
+# terminal's own server-stamped `completed_at`, and the reclaim's
+# movement guard already reads the run without its outcome terminals.
+[[rule]]
+name = "an-abandoned-step-is-reclaimed-when-its-unbriefed-run-died"
+why = """
+A TIMER, the standing exemption: the condition is a step whose run died
+at `briefed` two hours ago, and no event says so. Backlog 130ecb26
+ends such a run on its `died` terminal because its `building` never
+opened; without this the reclaim that `an-abandoned-step-is-reclaimed-
+when-its-run-died` performs for a silent build would never reach it,
+and its item's step would stay claimed by a dead run forever.
+"""
+version = 1
+schedule = { cadence = "hourly", anchor_date = "2026-11-14" }
+[[rule.do]]
+handler = "jobs.reclaim_abandoned_step"
+args = { run_kind = "\"agent-run\"", run_step = "\"died\"", dead_result = "\"died\"", link = "\"agent_run\"", after_hours = "\"2\"" }

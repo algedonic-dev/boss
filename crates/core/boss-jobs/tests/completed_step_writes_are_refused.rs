@@ -289,6 +289,59 @@ async fn a_redelivery_that_changes_nothing_still_succeeds() {
     );
 }
 
+#[tokio::test]
+async fn a_finished_step_keeps_its_embedded_job() {
+    let (app, jobs) = seed().await;
+    let child = Job::new(
+        "incident",
+        Subject::new("custom", "bosspipeline"),
+        "Child investigation",
+        "emp-op",
+        Priority::Standard,
+        NaiveDate::from_ymd_opt(2026, 8, 18).unwrap(),
+    );
+    jobs.create_job(&child).await.unwrap();
+    let link = serde_json::json!({ "embedded_job": child.id }).to_string();
+
+    let resp = put_step(&app, LIVE_STEP, &link).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NO_CONTENT,
+        "{}",
+        body_of(resp).await
+    );
+    let resp = put_step(&app, LIVE_STEP, r#"{"status":"completed"}"#).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NO_CONTENT,
+        "{}",
+        body_of(resp).await
+    );
+    let resp = put_step(&app, LIVE_STEP, &link).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NO_CONTENT,
+        "{}",
+        body_of(resp).await
+    );
+
+    let resp = put_step(&app, LIVE_STEP, r#"{"embedded_job":null}"#).await;
+    let status = resp.status();
+    let body = body_of(resp).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let refusal: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        refusal["refused_fields"],
+        serde_json::json!(["embedded_job"])
+    );
+    let stored = jobs
+        .get_step(&StepId::from_uuid(Uuid::parse_str(LIVE_STEP).unwrap()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.embedded_job, Some(child.id));
+}
+
 /// An UNCHANGED metadata re-send through the PUT is no longer a
 /// redelivery the PUT absorbs: the PUT refuses any `metadata` key
 /// (backlog e39a9d2a) and names the merge door that takes it — and it

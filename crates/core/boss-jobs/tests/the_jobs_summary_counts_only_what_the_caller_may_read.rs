@@ -127,6 +127,9 @@ fn packet(n: usize, kind: &str, owner: &str, status: JobStatus) -> Job {
     Job {
         id: JobId::from_uuid(id),
         status,
+        // One admission whose immutable UTC stamp differs from the date
+        // the packet was opened for. The other rows predate the stamp.
+        opened_at: (n == 0).then(|| "2026-09-20T00:00:01Z".parse().expect("admission stamp")),
         closed_on: (status == JobStatus::Closed)
             .then(|| NaiveDate::from_ymd_opt(2026, 9, 21).expect("day")),
         metadata: Value::Null,
@@ -136,7 +139,7 @@ fn packet(n: usize, kind: &str, owner: &str, status: JobStatus) -> Job {
             format!("packet {n}"),
             owner,
             Priority::Standard,
-            NaiveDate::from_ymd_opt(2026, 9, 20).expect("day"),
+            NaiveDate::from_ymd_opt(2026, 9, if n == 0 { 19 } else { 20 }).expect("day"),
         )
     }
 }
@@ -205,6 +208,60 @@ const STATUSES: [Option<(&str, JobStatus)>; 3] = [
     Some(("open", JobStatus::Open)),
     Some(("closed", JobStatus::Closed)),
 ];
+
+#[tokio::test]
+async fn daily_flow_counts_only_visible_jobs_across_open_and_close_dates() {
+    let app = app().await;
+    let path = "/api/jobs/daily-flow?kind=brew-day&through=2026-09-22&days=3&partition=real";
+    let answer = json(&app, path, &brewer()).await;
+    assert_eq!(
+        answer,
+        serde_json::json!({
+            "kind": "brew-day",
+            "partition": "real",
+            "days": [
+                {"day":"2026-09-20","filed":2,"closed":0},
+                {"day":"2026-09-21","filed":0,"closed":1},
+                {"day":"2026-09-22","filed":0,"closed":0}
+            ]
+        })
+    );
+    let (_, outsider) = send(&app, path, &lead_outside_department()).await;
+    let outsider: Value = serde_json::from_str(&outsider).expect("scoped JSON");
+    assert_eq!(outsider["days"][0]["filed"], 0);
+    assert_eq!(outsider["days"][1]["closed"], 0);
+    let (code, _) = send(&app, path, &guest()).await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+    let (code, _) = send(
+        &app,
+        "/api/jobs/daily-flow?kind=brew-day&days=32",
+        &operator(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+}
+
+/// Policy answers before the query is judged: a caller who may read no
+/// packet is refused as that, whatever it asked for. Gate-run 15672ed7
+/// went red on the other order (backlog eaa23544) — a missing `kind` was
+/// a 400 from the extractor, before the handler asked anything.
+#[tokio::test]
+async fn daily_flow_asks_policy_before_it_judges_the_query() {
+    let app = app().await;
+    for query in [
+        "",
+        "?kind=brew-day&days=seven",
+        "?kind=brew-day&days=0",
+        "?kind=brew-day&no_such_param=1",
+    ] {
+        let path = format!("/api/jobs/daily-flow{query}");
+        let (code, body) = send(&app, &path, &guest()).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{query:?}: {body}");
+        let (code, body) = send(&app, &path, &operator()).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{query:?}: {body}");
+        assert!(!body.is_empty(), "{query:?}: a refusal says why");
+    }
+}
 
 fn summary_uri(status: Option<&str>) -> String {
     match status {

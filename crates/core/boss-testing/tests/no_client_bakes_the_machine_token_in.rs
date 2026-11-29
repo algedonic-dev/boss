@@ -49,7 +49,7 @@
 //! to this crate, so every scoped gate runs it whatever its scope
 //! (`tree_wide_pins` in infra/gate.sh; backlog c87ad472).
 
-use boss_testing::production_source::{production_text, without_comments};
+use boss_testing::production_source::{production_text, whole_file_test_modules, without_comments};
 use boss_testing::repo_root;
 use regex::Regex;
 use std::path::{Path, PathBuf};
@@ -312,13 +312,16 @@ fn callers(root: &Path) -> Vec<String> {
     out
 }
 
-/// Production files (tests directories skipped, `#[cfg(test)]` items
-/// blanked) that spell the header, with the lines.
+/// Production files (tests directories skipped, whole-file test modules
+/// skipped, `#[cfg(test)]` items blanked) that spell the header, with
+/// the lines.
 fn spellers(root: &Path) -> Vec<(String, Vec<usize>)> {
     let mut files = Vec::new();
     walk(&root.join("crates"), true, &mut files);
+    let test_modules = whole_file_test_modules(&files);
     let mut out: Vec<(String, Vec<usize>)> = files
         .iter()
+        .filter(|p| !test_modules.contains(*p))
         .filter_map(|p| {
             let rel = rel(root, p)?;
             let src = std::fs::read_to_string(p).ok()?;
@@ -721,6 +724,67 @@ fn the_through_check_vouches_for_the_binding_not_the_file() {
     assert!(
         through_refusal(&gone, "proxy_client", call).is_some(),
         "a binding that moved is named, not passed"
+    );
+}
+
+/// Backlog 8a2b216a gap 1 (it reddened gate f838420a): a module file
+/// pulled in by `#[cfg(test)] mod tests;` carries no attribute of its
+/// own — the fact that makes it test code sits in its PARENT — so the
+/// scan read it as production and refused a test setting the header by
+/// hand. Read where it sits, as `infra/lint/lib/test-file.sh` reads it:
+/// declared under `#[cfg(test)]` (and that module's own submodules) is
+/// test code; the same file declared bare, or by nobody, is production.
+#[test]
+fn a_file_its_parent_declares_under_cfg_test_is_not_a_speller() {
+    let root = boss_testing::scratch_dir("header-pin-test-module-files");
+    let write = |rel: &str, body: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, body).unwrap();
+    };
+    let spells = "fn t() { h.insert(\"x-boss-machine-token\", v); }\n";
+    // A crate root, a `<dir>.rs` parent and a `mod.rs` parent, each
+    // declaring its test module the way the gate's red one did.
+    write(
+        "crates/demo/src/lib.rs",
+        "pub mod conductor;\npub mod train;\nmod prod;\n#[cfg(test)]\nmod tests;\n",
+    );
+    write("crates/demo/src/tests.rs", &format!("mod deep;\n{spells}"));
+    write("crates/demo/src/tests/deep.rs", spells);
+    write(
+        "crates/demo/src/conductor.rs",
+        "pub fn run() {}\n#[cfg(test)]\n#[allow(dead_code)]\npub(crate) mod conductor_tests;\n",
+    );
+    write("crates/demo/src/conductor/conductor_tests.rs", spells);
+    write(
+        "crates/demo/src/train/mod.rs",
+        "#[cfg(test)] mod fixtures;\nmod open;\n",
+    );
+    write(
+        "crates/demo/src/train/fixtures/mod.rs",
+        &format!("mod more;\n{spells}"),
+    );
+    write("crates/demo/src/train/fixtures/more.rs", spells);
+    // Production: a bare declaration, and a file nobody declares.
+    write("crates/demo/src/prod.rs", spells);
+    write("crates/demo/src/train/open.rs", spells);
+    write("crates/demo/src/orphan.rs", spells);
+    // A crate root under src/bin declares its siblings.
+    write(
+        "crates/demo/src/bin/sim.rs",
+        "fn main() {}\n#[cfg(test)]\nmod sim_tests;\n",
+    );
+    write("crates/demo/src/bin/sim_tests.rs", spells);
+
+    let found: Vec<String> = spellers(&root).into_iter().map(|(f, _)| f).collect();
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(
+        found,
+        vec![
+            "crates/demo/src/orphan.rs",
+            "crates/demo/src/prod.rs",
+            "crates/demo/src/train/open.rs",
+        ]
     );
 }
 

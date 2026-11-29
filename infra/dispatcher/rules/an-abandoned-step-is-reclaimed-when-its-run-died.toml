@@ -68,9 +68,11 @@
 # hours judged once a day is the same silence one level up.
 #
 # NARROW ON PURPOSE: `died` only. A run that ends `refused` also leaves
-# its step claimed, but `refused` is written by a hand, and the hand
-# that writes it is present and can release the step in the same
-# breath. A clock has no such excuse.
+# its step claimed. This file once excused that case because "the hand
+# that writes `refused` is present and can release the step in the same
+# breath"; measured 2026-11-27, three refused runs left their items'
+# builds claimed for hours (backlog dd49f300), so a refusal now has its
+# own return, with no bound: a-refused-run-returns-its-step-to-its-station.
 [[rule]]
 name = "an-abandoned-step-is-reclaimed-when-its-run-died"
 why = """

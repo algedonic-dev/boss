@@ -89,6 +89,42 @@ fn it_reads_its_estate_pipeline_and_backlog_kinds() {
     }
 }
 
+/// `backlog-item` keeps `department = "it"` beside its `owner` (the v2
+/// word) because a live reader still reads it, and its row NAMES that
+/// reader and when the key retires (backlog 2663e1c8, the landed review
+/// of cdc8309d: the row kept the key with no reader named anywhere, and
+/// deleting it blind would drop every backlog item from IT's listing).
+/// The two names are bound here at compile time as well as read from the
+/// row, so renaming the reader breaks this test beside the comment that
+/// must move with it.
+#[test]
+fn the_backlog_item_row_names_the_live_reader_of_its_department_and_when_it_retires() {
+    let _join: fn(&[WorkflowSpec], &str) -> Vec<String> = kinds_declaring;
+    let _filter: Option<boss_jobs::port::DepartmentFilter> = None;
+    assert!(
+        kinds_declaring(&bundle(), "it")
+            .iter()
+            .any(|k| k == "backlog-item"),
+        "the reader the row names no longer counts backlog-item as IT's work"
+    );
+    let row = std::fs::read_to_string(
+        boss_testing::repo_root().join("infra/platform/workflows/backlog-item.toml"),
+    )
+    .expect("the backlog-item row reads");
+    for name in [
+        "boss_jobs::department::kinds_declaring",
+        "boss_jobs::port::DepartmentFilter",
+        "GET /api/jobs?department=",
+        "Retire the key when",
+    ] {
+        assert!(
+            row.contains(name),
+            "infra/platform/workflows/backlog-item.toml keeps `department` beside `owner` \
+             without naming `{name}` (the live reader, or when the key retires)"
+        );
+    }
+}
+
 /// The two kinds whose packets carry their own department stay
 /// undeclared, so a sales retro is not counted as IT's work.
 #[test]

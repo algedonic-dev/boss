@@ -68,6 +68,24 @@ describe('formatMoney precision', () => {
     )).toBe('¥1,234 JPY');
   });
 
+  // Stripe's own currency rules (https://docs.stripe.com/currencies):
+  // every zero-decimal currency is whole units, and ISK/UGX arrive as
+  // two-decimal amounts whose decimals are always 00 (review 7001b866).
+  test("every Stripe zero-decimal currency is whole units", () => {
+    expect(formatMoney({ amount_cents: 10_000, currency: 'VND' }, { precision: 'cents' })).toBe('10,000 VND');
+    expect(formatMoney({ amount_cents: 2_500, currency: 'XOF' }, { precision: 'cents' })).toBe('2,500 XOF');
+  });
+
+  test('ISK and UGX are two-decimal on the wire and whole units on screen', () => {
+    expect(formatMoney({ amount_cents: 50_000, currency: 'ISK' }, { precision: 'cents' })).toBe('500 ISK');
+    expect(formatMoney({ amount_cents: 50_000, currency: 'UGX' }, { precision: 'cents' })).toBe('500 UGX');
+    expect(formatMoney({ amount_cents: 500_000_000, currency: 'UGX' }, { precision: 'compact' })).toBe('5.0M UGX');
+  });
+
+  test('HUF and TWD stay two-decimal: the special case is payouts only', () => {
+    expect(formatMoney({ amount_cents: 1_045, currency: 'HUF' }, { precision: 'cents' })).toBe('10.45 HUF');
+  });
+
   test('negatives round consistently with positives', () => {
     expect(formatMoney({ amount_cents: -19_200_00, currency: 'USD' })).toBe('-$19,200');
     expect(formatMoney({ amount_cents: -4_250, currency: 'USD' })).toBe('-$42.50');

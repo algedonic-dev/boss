@@ -1526,32 +1526,11 @@ mod tests {
         assert!(!shown.contains("estate-token-value"), "{shown}");
     }
 
-    /// Everything `f` logs at WARN, as text.
+    /// Everything `f` logs at WARN, as text — through the one capture
+    /// that holds in a many-test binary (backlog 8a2b216a gap 3; its own
+    /// `with_default` here was the flake a934e9a0).
     fn warnings_of(f: impl FnOnce()) -> String {
-        #[derive(Clone, Default)]
-        struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Buf {
-            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-                self.0
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .extend_from_slice(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let buf = Buf::default();
-        let writer = buf.clone();
-        let sub = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        tracing::subscriber::with_default(sub, f);
-        let out = buf.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        String::from_utf8_lossy(&out).into_owned()
+        boss_testing::log_capture::capture(tracing::Level::WARN, f).1
     }
 
     #[test]
