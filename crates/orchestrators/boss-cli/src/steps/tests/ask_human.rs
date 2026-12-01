@@ -124,6 +124,24 @@ async fn an_ask_puts_the_ready_step_in_the_persons_queue_with_its_ask() {
 }
 
 #[tokio::test]
+async fn a_delivered_ask_can_be_retried_without_changing_its_receipt() {
+    let s = stub_with_agents(vec![owned(claimed("ready", None))], Some(registry())).await;
+    let wire = Wire::at(s.base.clone(), named()).unwrap();
+    let request = args(Some("emp-david"));
+
+    ask_human(&wire, &request).await.unwrap();
+    let delivered = stored(&s);
+    ask_human(&wire, &request).await.unwrap();
+
+    assert_eq!(s.puts.lock().unwrap().len(), 2, "a delivered ask is a read");
+    assert_eq!(
+        stored(&s),
+        delivered,
+        "retain the original nomination receipt"
+    );
+}
+
+#[tokio::test]
 async fn the_packets_owner_is_asked_when_no_one_is_named() {
     let s = stub_with_agents(vec![owned(claimed("ready", None))], Some(registry())).await;
     let wire = Wire::at(s.base.clone(), named()).unwrap();

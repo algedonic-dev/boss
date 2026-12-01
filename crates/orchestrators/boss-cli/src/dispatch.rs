@@ -144,13 +144,14 @@ pub(crate) struct Settings {
     pub executor_provenance: boss_jobs::executor_attestation::ExecutorProvenanceRequirement,
 }
 
-/// The overrides the flags name. Each is applied over the block's
-/// value and nothing else; an absent flag changes nothing.
+/// Explicit choices for a dispatch. Absent flags leave the block and
+/// ordinary named claim route as they are.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Overrides {
     pub model: Option<String>,
     pub budget_usd: Option<f64>,
     pub effort: Option<String>,
+    pub resume_recovery: bool,
 }
 
 /// The block as car 1 projects it onto a materialised step: four
@@ -476,7 +477,10 @@ pub(crate) fn no_block_refusal(
 ) -> String {
     use crate::workflow::DriftHold;
     let then = match hold {
-        Some(DriftHold::Open) => format!(", then `boss workflow publish {kind}`)"),
+        Some(DriftHold::Open) => format!(
+            ", then `boss workflow publish {kind} {}`)",
+            platform_row_path(kind)
+        ),
         Some(DriftHold::Held(source, why, lifts)) => format!(
             ") — and no publish from here: {kind} is HELD out of the publish ({source}): {why} \
              A held row goes live at a person's deliberate publish; what lifts the hold: {lifts}"
@@ -851,7 +855,7 @@ pub(crate) fn level_refusal(
     };
     Some(format!(
         "packet {short}'s `{slug}` declares a change this instance's edit level does not admit: \
-         {} — nothing claimed, nothing filed. Raise the level in the tenant's manifest \
+         {}. Raise the level in the tenant's manifest \
          ([meta] edit_level) or narrow the packet's metadata.{PATHS_KEY}",
         map.level_refusal(level, &above)
     ))
@@ -1316,20 +1320,24 @@ fn review_head(car: &Value) -> Option<(String, &'static str)> {
 /// doors pointed at each other. The id compares without case, as that
 /// door's does. A CHANGES verdict never writes a release, so it needs no
 /// such guard.
+///
+/// And only while the step still NAMES its run: a RELEASE whose claim
+/// `boss step release` freed is owed a fresh review, where a freed CHANGES
+/// stays decided ([`boss_jobs::car_release::verdict_stands`], backlog
+/// 1f3f000d).
 pub(crate) fn review_already_decided(car: &Value, run: &Value) -> Option<Decided> {
     use boss_jobs::car_release as cr;
     fn s<'a>(v: &'a Value, p: &str) -> &'a str {
         v.pointer(p).and_then(Value::as_str).unwrap_or("").trim()
     }
-    // Repair may read an earlier standing verdict (6ba6bb80), but this
-    // door judges only the reviewer the step most recently named — still
-    // the one it was freed from after a `boss step release` (091ed832).
-    if cr::reviewer_of_record(car)? != s(run, "/id") {
-        return None;
-    }
     let recorded = review_of_this_car(car, run).ok()?;
     let run_id = s(run, "/id");
     let verdict = s(recorded, "/verdict");
+    // Repair may read an earlier standing verdict (6ba6bb80), but this
+    // door judges only one the review step still stands on.
+    if !cr::verdict_stands(car, run_id, verdict) {
+        return None;
+    }
     let (head, _) = review_head(car)?;
     let head = head.as_str();
     let spent = verdict == cr::RELEASE
@@ -1387,7 +1395,7 @@ pub(crate) fn decided_review_refusal(car: &Value, d: &Decided) -> String {
          {:?} at exactly the head the hold stands at, and the head has not moved, so a reviewer \
          dispatched now re-judges the same tree (backlog 80d1c8f5).\n  {owed}\n  To review this \
          head again anyway, `boss dispatch {car_short} --step {} --force`, which records the \
-         override on the run as `rereview`; nothing claimed, nothing filed",
+         override on the run as `rereview`.",
         d.review,
         d.verdict,
         boss_jobs::car::REVIEW_SLUG
@@ -1771,9 +1779,9 @@ pub(crate) fn discarded_stdout_refusal() -> Option<String> {
     stdout_goes_nowhere(&target.to_string_lossy()).then(|| {
         "stdout is /dev/null, so this dispatch would CLAIM the step, FILE the run, and throw the \
          prompt away — the prompt is the deliverable, printed once and only here. Refused before \
-         the claim, so nothing is left half-done.\n  \
-         Send it somewhere: `boss dispatch <packet> > prompt.txt`, or drop the redirect to read \
-         it. Five runs were orphaned this way on 2026-09-19 and each needed the brief re-rendered \
+         requesting a new claim.\n  \
+         Save stdout to a prompt file or drop the redirect to read it. Five runs were orphaned \
+         this way on 2026-09-19 and each needed the brief re-rendered \
          and its run id substituted by hand (c8703bee)."
             .to_string()
     })
@@ -1839,20 +1847,24 @@ fn stands_at(job: &Value) -> String {
 /// so and names the step the item stands at (backlog c84fffc5): it used
 /// to call every car "still open" and print `boss prove` and `boss car
 /// unland`, and both refuse a closed car.
+pub(crate) fn landed_answer_car<'a>(item_id: &str, cars: &'a [Value]) -> Option<&'a Value> {
+    let mut landed = cars.iter().filter(|c| {
+        c.pointer("/metadata/backlog_item").and_then(Value::as_str) == Some(item_id)
+            && boss_jobs::car::is_landed(c)
+    });
+    let first = landed.next()?;
+    if boss_jobs::car::is_open(first) {
+        return Some(first);
+    }
+    landed.find(|c| boss_jobs::car::is_open(c)).or(Some(first))
+}
+
 pub(crate) fn landed_work_refusal(
     item_id: &str,
     cars: &[Value],
     stands_at: &str,
 ) -> Option<String> {
-    let landed: Vec<&Value> = cars
-        .iter()
-        .filter(|c| {
-            c.pointer("/metadata/backlog_item").and_then(Value::as_str) == Some(item_id)
-                && boss_jobs::car::is_landed(c)
-        })
-        .collect();
-    let unproved = landed.iter().find(|c| boss_jobs::car::is_open(c));
-    let landed = *unproved.or(landed.first())?;
+    let landed = landed_answer_car(item_id, cars)?;
     let branch = landed
         .pointer("/metadata/branch")
         .and_then(Value::as_str)
@@ -1875,7 +1887,7 @@ pub(crate) fn landed_work_refusal(
          Dispatching it spends an agent run re-deriving landed work — measured twice on \
          2026-09-19 (a7837d81), 21 h and 19 h after the merge."
     );
-    if unproved.is_none() {
+    if !boss_jobs::car::is_open(landed) {
         let status = landed.get("status").and_then(Value::as_str).unwrap_or("?");
         let outcome = landed
             .pointer("/metadata/outcome")
@@ -3257,6 +3269,7 @@ where
         step_id: &claim.step_id,
         holder: claim.holder.as_deref(),
         by,
+        held: None,
     };
     let released = release_unhanded_claim(api_at, &left, None, &why, &at).await;
     let cleaned = CleanedUp {
@@ -3303,6 +3316,12 @@ async fn dispatch_filing(
     forge: impl Fn(&str) -> Result<String>,
 ) -> Result<Dispatched> {
     use reqwest::Method;
+
+    if over.resume_recovery
+        && (pulled.is_some() || launch.is_some() || !matches!(source, BriefSource::Rendered))
+    {
+        bail!("--resume-recovery requires a named self-dispatch");
+    }
 
     // Every call signed as the actor the verb resolved: the run is
     // theirs, and so is the claim.
@@ -3414,23 +3433,23 @@ async fn dispatch_filing(
 
     // THE HOSTING DOOR (a479faf7): a packet that declares the paths its
     // change will touch is judged against the instance's edit level
-    // BEFORE anything is read further or claimed — dispatch refuses
-    // before an agent spends. A packet declaring none is admitted; the
-    // gate judges the diff with the same predicate.
+    // before named dispatch claims. A native pull already holds a
+    // verified claim, so let the handback report what remains on refusal.
+    // A packet declaring none is admitted; the gate judges the diff
+    // with the same predicate.
     let paths = declared_paths(&job);
     if !paths.is_empty()
         && let Some(level) = edit_level_at(http, base).await?
         && let Some(why) = level_refusal(&id[..8], &slug, &level, &paths)
     {
-        bail!("{why}");
+        if native_claim.is_some() {
+            bail!("{why}");
+        }
+        bail!("{why} — nothing claimed, nothing filed");
     }
 
-    // THE DISCARDED-PROMPT DOOR (d268b260): before anything is claimed
-    // or filed, refuse a dispatch whose prompt has nowhere to go. It is
-    // first among the pre-claim doors because it costs no read at all —
-    // and because the failure it prevents is the quietest of the three:
-    // the hosting and landed-work doors stop work that should not
-    // happen, this one stops work that WOULD happen and then vanish.
+    // Retain the discarded-prompt door (d268b260) for named dispatch.
+    // Native station pulls check stdout in next, before acquiring work.
     if let Some(why) = discarded_stdout_refusal() {
         bail!("{why}");
     }
@@ -3464,7 +3483,13 @@ async fn dispatch_filing(
             Ok(Some(run)) => {
                 if let Some(d) = review_already_decided(&job, &run) {
                     if !force {
-                        bail!("{}", decided_review_refusal(&job, &d));
+                        // A native pull already acquired its claim. Let its
+                        // handback report what happened to that claim.
+                        let reason = decided_review_refusal(&job, &d);
+                        if native_claim.is_some() {
+                            bail!("{reason}");
+                        }
+                        bail!("{reason} This call left nothing claimed and no run filed.");
                     }
                     eprintln!(
                         "boss dispatch: review run {} already judged {:?} at head {} — \
@@ -3579,9 +3604,23 @@ async fn dispatch_filing(
     // on a car while the held pile is at its policy bound ranks as urgent
     // (`crate::owed_review`, backlog 544984e5).
     let mut urgent_override = None;
+    let mut urgent_passed = None;
     if matches!(source, BriefSource::Rendered) {
         use crate::urgent_first::{self as uf, Verdict};
-        let get = |path: String| api_at(Method::GET, path, None);
+        // The exits' row and the employee registry are other services of
+        // the same machine door (3eb1d84d); every other read is the jobs
+        // API's.
+        let get = |path: String| {
+            let signature = crate::identity::Signature::As(actor.to_string());
+            async move {
+                let at = match uf::service_of(&path) {
+                    Some(service) => crate::tenant_publish::service_on_door(base, service)?,
+                    None => base.to_string(),
+                };
+                crate::sor_client::api_at_signed(http, &at, Method::GET, &path, None, signature)
+                    .await
+            }
+        };
         let ranked = match uf::rank(&get, &job).await {
             Ok(rank) => {
                 let (rank, said) =
@@ -3618,6 +3657,7 @@ async fn dispatch_filing(
                     if let Some(said) = uf::admitted(skipped) {
                         eprintln!("{said}");
                     }
+                    urgent_passed = uf::passed(skipped);
                     if force.is_some() {
                         eprintln!(
                             "boss dispatch: nothing urgent is ready for you — --force-standard \
@@ -3785,6 +3825,12 @@ async fn dispatch_filing(
         }
     }
 
+    // Said before it is asked again (design 44e1e770 C3); it refuses
+    // nothing, since the claim door is the only judge of room.
+    if let Some(held) = boss_jobs::held_for_resources::reading(step) {
+        eprintln!("boss dispatch: `{slug}` on {} is {held}", &id[..8]);
+    }
+
     // THE URGENT-FIRST OVERRIDE'S RECORD, written here, after every door
     // above that can still refuse (the block, the venue, the launch plan)
     // and just before the claim — it was written before them, so a
@@ -3846,11 +3892,16 @@ async fn dispatch_filing(
             percent_encoding::utf8_percent_encode(nominee, crate::job::QUERY_VALUE)
         ));
     }
-    let claim_path = if query.is_empty() {
-        format!("/api/jobs/{id}/steps/{step_id}/claim")
+    let door = if over.resume_recovery {
+        boss_jobs::recovery_hold::RESUME_RECOVERY_CLAIM_SUFFIX
     } else {
-        format!("/api/jobs/{id}/steps/{step_id}/claim?{}", query.join("&"))
+        "claim"
     };
+    let mut claim_path = format!("/api/jobs/{id}/steps/{step_id}/{door}");
+    if !query.is_empty() {
+        claim_path.push('?');
+        claim_path.push_str(&query.join("&"));
+    }
     let claimed = if let Some(claim) = &native_claim {
         if claimed_for.is_some() {
             bail!(
@@ -4054,6 +4105,9 @@ async fn dispatch_filing(
     body["metadata"]["claim_receipt"] = claim_receipt;
     if let Some(record) = urgent_override {
         body["metadata"][crate::urgent_first::RUN_KEY] = record;
+    }
+    if let Some(record) = urgent_passed {
+        body["metadata"][crate::urgent_first::PASSED_KEY] = record;
     }
     body["metadata"][boss_jobs::agent_runs::SELECTED_BY_KEY] = selected_by(pulled, &id);
     if let Some(r) = &repair {
@@ -4283,6 +4337,15 @@ async fn dispatch_filing(
             return Err(HandedRefusal::new(handed_claim(), Some(run_id.clone()), actor, e).into());
         }
         Err(e) if run_after_refusal(source, printed, plan.is_some()) == RunAfterRefusal::Ended => {
+            // THE JOB'S OWN STEP SAYS IT IS HELD FOR RESOURCES (design
+            // 44e1e770 C3): what the claim door said it asked and of
+            // whom, and since when — kept from the step this dispatch
+            // read before its claim, which cleared the record.
+            let held = held_record(
+                &e,
+                step.pointer(&format!("/metadata/{}", boss_jobs::held_for_resources::KEY)),
+                &boss_clock_client::wall_now().to_rfc3339(),
+            );
             return Err(end_unhanded_run(
                 &api_at,
                 Unhanded {
@@ -4292,6 +4355,7 @@ async fn dispatch_filing(
                     holder: holder.as_deref(),
                     run_id: &run_id,
                     by: actor,
+                    held,
                 },
                 e,
             )
@@ -4747,8 +4811,24 @@ fn conflict_body(err: &anyhow::Error) -> Option<Value> {
     })
 }
 
+/// PURE: what the work step records when the door refused this run's
+/// `building` for want of a resource — the need the door answered beside
+/// its refusal, read off the 409 and never composed here. `None` for any
+/// other refusal, and for a door that names no need.
+fn held_record(cause: &anyhow::Error, before: Option<&Value>, now: &str) -> Option<Value> {
+    let body = conflict_body(cause)?;
+    boss_jobs::held_for_resources::record(
+        body.get(boss_jobs::held_for_resources::KEY)?,
+        before,
+        now,
+    )
+}
+
 /// What a refused `building` claim says: who it was for, and — when the
-/// door refused on a pool — where the step now waits in that pool's line.
+/// door refused on a pool — which, with the door's numbers. It claims no
+/// place in a line (design 3425caf6): the refused run is ended, and a
+/// skipped step stands in none. All 518 refusals measured 2026-11-30 were
+/// told "position 1 of 1" of a line that read empty.
 pub(crate) fn building_refusal(run_id: &str, nominee: &str, body: &Value) -> String {
     let run_short = &run_id[..8.min(run_id.len())];
     let queued = &body["queued"];
@@ -4757,16 +4837,15 @@ pub(crate) fn building_refusal(run_id: &str, nominee: &str, body: &Value) -> Str
         .as_str()
         .map(|why| format!(" ({why})"))
         .unwrap_or_default();
-    match (queued["pool"].as_str(), queued["position"].as_u64()) {
-        (Some(pool), Some(position)) => format!(
+    match queued["pool"].as_str() {
+        Some(pool) => format!(
             "run {run_short}'s `{BUILDING_SLUG}` was refused for {nominee}: pool {pool} is \
-             exhausted{why}, and the step is queued at position {position} of {} — the prompt was \
-             not printed, so no worker holds a run it cannot start. A capacity refusal is a \
-             queue, not a policy refusal: take other ready work, and dispatch this again on a \
-             later turn (backlog a3bb1743)",
-            queued["waiting"].as_u64().unwrap_or(position)
+             exhausted{why} — the prompt was not printed, so no worker holds a run it cannot \
+             start. This run keeps no place in a line: when there is room, rank decides who goes \
+             next (design 3425caf6). A capacity refusal is a queue, not a policy refusal: take \
+             other ready work, and dispatch this again on a later turn (backlog a3bb1743)"
         ),
-        _ => format!(
+        None => format!(
             "run {run_short}'s `{BUILDING_SLUG}` was refused for {nominee} — the prompt was not \
              printed, so no worker holds a run it cannot start"
         ),
@@ -4964,6 +5043,9 @@ pub(crate) struct Unhanded<'a> {
     pub run_id: &'a str,
     /// The actor running the verb, who signs the end and the release.
     pub by: &'a str,
+    /// The resources the run was refused for want of, as the work step
+    /// records them ([`held_record`]); none for any other refusal.
+    pub held: Option<Value>,
 }
 
 /// The work step's half of what a refused dispatch holds — the claim
@@ -4975,6 +5057,8 @@ pub(crate) struct Claimed<'a> {
     pub holder: Option<&'a str>,
     /// The actor running the verb, who signs the release.
     pub by: &'a str,
+    /// What the released step is held for ([`Unhanded::held`]).
+    pub held: Option<&'a Value>,
 }
 
 impl Unhanded<'_> {
@@ -4984,6 +5068,7 @@ impl Unhanded<'_> {
             step_id: self.step_id,
             holder: self.holder,
             by: self.by,
+            held: self.held.as_ref(),
         }
     }
 }
@@ -5102,6 +5187,7 @@ impl HandedRefusal {
                     holder: claim.holder.as_deref(),
                     run_id: &run_id,
                     by: &by,
+                    held: None,
                 };
                 end_unhanded_run_read(api_at, left, cause).await
             }
@@ -5220,8 +5306,12 @@ where
              its `{REFUSED_SLUG}` terminal and `{}` on {packet_short} is RELEASED — ready, \
              nobody's, its run edge cleared — each read back (backlog f8bed383). No command \
              that finishes or releases this run by hand is owed; dispatch the packet again \
-             once the cause is fixed",
-            left.slug
+             {}",
+            left.slug,
+            match &left.held {
+                Some(_) => "when there is room: the step says what it is held for",
+                None => "once the cause is fixed",
+            }
         ),
         _ => {
             let mut owed = Vec::new();
@@ -5394,6 +5484,11 @@ where
         )));
     }
     let mut patch = crate::steps::release_patch(&step, why, Some(left.by), at);
+    // In the SAME merge, so a refusal costs no write and no event of its
+    // own (688 refusals in the week to 2026-12-01).
+    if let Some(held) = left.held {
+        patch[boss_jobs::held_for_resources::KEY] = held.clone();
+    }
     // The run it came from, whether or not the edge was ever written —
     // and none named when the dispatch refused before filing one.
     if let Some(run) = run {
@@ -6060,6 +6155,11 @@ pub async fn next(
     budget: Option<f64>,
     effort: Option<String>,
 ) -> Result<()> {
+    // Both native pull verbs must have somewhere to send the prompt
+    // before the station acquires a step or starts a local pull journal.
+    if let Some(why) = discarded_stdout_refusal() {
+        bail!("{why}");
+    }
     let base = crate::sor_client::resolve_jobs_base(None)?;
     let repo = crate::brief::repo_root()?;
     let actor = crate::identity::sign(&reqwest::Method::POST, "/api/jobs")?;
@@ -6069,6 +6169,7 @@ pub async fn next(
         model,
         budget_usd: budget,
         effort,
+        ..Overrides::default()
     };
     if let Some(b) = over.budget_usd
         && !(b.is_finite() && b > 0.0)
@@ -7536,7 +7637,18 @@ pub(crate) async fn report_at(
     actor: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
-    report_with_receipt_at(http, base, run_ref, report, None, scratch, actor, now).await
+    report_with_receipt_at(
+        http,
+        base,
+        run_ref,
+        report,
+        None,
+        scratch,
+        &crate::dispatch_worker::NoWorker,
+        actor,
+        now,
+    )
+    .await
 }
 
 /// [`report_at`] carrying a tenant run's receipt (6a34e9bc).
@@ -7548,6 +7660,7 @@ pub(crate) async fn report_with_receipt_at(
     report: &Report,
     tenant: Option<&TenantReceipt>,
     scratch: Option<&crate::scratch_target::Scratch>,
+    workers: &dyn crate::dispatch_worker::Workers,
     actor: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
@@ -7687,6 +7800,12 @@ pub(crate) async fn report_with_receipt_at(
     // left active is ended here, naming its claim, so `reported` opens
     // below and the run's robot slot is freed.
     let run = end_delivered_analyst(&api_at, &run_id, run).await?;
+    // A REVIEWER'S RUN ENDS AT ITS RECORDED VERDICT
+    // ([`crate::dispatch_reviewed`], backlog 2f659225), its worker
+    // retired first. What stops that is raised at the end: such a run
+    // has no terminal, so it reaches the branch below that says so.
+    let (run, unended) =
+        crate::dispatch_reviewed::end_at(workers, http, base, &run_id, run, actor).await;
     // A BUILDER'S RUN ENDS AT ITS GATE'S GREEN ([`gated_landing`],
     // backlog 45a96e15): a `building` its landing rule wrote `gated`
     // on and could not complete is ended here, naming its claim.
@@ -7698,7 +7817,7 @@ pub(crate) async fn report_with_receipt_at(
         .cloned()
         .with_context(|| format!("run {short} has no `{REPORTED_SLUG}` step"))?;
     let line = crate::envelope::step_line(&reported);
-    if line.now {
+    let run = if line.now {
         let step_id = reported
             .get("id")
             .and_then(Value::as_str)
@@ -7710,23 +7829,38 @@ pub(crate) async fn report_with_receipt_at(
         )
         .await
         .with_context(|| format!("recording the report on `{REPORTED_SLUG}` of run {short}"))?;
-        api_at(
+        match api_at(
             Method::PUT,
             format!("/api/jobs/{run_id}/steps/{step_id}"),
             Some(completed()),
         )
         .await
-        .with_context(|| format!("completing `{REPORTED_SLUG}` on run {short}"))?;
-        eprintln!(
-            "boss dispatch: run {short} reported — `{REPORTED_SLUG}` completed, the run lands on it"
-        );
+        {
+            Ok(_) => {
+                eprintln!(
+                    "boss dispatch: run {short} reported — `{REPORTED_SLUG}` completed, the run lands on it"
+                );
+                run
+            }
+            // The landing rule completes `reported` from the same report
+            // the moment it opens, so this PUT can lose to it: the
+            // record says which ([`crate::dispatch_report_race`],
+            // backlog 3b7f4f1e).
+            Err(lost) => with_receipt(
+                crate::dispatch_report_race::settled(&api_at, &run_id, report, lost).await?,
+            ),
+        }
     } else if line.status == "completed" {
         eprintln!(
             "boss dispatch: run {short} already reported — `{REPORTED_SLUG}` is completed; the record was refreshed"
         );
-    } else if let Some(waiting) = reported_waiting_line(short, &line.status, &run) {
-        eprintln!("{waiting}");
-    }
+        run
+    } else {
+        if let Some(waiting) = reported_waiting_line(short, &line.status, &run) {
+            eprintln!("{waiting}");
+        }
+        run
+    };
 
     // THE RUN'S SCRATCH TARGET (backlog 4e17c49d): a green run's
     // worktree target is freed here, at the one moment something knows
@@ -7828,6 +7962,11 @@ pub(crate) async fn report_with_receipt_at(
                 "run {short}'s finish record could not be built, so the landing will post no \
                  cost row; the report itself is on the packet"
             )));
+        }
+        // The door that ends a run by hand is no answer to a reviewer
+        // whose worker may still be running: its retry is.
+        if let Some(e) = unended {
+            return Err(e);
         }
         // A run waiting on its gate's verdict was already told so above;
         // the door that ends a run by hand is not its door.
@@ -8017,6 +8156,7 @@ pub async fn report(
         },
         tenant.as_ref(),
         Some(&scratch),
+        &crate::dispatch_worker::Published,
         &actor,
         now,
     )
@@ -8048,6 +8188,10 @@ pub async fn run(
     // `--launch`: start the harness the step's model names, in the
     // directory given, and stay until it ends (`crate::dispatch_launch`).
     launch: Option<crate::dispatch_launch::Request>,
+    resume_recovery: bool,
+    // `--qualify`: `packet_ref` is a landed car, and the packet handed
+    // out is its qualification's (`crate::qualification`).
+    qualify: bool,
 ) -> Result<()> {
     let base = crate::sor_client::resolve_jobs_base(None)?;
     let repo = crate::brief::repo_root()?;
@@ -8060,6 +8204,7 @@ pub async fn run(
         model,
         budget_usd: budget,
         effort,
+        resume_recovery,
     };
     if let Some(b) = over.budget_usd
         && !(b.is_finite() && b > 0.0)
@@ -8071,6 +8216,40 @@ pub async fn run(
             .map_err(|e| anyhow::anyhow!("boss dispatch --launch: {e}"))?;
     }
     let http = crate::sor_client::machine_client()?;
+    let (packet_ref, step) = if qualify {
+        // Asked before the packet is filed, not only before the claim: a
+        // prompt with nowhere to go would leave an open qualification.
+        if let Some(why) = discarded_stdout_refusal() {
+            bail!("{why}");
+        }
+        // Resolved as `boss prove` resolves it: a branch names a car here,
+        // never the gate-run that carries the same branch.
+        let cars = crate::sor_client::all_cars_at(&http, &base).await?;
+        let car = crate::prove::find_car(&cars, &packet_ref, crate::prove::Eligible::Live)?
+            .get("id")
+            .and_then(Value::as_str)
+            .context("the car has no id")?
+            .to_string();
+        let wire = crate::steps::Wire::at(base.clone(), crate::identity::caller())?;
+        let carries = |merge_ref: &str, commit: &str| carries(&repo, merge_ref, commit);
+        let opened = crate::qualification::open(&wire, &car, &actor, &owner, carries).await?;
+        // Said before the dispatch that may refuse (builder rule 21.7):
+        // the next `--qualify` finds this packet and takes it up.
+        eprintln!(
+            "boss dispatch: qualification packet {} {} for car {car}; if no run is handed out \
+             below, it stands open and the same command takes it up again",
+            opened.id,
+            if opened.filed {
+                "filed"
+            } else {
+                "was already open"
+            }
+        );
+        let step = crate::qualification::STEP.to_string();
+        (opened.id, Some(step))
+    } else {
+        (packet_ref, step)
+    };
     let dispatched = dispatch_to(
         &http,
         &base,
@@ -8104,6 +8283,27 @@ pub async fn run(
         .await?;
     }
     Ok(())
+}
+
+/// Does `commit` hold `merge_ref`, as this checkout's objects answer? Only
+/// git's own yes and no are answers: an object it does not have is an
+/// error, never a no and never a yes.
+pub(crate) fn carries(repo: &Path, merge_ref: &str, commit: &str) -> Result<bool> {
+    let out = crate::git_auth::command()
+        .arg("-C")
+        .arg(repo)
+        .args(["merge-base", "--is-ancestor", merge_ref, commit])
+        .output()
+        .context("asking git whether the commit holds the car's merge")?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!(
+            "git cannot say whether {commit} holds {merge_ref} ({}); run `git fetch origin` and \
+             ask again",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -8296,6 +8496,7 @@ mod tests {
             model: None,
             budget_usd: Some(2.0),
             effort: Some("low".into()),
+            ..Overrides::default()
         };
         let got = resolve(block(), &over).unwrap();
         assert_eq!(got.model, "opus-5[1m]", "untouched");
@@ -10909,7 +11110,7 @@ pub(crate) mod wire_tests {
     /// PATCH waited unaccepted behind it, and the test hung: 7 times in
     /// about 100 module runs beside 6 other test binaries, and once on
     /// main before this car added a test.
-    async fn serve<F>(route: F) -> (String, Log)
+    pub(crate) async fn serve<F>(route: F) -> (String, Log)
     where
         F: Fn(&str, &str, &str, &Value) -> Answer + Send + Sync + 'static,
     {
@@ -11574,6 +11775,9 @@ pub(crate) mod wire_tests {
                         Some(s) => {
                             s["status"] = json!("active");
                             s["assignee_id"] = json!(holder);
+                            // The claim door's own drop (44e1e770 C3).
+                            s["metadata"] =
+                                boss_jobs::held_for_resources::without(&s["metadata"]);
                             ("200 OK", s.to_string())
                         }
                         None => ("409 Conflict", json!({ "error": "not claimable" }).to_string()),
@@ -11783,7 +11987,7 @@ pub(crate) mod wire_tests {
     /// `--started`, after the run was filed and its prompt printed, so a
     /// pool exhausted there left a run nobody could start, its source step
     /// claimed. Now the verb claims `building` itself before the print; a
-    /// refusal returns naming the pool and the step's place in its line,
+    /// refusal returns naming the pool, with no place in a line (3425caf6),
     /// the run is ENDED on its `refused` terminal and the work step
     /// RELEASED, each read back — no run is left open.
     #[tokio::test]
@@ -11798,6 +12002,7 @@ pub(crate) mod wire_tests {
                             "error": "resource claim refused",
                             "waiting_on": {"pool": "robots:opus", "reason": "capacity-exhausted", "observed": []},
                             "queued": {"pool": "robots:opus", "position": 2, "waiting": 3, "state": "queued"},
+                            "held_for_resources": {"pool": "robots:opus", "needs": "1", "asked_of": "algedonic"},
                         })
                         .to_string(),
                     )
@@ -11811,8 +12016,9 @@ pub(crate) mod wire_tests {
         let text = format!("{err:#}");
         assert!(
             text.contains("pool robots:opus is exhausted")
-                && text.contains("queued at position 2 of 3"),
-            "the refusal names the pool and the step's place in its line: {text}"
+                && text.contains("keeps no place in a line")
+                && !text.contains("queued at position"),
+            "the refusal names the pool and claims no place its ended run cannot keep: {text}"
         );
         assert!(text.contains("ENDED"), "{text}");
         let calls = log.calls.lock().unwrap().clone();
@@ -11843,16 +12049,100 @@ pub(crate) mod wire_tests {
                 .is_some_and(|w| w.contains("exhausted")),
             "the run says why: {run:#}"
         );
-        assert_released(&packet.lock().unwrap());
+        let packet = packet.lock().unwrap();
+        assert_released(&packet);
+        let held = &packet["steps"][1]["metadata"]["held_for_resources"];
+        assert_eq!(held["pool"], "robots:opus", "{packet:#}");
+        assert_eq!(held["needs"], "1", "{packet:#}");
+        assert_eq!(held["asked_of"], "algedonic", "{packet:#}");
+        assert!(held["since"].is_string(), "{packet:#}");
+    }
+
+    /// A RETRY REFUSED BY THE SAME POOL CHANGES NOTHING ABOUT THE WAIT
+    /// (design 44e1e770 C3): the record reads back as it stood, its first
+    /// instant kept, and the refusal sent the work step exactly the writes
+    /// it sent for a claim that was refused for any other reason — the
+    /// record rides the release's merge and adds none.
+    #[tokio::test]
+    async fn a_retried_capacity_refusal_keeps_the_record_and_adds_no_write() {
+        const CLAIM: &str = "/steps/run-building/claim";
+        let refused = |door: Fault| async move {
+            let (base, log, packet, _run) = half_open_stub_with_building(
+                row_with_block(),
+                door,
+                json!({ "authority_role": "platform-admin",
+                        "worker_start_expectation": { "schema": 1, "minutes": 15 } }),
+            )
+            .await;
+            packet.lock().unwrap()["steps"][1]["metadata"]["held_for_resources"] = json!({
+                "pool": "host:w-1", "needs": "2.5", "asked_of": "engineering",
+                "since": "2026-12-01T01:00:00Z",
+            });
+            let err = dispatch_rendered(&base).await.expect_err("refused");
+            let writes = log
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, p, _)| m != "GET" && p.starts_with(&format!("/api/jobs/{PACKET}")))
+                .map(|(m, p, _)| format!("{m} {p}"))
+                .collect::<Vec<_>>();
+            let packet = packet.lock().unwrap().clone();
+            assert_released(&packet);
+            let held = packet["steps"][1]["metadata"]
+                .get("held_for_resources")
+                .cloned();
+            (held, writes, format!("{err:#}"))
+        };
+        let (held, writes, said) = refused(|m, p, _| {
+            (m == "POST" && p.ends_with(CLAIM)).then(|| {
+                (
+                    "409 Conflict",
+                    json!({
+                        "error": "resource claim refused",
+                        "queued": {"pool": "host:w-1", "position": 1, "waiting": 1, "state": "queued"},
+                        "held_for_resources": {"pool": "host:w-1", "needs": "2.5", "asked_of": "engineering"},
+                    })
+                    .to_string(),
+                )
+            })
+        })
+        .await;
+        assert_eq!(
+            held,
+            Some(json!({
+                "pool": "host:w-1", "needs": "2.5", "asked_of": "engineering",
+                "since": "2026-12-01T01:00:00Z",
+            })),
+            "the same refusal records the same value"
+        );
+        assert!(said.contains("the step says what it is held for"), "{said}");
+        let (cleared, other, _) = refused(|m, p, _| {
+            (m == "POST" && p.ends_with(CLAIM)).then(|| {
+                (
+                    "409 Conflict",
+                    json!({ "holder": "x", "status": "ready" }).to_string(),
+                )
+            })
+        })
+        .await;
+        assert_eq!(
+            cleared, None,
+            "the claim dropped the record, and a refusal that names no need writes none"
+        );
+        assert_eq!(writes, other, "the record adds no write of its own");
     }
 
     /// The `building` claim's refusal, worded from the door's own body.
     #[test]
-    fn a_building_refusal_names_the_pool_and_the_place_or_only_the_refusal() {
+    fn a_building_refusal_names_the_pool_and_no_place_or_only_the_refusal() {
         let queued = json!({"queued": {"pool": "vcpu", "position": 1, "waiting": 1}});
+        let said = building_refusal("12345678-abcd", "agent-claude", &queued);
         assert!(
-            building_refusal("12345678-abcd", "agent-claude", &queued)
-                .contains("pool vcpu is exhausted, and the step is queued at position 1 of 1")
+            said.contains("pool vcpu is exhausted")
+                && said.contains("This run keeps no place in a line")
+                && !said.contains("position"),
+            "{said}"
         );
         // A queued claim says it is a queue and what to do meanwhile
         // (backlog a3bb1743: the factory read this line as a policy
@@ -11860,7 +12150,7 @@ pub(crate) mod wire_tests {
         // sentence of its own, so it starts with a capital (dfc9884e).
         let line = building_refusal("12345678-abcd", "agent-claude", &queued);
         assert!(
-            line.contains("worker holds a run it cannot start. A capacity refusal is a queue, not a policy refusal")
+            line.contains("(design 3425caf6). A capacity refusal is a queue, not a policy refusal")
                 && line.contains("take other ready work")
                 && line.contains("dispatch this again on a later turn"),
             "{line}"
@@ -12262,6 +12552,7 @@ pub(crate) mod wire_tests {
             holder: Some("agent-codex"),
             run_id: RUN,
             by: "claude@algedonic.dev",
+            held: None,
         };
         for (step, said) in [
             (
@@ -13653,6 +13944,38 @@ pub(crate) mod wire_tests {
         );
     }
 
+    #[tokio::test]
+    async fn named_recovery_dispatch_never_falls_back_to_an_ordinary_claim() {
+        let (base, log) = stub(packet_without_projection(), row_with_block(), false).await;
+        let result = dispatch_at(
+            &crate::sor_client::machine_client().unwrap(),
+            &base,
+            &repo(),
+            PACKET,
+            None,
+            None,
+            &Overrides {
+                resume_recovery: true,
+                ..Overrides::default()
+            },
+            false,
+            "claude@algedonic.dev",
+            "emp-david",
+            "boss-dev-0",
+            BriefSource::Rendered,
+        )
+        .await;
+        assert!(result.is_err(), "the stub only knows the ordinary route");
+        let calls = log.calls.lock().unwrap();
+        let writes: Vec<_> = calls
+            .iter()
+            .filter(|(method, _, _)| matches!(method.as_str(), "POST" | "PATCH" | "PUT"))
+            .map(|(method, path, _)| (method.as_str(), path.as_str()))
+            .collect();
+        let expected = format!("/api/jobs/{PACKET}/steps/s-build/claim/resume-recovery");
+        assert_eq!(writes, [("POST", expected.as_str())]);
+    }
+
     /// The whole sequence: read, resolve the block off the row, claim,
     /// file, read back, print, complete `briefed` — and the prompt is
     /// the brief plus the run section, byte for byte what the packet
@@ -14430,11 +14753,26 @@ pub(crate) mod wire_tests {
             ("a design", urgent_packet(design), vec![], vec![]),
             ("a held car", urgent_packet(json!({})), vec![], vec![car]),
         ] {
-            let (base, _) =
+            let (base, log) =
                 urgent_stub(queue_of(vec![urgent_row("ready")]), packet, runs, cars).await;
             dispatch_to(&base)
                 .await
                 .unwrap_or_else(|e| panic!("{said}: admitted, got {e:#}"));
+            // What urgent-first passed is on the run, not only on stderr
+            // (backlog 3eb1d84d).
+            let calls = log.calls.lock().unwrap();
+            let (_, _, filed) = calls
+                .iter()
+                .find(|(m, p, _)| m == "POST" && p == "/api/jobs")
+                .expect("the run is filed");
+            let passed = &filed["metadata"][crate::urgent_first::PASSED_KEY];
+            assert_eq!(passed["count"], 1, "{said}: {passed}");
+            assert!(
+                passed["passed"][0]
+                    .as_str()
+                    .is_some_and(|p| p.starts_with(&URGENT[..8])),
+                "{said}: {passed}"
+            );
         }
     }
 
@@ -15497,6 +15835,97 @@ pub(crate) mod wire_tests {
         assert_eq!(writes_of(&log), 0, "nothing claimed, nothing filed");
     }
 
+    #[tokio::test]
+    async fn a_decided_review_does_not_deny_the_native_claim_it_keeps() {
+        let actor = "claude@algedonic.dev";
+        let mut car = car_at_review(Some("adversarial review of a trust-boundary change"));
+        let step = &mut car["steps"][1];
+        step["job_id"] = json!(PACKET);
+        step["status"] = json!("active");
+        step["assignee_id"] = json!(actor);
+        step["metadata"]["agent_run"] = json!(PRIOR_REVIEWER);
+        let original = serde_json::to_string(&json!({
+            "version": 1, "actor": actor, "request_id": uuid::Uuid::new_v4(),
+            "station": {"name": "company", "id": "company-row"},
+            "selected": {"job_id": PACKET, "step_id": "s-review"}, "claimed_step": step,
+        }))
+        .unwrap();
+        let pulled = Pulled {
+            walk: json!({"station":"company", "receipt_json":original, "run_id":RUN}),
+            registered: None,
+        };
+        let (base, log) = decided_car_stub_for(car, "changes", "1".repeat(40)).await;
+        let err = super::dispatch_to(
+            &crate::sor_client::machine_client().unwrap(),
+            &base,
+            &repo(),
+            PACKET,
+            Some("review"),
+            Some(&pulled),
+            &Overrides::default(),
+            false,
+            None,
+            actor,
+            "emp-david",
+            "h",
+            BriefSource::Rendered,
+            None,
+        )
+        .await
+        .expect_err("the decided review still refuses");
+        let text = format!("{err:#}");
+        assert!(text.contains("review is already decided"), "{text}");
+        assert!(text.contains("did not release"), "{text}");
+        assert!(
+            text.contains(&format!("boss job get {PRIOR_REVIEWER}")),
+            "{text}"
+        );
+        assert!(!text.contains("nothing claimed"), "{text}");
+        assert_eq!(writes_of(&log), 0, "keeps the existing claim and run edge");
+    }
+
+    /// …EXCEPT A FREED RELEASE, WHICH IS OWED A FRESH REVIEW (backlog
+    /// 1f3f000d). Car b09cabc8 as the jobs API answered it 2026-11-29: run
+    /// 37ed65c7 recorded RELEASE at 3e8a9d23, the head its operator STOP
+    /// holds; David released the review STEP at 16:22Z and ordered a
+    /// re-review at that head, nominated to another agent. The yard read
+    /// "no reviewer has been dispatched", the release rule had no run to
+    /// act on, and this door refused the review as decided, so only
+    /// `--force` passed. Admitted without it, the run names no override,
+    /// and the reservation and the hold reach no write.
+    #[tokio::test]
+    async fn a_review_dispatch_after_a_step_release_of_a_release_is_admitted() {
+        let mut car = car_at_review(Some("placed by its own builder seat"));
+        let md = &mut car["steps"][1]["metadata"];
+        md[boss_jobs::car::OPERATOR_STOP] = json!(true);
+        md[boss_jobs::car::RELEASER] = json!("emp-david");
+        md["hold_placed_at_head"] = json!("1".repeat(40));
+        md["auto_release"] = json!({ "outcome": "refused", "review": PRIOR_REVIEWER });
+        md["nomination_requested"] = json!({ "assignee_id": "agent-claude", "at": "t2" });
+        car["steps"][1]["assignee_id"] = json!("agent-claude");
+        let (base, log) = decided_car_stub_with(car, "release", "1".repeat(40), true).await;
+        if let Err(e) = dispatch_review(&base, false).await {
+            panic!("a freed RELEASE is owed a fresh review: {e:#}");
+        }
+        let calls = log.calls.lock().unwrap().clone();
+        let filed = calls
+            .iter()
+            .find(|(m, p, _)| m == "POST" && p == "/api/jobs")
+            .map(|(_, _, b)| b.clone())
+            .expect("the run is filed");
+        assert!(filed["metadata"].get("rereview").is_none(), "{filed}");
+        for (method, path, body) in &calls {
+            for key in ["hold", "hold_sha", "operator_stop", "releaser", "release"] {
+                assert!(
+                    method == "GET"
+                        || path == "/api/jobs"
+                        || (body.get(key).is_none() && body["metadata"].get(key).is_none()),
+                    "{method} {path} writes {key}: {body}"
+                );
+            }
+        }
+    }
+
     /// …and a MOVED head is a fresh review: the repair re-gated the car,
     /// the hold now stands at a head no reviewer has read, so the
     /// dispatch is admitted as before and records no override.
@@ -15964,6 +16393,7 @@ pub(crate) mod wire_tests {
             &report,
             None,
             None,
+            &crate::dispatch_worker::NoWorker,
             "claude@algedonic.dev",
             at,
         )
@@ -15984,6 +16414,7 @@ pub(crate) mod wire_tests {
             &report,
             Some(&pass),
             None,
+            &crate::dispatch_worker::NoWorker,
             "claude@algedonic.dev",
             at,
         )
@@ -16063,7 +16494,38 @@ pub(crate) mod wire_tests {
         assert!(text.contains("edit level `tenants` (rank 3)"), "{text}");
         assert!(text.contains("`core` (rank 1)"), "{text}");
         assert!(text.contains("[meta] edit_level"), "names the fix: {text}");
+        assert!(text.contains("nothing claimed, nothing filed"), "{text}");
         assert_eq!(writes_of(&log), 0, "nothing claimed, nothing filed");
+    }
+
+    #[tokio::test]
+    async fn an_edit_level_refusal_after_a_native_claim_reports_the_handback() {
+        let path = "crates/core/boss-a/src/lib.rs";
+        let (base, log, packet, run) = half_open_stub(row_with_block(), |method, path, _| {
+            (method == "GET" && path == EDIT_LEVEL_PATH)
+                .then(|| ("200 OK", json!({"edit_level": "tenants"}).to_string()))
+        })
+        .await;
+        packet.lock().unwrap()["metadata"][PATHS_KEY] = json!([path]);
+        let pulled = native_claimed_pull(&packet);
+
+        let error = dispatch_native_pull(&base, &pulled)
+            .await
+            .expect_err("the declared path exceeds the instance edit level");
+        let refusal = format!("{error:#}");
+
+        assert!(refusal.contains(path), "{refusal}");
+        assert!(
+            refusal.contains("edit level `tenants` (rank 3)"),
+            "{refusal}"
+        );
+        assert!(refusal.contains("no run was filed"), "{refusal}");
+        assert!(refusal.contains("claim is handed back"), "{refusal}");
+        assert!(refusal.contains("RELEASED"), "{refusal}");
+        assert_eq!(packet.lock().unwrap()["steps"][1]["status"], "ready");
+        assert!(run.lock().unwrap().is_none());
+        assert!(!asked(&log, "POST", "/claim"));
+        assert!(!refusal.contains("nothing claimed"), "{refusal}");
     }
 
     /// The same declaration under a level that admits it is dispatched

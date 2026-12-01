@@ -26,6 +26,26 @@ fn rules() -> String {
     std::fs::read_to_string(repo_root().join(RULES)).expect("the builder rules are readable")
 }
 
+// A builder sent a dirty RED fixture to exec-auto after transferring it.
+// Keep the execution route and isolation boundary visible before rule 0.
+#[test]
+fn the_builder_preamble_routes_dirty_checks_to_bound_exec() {
+    let text = rules();
+    let preamble = &text[..text.find("\n0. ").expect("rule 0")];
+    for want in [
+        "clean, committed tree",
+        "dirty test-first fixture",
+        "`put`, `get`, and byte comparison",
+        "bound `dev-build exec`",
+        "never retry the candidate command locally",
+    ] {
+        assert!(
+            preamble.contains(want),
+            "the opening of {RULES} must identify the worker route: missing {want}"
+        );
+    }
+}
+
 /// The text of rule `n`: from its number at the start of a line to the
 /// next rule's.
 fn rule(text: &str, n: u32) -> String {

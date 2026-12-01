@@ -13,6 +13,14 @@
 //! ten minutes) left the packet open forever. Each pass now completes
 //! every marker that was READY when it read the packet, through the same
 //! step PUT the rule sends, credited to the rule that fired the pass.
+//!
+//! THE ENGINE IS THE ONE JUDGE (backlogs 7d75ba8f, 236cc51b). Which
+//! moves a packet is owed is [`crate::registry::moves_owed`] — the engine
+//! itself, run on a copy — so a lost SKIP is found as a lost promotion
+//! is, and a state the engine ignores is counted, never an error: a kind
+//! with no protocol row, and a pending step its protocol does not
+//! describe (`POST /api/jobs/{id}/steps` makes one). One packet of either
+//! shape answered 503 for the whole estate.
 
 use super::*;
 use boss_core::actor::ActorId;
@@ -26,8 +34,9 @@ struct ReadyMarker {
     step_id: String,
     kind: String,
     /// `ready` — the audit writes nothing; `completed` — this pass
-    /// completed it; `raced` — another writer (the event's own rule,
-    /// most likely) moved the row first, so this pass recorded nothing
+    /// completed it; `raced` — another writer (the event's own rule, or
+    /// the close of a terminal this pass completed, which skips every
+    /// open sibling) moved the row first, so this pass recorded nothing
     /// and the next one reads it afresh; `needs-a-person` — it owes a
     /// field only a person can fill, as `jobs.complete_step` says too.
     outcome: &'static str,
@@ -43,6 +52,21 @@ struct Waiting {
     workflow_kind: String,
     workflow_version: i32,
     ready_when: String,
+    /// What the engine would make of it: `ready`, or `skipped` for a
+    /// branch that can no longer be taken.
+    moves_to: StepStatus,
+}
+
+/// What one packet showed a pass. Filled as the pass goes and reported
+/// whether or not it then failed (backlog 86c5e295): a marker this pass
+/// completed stays completed when the next thing on its packet errors,
+/// and a report that dropped it named no completion it had made.
+#[derive(Default)]
+struct Found {
+    owed: Vec<Waiting>,
+    markers: Vec<ReadyMarker>,
+    ungoverned: usize,
+    unclosed: bool,
 }
 
 #[derive(Serialize)]
@@ -53,7 +77,16 @@ struct Report {
     global: bool,
     jobs_discovered: usize,
     jobs_scanned: usize,
+    /// Pending steps the engine would move now, a skip counted with a
+    /// promotion: `data.len()`. The name is older than the skips and the
+    /// clock handler certifies on it.
     satisfied_pending: usize,
+    /// Pending steps no predicate governs — the packet's kind has no
+    /// protocol row, or its protocol does not describe the step. The
+    /// engine never moves one, so none is owed anything.
+    ungoverned_pending: usize,
+    /// Open packets with every step finished, owed their close.
+    unclosed: Vec<String>,
     data: Vec<Waiting>,
     ready_markers: Vec<ReadyMarker>,
     errors: Vec<String>,
@@ -134,6 +167,8 @@ async fn run<R: JobsRepository + 'static, B: EventBus + 'static>(
         jobs_discovered: 0,
         jobs_scanned: 0,
         satisfied_pending: 0,
+        ungoverned_pending: 0,
+        unclosed: Vec::new(),
         data: Vec::new(),
         ready_markers: Vec::new(),
         errors: Vec::new(),
@@ -190,13 +225,27 @@ async fn run<R: JobsRepository + 'static, B: EventBus + 'static>(
     report.jobs_discovered = ids.len();
     if report.errors.is_empty() {
         for id in ids {
-            match inspect(&state, &user, &scope, &write_scopes, &actor, &id, repair).await {
-                Ok((rows, markers)) => {
-                    report.jobs_scanned += 1;
-                    report.data.extend(rows);
-                    report.ready_markers.extend(markers);
-                }
+            let mut found = Found::default();
+            match inspect(
+                &state,
+                &user,
+                &scope,
+                &write_scopes,
+                &actor,
+                &id,
+                repair,
+                &mut found,
+            )
+            .await
+            {
+                Ok(()) => report.jobs_scanned += 1,
                 Err(e) => report.errors.push(format!("job {id}: {e}")),
+            }
+            report.data.extend(found.owed);
+            report.ready_markers.extend(found.markers);
+            report.ungoverned_pending += found.ungoverned;
+            if found.unclosed {
+                report.unclosed.push(id.to_string());
             }
         }
     }
@@ -211,6 +260,7 @@ async fn run<R: JobsRepository + 'static, B: EventBus + 'static>(
     (status, Json(report)).into_response()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn inspect<R: JobsRepository + 'static, B: EventBus + 'static>(
     state: &Arc<JobsApiState<R, B>>,
     user: &User,
@@ -219,12 +269,13 @@ async fn inspect<R: JobsRepository + 'static, B: EventBus + 'static>(
     actor: &ActorId,
     id: &boss_core::job::JobId,
     repair: bool,
-) -> Result<(Vec<Waiting>, Vec<ReadyMarker>), String> {
+    found: &mut Found,
+) -> Result<(), String> {
     let Some(mut job) = state.jobs.get_job(id).await.map_err(|e| e.to_string())? else {
         return Err("packet disappeared during audit".into());
     };
     if job.status != JobStatus::Open || !read_scope.admits(&job) {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(());
     }
     if repair
         && write_scopes
@@ -237,7 +288,6 @@ async fn inspect<R: JobsRepository + 'static, B: EventBus + 'static>(
     // The markers READY as this pass read the packet — never one this
     // pass promotes below: that one's own event is in flight, and the
     // next pass recovers it if the event is lost.
-    let mut markers = Vec::new();
     for step in steps.iter().filter(|step| {
         step.status == StepStatus::Ready
             && state
@@ -250,52 +300,76 @@ async fn inspect<R: JobsRepository + 'static, B: EventBus + 'static>(
         } else {
             "ready"
         };
-        markers.push(ReadyMarker {
+        found.markers.push(ReadyMarker {
             job_id: job.id.to_string(),
             step_id: step.id.to_string(),
             kind: step.kind.clone(),
             outcome,
         });
     }
-    if markers.iter().any(|m| m.outcome == "completed") {
-        // A completed terminal closes the packet; any other completion
-        // settled its readiness. Judge what is left from the rows now.
+    // A completed terminal closes the packet; any other completion
+    // settled its readiness, and a row another writer moved may be the
+    // same two things done by it. Judge what is left from the rows now.
+    if found
+        .markers
+        .iter()
+        .any(|m| matches!(m.outcome, "completed" | "raced"))
+    {
         job = match state.jobs.get_job(id).await.map_err(|e| e.to_string())? {
             Some(job) if job.status == JobStatus::Open => job,
-            _ => return Ok((Vec::new(), markers)),
+            _ => return Ok(()),
         };
         steps = state.jobs.list_steps(id).await.map_err(|e| e.to_string())?;
     }
-    if !steps.iter().any(|step| step.status == StepStatus::Pending) {
-        return Ok((Vec::new(), markers));
+    let spec = if steps.iter().any(|step| step.status == StepStatus::Pending) {
+        pinned(state, &job).await?
+    } else {
+        None
+    };
+    read(&job, spec.as_ref(), &steps, found);
+    if !repair || (found.owed.is_empty() && !found.unclosed) {
+        return Ok(());
     }
+    if !std::mem::take(&mut found.owed).is_empty() {
+        super::steps::reevaluate_reported(state, &job, actor).await?;
+        steps = state.jobs.list_steps(id).await.map_err(|e| e.to_string())?;
+        read(&job, spec.as_ref(), &steps, found);
+        if !found.owed.is_empty() {
+            return Err(format!(
+                "{} owed moves remain unmade after bounded reevaluation",
+                found.owed.len()
+            ));
+        }
+    }
+    // The last open step was one a skip above finished — or an earlier
+    // pass finished it and could not write this close.
+    if found.unclosed {
+        super::steps::settle_finished(state, &job, actor).await?;
+        found.unclosed = false;
+    }
+    Ok(())
+}
+
+/// The packet's pinned protocol, `None` for a kind that has no row: the
+/// engine's own reading (`reevaluate_reported`), where that packet has
+/// nothing to judge. A registry that could not answer, or that is not
+/// there at all, is an error — neither says the row is absent.
+async fn pinned<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &Arc<JobsApiState<R, B>>,
+    job: &Job,
+) -> Result<Option<WorkflowSpec>, String> {
     let registry = state
         .kind_registry
         .as_ref()
         .ok_or("workflow registry is unavailable")?;
-    let spec = registry
-        .get_version(&job.kind, job.workflow_version)
-        .await
-        .map_err(|e| {
-            format!(
-                "pinned workflow {} v{}: {e}",
-                job.kind, job.workflow_version
-            )
-        })?;
-    let rows = waiting(&job, &spec, &steps)?;
-    if !repair || rows.is_empty() {
-        return Ok((rows, markers));
+    match registry.get_version(&job.kind, job.workflow_version).await {
+        Ok(spec) => Ok(Some(spec)),
+        Err(crate::registry::WorkflowError::NotFound(_)) => Ok(None),
+        Err(e) => Err(format!(
+            "pinned workflow {} v{}: {e}",
+            job.kind, job.workflow_version
+        )),
     }
-    super::steps::reevaluate_reported(state, &job, actor).await?;
-    let steps = state.jobs.list_steps(id).await.map_err(|e| e.to_string())?;
-    let rows = waiting(&job, &spec, &steps)?;
-    if !rows.is_empty() {
-        return Err(format!(
-            "{} satisfied steps remain pending after bounded reevaluation",
-            rows.len()
-        ));
-    }
-    Ok((rows, markers))
 }
 
 /// Complete one ready marker exactly as `jobs.complete_step` does: a
@@ -322,61 +396,100 @@ async fn complete_marker<R: JobsRepository + 'static, B: EventBus + 'static>(
     .await;
     let status = response.status();
     let named = || format!("marker {} ({})", step.id, step.kind);
-    if !status.is_success() {
-        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
-            .await
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .unwrap_or_default();
-        if crate::step_registry::needs_a_person(status.as_u16(), &body) {
-            return Ok("needs-a-person");
-        }
-        let moved = status == StatusCode::CONFLICT
-            && serde_json::from_str::<serde_json::Value>(&body)
-                .is_ok_and(|v| v["code"] == crate::step_metadata_write::STEP_CHANGED_CODE);
-        if !moved {
-            return Err(format!("{} refused completion {status}: {body}", named()));
-        }
-    }
-    match state.jobs.get_step(&step.id).await {
-        Ok(Some(now)) if now.status == StepStatus::Completed => Ok(
-            if now.completed_by.as_ref() == Some(actor) && status.is_success() {
+    let refusal = if status.is_success() {
+        None
+    } else {
+        Some(
+            axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default(),
+        )
+    };
+    let now = state.jobs.get_step(&step.id).await.map_err(|e| {
+        format!(
+            "{} answered {status} ({}); reading it back: {e}",
+            named(),
+            refusal.as_deref().unwrap_or("no body")
+        )
+    })?;
+    // The row is read BEFORE a refusal is judged (backlog 86c5e295): this
+    // pass PUTs every marker that was ready when it read the packet, and
+    // a terminal among them closes the packet, which skips the rest. The
+    // PUT of a skipped row is refused 409 as a backwards move, or 400 for
+    // a required field it will never owe, and both were judged by their
+    // text alone — an error on a packet already settled, and a person
+    // asked for a step that is over.
+    //
+    // ONLY those two statuses. A 500 is a write that LANDED and whose
+    // packet was not settled after it, so a finished row under it is the
+    // fault, not its excuse.
+    let refused_as_moot = matches!(status, StatusCode::CONFLICT | StatusCode::BAD_REQUEST);
+    match (now, refusal) {
+        (Some(now), None) if now.status == StepStatus::Completed => {
+            Ok(if now.completed_by.as_ref() == Some(actor) {
                 "completed"
             } else {
                 "raced"
-            },
-        ),
-        // Moved by another writer and still open: the next pass reads it.
-        Ok(Some(now)) if !status.is_success() || now.status == StepStatus::Skipped => Ok("raced"),
-        Ok(_) => Err(format!(
+            })
+        }
+        (Some(now), None) if now.status == StepStatus::Skipped => Ok("raced"),
+        (_, None) => Err(format!(
             "{} answered {status} and is not completed",
             named()
         )),
-        Err(e) => Err(format!("{}: reading it back: {e}", named())),
+        (Some(now), Some(_))
+            if refused_as_moot
+                && matches!(now.status, StepStatus::Completed | StepStatus::Skipped) =>
+        {
+            Ok("raced")
+        }
+        (Some(_), Some(body)) if crate::step_registry::needs_a_person(status.as_u16(), &body) => {
+            Ok("needs-a-person")
+        }
+        // Moved by another writer and still open: the next pass reads it.
+        (Some(_), Some(body))
+            if status == StatusCode::CONFLICT
+                && serde_json::from_str::<serde_json::Value>(&body)
+                    .is_ok_and(|v| v["code"] == crate::step_metadata_write::STEP_CHANGED_CODE) =>
+        {
+            Ok("raced")
+        }
+        (_, Some(body)) => Err(format!("{} refused completion {status}: {body}", named())),
     }
 }
 
-fn waiting(job: &Job, spec: &WorkflowSpec, steps: &[Step]) -> Result<Vec<Waiting>, String> {
-    let mut rows = Vec::new();
-    for step in steps
-        .iter()
-        .filter(|step| step.status == StepStatus::Pending)
-    {
-        match crate::registry::read_step(spec, steps, &job.subject, &job.metadata, &step.id) {
-            crate::registry::ProtocolReading::Holds { ready_when } => rows.push(Waiting {
-                job_id: job.id.to_string(),
-                step_id: step.id.to_string(),
-                workflow_kind: job.kind.clone(),
-                workflow_version: job.workflow_version,
-                ready_when,
-            }),
-            crate::registry::ProtocolReading::Waits { .. } => {}
-            crate::registry::ProtocolReading::Unpaired => {
-                return Err(format!(
-                    "pending step {} has no pinned protocol predicate",
-                    step.id
-                ));
-            }
-        }
-    }
-    Ok(rows)
+/// What the packet's steps show as they stand: the moves the engine would
+/// make, the pending steps it would never move, and whether the packet is
+/// finished and not closed. Replaces what an earlier reading of the same
+/// packet found.
+fn read(job: &Job, spec: Option<&WorkflowSpec>, steps: &[Step], found: &mut Found) {
+    found.unclosed = compute_job_status(steps) == JobStatus::Closed;
+    let pending = || {
+        steps
+            .iter()
+            .filter(|step| step.status == StepStatus::Pending)
+    };
+    let Some(spec) = spec else {
+        found.owed = Vec::new();
+        found.ungoverned = pending().count();
+        return;
+    };
+    found.ungoverned = pending()
+        .filter(|step| {
+            crate::registry::read_step(spec, steps, &job.subject, &job.metadata, &step.id)
+                == crate::registry::ProtocolReading::Unpaired
+        })
+        .count();
+    found.owed = crate::registry::moves_owed(spec, steps, &job.subject, &job.metadata)
+        .into_iter()
+        .map(|owed| Waiting {
+            job_id: job.id.to_string(),
+            step_id: steps[owed.step].id.to_string(),
+            workflow_kind: job.kind.clone(),
+            workflow_version: job.workflow_version,
+            ready_when: owed.ready_when,
+            moves_to: owed.to,
+        })
+        .collect();
 }

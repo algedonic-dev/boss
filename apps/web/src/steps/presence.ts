@@ -416,9 +416,10 @@ export type Elevation = Readonly<{
 /**
  * Operator access for the platform owner (backlog 3c92c5b8): the passkey
  * signs a fresh gateway challenge, and the gateway raises THIS session to
- * the operator tier if — and only if — it is the platform owner's, until
- * the session itself ends. Every login starts at the user tier; OIDC alone
- * never elevates. The gateway's refusal text is thrown as it said it.
+ * the operator tier if — and only if — it is the platform owner's, for
+ * one hour, or until the session itself ends. Every login starts at the
+ * user tier; OIDC alone never elevates. The gateway's refusal text is
+ * thrown as it said it.
  */
 export async function elevateSession(): Promise<Elevation> {
   const begin = await fetch('/api/auth/passkey/elevate/begin', {

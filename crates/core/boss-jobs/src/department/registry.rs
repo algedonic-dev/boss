@@ -51,6 +51,10 @@ use serde::Serialize;
 
 use super::declare::{DepartmentInput, DepartmentRow, DepartmentsBatchOutcome, RowPlan, plan_row};
 
+// The export is a whole registry snapshot. Detect a roster that
+// exceeds the response bound without returning a partial snapshot.
+const MAX_DEPARTMENT_EXPORT_ROWS: usize = 4_096;
+
 /// The fact a declaration leaves for each department row it INSERTED:
 /// the declaration as inserted plus `declared_by`, the actor the
 /// request signed with. Never per batch and never for a kept row — the
@@ -134,6 +138,8 @@ pub struct Department {
 pub enum DepartmentsError {
     #[error("storage: {0}")]
     Storage(String),
+    #[error("the department export exceeds {MAX_DEPARTMENT_EXPORT_ROWS} rows")]
+    ExportTooLarge,
 }
 
 #[async_trait]
@@ -144,6 +150,9 @@ pub trait DepartmentRegistry: Send + Sync {
     /// departments", and answered as one, because an empty roster
     /// would quietly cancel every retro rather than fail.
     async fn list(&self) -> Result<Vec<Department>, DepartmentsError>;
+
+    /// The declaration fields for the entire roster, including retired rows.
+    async fn declarations_for_export(&self) -> Result<Vec<DepartmentRow>, DepartmentsError>;
 
     /// Land a tenant's declarations in one transaction, row by row as
     /// [`plan_row`] decides: an absent code is inserted (with its
@@ -209,6 +218,16 @@ impl DepartmentRegistry for InMemoryDepartments {
             .collect())
     }
 
+    async fn declarations_for_export(&self) -> Result<Vec<DepartmentRow>, DepartmentsError> {
+        let rows = self.rows.lock().map_err(poisoned)?;
+        if rows.len() > MAX_DEPARTMENT_EXPORT_ROWS {
+            return Err(DepartmentsError::ExportTooLarge);
+        }
+        let mut rows: Vec<DepartmentRow> = rows.values().cloned().collect();
+        rows.sort_by(|a, b| (a.sort_order, &a.code).cmp(&(b.sort_order, &b.code)));
+        Ok(rows)
+    }
+
     async fn publish(
         &self,
         declared: &[DepartmentInput],
@@ -243,12 +262,16 @@ mod postgres {
     use async_trait::async_trait;
     use boss_core::publish::PublishMode;
     use boss_core::publisher::EventStamp;
+    use sqlx::postgres::PgRow;
     use sqlx::{PgPool, Row};
 
     use super::super::declare::{
         DepartmentInput, DepartmentRow, DepartmentsBatchOutcome, RowPlan, plan_row,
     };
-    use super::{Department, DepartmentRegistry, DepartmentsError, declared_event, updated_event};
+    use super::{
+        Department, DepartmentRegistry, DepartmentsError, MAX_DEPARTMENT_EXPORT_ROWS,
+        declared_event, updated_event,
+    };
 
     pub struct PgDepartments {
         pool: PgPool,
@@ -262,6 +285,16 @@ mod postgres {
 
     fn storage(e: sqlx::Error) -> DepartmentsError {
         DepartmentsError::Storage(e.to_string())
+    }
+
+    fn declaration(row: PgRow) -> Result<DepartmentRow, DepartmentsError> {
+        Ok(DepartmentRow {
+            code: row.try_get("id").map_err(storage)?,
+            display_name: row.try_get("label").map_err(storage)?,
+            function: row.try_get("function").map_err(storage)?,
+            sort_order: row.try_get("sort_order").map_err(storage)?,
+            retired: row.try_get("retired").map_err(storage)?,
+        })
     }
 
     #[async_trait]
@@ -291,6 +324,21 @@ mod postgres {
                 .collect()
         }
 
+        async fn declarations_for_export(&self) -> Result<Vec<DepartmentRow>, DepartmentsError> {
+            let rows = sqlx::query(
+                "SELECT id, label, function, sort_order, retired_at IS NOT NULL AS retired \
+                 FROM departments ORDER BY sort_order, id COLLATE \"C\" LIMIT $1",
+            )
+            .bind(MAX_DEPARTMENT_EXPORT_ROWS as i64 + 1)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(storage)?;
+            if rows.len() > MAX_DEPARTMENT_EXPORT_ROWS {
+                return Err(DepartmentsError::ExportTooLarge);
+            }
+            rows.into_iter().map(declaration).collect()
+        }
+
         async fn publish(
             &self,
             declared: &[DepartmentInput],
@@ -313,15 +361,7 @@ mod postgres {
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(storage)?
-                .map(|r| -> Result<DepartmentRow, DepartmentsError> {
-                    Ok(DepartmentRow {
-                        code: r.try_get("id").map_err(storage)?,
-                        display_name: r.try_get("label").map_err(storage)?,
-                        function: r.try_get("function").map_err(storage)?,
-                        sort_order: r.try_get("sort_order").map_err(storage)?,
-                        retired: r.try_get("retired").map_err(storage)?,
-                    })
-                })
+                .map(declaration)
                 .transpose()?;
                 let plan = plan_row(held.as_ref(), d, mode);
                 match &plan {

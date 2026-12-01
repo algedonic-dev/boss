@@ -241,10 +241,11 @@ fn repoint_patch(
     proof: serde_json::Map<String, Value>,
 ) -> boss_jobs::car::Regate {
     // The regate write itself — receipt verbatim, skip cleared, and the
-    // review hold this head owes — is core's builder, shared with
-    // `boss park` and the auto-park handler (a re-gate of a
-    // still-parked car refreshes it the same way); the
-    // repoint is what rerail adds, because here the branch moved too.
+    // review hold this head owes or the carriage hold an unproven
+    // carrier does — is core's builder, shared with `boss park` and the
+    // auto-park handler (a re-gate of a still-parked car refreshes it the
+    // same way); the repoint is what rerail adds, because here the branch
+    // moved too.
     // The branch moved, so re-classify the channel from the new branch's
     // diff (None if it won't resolve — safe, the key is then left as-is).
     let dc = tree.channel(new_branch);
@@ -996,6 +997,20 @@ async fn finish_gate(door: &dyn Door, car: &str, plan: Option<GateFinish>) -> Re
     Ok(())
 }
 
+/// What `boss_jobs::car_refresh` reads through a [`Door`]: the API's own
+/// 404 is absence, and every other refusal is an error, never absence.
+struct DoorReads<'a>(&'a dyn Door);
+
+#[async_trait::async_trait]
+impl boss_jobs::car_refresh::Reads for DoorReads<'_> {
+    async fn get(&self, path: &str) -> Result<Option<Value>> {
+        match self.0.send(reqwest::Method::GET, path, None).await {
+            Err(e) if format!("{e:#}").contains(&format!("{path} -> 404 Not Found")) => Ok(None),
+            read => read,
+        }
+    }
+}
+
 /// The finishing half, standalone: the new branch exists and has a
 /// GREEN gate; transcribe its receipt and repoint the car. Split out
 /// so a conflict-interrupted rerail (human resolves, pushes, gates)
@@ -1106,7 +1121,7 @@ async fn finish(
     if let Some(why) = boss_jobs::car::unproven_park(Some(car), &proof) {
         bail!("boss rerail --finish: car {id} on {new_branch}: {why}");
     }
-    let kept = proof
+    let kept_probe = proof
         .is_empty()
         .then(|| kept_probe_note(tree, car, id, &receipt.head))
         .flatten();
@@ -1115,6 +1130,28 @@ async fn finish(
     let regate = repoint_patch(
         tree, &hold_car, new_branch, &receipt, old_branch, origins, proof,
     );
+    // A RELEASE THIS REFRESH DID NOT CHANGE IS KEPT (backlog ee1deebf): a
+    // finding's hold is not placed over a release of exactly this head
+    // that already answered it. Every doubt places it, as before.
+    let mut hold = hold;
+    let mut kept = None;
+    if let (Some((reason, _)), Some(_)) = (&hold, bound)
+        && boss_jobs::car_refresh::released_at(car, &head).is_some()
+    {
+        let refresh = boss_jobs::car_refresh::Refresh {
+            head: &head,
+            hold: reason,
+            patch: &regate.patch,
+            by: "boss rerail --finish",
+        };
+        match boss_jobs::car_refresh::kept_release(&DoorReads(door), car, &refresh).await {
+            Ok(k) => {
+                kept = Some(k);
+                hold = None;
+            }
+            Err(why) => println!("boss rerail: its release does not answer this hold: {why}"),
+        }
+    }
     // A REFRESH MOVES A LIVE REVIEW HOLD'S HEAD (backlog 6b12a70f). When
     // this green brings no hold write of its own, a car already held for
     // a review keeps that hold, now bound to the head the green vouches
@@ -1130,6 +1167,23 @@ async fn finish(
         Some(_) => None,
         None => regate.hold,
     };
+    // A CARRIER REFRESHED ONTO A HEAD NO FOLD WAS PROVED ON IS HELD, WITH
+    // THE REASON (review ecb0a95f B1, backlog 6e6ab9ac). The conductor does
+    // not board it, and before this nothing said so: this hold is what the
+    // dock row, the yard and orient read. Only where the car would
+    // otherwise stand unheld — a car held already keeps its hold, and the
+    // release that would lift it is refused by name. The decider is the
+    // re-gate's own (`boss_jobs::car::regate`, review 5c2f0b26
+    // B1-residual), which `boss park` and the auto-park refresh are handed
+    // too; the write is judged on the hold and the claims it read.
+    let carriage = match (&hold, &moved) {
+        (None, None) => regate.carriage,
+        _ => None,
+    };
+    let carriage_note = carriage
+        .is_none()
+        .then(|| boss_jobs::car_fold::unproven_carriage_at(car, Some(&head)))
+        .flatten();
     let repoint = (format!("/api/jobs/{car_id}/metadata"), regate.patch);
     let stamps = rerail_stamps(&gate_runs, old_branch, new_branch);
     // The re-gate a red train owed the car, paid by this green or not
@@ -1155,6 +1209,16 @@ async fn finish(
         if let Some((reason, (path, body))) = &hold {
             println!("boss rerail: DRY — would HOLD {new_branch} {reason}: PATCH {path} {body}");
         }
+        if let Some(k) = &kept {
+            println!(
+                "boss rerail: DRY — would keep {new_branch}'s release at {}: PATCH \
+                 /api/jobs/{car_id}/steps/{}/metadata {}, only while it reads {}",
+                &head[..12.min(head.len())],
+                k.step_id,
+                k.body,
+                Value::Object(k.expect.clone())
+            );
+        }
         if let Some(boss_jobs::car::CarriedHold {
             step_id,
             body,
@@ -1166,6 +1230,20 @@ async fn finish(
                  /api/jobs/{car_id}/steps/{step_id}/metadata {body}, only while it reads {}",
                 &head[..12.min(head.len())],
                 Value::Object(judged.clone())
+            );
+        }
+        if let Some(w) = &carriage {
+            println!(
+                "boss rerail: DRY — would HOLD {new_branch} {}: PATCH \
+                 /api/jobs/{car_id}/steps/{}/metadata, only while it reads {}",
+                w.body,
+                w.review_step,
+                Value::Object(w.expect.clone())
+            );
+        }
+        if let Some(why) = &carriage_note {
+            eprintln!(
+                "boss rerail: DRY — NOTE: {why}; it does not board this head, and a release is refused until then"
             );
         }
         let (path, patch) = &repoint;
@@ -1189,7 +1267,7 @@ async fn finish(
         if let Some(note) = owed_dry_note(car, payment.as_ref()) {
             println!("boss rerail: DRY — {note}");
         }
-        if let Some(note) = kept {
+        if let Some(note) = kept_probe {
             eprintln!("{note}");
         }
         println!("boss rerail: DRY — nothing written; car {id} is as it was");
@@ -1206,6 +1284,25 @@ async fn finish(
         println!(
             "boss rerail: HELD — {new_branch} {reason}. It boards only after `boss \
              release`"
+        );
+    }
+    if let Some(k) = kept {
+        let landed = crate::car_retire::patch_step_metadata_expecting(
+            door, car_id, &k.step_id, k.body, &k.expect,
+        )
+        .await
+        .context("recording that the car's release is kept before refreshing it")?;
+        if landed == crate::car_retire::Judged::Moved {
+            bail!(
+                "boss rerail: REFUSED — car {id}'s review step changed after this refresh read \
+                 it, so the release it would keep is no longer the one judged. Nothing was \
+                 written. Run `boss rerail {new_branch} --finish` again (backlog ee1deebf)."
+            );
+        }
+        println!(
+            "boss rerail: {new_branch}'s release at {} stands: it already answered this hold at \
+             this head, which was not placed again",
+            &head[..12.min(head.len())]
         );
     }
     if let Some(boss_jobs::car::CarriedHold {
@@ -1234,6 +1331,38 @@ async fn finish(
             "boss rerail: HELD — {new_branch}'s review hold stands, now at {}: a review of that \
              head releases it (`boss review`, then `boss release --review`)",
             &head[..12.min(head.len())]
+        );
+    }
+    if let Some(w) = carriage {
+        let reason = w
+            .body
+            .get("hold")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let carried = crate::car_retire::patch_step_metadata_expecting(
+            door,
+            car_id,
+            &w.review_step,
+            w.body,
+            &w.expect,
+        )
+        .await
+        .context("holding the carrier for its unproven carriage before repointing it")?;
+        if carried == crate::car_retire::Judged::Moved {
+            bail!(
+                "boss rerail: REFUSED — car {id}'s review step changed after this refresh read \
+                 it: its hold or the claims on it are no longer the ones judged, so the carrier \
+                 was not held and not repointed. Nothing was written. Run `boss rerail \
+                 {new_branch} --finish` again to judge what it carries now (review ecb0a95f B1)."
+            );
+        }
+        println!("boss rerail: HELD — {new_branch}: {reason}");
+    }
+    if let Some(why) = &carriage_note {
+        eprintln!(
+            "boss rerail: NOTE — {why}; it does not board this head, and a release is refused until then \
+             (review ecb0a95f B1)"
         );
     }
     let (path, patch) = repoint;
@@ -1284,7 +1413,7 @@ async fn finish(
         Some(Err(note)) => eprintln!("boss rerail: {note}"),
         None => {}
     }
-    if let Some(note) = kept {
+    if let Some(note) = kept_probe {
         eprintln!("{note}");
     }
     Ok(())
@@ -2429,6 +2558,180 @@ pub(crate) mod tests {
         assert_eq!(md["hold_sha"], "845c5896f5b4aaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     }
 
+    /// [`Recording`], answering more reads: the first whose path holds the
+    /// key. Every other unanswered read is the API's own 404.
+    struct Answering {
+        inner: Recording,
+        answers: Vec<(&'static str, Value)>,
+        judged: std::sync::Mutex<Vec<serde_json::Map<String, Value>>>,
+        moved: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Door for Answering {
+        async fn send(
+            &self,
+            method: reqwest::Method,
+            path: &str,
+            body: Option<Value>,
+        ) -> Result<Option<Value>> {
+            if method != reqwest::Method::GET {
+                return self.inner.send(method, path, body).await;
+            }
+            if let Some((_, v)) = self
+                .answers
+                .iter()
+                .find(|(k, _)| path.contains(k) && !path.contains("/records/"))
+            {
+                return Ok(Some(v.clone()));
+            }
+            match self.inner.send(method, path, body).await {
+                Err(_) => bail!("jobs api GET {path} -> 404 Not Found: no such thing"),
+                answered => answered,
+            }
+        }
+
+        async fn send_expecting(
+            &self,
+            method: reqwest::Method,
+            path: &str,
+            body: Option<Value>,
+            expect: &serde_json::Map<String, Value>,
+        ) -> Result<Option<Value>> {
+            self.judged.lock().unwrap().push(expect.clone());
+            if self.moved {
+                bail!(
+                    "jobs api PATCH {path} -> 409 Conflict: {}",
+                    json!({"code": boss_jobs::step_metadata_write::STEP_CHANGED_CODE})
+                );
+            }
+            self.inner.send(method, path, body).await
+        }
+    }
+
+    /// `--finish` on a car released at the head its green vouches for,
+    /// whose diff the judge holds in `words` the release answered or not.
+    /// The answer, the writes it sent and what each was judged on.
+    async fn finish_released(answered: bool, dry: bool, moved: bool) -> (Result<()>, Answering) {
+        finish_released_judged(ops_verb_finding(), answered, dry, moved).await
+    }
+
+    fn ops_verb_finding() -> crate::mutating_verb::Judgement {
+        crate::mutating_verb::Judgement::Touches {
+            paths: vec!["infra/ops/verbs/x.toml".to_string()],
+            mutating: Vec::new(),
+        }
+    }
+
+    async fn finish_released_judged(
+        judged: crate::mutating_verb::Judgement,
+        answered: bool,
+        dry: bool,
+        moved: bool,
+    ) -> (Result<()>, Answering) {
+        use boss_jobs::car::{HOLD_SHA, RELEASE};
+        const HEAD: &str = "845c5896f5b4aaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const CAR: &str = "bb81467a-b213-4b23-92d6-4b90da170826";
+        const RUN: &str = "7cb2438c-0000-4000-8000-000000000000";
+        let words = if answered {
+            judged.hold_reason().expect("a finding holds")
+        } else {
+            "conductor re-judge: waits for a review of this head".to_string()
+        };
+        let review = json!({"id": RUN, "kind": "agent-run", "steps": [
+                // A Building step with no source claim: the API's 404 on
+                // its records is absence, not a failed read.
+                {"id": "b0b0b0b0-0000-4000-8000-000000000001", "spec_slug": "building"}],
+            "metadata": {"agent": "agent-claude", "packet": CAR, "step": "review",
+                "review": {"car": CAR, "reviewed_sha": HEAD, "verdict": "release",
+                           "at": "2026-12-01T05:16:38Z"}}});
+        let md = json!({HOLD_SHA: HEAD, "agent_run": RUN,
+            RELEASE: {"sha": HEAD, "review": RUN, "verdict": "release", "by": "agent-claude"}});
+        let event = |md: &Value| json!({"payload": {"step_id": "step-review", "metadata": md}});
+        let held = json!({"hold": words, HOLD_SHA: HEAD, "agent_run": RUN});
+        let receipt = json!({ "head": HEAD, "mode": "auto" }).to_string();
+        let car = json!({
+            "id": CAR, "kind": "ship-a-change", "status": "open", "workflow_version": 7,
+            "metadata": {"branch": "fix/x", "proof_probe": "echo ok", "proof_expect": "ok",
+                         "built_by": "codex@algedonic.dev"},
+            "steps": [{"id": "step-review", "spec_slug": "review", "title": "Open for review",
+                       "status": "active", "metadata": md}],
+        });
+        let door = Answering {
+            inner: Recording::new(
+                car.clone(),
+                vec![json!({ "id": "g", "metadata": { "branch": "fix/x" },
+                    "steps": [{ "metadata": { "verdict": "green", "receipt": receipt } }] })],
+            ),
+            answers: vec![
+                ("/events?", json!({"data": [event(&held), event(&md)]})),
+                ("kind=agent-run", json!({"data": [review], "total": 1})),
+                ("/api/agents", json!({"data": [], "total": 0})),
+                (
+                    "/api/workflows/ship-a-change/versions/7",
+                    json!({"kind": "ship-a-change", "version": 7, "status": "active",
+                           "steps": [{"title": "review"}]}),
+                ),
+                (RUN, review),
+            ],
+            judged: std::sync::Mutex::new(Vec::new()),
+            moved,
+        };
+        let tree = Fixed {
+            head: HEAD.to_string(),
+            judged,
+        };
+        let answer = finish(&door, &tree, &car, "fix/x", "fix/x", dry).await;
+        (answer, door)
+    }
+
+    /// `--finish` KEEPS A RELEASE IT DID NOT CHANGE (backlog ee1deebf),
+    /// as the auto-park refresh does, and places the hold over one that
+    /// never answered it. The record is written before the receipt, on
+    /// the keys it judged; a step that moved refuses the finish whole.
+    #[tokio::test]
+    async fn a_finish_at_the_released_head_keeps_the_release() {
+        use boss_jobs::car::{RELEASE, RELEASE_KEPT};
+        let car = "bb81467a-b213-4b23-92d6-4b90da170826";
+        let step = format!("/api/jobs/{car}/steps/step-review/metadata");
+        let (answer, door) = finish_released(true, false, false).await;
+        answer.expect("the refresh finishes");
+        let bodies = door.inner.bodies.into_inner().unwrap();
+        assert_eq!(bodies[0].0, step, "{bodies:?}");
+        let kept = bodies[0].1.as_object().unwrap();
+        assert_eq!(kept.len(), 1, "no hold is placed: {kept:?}");
+        assert_eq!(kept[RELEASE_KEPT]["by"], "boss rerail --finish");
+        assert_eq!(bodies[1].0, format!("/api/jobs/{car}/metadata"));
+        let judged = door.judged.into_inner().unwrap();
+        assert!(
+            judged[0].contains_key(RELEASE) && judged[0].contains_key("hold"),
+            "{judged:?}"
+        );
+
+        let (answer, door) = finish_released(false, false, false).await;
+        answer.expect("the refresh finishes, holding the car");
+        let bodies = door.inner.bodies.into_inner().unwrap();
+        assert_eq!(bodies[0].0, step, "{bodies:?}");
+        assert!(bodies[0].1["hold"].is_string(), "{bodies:?}");
+        assert!(bodies[0].1.get(RELEASE_KEPT).is_none(), "{bodies:?}");
+
+        // An unread diff's hold is nobody's release, in whatever words.
+        let unread = crate::mutating_verb::Judgement::Unread("a git blip".into());
+        let (answer, door) = finish_released_judged(unread, true, false, false).await;
+        answer.expect("the refresh finishes, holding the car");
+        let bodies = door.inner.bodies.into_inner().unwrap();
+        assert!(bodies[0].1["hold"].is_string(), "{bodies:?}");
+
+        let (answer, door) = finish_released(true, true, false).await;
+        answer.expect("a dry finish");
+        assert!(door.inner.bodies.into_inner().unwrap().is_empty());
+
+        let (answer, door) = finish_released(true, false, true).await;
+        let said = format!("{:#}", answer.expect_err("the step moved"));
+        assert!(said.contains("Nothing was written"), "{said}");
+        assert!(door.inner.bodies.into_inner().unwrap().is_empty());
+    }
+
     fn writes(calls: &[(reqwest::Method, String)]) -> Vec<String> {
         calls
             .iter()
@@ -2973,6 +3276,132 @@ pub(crate) mod tests {
                 car.get("regate_receipt").is_none(),
                 "{race}: the car is not repointed: {car}"
             );
+        }
+    }
+
+    /// REVIEW ecb0a95f B1 (backlog 6e6ab9ac): `--finish` refreshing an
+    /// UNHELD carrier onto a head none of its folds was proved on holds
+    /// it on its review step with the reason, before the repoint — so the
+    /// dock, the yard and orient say why it does not board, where the
+    /// conductor used to skip it with no record. The finish still
+    /// repoints it: the green is real, and the hold is what brakes it.
+    #[tokio::test]
+    async fn a_refreshed_carrier_whose_fold_was_proved_elsewhere_is_held_with_the_reason() {
+        let branch = "feat/binding-plate-claims-lamps-car5";
+        let claims = json!({ boss_jobs::car_fold::CARRIES: {
+            "ade746a1-772c-4699-a52e-e6a8152c0c08": {
+                "branch": "fix/the-gate-builds-the-web-app-once",
+                "claims": ["t1"], "head": HELD_AT } } });
+        let (base, car_id, _) = served_held_car(claims).await;
+        let receipt = json!({ "head": REFRESHED_TO, "mode": "auto" }).to_string();
+        let door = Racing {
+            wire: signed_wire(base),
+            gate_runs: vec![json!({ "id": "g-b", "metadata": { "branch": branch },
+                "steps": [{ "metadata": { "verdict": "green", "receipt": receipt } }] })],
+            race: None,
+            raced: std::sync::atomic::AtomicBool::new(false),
+        };
+        let judged = crate::car_retire::read_via(&door, &car_id).await.unwrap();
+        let tree = Fixed {
+            head: REFRESHED_TO.to_string(),
+            judged: crate::mutating_verb::Judgement::Clear,
+        };
+        finish(&door, &tree, &judged, branch, branch, false)
+            .await
+            .expect("the refresh lands, held");
+        let after = crate::car_retire::read_via(&door, &car_id).await.unwrap();
+        let review = boss_jobs::car_release::review_step(&after)
+            .and_then(|s| s.get("metadata"))
+            .cloned()
+            .unwrap_or_default();
+        let why = boss_jobs::stranded::marked(&review, "hold")
+            .expect("the refreshed carrier carries a visible reason");
+        assert!(
+            why.contains("ade746a1") && why.contains(REFRESHED_TO),
+            "{why}"
+        );
+        assert!(
+            after["metadata"].get("regate_receipt").is_some(),
+            "repointed: {after}"
+        );
+    }
+
+    /// BOTH HOLDS OWED, AND THE RACE (backlogs 6e6ab9ac, 34d62912):
+    /// `--finish` on a carrier held for a review moves that hold and
+    /// keeps its reason, and no release lifts it at the unproven head; a
+    /// release landing after the read refuses the finish with nothing
+    /// written, and the finish that reads the released car holds it for
+    /// its carriage. A person's, a STOP, a red train's and an unread
+    /// diff's hold on the same carrier keep every key.
+    #[tokio::test]
+    async fn a_finish_of_a_carrier_owing_both_holds_loses_neither() {
+        use boss_jobs::car::{HOLD_SHA, OPERATOR_STOP, RELEASE, judged_red_hold_head};
+        let branch = "feat/binding-plate-claims-lamps-car5";
+        async fn finished(branch: &str, md: Value, race: Option<Value>) -> (Result<()>, Value) {
+            let (base, car_id, step_id) = served_held_car(md).await;
+            let receipt = json!({ "head": REFRESHED_TO, "mode": "auto" }).to_string();
+            let door = Racing {
+                wire: signed_wire(base),
+                gate_runs: vec![json!({ "id": "g-b", "metadata": { "branch": branch },
+                    "steps": [{ "metadata": { "verdict": "green", "receipt": receipt } }] })],
+                race: race.map(|w| (format!("/api/jobs/{car_id}/steps/{step_id}/metadata"), w)),
+                raced: std::sync::atomic::AtomicBool::new(false),
+            };
+            let judged = crate::car_retire::read_via(&door, &car_id).await.unwrap();
+            let tree = Fixed {
+                head: REFRESHED_TO.to_string(),
+                judged: crate::mutating_verb::Judgement::Clear,
+            };
+            let answer = finish(&door, &tree, &judged, branch, branch, false).await;
+            let after = crate::car_retire::read_via(&door, &car_id).await.unwrap();
+            (answer, after)
+        }
+        let review = |car: &Value| {
+            boss_jobs::car_release::review_step(car)
+                .and_then(|s| s.get("metadata"))
+                .cloned()
+                .unwrap_or_default()
+        };
+        let carrying = |mut md: Value| {
+            md[boss_jobs::car_fold::CARRIES] = json!({
+                "ade746a1-772c-4699-a52e-e6a8152c0c08": {
+                    "branch": "fix/a", "claims": ["t1"], "head": HELD_AT } });
+            md
+        };
+        let both = carrying(held_review_md());
+        let (answer, car) = finished(branch, both.clone(), None).await;
+        answer.expect("the refresh lands");
+        let mut expected = both.clone();
+        expected[HOLD_SHA] = json!(REFRESHED_TO);
+        assert_eq!(review(&car), expected, "the head alone moved");
+        assert!(boss_jobs::car_fold::refuse_release(&car).is_err());
+
+        let released = json!({ "hold": null, RELEASE: { "sha": HELD_AT, "review": "7cb2438c" } });
+        let (answer, car) = finished(branch, both.clone(), Some(released.clone())).await;
+        let said = format!("{:#}", answer.expect_err("the hold moved since the read"));
+        assert!(said.contains("Nothing was written"), "{said}");
+        let mut expected = both;
+        let md = expected.as_object_mut().unwrap();
+        md.extend(released.as_object().unwrap().clone());
+        md.remove("hold");
+        assert_eq!(review(&car), expected);
+        assert!(car["metadata"].get("regate_receipt").is_none(), "{car}");
+        let (answer, car) = finished(branch, expected, None).await;
+        answer.expect("judged again, it lands");
+        let why = boss_jobs::stranded::marked(&review(&car), "hold").expect("held");
+        assert!(why.contains(REFRESHED_TO), "{why}");
+
+        for hold in [
+            json!({ "hold": "David reads this one first" }),
+            json!({ "hold": "operator STOP", OPERATOR_STOP: true }),
+            json!({ "hold": judged_red_hold_head("34ee0219") }),
+            json!({ "hold": "the diff could not be read" }),
+        ] {
+            let hold = carrying(hold);
+            let (answer, car) = finished(branch, hold.clone(), None).await;
+            answer.expect("the refresh lands");
+            assert_eq!(review(&car), hold, "unchanged by the refresh");
+            assert!(boss_jobs::car_fold::refuse_release(&car).is_err(), "{hold}");
         }
     }
 

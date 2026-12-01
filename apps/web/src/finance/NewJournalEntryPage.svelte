@@ -11,6 +11,7 @@
     loadAccounts,
     type Account,
   } from './ledger';
+  import { okRead, type ReadState } from '../data/readState';
   import { href, navigate } from '../router';
   import { appToday } from '@boss/web-kit/sim-clock';
 
@@ -38,7 +39,8 @@
     return Math.round(n * 100);
   }
 
-  let accounts = $state<Account[]>([]);
+  let accounts = $state<ReadonlyArray<Account>>([]);
+  let accountsRead = $state<ReadState>(okRead);
   let loading = $state(true);
   let postedOn = $state(isoToday());
   let memo = $state('');
@@ -53,9 +55,10 @@
     let cancelled = false;
     loading = true;
     (async () => {
-      const rows = await loadAccounts();
+      const res = await loadAccounts();
       if (!cancelled) {
-        accounts = rows;
+        accounts = res.accounts;
+        accountsRead = res.read;
         loading = false;
       }
     })();
@@ -161,6 +164,8 @@
     <Section title={`Lines (${lines.length})`}>
         {#if loading}
           <p class="empty">Loading chart of accounts…</p>
+        {:else if accountsRead.kind === 'failed'}
+          <p class="empty load-failed" role="alert">Couldn't load the chart of accounts — {accountsRead.error}</p>
         {:else}
           <table class="ni-lines-table">
             <thead>

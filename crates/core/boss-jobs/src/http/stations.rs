@@ -905,8 +905,15 @@ async fn station_tree_read<R: JobsRepository + 'static, B: EventBus + 'static>(
 /// not congestion and are excluded here, so a load figure can be lower
 /// than the same station's queue length.
 ///
+/// A ROW WITH A `feed_limit` CARRIES ITS FEED (backlog f8ae2894): the
+/// builder runs in progress at the stations that feed it plus this row's
+/// own `depth`, the limit, the room, and what each number counted, or why
+/// it was not read ([`crate::station_feed`]). Every other row's `feed` is
+/// null. It refuses nothing.
+///
 /// Cost: paged packet reads plus one batched step read, shared across
-/// every station's predicate evaluation.
+/// every station's predicate evaluation, and the open runs with theirs
+/// when a row declares a feed limit.
 pub(super) async fn stations_load<R: JobsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<JobsApiState<R, B>>>,
     CurrentUser(user): CurrentUser,
@@ -933,6 +940,16 @@ pub(super) async fn stations_load<R: JobsRepository + 'static, B: EventBus + 'st
     // packet's agent block resolves against (backlog 51aef4dd), so the
     // depth here and the queue an agent reads count the same members.
     let active = active_rows(&state).await;
+
+    // The runs BEFORE the packets, because a run leaves the feed's one
+    // half for the other: it files its gate-run, then ends its building.
+    // Read this way round, a hand-off between the two reads is counted at
+    // both; the other way round it is counted at neither, and a count
+    // that is short starts a build (backlog f8ae2894).
+    let feed_runs = match stations.iter().any(|s| s.feed_limit.is_some()) {
+        true => open_runs(&state, &scope).await,
+        false => Ok(Vec::new()),
+    };
 
     // Fetched ONCE and shared. Every constraint station matches on a
     // step, so per-station fetching would re-read the same rows 55
@@ -1047,6 +1064,13 @@ pub(super) async fn stations_load<R: JobsRepository + 'static, B: EventBus + 'st
             "unreachable": crate::station_reach::unreachable_packets(bound, &packets, &active),
             // Members that also stand at another station in `data`.
             "also_elsewhere": also_elsewhere,
+            "feed": crate::station_feed::read(
+                bound,
+                &stations,
+                &feed_runs,
+                whole(&scope).map(|()| depth),
+                boss_clock_client::wall_now(),
+            ),
         }));
     }
     let total = rows.len();
@@ -1058,6 +1082,49 @@ pub(super) async fn stations_load<R: JobsRepository + 'static, B: EventBus + 'st
         "distinct_packets": standings.len(),
     }))
     .into_response()
+}
+
+/// Whether `scope` reads every packet. A narrower one reads some of a
+/// feed's runs and some of its depth, and nothing in either read says so.
+fn whole(scope: &JobScope) -> Result<(), String> {
+    match scope {
+        JobScope::All => Ok(()),
+        _ => Err("this caller does not read every packet".into()),
+    }
+}
+
+/// Every open `agent-run` packet with its steps, for the feeds: whole, or
+/// why it was not ([`crate::station_feed::read`]).
+async fn open_runs<R: JobsRepository, B: EventBus>(
+    state: &JobsApiState<R, B>,
+    scope: &JobScope,
+) -> Result<Vec<(boss_core::job::Job, Vec<boss_core::job::Step>)>, String> {
+    whole(scope)?;
+    let filter = JobFilter {
+        kind: Some(crate::agent_budget::RUN_KIND.into()),
+        status: Some(JobStatus::Open),
+        scope: scope.clone(),
+        ..Default::default()
+    };
+    let runs = crate::list_every::list_every(state.jobs.as_ref(), &filter, MAX_LIMIT)
+        .await
+        .map_err(|e| e.to_string())?;
+    let ids: Vec<_> = runs.iter().map(|job| job.id).collect();
+    let mut steps: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    let read = state.jobs.list_steps_for_jobs(&ids).await;
+    for step in read.map_err(|e| e.to_string())? {
+        steps
+            .entry(*step.job_id.inner().as_uuid())
+            .or_default()
+            .push(step);
+    }
+    Ok(runs
+        .into_iter()
+        .map(|job| {
+            let steps = steps.remove(job.id.inner().as_uuid()).unwrap_or_default();
+            (job, steps)
+        })
+        .collect())
 }
 
 /// The window `GET /api/stations/flow` counts over when the caller
@@ -1126,6 +1193,14 @@ pub(super) fn resolved_window(
 /// The window is the clock port's, the instant the step stamps are
 /// written on (`completed_at` and the ready flip both take the clock
 /// port's `now`) and the one the map counts against.
+///
+/// ONE COUNT RULE (backlog 1d5a01be): a step is counted at either end
+/// only where the record holds its whole stay, so `net` is the change in
+/// the steps standing there; `unrecorded` is the moves the record holds
+/// one end of. A row that declares its crossing marks (backlog 11fb5155)
+/// is counted by them and says so in `counted_from`; its `net` is what
+/// arrived less what departed, not a change in depth, because a packet can
+/// leave such a station by neither mark.
 ///
 /// `?basis=step-events` retains the distinct ready/done obligation cube
 /// as a separate unit. Its global aggregate is unavailable to a narrow
@@ -1286,8 +1361,28 @@ async fn step_window_flow<R: JobsRepository + 'static, B: EventBus + 'static>(
     let in_window = |t: chrono::DateTime<chrono::Utc>| t >= since && t <= as_of;
     let unavailable = |spec: &StationSpec, why: &str| {
         serde_json::json!({"station": spec.name, "kind": spec.kind, "basis": "unavailable",
-            "arrived": null, "departed": null, "served": null, "net": null,
-            "caller_binding": null, "unavailable_reason": why})
+            "arrived": null, "departed": null, "served": null, "net": null, "unrecorded": null,
+            "counted_from": null, "caller_binding": null, "unavailable_reason": why})
+    };
+    let counted = |spec: &StationSpec,
+                   (arrived, departed): (u64, u64),
+                   unrecorded: Option<u64>,
+                   from: Option<String>| {
+        serde_json::json!({
+            "station": spec.name,
+            "kind": spec.kind,
+            "basis": STEP_WINDOW_BASIS,
+            "arrived": arrived,
+            "departed": departed,
+            // What departed is what was served: a departure is a
+            // completion (module header of `station_window`).
+            "served": departed,
+            "net": i128::from(arrived) - i128::from(departed),
+            "unrecorded": unrecorded,
+            "counted_from": from,
+            "caller_binding": spec.predicate.binds_self().then(|| user.id.clone()),
+            "unavailable_reason": serde_json::Value::Null,
+        })
     };
     let rows: Vec<serde_json::Value> = stations
         .iter()
@@ -1306,6 +1401,29 @@ async fn step_window_flow<R: JobsRepository + 'static, B: EventBus + 'static>(
                 && stations
                     .iter()
                     .any(|c| c.parent.is_some() && c.parent == spec.id && c.name != spec.name);
+            // A leaf that declares its crossing marks is counted by them
+            // (design 5704c7dc). They count packets of other kinds than its
+            // members and entries of lists this caller may not read, so a
+            // narrowed scope is told so, as the borders withhold their
+            // records (0964ba80): a smaller figure would read as a fact.
+            if let Some(marks) = spec.flow.as_ref().filter(|_| !group) {
+                if scope != JobScope::All {
+                    return unavailable(
+                        spec,
+                        "its crossings are recorded on packets of other kinds, and this caller's \
+                         policy scope may not read every packet, so they are not counted for it",
+                    );
+                }
+                return match crate::station_window::marked_flow(marks, packets, in_window) {
+                    Ok(flow) => counted(
+                        spec,
+                        (flow.arrived, flow.departed),
+                        None,
+                        Some(marks.counted_from()),
+                    ),
+                    Err(why) => unavailable(spec, &why),
+                };
+            }
             let flow = if !group {
                 crate::station_window::station_window_flow(&bound.predicate, packets, in_window)
             } else {
@@ -1340,19 +1458,12 @@ async fn step_window_flow<R: JobsRepository + 'static, B: EventBus + 'static>(
                     in_window,
                 )
             };
-            serde_json::json!({
-                "station": spec.name,
-                "kind": spec.kind,
-                "basis": STEP_WINDOW_BASIS,
-                "arrived": flow.arrived,
-                "departed": flow.departed,
-                // What departed is what was served: a departure is a
-                // completion (module header of `station_window`).
-                "served": flow.departed,
-                "net": i128::from(flow.arrived) - i128::from(flow.departed),
-                "caller_binding": spec.predicate.binds_self().then(|| user.id.clone()),
-                "unavailable_reason": serde_json::Value::Null,
-            })
+            counted(
+                spec,
+                (flow.arrived, flow.departed),
+                Some(flow.unrecorded),
+                None,
+            )
         })
         .collect();
     Json(serde_json::json!({
@@ -1624,9 +1735,11 @@ pub(super) async fn station_queue<R: JobsRepository + 'static, B: EventBus + 'st
         }
     }
     let role_steps = role_queue_steps(&spec, &queue, &recorded, &state.step_registry);
+    let held_for_resources = held_steps(&queue, &recorded);
     Json(QueueRead {
         queue: &queue,
         role_steps,
+        held_for_resources,
     })
     .into_response()
 }
@@ -1637,6 +1750,47 @@ struct QueueRead<'a> {
     queue: &'a StationQueue,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     role_steps: BTreeMap<String, Vec<RoleQueueStep<'a>>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    held_for_resources: BTreeMap<String, Vec<HeldStep<'a>>>,
+}
+
+/// One ready step of a member that could not get its resources.
+#[derive(serde::Serialize)]
+struct HeldStep<'a> {
+    step_id: String,
+    spec_slug: Option<&'a str>,
+    /// The step's `held_for_resources` as stored.
+    held: &'a serde_json::Value,
+}
+
+/// The members' steps held for resources (design 44e1e770 C3), keyed by
+/// packet: read off the steps this queue already loaded, so a queue that
+/// reads no steps says nothing of them. Order and membership are not
+/// touched: held is a state, not a place.
+fn held_steps<'a>(
+    queue: &'a StationQueue,
+    recorded: &'a BTreeMap<String, Vec<boss_core::job::Step>>,
+) -> BTreeMap<String, Vec<HeldStep<'a>>> {
+    queue
+        .data
+        .iter()
+        .filter_map(|job| {
+            let id = job.id.to_string();
+            let held: Vec<_> = recorded
+                .get(&id)
+                .or_else(|| queue.steps.get(&id))?
+                .iter()
+                .filter_map(|step| {
+                    Some(HeldStep {
+                        step_id: step.id.to_string(),
+                        spec_slug: step.spec_slug.as_deref(),
+                        held: crate::held_for_resources::held(step.status, &step.metadata)?,
+                    })
+                })
+                .collect();
+            (!held.is_empty()).then_some((id, held))
+        })
+        .collect()
 }
 
 #[derive(serde::Serialize)]

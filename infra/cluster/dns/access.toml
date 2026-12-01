@@ -25,6 +25,19 @@
 # to what the dashboard shows, or fix the dashboard — and the next
 # observation reads MATCH.
 #
+# THE POSTURE (design 8b43be21 A6, backlog bf4aad3a). An application may
+# carry `posture`: "closed", which is also what an absent one means and
+# is the paragraph above, or "open", which David's act made it — a
+# policy named `public-launch`, decision bypass, include everyone, added
+# in the dashboard and deleted there. An open application is READ ONLY:
+# nothing is created on it and nothing deleted, and it reads MATCH only
+# when the account holds what is declared here and, beside it, that one
+# policy. Any other word refuses this file. NO application, open or
+# closed, is ever given a bypass policy from here: one declared below
+# and absent is reported and alarmed (`policies_not_created`), and an
+# application declaring bypasses and nothing else is not re-created.
+# Every application here is closed.
+#
 # THE INTERLOCK. A zone record in algedonic.dev.toml carrying
 # `interlock = "access"` is applied only once the application declared
 # here for the same name reads present with a policy whose decision is

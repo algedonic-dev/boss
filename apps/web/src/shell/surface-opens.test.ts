@@ -137,6 +137,12 @@ describe('openedPattern — what an open is recorded under', () => {
 });
 
 describe('QUERY_FIELDS', () => {
+  test('a held-car query is never used as a pathname placeholder', () => {
+    const path = '/alarms';
+    const route = parseRoute(path, '?at=dock&car=alarms', ADDRESSES);
+    expect(openedPattern(route, path, ADDRESSES)).toBe(path);
+  });
+
   test('names every field router.ts reads off the query string', () => {
     // Every `(r as { NAME?: string }).NAME = …` assignment in router.ts is a
     // query-string field, plus search's `q`. A new one that is not in
@@ -149,6 +155,30 @@ describe('QUERY_FIELDS', () => {
 });
 
 describe('makeSurfaceOpenRecorder', () => {
+  test('a caller that cannot write sends nothing and does not consume the route', () => {
+    const posted: SurfaceOpen[] = [];
+    let mayWrite = false;
+    const record = makeSurfaceOpenRecorder(
+      async (open) => {
+        posted.push(open);
+      },
+      () => new Date('2026-11-16T20:05:49Z'),
+      () => mayWrite,
+    );
+    record('/it');
+    expect(posted).toEqual([]);
+    mayWrite = true;
+    record('/it');
+    record('/it');
+    expect(posted.map((open) => open.route)).toEqual(['/it']);
+    mayWrite = false;
+    record('/jobs');
+    expect(posted.map((open) => open.route)).toEqual(['/it']);
+    mayWrite = true;
+    record('/jobs');
+    expect(posted.map((open) => open.route)).toEqual(['/it', '/jobs']);
+  });
+
   test('posts once per change of pattern, with the client clock', async () => {
     const posted: SurfaceOpen[] = [];
     const clock = new Date('2026-09-16T12:00:00Z');

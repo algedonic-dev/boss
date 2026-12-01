@@ -758,6 +758,105 @@ assert 'scope = "self"' in read["live"]
     );
 }
 
+#[test]
+fn location_plan_composes_the_baseline_and_publish_base() {
+    let python = r#"
+import json
+import pathlib
+import subprocess
+import sys
+
+script, scratch = sys.argv[1:]
+fixture = pathlib.Path(scratch) / "locations.json"
+
+def location(ident, name):
+    return {"id": ident, "name": name}
+
+plain = location("loc-platform", "Platform")
+declared = location("loc-declared", "Declared")
+example = location("loc-example", "Example")
+edited_seed = location("loc-edited", "Seeded")
+removed = location("loc-removed", "Previously declared")
+repo_base = location("loc-repo", "Published")
+live_base = location("loc-live", "Published")
+both_base = location("loc-conflict", "Published")
+snapshot = {
+    "base": [declared, removed, repo_base, live_base, both_base],
+    "repo": [declared, location("loc-repo", "Repository edit"), live_base,
+             location("loc-conflict", "Repository edit")],
+    "live": [plain, declared, example, location("loc-edited", "Instance edit"),
+             removed, repo_base, location("loc-live", "Instance edit"),
+             location("loc-conflict", "Instance edit")],
+    "seeded": [plain, declared, example, edited_seed, removed],
+    "example_inventory": {"locations": ["loc-example"]},
+}
+
+def invoke(inputs):
+    fixture.write_text(json.dumps(inputs), encoding="utf-8")
+    return subprocess.run([sys.executable, "-I", script, "plan-locations", fixture],
+                          capture_output=True, text=True)
+
+def plan(inputs):
+    result = invoke(inputs)
+    assert result.returncode == 0, result.stderr
+    return result.stdout, json.loads(result.stdout)
+
+out, result = plan(snapshot)
+assert result["excluded_baseline_ids"] == ["loc-platform"], result
+changes = result["changes"]
+assert {ident: change["kind"] for ident, change in changes.items()} == {
+    "locations[id=loc-conflict]": "conflict",
+    "locations[id=loc-edited]": "live-only",
+    "locations[id=loc-example]": "live-only",
+    "locations[id=loc-live]": "live-only",
+    "locations[id=loc-removed]": "repo-only",
+    "locations[id=loc-repo]": "repo-only",
+}, changes
+conflict = changes["locations[id=loc-conflict]"]
+assert 'name = "Published"' in conflict["base"]
+assert 'name = "Repository edit"' in conflict["repo"]
+assert 'name = "Instance edit"' in conflict["live"]
+assert changes["locations[id=loc-removed]"]["repo"] is None
+_, declared_edit = plan(dict(snapshot, live=[
+    location("loc-declared", "Instance edit") if row == declared else row
+    for row in snapshot["live"]
+]))
+assert declared_edit["changes"]["locations[id=loc-declared]"]["kind"] == "live-only"
+permuted = {key: value[::-1] if isinstance(value, list) else value
+            for key, value in reversed(tuple(snapshot.items()))}
+assert plan(permuted)[0] == out
+
+_, first = plan(dict(snapshot, base=None))
+assert {change["kind"] for change in first["changes"].values()} == {"ambiguous"}
+assert first["excluded_baseline_ids"] == ["loc-platform", "loc-removed"]
+_, empty = plan(dict(snapshot, base=[], repo=[], live=[]))
+assert empty == {"changes": {}, "excluded_baseline_ids": []}
+_, known_empty_base = plan(dict(snapshot, base=[], repo=[], live=[example]))
+assert known_empty_base["changes"]["locations[id=loc-example]"]["kind"] == "live-only"
+
+for key in snapshot:
+    unread = invoke({name: value for name, value in snapshot.items() if name != key})
+    assert unread.returncode != 0 and unread.stdout == "" and unread.stderr, unread
+for invalid in (dict(snapshot, live=None), dict(snapshot, base=[removed, removed]),
+                dict(snapshot, example_inventory={"locations": []})):
+    refused = invoke(invalid)
+    assert refused.returncode != 0 and refused.stdout == "" and refused.stderr, refused
+"#;
+    let scratch = scratch_dir("tenant-location-plan");
+    let out = Command::new("python3")
+        .arg("-I")
+        .args(["-c", python])
+        .arg(repo_root().join("infra/forge/tenant-rows.py"))
+        .arg(scratch)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// One normaliser (design 77e36e73 decision 4): a row the publish plan
 /// calls the same is the same here — layout, key order and an undeclared
 /// live default are not a difference — and a declared value, an

@@ -606,6 +606,43 @@ async fn a_tree_station_lists_packets_at_its_steps_without_a_legacy_tag() {
     assert_eq!(queue["data"][0]["id"], id);
 }
 
+/// The queue says which of its ready steps could not get their resources
+/// (design 44e1e770 C3), and it is a STATE: the packet keeps its place and
+/// its membership, and a claimed step is not reported.
+#[tokio::test]
+async fn a_queue_names_the_ready_steps_held_for_resources_and_moves_none() {
+    let mut workflow = car_kind();
+    workflow.metadata = serde_json::json!({"owner": "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"});
+    let (app, jobs) = app_with_workflow(workflow);
+    let older = post_car(&app, "feat/older", "standard", "2026-08-01", false).await;
+    let newer = post_car(&app, "feat/newer", "standard", "2026-08-02", false).await;
+    let read = || get_json(&app, "/api/stations/engineering/queue", "emp-ceo", "ceo");
+    let (_, before) = read().await;
+    assert!(before.get("held_for_resources").is_none(), "{before}");
+    let mut step = jobs
+        .list_steps(&boss_core::job::JobId::from_uuid(older.parse().unwrap()))
+        .await
+        .unwrap()
+        .remove(0);
+    let record = serde_json::json!({"pool": "host:w-1", "needs": "2.5",
+        "asked_of": "engineering", "since": "2026-12-01T01:00:00Z"});
+    step.metadata["held_for_resources"] = record.clone();
+    jobs.update_step(&step).await.unwrap();
+    let (_, held) = read().await;
+    assert_eq!(
+        held["held_for_resources"],
+        serde_json::json!({ (older.as_str()): [{
+            "step_id": step.id.to_string(), "spec_slug": "review", "held": record,
+        }] }),
+        "{held}"
+    );
+    assert_eq!(held["data"], before["data"], "{newer} keeps its place too");
+    step.status = boss_core::job::StepStatus::Active;
+    jobs.update_step(&step).await.unwrap();
+    let (_, active) = read().await;
+    assert!(active.get("held_for_resources").is_none(), "{active}");
+}
+
 #[tokio::test]
 async fn a_tree_queue_includes_descendants_and_respects_explicit_addresses() {
     for (at, expected) in [

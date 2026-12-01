@@ -58,6 +58,8 @@ uuid = { workspace = true }
 boss-jobs = { path = "../../core/boss-jobs", features = ["test-support"] }
 boss-testing = { path = "../../core/boss-testing", features = ["postgres"] }
 http-body-util = "0.1"
+# `test-util`: a silent service waited out on a stopped clock (2fee79e8).
+tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true }
 # A test key is GENERATED per test binary, never checked in: a PEM
 # private key in the tree would trip the public mirror's secret scanning.

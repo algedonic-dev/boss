@@ -5,8 +5,8 @@ use chrono::{DateTime, Utc};
 use tokio::sync::RwLock;
 
 use crate::port::{
-    InboxPage, InboxQuery, KindCount, MessageError, MessageRepository, no_such_parent, refuse_nul,
-    to_the_microsecond,
+    InboxPage, InboxQuery, KindCount, MessageError, MessageRepository, SendOutcome, no_such_parent,
+    refuse_nul, to_the_microsecond,
 };
 use crate::types::{Message, MessageKind};
 
@@ -144,7 +144,7 @@ impl MessageRepository for InMemoryMessages {
         &self,
         msg: &Message,
         stamp: &boss_core::publisher::EventStamp,
-    ) -> Result<(), MessageError> {
+    ) -> Result<SendOutcome, MessageError> {
         refuse_nul(msg)?;
         // Mirrors the Pg ON CONFLICT (id) DO NOTHING collapse: a
         // duplicate id is an idempotent no-op and records nothing.
@@ -173,13 +173,14 @@ impl MessageRepository for InMemoryMessages {
                 true
             }
         };
-        if inserted {
-            self.record(stamp.event(
-                crate::events::MESSAGE_SENT,
-                serde_json::to_value(msg).unwrap_or_else(|_| serde_json::json!({ "id": msg.id })),
-            ));
+        if !inserted {
+            return Ok(SendOutcome::AlreadyHeld);
         }
-        Ok(())
+        self.record(stamp.event(
+            crate::events::MESSAGE_SENT,
+            serde_json::to_value(msg).unwrap_or_else(|_| serde_json::json!({ "id": msg.id })),
+        ));
+        Ok(SendOutcome::Inserted)
     }
 
     async fn delete_message(
@@ -311,11 +312,16 @@ impl MessageRepository for InMemoryMessages {
         Ok(())
     }
 
-    async fn thread(&self, message_id: &str) -> Result<Vec<Message>, MessageError> {
+    async fn thread(
+        &self,
+        message_id: &str,
+        party: Option<&str>,
+    ) -> Result<Vec<Message>, MessageError> {
         let guard = self.messages.read().await;
         let mut thread: Vec<Message> = guard
             .iter()
             .filter(|m| m.id == message_id || m.reply_to.as_deref() == Some(message_id))
+            .filter(|m| party.is_none_or(|p| m.sender_id == p || m.recipient_id == p))
             .cloned()
             .collect();
         thread.sort_by(|a, b| a.sent_at.cmp(&b.sent_at).then_with(|| a.id.cmp(&b.id)));

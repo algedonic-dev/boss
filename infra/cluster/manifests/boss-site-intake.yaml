@@ -1,0 +1,114 @@
+# The site intake's address and its fence (front door row A2, design
+# 8b43be21, decided by David 2026-11-29; backlog 53486ae9, car 2).
+#
+# NOTHING LISTENS HERE YET, and that is the order. The intake
+# (boss-gateway/src/site_intake.rs) authenticates nobody: who may connect
+# is this policy's decision. The tree held no policy on the gateway pod
+# and nobody had read one enforcing on it (the design's F14). So the
+# fence comes first, is OBSERVED refusing a pod that is not the site's,
+# and only then does a car set the gateway's BOSS_SITE_INTAKE_LISTEN and
+# start the site Deployment. The reading works with no listener: an
+# unfenced port where nothing listens is REFUSED by the pod's kernel at
+# once, and a fenced one is silent.
+#
+# THE READING is `site_intake_fence` on the estate observer's
+# kubernetes-nodes observation, every fifteen minutes
+# (boss-estate-observe.yaml). That pod is in this namespace and carries no
+# site label, so it is a pod the fence must refuse.
+#
+# THE CNI MUST BE CILIUM. The kind is Cilium's own CRD. Another CNI would
+# store the object, or the API would not know the kind and refuse the
+# apply, and in neither case is anything enforced. The tree states it by
+# what it already depends on: the CiliumNetworkPolicy in
+# boss-dev-build-egress.yaml, the io.cilium/lb-ipam-ips pin on
+# boss-gateway (boss.yaml), and infra/forge/dev-build-fence-status.sh,
+# which judges DaemonSet kube-system/cilium. Cilium itself is installed
+# outside the tree (manifests/README.md).
+#
+# PIPELINE, not instance: the public site is prod's alone
+# (instances.toml `site`), so there is one intake and it is prod's.
+#
+# NO POD ROLLS FOR THIS FILE. It holds no workload and no pod template
+# reads it. Cilium's agent rewrites the running pod's policy in place.
+---
+# HEADLESS, so the name answers the boss pod's own address: the observer
+# tries the port beside this one at the same address in the same pass, as
+# its control, and a Service that carried that port would be a door to
+# nothing. 4445, because 4444 is the gateway's loopback session verifier
+# (boss_ports::GATEWAY_VERIFIER_PORT). No LoadBalancer and no NodePort:
+# the one caller is a pod.
+apiVersion: v1
+kind: Service
+metadata:
+  name: boss-site-intake
+  namespace: boss
+  labels:
+    app.kubernetes.io/part-of: boss
+spec:
+  clusterIP: None
+  selector: {app: boss}
+  ports:
+    - {port: 4445, targetPort: 4445, name: site-intake}
+---
+# DENY ONE PORT, NARROW NO OTHER. The pod selected is the whole company:
+# the gateway and every service in one container. Its ingress today is
+# the tunnel connector, the LAN doors (10.20.0.30 and .34), the
+# in-cluster doors (clock, dispatcher, read), every chore, the dev pod,
+# the conductor, the gates and the kubelet's probe, and no list of those
+# is trusted here. A NetworkPolicy could not say it without one: it has
+# no deny, so selecting the pod refuses everything no rule allows.
+# Instead:
+#   - `enableDefaultDeny` false both ways (Cilium 1.16 and later; w-1
+#     ran v1.19.6 on 2026-11-29, ops-request 46c4b7ad). The policy puts
+#     the pod into default deny for nothing. An API server that did not
+#     know the field refuses the apply: kubectl validates strictly, so it
+#     is never dropped in silence.
+#   - no allow rule, so a later allow-list on this pod is not widened.
+#   - each deny rule names 4445/TCP and nothing else. A rule without
+#     toPorts would deny its peers every port.
+#
+# WHO IS LEFT. Two pod selectors (a pod of another namespace; a pod of
+# this one whose `app` is not boss-site, or that has none) and the
+# entities that are not pods. `all` and `cluster` are not among them:
+# they match the site pod, and a deny beats any allow.
+#
+# WHAT IT DOES NOT FENCE: the pod from itself (every service in the
+# container shares it), and Cilium's own exemption for the kubelet's node
+# when that is on. Whoever may create a pod in `boss` may give it the
+# site's label. That is the same authority that can read the pod's
+# Secrets.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: boss-site-intake
+  namespace: boss
+  labels:
+    app.kubernetes.io/part-of: boss
+spec:
+  endpointSelector:
+    matchLabels:
+      app: boss
+  enableDefaultDeny:
+    ingress: false
+    egress: false
+  ingressDeny:
+    - fromEndpoints:
+        - matchExpressions:
+            - key: k8s:io.kubernetes.pod.namespace
+              operator: Exists
+            - key: k8s:io.kubernetes.pod.namespace
+              operator: NotIn
+              values: [boss]
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: boss
+          matchExpressions:
+            - key: k8s:app
+              operator: NotIn
+              values: [boss-site]
+      toPorts:
+        - ports:
+            - {port: "4445", protocol: TCP}
+    - fromEntities: [health, host, ingress, init, kube-apiserver, remote-node, unmanaged, world]
+      toPorts:
+        - ports:
+            - {port: "4445", protocol: TCP}

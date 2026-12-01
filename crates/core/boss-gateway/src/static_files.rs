@@ -36,13 +36,10 @@ pub fn static_dir() -> &'static str {
 /// Removing the minter did not create the bug; it revealed one that
 /// had been masked since the gate was written.
 ///
-/// Anything added here is readable by the entire internet. The bar is
-/// "a signed-out visitor cannot proceed without it", not "it's
-/// convenient".
+/// WHICH pages is one table, beside every other sessionless answer:
+/// `public_reads::PAGES`, each with its reason.
 fn is_public_path(path: &str) -> bool {
-    matches!(path, "/" | "/login" | "/login/" | "/health")
-        // /auth is the SSH-CA endpoint (CLI operator flow).
-        || path.starts_with("/auth")
+    crate::public_reads::is_public_page(path)
 }
 
 /// Handle all `/dashboard/*` and root `/*` requests for the SPA.
@@ -59,11 +56,13 @@ async fn serve(state: &AppState, req: Request, base: &Path) -> Response {
     // is resolved for. Taken before anything else reads the request.
     let viewer = req.headers().get("x-boss-user").cloned();
     // Session gate for /dashboard/* HTML pages.
-    // Static assets (JS, CSS, fonts, images) are always served —
-    // they're content-hashed and not sensitive. Only HTML pages
+    // The build's static assets (JS, CSS, fonts, images) are always
+    // served — they're content-hashed and not sensitive. HTML pages
     // require authentication, because the SPA code inside handles
     // the auth redirect flow. If we redirect asset requests to
     // auth, the browser gets a CORS error and can't load at all.
+    // What a deployment delivers beside them is no asset of the build's
+    // and takes a session too, once the path is resolved below.
     //
     // A browser NAVIGATING to a page goes to sign-in with the page as
     // `?next=` (backlog 7d70cad6, David 2026-11-16): the bare 401 here
@@ -73,10 +72,8 @@ async fn serve(state: &AppState, req: Request, base: &Path) -> Response {
     // a machine) keeps the status.
     let path = req.uri().path();
     let is_static_asset = has_file_extension(path);
-    if !is_static_asset
-        && !is_public_path(path)
-        && !has_valid_session(req.headers(), &state.session_key)
-    {
+    let signed_in = has_valid_session(req.headers(), &state.session_key);
+    if !is_static_asset && !is_public_path(path) && !signed_in {
         if crate::proxy::is_document_navigation(req.method(), req.headers()) {
             return crate::proxy::login_redirect(req.uri());
         }
@@ -110,7 +107,19 @@ async fn serve(state: &AppState, req: Request, base: &Path) -> Response {
     let Some(full_path) = resolve(base, file_path) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let is_instance_config = full_path.starts_with(base.join("instance-config"));
+    // EVERYTHING in there is a session's, by the directory and never by
+    // the name, so a file a deployment adds later is not public by
+    // default (backlog 1e5b7fad). Asked before the file is looked for:
+    // which files are there is not answered to a stranger either.
+    let is_instance_config = in_instance_config(base, &full_path).await;
+    if is_instance_config && !signed_in {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::CACHE_CONTROL, "no-store")],
+            "authentication required",
+        )
+            .into_response();
+    }
 
     // Try to read the file. If it doesn't exist, serve index.html (SPA fallback).
     let (content, serving_path) = match read_inside(base, &full_path).await {
@@ -278,6 +287,25 @@ pub(crate) fn resolve(base: &Path, request_path: &str) -> Option<PathBuf> {
     Some(out)
 }
 
+/// Is `file` what a deployment delivered (boss.yaml mounts ConfigMap
+/// boss-instance-config over `instance-config/`), and not the build's?
+/// By its path, whether or not there is such a file; or, like
+/// [`read_inside`], by where the OS finds it, so that no link elsewhere
+/// in the directory answers one to a stranger.
+async fn in_instance_config(base: &Path, file: &Path) -> bool {
+    let delivered = base.join("instance-config");
+    if file.starts_with(&delivered) {
+        return true;
+    }
+    match (
+        tokio::fs::canonicalize(&delivered).await,
+        tokio::fs::canonicalize(file).await,
+    ) {
+        (Ok(delivered), Ok(file)) => file.starts_with(delivered),
+        _ => false,
+    }
+}
+
 /// Read `file` only if, with every symlink and `..` resolved by the OS,
 /// it still sits inside the resolved `base`. The lexical check in
 /// `resolve` is the first wall; this is the second, and it is the one a
@@ -422,10 +450,18 @@ mod tests {
     }
 
     #[test]
-    fn the_landing_surface_and_probes_stay_public() {
+    fn the_landing_surface_stays_public() {
         assert!(is_public_path("/"));
-        assert!(is_public_path("/health"));
-        assert!(is_public_path("/auth/ssh-ca"));
+    }
+
+    /// `/auth` was a prefix, so anything beginning with it was served
+    /// the SPA shell sessionless, for an endpoint this tree does not
+    /// have; and `/health` is a route of its own (backlog 5adaf31f).
+    #[test]
+    fn a_page_is_public_by_its_whole_path_and_never_by_a_prefix() {
+        for path in ["/auth", "/auth/ssh-ca", "/authority", "/health", "/login/x"] {
+            assert!(!is_public_path(path), "{path} must require a session");
+        }
     }
 
     /// The gate still has to gate. If this ever passes, the session
@@ -596,49 +632,67 @@ mod traversal_tests {
         (status, headers, String::from_utf8_lossy(&body).into_owned())
     }
 
+    /// What a deployment delivers under `instance-config/` is for a
+    /// session, whatever the file is called, and no cache keeps it. Until
+    /// backlog 1e5b7fad the one file there was answered to anyone, as an
+    /// asset, and its one reader (/it/estate) is behind the sign-in.
     #[tokio::test]
-    async fn instance_declarations_are_read_fresh_without_changing_asset_auth() {
+    async fn an_instance_file_is_read_fresh_and_only_by_a_session() {
         let (_root, dist) = fixture("instance-declaration");
-        boss_testing::create_dir(&dist.join("instance-config"));
-        let declaration = dist.join("instance-config/dev-door.json");
-        let (status, headers, _) = get(&dist, "/instance-config/dev-door.json", false).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert!(
-            headers
-                .get(header::CACHE_CONTROL)
-                .and_then(|v| v.to_str().ok())
+        // As a ConfigMap mount lays it out: the name is a link, through
+        // `..data`, into a directory beside it.
+        let config = dist.join("instance-config");
+        boss_testing::create_dir(&config.join("..2026_11_30"));
+        std::os::unix::fs::symlink("..2026_11_30", config.join("..data")).unwrap();
+        std::os::unix::fs::symlink("..data/dev-door.json", config.join("dev-door.json")).unwrap();
+        // And a name elsewhere in the directory that leads to it.
+        std::os::unix::fs::symlink(&config, dist.join("alias")).unwrap();
+        let declaration = config.join("..2026_11_30/dev-door.json");
+        let fresh = |headers: &HeaderMap| {
+            let said = headers.get(header::CACHE_CONTROL);
+            said.and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.contains("no-store"))
-        );
+        };
+        let named = "/instance-config/dev-door.json";
+        let (status, headers, _) = get(&dist, named, true).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(fresh(&headers));
         boss_testing::write_file(&declaration, "{}");
         for path in [
-            "/instance-config/dev-door.json",
+            named,
             "/dashboard/instance-config/dev-door.json",
             "//instance-config/dev-door.json",
+            "/dashboard//instance-config//dev-door.json",
+            "/instance-config/..data/dev-door.json",
+            "/instance-config/..2026_11_30/dev-door.json",
+            "/alias/dev-door.json",
+            "/dashboard/alias/..data/dev-door.json",
         ] {
-            for signed_in in [false, true] {
-                let (status, headers, body) = get(&dist, path, signed_in).await;
-                assert_eq!(status, StatusCode::OK);
-                assert_eq!(body, "{}");
-                assert!(
-                    headers[header::CACHE_CONTROL]
-                        .to_str()
-                        .unwrap()
-                        .contains("no-store")
-                );
-            }
+            let (status, headers, body) = get(&dist, path, true).await;
+            assert_eq!((status, body.as_str()), (StatusCode::OK, "{}"), "{path}");
+            assert!(fresh(&headers), "{path}");
+            let (status, headers, body) = get(&dist, path, false).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {body}");
+            assert!(!body.contains("{}"), "{path}: {body}");
+            assert!(fresh(&headers), "{path}: a refusal is not kept either");
         }
+        // Which files are there is not answered either.
+        let absent = get(&dist, "/instance-config/absent.json", false).await;
+        assert_eq!(absent, get(&dist, named, false).await);
         boss_testing::write_file(&declaration, "{\"host\":null}");
-        assert_eq!(
-            get(&dist, "/instance-config/dev-door.json", false).await.2,
-            "{\"host\":null}"
-        );
-        let (_, headers, _) = get(&dist, "/chunk-abc123.js", false).await;
-        assert!(
-            headers[header::CACHE_CONTROL]
-                .to_str()
-                .unwrap()
-                .contains("immutable")
-        );
+        assert_eq!(get(&dist, named, true).await.2, "{\"host\":null}");
+        // The sign-in page's own files are still anyone's, and kept; a
+        // name that only begins the same is one of them.
+        boss_testing::write_file(&dist.join("instance-config.js"), "built");
+        for path in ["/chunk-abc123.js", "/instance-config.js"] {
+            let (status, headers, _) = get(&dist, path, false).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_eq!(
+                headers[header::CACHE_CONTROL],
+                "public, max-age=31536000, immutable",
+                "{path}"
+            );
+        }
     }
 
     /// Every shape of climb named in the packet, each with a dotted

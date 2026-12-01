@@ -9,12 +9,12 @@ British cybernetician whose life's work was modeling companies in
 software (the Viable System Model, Cyberstride / Project Cybersyn,
 *Algedonic* feedback signals). BOSS sits in that lineage: an
 event-sourced, state-machine-shaped OS for describing real-world
-organizations directly. Real-world systems get described as
-Subjects (identity-bearing things), Jobs (bounded units of
-coordinated work), Steps (typed transitions), and an immutable
-event log over the state changes those transitions produce.
-Executors are humans and agents — the "human-powered state machine
-OS" framing is the executor model on top of the abstraction.
+organizations directly. Real-world systems get described with eight
+primitives: resource pools, job packets, job steps, stations,
+executors, machines, protocols, and the audit record of every change
+to them. Executors are humans, robots (AI agents) and automatons
+(deterministic software) — the "human-powered state machine OS"
+framing is the executor model on top of the abstraction.
 
 The public demo tenant **Algedonic Ales** (the brewery the repo
 ships with) is the worked example, not the namesake — its name
@@ -30,10 +30,10 @@ crate paths, binary names, env vars, and systemd units (`boss-core`,
 where uppercase would break tooling.
 
 The concrete use case this repo ships is **managing a company**:
-Jobs encode work-in-flight, Subjects identify what the work is
-about (an account, an asset, an employee), Steps gate transitions
-behind explicit ownership and sign-off, the event log gives
-operators a complete audit trail. One worked-example tenant ships:
+job packets encode work-in-flight, each naming the Subject it is
+about (an account, an asset, an employee), steps gate transitions
+behind explicit ownership and sign-off, the audit record gives
+operators a complete trail. One worked-example tenant ships:
 
 - **BOSS Brewery** — public OSS demo tenant; an industrial-scale
   brewer. Data-first seeds under `examples/brewery/`.
@@ -53,9 +53,10 @@ according to **protocol**; **machines** are the software provisioned
 into a station; the **audit record** proves what happened. Those are
 the eight primitives of
 [docs/design/factory-taxonomy-v2.md](docs/design/factory-taxonomy-v2.md),
-and README.md opens with them for outsiders. The v1 four — Subjects,
-Jobs, Steps, Events — still name most of the code (§Primitives below),
-with the Class registry, StepPlugins and Policy hanging off them. We
+and README.md opens with them for outsiders. The code still stores
+most of the model under the first model's names — Subjects, Jobs,
+Steps, Events — and §Primitives below says which primitive each one
+is. We
 start small, stay incremental, and optimize for adaptability over
 everything else.
 
@@ -118,9 +119,9 @@ each replaceable without disturbing the others — which is what lets a
 company change how it works without rebuilding what it works *on*:
 
 - **The network is the substrate.** Packets (a Job is an immutable
-  envelope + a protocol set fixed at admission), stations (data-defined
-  priority queues that route or hold packets until there is bandwidth or
-  capability), routes, the log, and the one admission edge. This layer is
+  envelope + a protocol set fixed at admission), stations (each defined
+  by what its parent allocates to it, with a priority queue that routes or
+  holds packets until there is bandwidth or capability), routes, the log, and the one admission edge. This layer is
   physics — it has no opinion about what the work *means*.
 - **The fat protocols dictate the current operating model.** Workflows
   are protocols, and the meaning lives in the protocol row, not in the
@@ -288,25 +289,34 @@ crates.
 
 ## Primitives
 
-Four interlocking primitives model everything. Stay close to them — new work types and new UX ship as data in registries, not as new core code paths.
+Eight primitives model everything (David, 2026-11-06, design 4b27a65a). Stay close to them — new work types and new UX ship as data in registries, not as new core code paths.
 
-**The direction is the station tree** (David, 2026-11-06, design 4b27a65a). It has eight primitives: resource pool, job packet, job step, station, executor (human, robot or automaton), machine, protocol and audit record. Every station is a node of one tree under the company, defined by what its parent allocates to it. [docs/design/factory-taxonomy-v2.md](docs/design/factory-taxonomy-v2.md) holds the primitives and rules, and supersedes the v1 taxonomy paragraph below. [docs/design/station-tree.md](docs/design/station-tree.md) is Algedonic's tree. Until the retirement cars land, the code holds both vocabularies: build new things in v2's words, and keep writing the old word wherever an older build still reads it.
+- **Resource pool** — a constraint work draws on: capacity, stock or rate.
+- **Job packet** — the unit of production, pinned to the protocol version it was opened under. Stored as a Job.
+- **Job step** — the unit of work: what it needs, and the test that says it is done. Stored as a Step.
+- **Station** — where an executor works a step. Every station is a node of one tree under the company, defined by what its parent allocates to it.
+- **Executor** — a human, a robot (an LLM agent) or an automaton (deterministic software). Only an executor claims a step.
+- **Machine** — software provisioned into a station to support the work there. It serves its station and everything beneath it, and never claims a step: the dispatcher, the conductor, the sweeper and reclaim are machines.
+- **Protocol** — the exact instructions for the work, versioned data owned by a station. Stored as a Workflow, its steps typed by StepTypes.
+- **Audit record** — every change, written down and never changed. Stored as Events in `audit_log`.
+
+[docs/design/factory-taxonomy-v2.md](docs/design/factory-taxonomy-v2.md) holds the primitives and their rules, and [docs/design/station-tree.md](docs/design/station-tree.md) is Algedonic's tree. Until the retirement cars land, the code holds both vocabularies: build new things in v2's words, and keep writing the old word wherever an older build still reads it. The four sections below are the names the code stores the packet and its record under, with the contracts each one carries.
 
 ### Subjects
-The identity-bearing things work is *about*. BOSS treats Subject as a trait: each kind (Asset, Account, Employee, PurchaseOrder, Campaign, Vendor, Custom) implements it with its own KB view. Adding a new Subject kind means a new crate (or a new module in the example tenant) that implements the trait — not a switch in core code.
+What a packet is *about*: the identity-bearing things outside the line. BOSS treats Subject as a trait: each kind (Asset, Account, Employee, PurchaseOrder, Campaign, Vendor, Custom) implements it with its own KB view. Adding a new Subject kind means a new crate (or a new module in the example tenant) that implements the trait — not a switch in core code.
 
 ### Jobs
-A **Job** is a bounded unit of coordinated work — a sale, a service visit, a hiring pipeline, an onboarding, a vendor-payment chase. Jobs give every piece of work a stable identity, an owner, a subject, a status, and a structured list of Steps.
+A **Job** is a job packet, a bounded unit of coordinated work — a sale, a service visit, a hiring pipeline, an onboarding, a vendor-payment chase. Jobs give every piece of work a stable identity, an owner, a subject, a status, and a structured list of Steps.
 
-The **Workflow registry** (`boss-jobs`, backed by the `workflows` table) is append-only and versioned. Each kind declares:
+The **Workflow registry** (`boss-jobs`, backed by the `workflows` table) is how protocols are stored, append-only and versioned. Each kind declares:
 - `subject_kinds` — what the Job can be about
 - `steps` — a flat set of Steps; the DAG is implicit in each step's `ready_when` predicate (an edge A → B exists iff B's `ready_when` references A), not an author-drawn graph
 - `metadata_schema` + `entitlements` — typed fields and policy hooks on the Job itself
 
-**Adding a new workflow means adding a Workflow row**, not touching core code. New versions supersede old ones; in-flight Jobs stay pinned to the version they were opened under — never moved on publish. Moving one is an explicit, recorded act: `boss job convert <packet> [--to vN] [--dry-run]` (`POST /api/jobs/{id}/convert`, `publish` authority on `workflow`) refuses a move onto a version never published (a draft, ce8b7d66) or one that would demand evidence retroactively or strand a step, re-projects the target's text onto steps not yet completed, creates the steps it inserts, leaves completed steps with what they ran under, and records a `jobs.job.repinned` event plus a `repins` entry on the packet (design 7cf202a9). Authoring lives at `/system/workflows`.
+**Adding a new workflow means adding a Workflow row**, not touching core code. New versions supersede old ones; in-flight Jobs stay pinned to the version they were opened under — never moved on publish. Moving one is an explicit, recorded act: `boss job convert <packet> [--to vN] [--dry-run]` (`POST /api/jobs/{id}/convert`, `publish` authority on `workflow`) refuses a move onto a version never published (a draft, ce8b7d66) or one that would demand evidence retroactively or strand a step, re-projects the target's text onto steps not yet completed, creates the steps it inserts, leaves completed steps with what they ran under, and records a `jobs.job.repinned` event plus a `repins` entry on the packet (design 7cf202a9). Authoring lives at `/engineering/registry`.
 
 ### Steps
-A **Step** is the typed unit of work inside a Job. Each step has a `kind` (from the StepType registry), `status` (pending → ready → active → completed (+ skipped)), optional assignee, `blocked_by` (a predicate-derived denormalized edge list for DAG rendering — recovered from the step's `ready_when` references, not an author-specified gate), optional sign-off, and free-form `metadata`.
+A **Step** is a job step, the typed unit of work inside a Job. Each step has a `kind` (from the StepType registry), `status` (pending → ready → active → completed (+ skipped)), optional assignee, `blocked_by` (a predicate-derived denormalized edge list for DAG rendering — recovered from the step's `ready_when` references, not an author-specified gate), optional sign-off, and free-form `metadata`.
 
 The **StepType registry** (`boss-jobs/src/step_registry.rs`) is the alphabet of legal transitions — `scheduling`, `sign-off`, `handoff`, `outreach`, `checklist`, `acknowledgment`, and the rest. Each kind declares a `fields` schema describing its metadata shape.
 
@@ -315,22 +325,20 @@ Two rules shape the contract:
 - **PATCH semantics on PUT.** `PUT /api/jobs/{id}/steps/{step_id}` fetches the current step, overlays the body, then saves. Callers can send `{"status":"completed"}` and keep every other field intact. It writes no metadata: a body carrying `metadata` is REFUSED 409, naming the step's merge door (e39a9d2a) — it used to replace metadata wholesale and wipe omitted keys in silence. Write the keys through the step merge door, `PATCH /api/jobs/{id}/steps/{step_id}/metadata` (a key sent as `null` is deleted, a key left out is kept), then PUT the status alone.
 
 ### Events
-Every state change emits an immutable fact through NATS (`boss-nats`) and lands in `audit_log` (`boss-events`). **The log is the system of record.** Projections rebuild from it; rebuilders reproduce truth from it; the five-property correctness protocol (provenance, conservation, closure, idempotence, determinism) guarantees the system contributes zero error of its own. Every state-changing operation publishes an event; nothing else.
+The audit record's entries. Every state change emits an immutable fact through NATS (`boss-nats`) and lands in `audit_log` (`boss-events`). **The log is the system of record.** Projections rebuild from it; rebuilders reproduce truth from it; the five-property correctness protocol (provenance, conservation, closure, idempotence, determinism) guarantees the system contributes zero error of its own. Every state-changing operation publishes an event; nothing else.
 
 ## Supporting concepts
 
-These three hang off the four primitives. They are load-bearing infrastructure, not foundational vocabulary.
+These three hang off the primitives. They are load-bearing infrastructure, not foundational vocabulary.
 
 - **Class registry** — typed reference data each Subject kind owns. One `classes` table keyed `(subject_kind, code)` carries every taxonomy in the system: roles (Classes of `employee` Subjects), AccountTypes (Classes of `account` Subjects), asset models, account tiers, a department's function. Departments themselves are not Classes: they are Subjects with identity in the `departments` registry (`GET /api/departments`), which an employee's `department` validates against (backlog c87e3d6d). See [docs/design/class-registry.md](docs/design/class-registry.md).
-- **StepPlugins** — UX extensions on Steps. A plugin is a small JS bundle served by the gateway at `/plugins/<path>` that renders a custom surface for a step kind. Plugins ship as data (a row in `step_plugins`) + a static JS asset; authoring at `/system/step-plugins`. **New step surfaces do not require a core code change in `apps/web`.** Decision record: [docs/architecture-decisions.md](docs/architecture-decisions.md) §Step UX & frontend.
+- **StepPlugins** — UX extensions on Steps. A plugin is a small JS bundle served by the gateway at `/plugins/<path>` that renders a custom surface for a step kind. Plugins ship as data (a row in `step_plugins`) + a static JS asset; the rows are at `/engineering/registry/step-plugins`. **New step surfaces do not require a core code change in `apps/web`.** Decision record: [docs/architecture-decisions.md](docs/architecture-decisions.md) §Step UX & frontend.
 - **Policy** — every write passes through `boss-policy` (via the `PolicyClient` port). Rules are row-level: a rule grants an `(action, resource)` within a `scope`; user-specific overrides take precedence; `policy_rule_audit` tracks every decision.
-
-**The factory taxonomy** sorts what runs the three layers, so the code and the floor use one vocabulary. Executors are of exactly three kinds — a **person** (judgment; stateful; capacity by roster), a **robot** (judgment; stochastic; stateless between claims; capacity in slots) and an **automaton** (deterministic; operates equipment; has health; capacity in bays); the dispatcher, the conductor and the sweeper are automata whose step is a reaction to the record, and `machine` keeps only its other meanings here (state machine, machine token, machine door). Places are **generic stations** (any count, a check injected) or **equipment stations** (gates, deploy, the probe shed, the dock: bound to machinery, operated by an automaton, shared by many protocols, capacity in bays). Resources are **pools** (slots, vCPU, RAM, people; released on step end), **stock** (disk, credentials; recovered by a protocol) and **bays** (per equipment station, the non-fungible constraint on top of the pools). The table, the mapping from today's words and the cars that enforce it: [docs/design/factory-taxonomy-v2.md](docs/design/factory-taxonomy-v2.md).
 
 ### How to add a new thing
 The shape of an "add a new thing" change follows the primitives:
 
-1. **New work type** → add a Workflow row (authoring at `/system/workflows`), declaring its `steps` (the DAG implicit in their `ready_when` predicates). Usually no Rust code change.
+1. **New work type** → add a Workflow row (authoring at `/engineering/registry`), declaring its `steps` (the DAG implicit in their `ready_when` predicates). Usually no Rust code change.
 2. **New step behavior** → add a StepType entry (if the schema is new) + a StepPlugin row + a JS bundle. No core frontend change.
 3. **New domain entity** → a new crate following hexagonal structure: domain types + traits in `boss-core` or a `*-client` port crate, implementation in the service crate, HTTP surface in the service binary.
 4. **New cross-service contract** → extend `boss-core` events or add a `*-client` port shared between consumers.
@@ -504,7 +512,7 @@ It is reviewable the second it exists: the review surface
 (`infra/step-plugins/review-design.js`) reads the questions off the
 packet, resolutions are recorded on the step, and the step IS the
 record. Open packets queue at the `design-review` station, rendered at
-`/it/design`.
+`/engineering/design`.
 
 **Nothing parses a markdown heading for a question.** `### Qn:`,
 `## Open questions` and the `**Status**:` line were conventions of a

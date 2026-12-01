@@ -1764,6 +1764,14 @@ fn matches_filter(job: &Job, filter: &JobFilter) -> bool {
             return false;
         }
     }
+    if let Some(outcome) = filter.company_outcome.as_deref()
+        && crate::company_outcome::effective(
+            &job.kind,
+            job.metadata.get(crate::company_outcome::KEY),
+        ) != Some(outcome)
+    {
+        return false;
+    }
     if let Some(serde_json::Value::Object(wanted)) = &filter.metadata_contains {
         // Top-level value equality mirrors Postgres `metadata @> $1`
         // for the flat string-valued documents used by HTTP and stations.
@@ -2893,6 +2901,51 @@ impl JobsRepository for InMemoryJobs {
         };
         self.record_all(&[event]);
         Ok(merged)
+    }
+
+    async fn externalise_job_evidence_at(
+        &self,
+        id: &JobId,
+        prepared: &std::collections::BTreeMap<String, serde_json::Value>,
+        stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<crate::externalise::Externalised, JobsError> {
+        // Mirror the Pg adapter: judged and written under one lock. The
+        // pinned workflow is read before it, and held to the row's pin.
+        let pin = self.get_job(id).await?.ok_or(JobsError::NotFound(*id))?;
+        let spec = match self.workflows.as_ref() {
+            Some(registry) => registry
+                .get_version(&pin.kind, pin.workflow_version)
+                .await
+                .ok(),
+            None => None,
+        };
+        let protocol = spec
+            .as_ref()
+            .and_then(crate::externalise::PinnedProtocol::of);
+        let (job, moved, event) = {
+            let mut state = self.inner.lock().expect("poisoned");
+            let Some(job) = state.jobs.get_mut(&job_key(id)) else {
+                return Err(JobsError::NotFound(*id));
+            };
+            if job.kind != pin.kind || job.workflow_version != pin.workflow_version {
+                return Err(JobsError::JobChanged { id: *id });
+            }
+            let Some(write) =
+                crate::externalise::prepare_for_door(protocol.as_ref(), job, prepared, stamp)
+                    .map_err(|refusal| JobsError::Externalisation(Box::new(refusal)))?
+            else {
+                return Ok(crate::externalise::Externalised {
+                    job: job.clone(),
+                    moved: Vec::new(),
+                });
+            };
+            let moved = crate::externalise::moved_keys(&write.event.payload)
+                .map_err(|e| JobsError::Storage(e.to_string()))?;
+            *job = write.job.clone();
+            (write.job, moved, write.event)
+        };
+        self.record_all(&[event]);
+        Ok(crate::externalise::Externalised { job, moved })
     }
 
     async fn set_priority_at(
@@ -4616,6 +4669,8 @@ fn prepare_claim_in_state(
     }
     existing.assignee_id = Some(actor.to_string());
     existing.status = StepStatus::Active;
+    // A claimed step is no longer held for resources (44e1e770 C3).
+    existing.metadata = crate::held_for_resources::without(&existing.metadata);
     existing.metadata = crate::records_before_claim::closed_by_claim(
         &existing.metadata,
         &serde_json::to_value(stamp.timestamp).unwrap_or_default(),

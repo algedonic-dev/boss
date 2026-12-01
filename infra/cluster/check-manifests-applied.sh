@@ -82,9 +82,17 @@
 # only what kubectl calls NotFound: a read that timed out or answered
 # 5xx is unreadable in a skipped instance as in any other (7c023eaf).
 #
+# A POLICY THE CONVERGE HELD BACK IS NOT MISSING EITHER (backlog
+# 5674bad2). The converge leaves a policy out of its apply when this
+# cluster's Cilium would misread it, and then ends its own run failed
+# naming it, as its last stage. Counted MISSING here it would fail the
+# run at this check instead, before the other instances are rolled. So
+# the runner hands over the names, one Kind/namespace/name a line, as
+# BOSS_POLICIES_HELD, and an ABSENT object named there counts `held back`.
+#
 # EXIT CODES
 #   0  every object present — or absent only in an instance the converge
-#      declared skipped — and every RBAC and admission object matches
+#      declared skipped, or held back by it — and every RBAC and admission object matches
 #      the tree
 #   1  something in the tree is not in the cluster, or differs from it
 #   2  cannot reach the cluster (no credential, no kubectl), or an
@@ -270,7 +278,7 @@ if [ "$total" -lt 5 ]; then
     exit 2
 fi
 
-missing=0; skipped=0; unreadable=0; present=0; drifted=0
+missing=0; skipped=0; held=0; unreadable=0; present=0; drifted=0
 skipped_in=""   # "<ns>: <reason>" per skipped instance with an absence, for the summary
 while IFS=$'\t' read -r file kind name ns; do
     [ -n "$kind" ] || continue
@@ -330,13 +338,18 @@ while IFS=$'\t' read -r file kind name ns; do
             *"$instance: "*) ;;
             *) skipped_in="${skipped_in:+$skipped_in, }$instance: $why" ;;
         esac
+    elif grep -qxF -- "$kind/$ns/$name" <<<"${BOSS_POLICIES_HELD:-}"; then
+        echo "  skip    $kind/$name${ns:+ (ns $ns)} — held back by the converge, which names why and ends failed"
+        held=$((held + 1))
     else
         echo "  MISSING $kind/$name${ns:+ (ns $ns)}" >&2
         missing=$((missing + 1))
     fi
 done <<< "$inventory"
 
-echo "check-manifests-applied: $present present, $missing missing, $skipped skipped${skipped_in:+ ($skipped_in)}, $drifted drifted, $unreadable unreadable (of $total)"
+held_in=""
+[ "$held" -eq 0 ] || held_in=" $held held back,"
+echo "check-manifests-applied: $present present, $missing missing, $skipped skipped${skipped_in:+ ($skipped_in)},$held_in $drifted drifted, $unreadable unreadable (of $total)"
 if [ "$missing" -gt 0 ]; then
     echo "  A manifest in the tree is not in the cluster. Apply it, or delete it —" >&2
     echo "  a file that describes nothing running is worse than no file, because" >&2

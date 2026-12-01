@@ -1803,6 +1803,7 @@ sys.stdout.buffer.write(git("rev-parse", "--verify", "HEAD"))
 # loss from a live command by the controller's pid, start ticks and boot.
 INTERRUPTIONS = (signal.SIGTERM, signal.SIGHUP)
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
+TIME_NAMESPACE_OFFSETS = Path("/proc/self/timens_offsets")
 
 
 class Interrupted(Exception):
@@ -2423,13 +2424,45 @@ def store_entries(root, pattern):
                 yield root / entry.name
 
 
+def observation_publication_order(session):
+    """A comparable position only within this native Job's clock domain.
+
+    Across controller boots, time namespaces or worker re-admissions, or
+    beside legacy originals without this witness, latest is unknown.
+    """
+    try:
+        boot_id = BOOT_ID.read_text().strip()
+        time_namespace = os.readlink("/proc/self/ns/time")
+        if not canonical_run(boot_id) or not re.fullmatch(r"time:\[\d+\]", time_namespace):
+            return None
+        # timens_offsets describes the namespace of children. Only use it
+        # when it also describes this process, and require the boot's zero
+        # monotonic offset so a recycled namespace inode cannot shift order.
+        if os.readlink("/proc/self/ns/time_for_children") != time_namespace:
+            return None
+        if not re.search(r"^monotonic[ \t]+0[ \t]+0$", TIME_NAMESPACE_OFFSETS.read_text(), re.MULTILINE):
+            return None
+        return {"schema": 1, "job_uid": session.job_uid, "boot_id": boot_id,
+                "time_namespace": time_namespace, "monotonic_ns": time.monotonic_ns()}
+    except (OSError, UnicodeError):
+        return None
+
+
 def observe(session, root=Path("/work/home/.config/boss/workers"), transport=kube, sleep=None):
+    def record(receipt):
+        # Serialize clock sampling and publication. The position is the
+        # controller's publish order, never filename or mtime order. Still
+        # keep the whole native read when the ordering clock is unavailable.
+        with controller_lock(root / (session.job + ".observation.lock")):
+            path = root / (session.job + ".observation-" + uuid.uuid4().hex + ".json")
+            save_record(path, {**receipt, "publication_order": observation_publication_order(session)})
+
     def read(argv):
         # Every try keeps its own receipt; only a transient failure of
         # this read is tried again, and the last failure is the refusal.
         for attempt in range(1, OBSERVE_TRIES + 1):
             try:
-                return kube_json(argv, transport=transport, record=lambda receipt: save_record(root / (session.job + ".observation-" + uuid.uuid4().hex + ".json"), receipt))
+                return kube_json(argv, transport=transport, record=record)
             except (ReadFailed, subprocess.TimeoutExpired) as error:
                 if attempt == OBSERVE_TRIES or not transient_read(error):
                     raise

@@ -61,6 +61,7 @@ pub fn verdict_at(run: &Json) -> Option<DateTime<Utc>> {
 pub enum StaleReason {
     HeldHeadChanged,
     CarMerged,
+    CarReleased,
 }
 
 fn full_object_id(head: &str) -> bool {
@@ -69,10 +70,48 @@ fn full_object_id(head: &str) -> bool {
         && head.bytes().any(|byte| byte != b'0')
 }
 
+/// The release door records the exact reviewed source and removes the hold.
+/// A release on an older review, an unbound release or a live brake leaves
+/// the alarm open. A carried release with only its earlier source head can
+/// still qualify later through positive merge evidence.
+fn recorded_release_supersedes(
+    car: &Json,
+    changes: &Changes,
+    verdict_at: DateTime<Utc>,
+) -> Option<StaleReason> {
+    let step = car_release::review_step(car)?;
+    let metadata = step.get("metadata")?;
+    if text(step, "/spec_slug") != crate::car::REVIEW_SLUG
+        || !matches!(text(step, "/status"), "ready" | "active" | "completed")
+        || crate::car::has_operator_stop(metadata)
+        || !matches!(
+            metadata.get("hold"),
+            None | Some(Json::Null | Json::Bool(false))
+        )
+    {
+        return None;
+    }
+    let release = crate::car::released_review(car)?;
+    let head = text(release, "/sha");
+    let run = uuid::Uuid::parse_str(text(release, "/review")).ok()?;
+    let original_run = uuid::Uuid::parse_str(&changes.run).ok()?;
+    let at = DateTime::parse_from_rfc3339(text(release, "/at"))
+        .ok()?
+        .with_timezone(&Utc);
+    (full_object_id(head)
+        && head.len() == changes.head.len()
+        && text(release, "/review_source/head") == head
+        && !run.is_nil()
+        && run != original_run
+        && text(release, "/verdict") == car_release::RELEASE
+        && !text(release, "/by").is_empty()
+        && at > verdict_at)
+        .then_some(StaleReason::CarReleased)
+}
+
 /// Classify an open alarm against the car and review it named when filed.
-/// Missing or incomplete reads produce no decision. An open car that lacks
-/// a hold also produces no decision, because absence alone does not prove
-/// that the car left the dock.
+/// Missing or incomplete reads produce no decision. A lifted hold alone
+/// supplies no evidence of a release.
 pub fn classify_stale_alarm(alarm: &Json, review: &Json, car: &Json) -> Option<StaleReason> {
     let changes = changes_of(review)?;
     if text(alarm, "/kind") != "backlog-item"
@@ -113,13 +152,14 @@ pub fn classify_stale_alarm(alarm: &Json, review: &Json, car: &Json) -> Option<S
         {
             Some(StaleReason::CarMerged)
         }
-        "open" if text(held_review(car)?, "/spec_slug") == "review" => {
+        "open" if held_review(car).is_some_and(|step| text(step, "/spec_slug") == "review") => {
             let held = car_release::hold_sha(car)?;
             (held.len() == changes.head.len()
                 && full_object_id(held)
                 && !held.eq_ignore_ascii_case(&changes.head))
             .then_some(StaleReason::HeldHeadChanged)
         }
+        "open" => recorded_release_supersedes(car, &changes, alarm_verdict_at),
         _ => None,
     }
 }
@@ -210,6 +250,59 @@ mod tests {
         assert_eq!(classify_stale_alarm(&alarm(), &review(), &car), None);
         car["status"] = json!("open");
         car["steps"][0]["status"] = json!("completed");
+        assert_eq!(classify_stale_alarm(&alarm(), &review(), &car), None);
+    }
+
+    #[test]
+    fn only_a_later_named_release_with_no_current_hold_supersedes_changes() {
+        let mut car = held(H2);
+        let release_at = "2026-11-27T22:10:00Z";
+        let mut release = car_release::release_record(H2, OTHER, "emp-david", release_at, H1);
+        release["review_source"] = json!({"head": H2});
+        car["steps"][0]["metadata"] = json!({
+            "hold_sha": H2,
+            "release": release,
+        });
+        assert_eq!(
+            classify_stale_alarm(&alarm(), &review(), &car),
+            Some(StaleReason::CarReleased)
+        );
+        car["steps"][0]["metadata"]["hold"] = json!(false);
+        assert_eq!(
+            classify_stale_alarm(&alarm(), &review(), &car),
+            Some(StaleReason::CarReleased)
+        );
+
+        for (pointer, unrelated) in [
+            ("/release/at", json!(AT)),
+            ("/release/review", json!(REVIEW)),
+            ("/release/review", json!("not-a-run")),
+            ("/release/sha", json!(&H2[..8])),
+            ("/release/review_source/head", json!(H1)),
+            ("/release/by", Json::Null),
+            ("/release/verdict", json!("changes")),
+            ("/operator_stop", json!(true)),
+            ("/hold", json!("fresh hold")),
+            ("/hold", json!({"unreadable": true})),
+        ] {
+            let mut candidate = car.clone();
+            let metadata = &mut candidate["steps"][0]["metadata"];
+            if let Some(field) = metadata.pointer_mut(pointer) {
+                *field = unrelated;
+            } else {
+                metadata[pointer.trim_start_matches('/')] = unrelated;
+            }
+            // A readable re-hold at the same reviewed head still owes repair.
+            if pointer == "/hold" {
+                metadata["hold_sha"] = json!(H1);
+            }
+            assert_eq!(
+                classify_stale_alarm(&alarm(), &review(), &candidate),
+                None,
+                "{pointer}"
+            );
+        }
+        car["steps"][0]["metadata"]["release"] = json!({});
         assert_eq!(classify_stale_alarm(&alarm(), &review(), &car), None);
     }
 

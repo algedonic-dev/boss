@@ -17,17 +17,15 @@
 //! and the newest terminal — the pair readiness already computes for a
 //! department's own kinds.
 //!
-//! WHY A SCOPED ROUTE AND NOT `/api/jobs/live`. The decision named a
+//! WHY ITS OWN ROUTE AND NOT `/api/jobs/live`. The decision named a
 //! field beside `counts` on `/api/jobs/live`, but that endpoint is the
-//! public landing window: it answers a headerless caller by design (the
-//! PUBLIC list in `every_jobs_read_asks_policy_or_is_named_public.rs`),
-//! and backlog 9274e151 is an open question about whether it should
-//! answer that caller even what it does today. Packets-ever and the
-//! newest terminal are CLOSED history — exactly what 19f08bd6 took out
-//! of an anonymous caller's reach on `/api/jobs/summary`. So these facts
-//! ride a read that asks `job_read_scope` like every packet read, and are
-//! counted under the caller's scope; `/api/jobs/live` is pinned here as
-//! not widened.
+//! public landing window: a tenant may declare it, and the stranger who
+//! then reads it holds whatever that tenant granted the public visitor
+//! (design d9dd9123). Packets-ever and the newest terminal are CLOSED
+//! history — exactly what 19f08bd6 took out of an anonymous caller's
+//! reach on `/api/jobs/summary`. So these facts ride a read no tenant can
+//! declare, counted under the caller's scope; `/api/jobs/live` is pinned
+//! here as not widened.
 
 use std::sync::Arc;
 
@@ -286,12 +284,12 @@ async fn a_scope_that_admits_nothing_reads_an_empty_ledger() {
 }
 
 // ---------------------------------------------------------------------
-// Unchanged: the public window did not widen (9274e151).
+// The public window did not widen, for a caller who reads every packet.
 // ---------------------------------------------------------------------
 
 #[tokio::test]
 async fn the_public_live_window_carries_none_of_the_ledger() {
-    let (code, body) = send(&app().await, "/api/jobs/live", &None).await;
+    let (code, body) = send(&app().await, "/api/jobs/live", &operator()).await;
     assert_eq!(code, StatusCode::OK, "{body}");
     let body: Value = serde_json::from_str(&body).expect("json");
     let mut keys: Vec<&str> = body

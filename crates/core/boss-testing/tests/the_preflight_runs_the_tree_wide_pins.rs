@@ -341,12 +341,12 @@ fn lint_runs_every_declared_tree_wide_pin() {
     let log = tree.cargo_log();
     let t = text(&out);
     assert_eq!(out.status.code(), Some(0), "a passing pin is clean:\n{t}");
-    assert!(
-        log.lines().any(|l| l.starts_with("test -p boss-testing")
-            && l.contains("--test a_declared_pin")
-            && l.contains("--all-features")),
-        "--lint must run the declared tree-wide pin the way the gate does \
-         (cargo test -p <crate> --test <file> --all-features); cargo was asked:\n{log}\n{t}"
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.starts_with("test -p boss-testing"))
+            .collect::<Vec<_>>(),
+        ["test -p boss-testing --test a_declared_pin --all-features"],
+        "one selector must build and run in one package-scoped Cargo command:\n{log}\n{t}"
     );
     assert!(
         !log.contains("a_plain_test"),
@@ -389,12 +389,10 @@ fn grouped_pins_build_and_run_once_without_selecting_a_plain_test() {
         .lines()
         .filter(|line| line.starts_with("test -p boss-testing"))
         .collect();
-    assert_eq!(invocations.len(), 2, "one build and one run: {log}");
-    assert!(
-        invocations
-            .iter()
-            .all(|line| line.matches("--test group").count() == 1),
-        "{log}"
+    assert_eq!(
+        invocations,
+        ["test -p boss-testing --test group --all-features"],
+        "the two pins share one Cargo selector, so it builds and runs once: {log}"
     );
     assert!(!log.contains("a_plain_test"), "{log}");
     let rendered = text(&out);

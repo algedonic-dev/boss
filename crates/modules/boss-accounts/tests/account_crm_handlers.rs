@@ -7,7 +7,6 @@
 //!   - reassign produces a different auto-note than first assign
 //!   - notes list, create, soft-delete round-trip
 //!   - soft-deleted notes hide from default list
-//!   - missing actor_id returns 4xx (type-layer rejection)
 
 use axum::http::StatusCode;
 use boss_accounts::account_notes::account_notes_router;
@@ -67,6 +66,7 @@ async fn assign_then_list_returns_the_assignment() {
         None,
         std::sync::Arc::new(boss_clock_client::WallClockClient),
         None,
+        std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     );
 
     let body = serde_json::json!({
@@ -76,6 +76,7 @@ async fn assign_then_list_returns_the_assignment() {
     });
     TestRequest::post(format!("/api/people/accounts/{ACCOUNT_ID}/account-team"))
         .json(&body)
+        .as_user(EMP_ACTOR, "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::CREATED);
@@ -100,6 +101,7 @@ async fn assign_writes_an_interaction_note() {
         None,
         std::sync::Arc::new(boss_clock_client::WallClockClient),
         None,
+        std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     );
 
     let body = serde_json::json!({
@@ -109,6 +111,7 @@ async fn assign_writes_an_interaction_note() {
     });
     TestRequest::post(format!("/api/people/accounts/{ACCOUNT_ID}/account-team"))
         .json(&body)
+        .as_user(EMP_ACTOR, "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::CREATED);
@@ -138,6 +141,7 @@ async fn reassign_replaces_the_existing_assignment_and_notes_the_change() {
         None,
         std::sync::Arc::new(boss_clock_client::WallClockClient),
         None,
+        std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     );
 
     // First assignment.
@@ -147,6 +151,7 @@ async fn reassign_replaces_the_existing_assignment_and_notes_the_change() {
             "role": "customer-success",
             "actor_id": EMP_ACTOR,
         }))
+        .as_user(EMP_ACTOR, "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::CREATED);
@@ -158,6 +163,7 @@ async fn reassign_replaces_the_existing_assignment_and_notes_the_change() {
             "role": "customer-success",
             "actor_id": EMP_ACTOR,
         }))
+        .as_user(EMP_ACTOR, "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::CREATED);
@@ -215,6 +221,7 @@ async fn unassign_removes_row_and_writes_audit_note() {
         None,
         std::sync::Arc::new(boss_clock_client::WallClockClient),
         None,
+        std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     );
 
     TestRequest::post(format!("/api/people/accounts/{ACCOUNT_ID}/account-team"))
@@ -223,6 +230,7 @@ async fn unassign_removes_row_and_writes_audit_note() {
             "role": "customer-success",
             "actor_id": EMP_ACTOR,
         }))
+        .as_user(EMP_ACTOR, "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::CREATED);
@@ -230,6 +238,7 @@ async fn unassign_removes_row_and_writes_audit_note() {
     TestRequest::delete(format!(
         "/api/people/accounts/{ACCOUNT_ID}/account-team/customer-success?actor_id={EMP_ACTOR}"
     ))
+    .as_user(EMP_ACTOR, "platform-admin")
     .send(&app)
     .await
     .assert_status(StatusCode::NO_CONTENT);
@@ -276,11 +285,13 @@ async fn unassign_unknown_role_returns_400() {
         None,
         std::sync::Arc::new(boss_clock_client::WallClockClient),
         Some(classes),
+        std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     );
 
     let resp = TestRequest::delete(format!(
         "/api/people/accounts/{ACCOUNT_ID}/account-team/billing-ops?actor_id={EMP_ACTOR}"
     ))
+    .as_user(EMP_ACTOR, "platform-admin")
     .send(&app)
     .await;
     resp.assert_status(StatusCode::BAD_REQUEST);
@@ -295,6 +306,7 @@ async fn create_note_and_list_returns_it() {
         None,
         std::sync::Arc::new(boss_clock_client::WallClockClient),
         None,
+        std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     );
 
     TestRequest::post(format!("/api/people/accounts/{ACCOUNT_ID}/notes"))
@@ -303,6 +315,7 @@ async fn create_note_and_list_returns_it() {
             "body": "Quarterly check-in with Dr. Test",
             "actor_id": EMP_ACTOR,
         }))
+        .as_user(EMP_ACTOR, "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::CREATED);
@@ -328,6 +341,7 @@ async fn soft_deleted_note_hides_from_list_but_stays_in_table() {
         None,
         std::sync::Arc::new(boss_clock_client::WallClockClient),
         None,
+        std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     );
 
     let create = TestRequest::post(format!("/api/people/accounts/{ACCOUNT_ID}/notes"))
@@ -336,6 +350,7 @@ async fn soft_deleted_note_hides_from_list_but_stays_in_table() {
             "body": "to be deleted",
             "actor_id": EMP_ACTOR,
         }))
+        .as_user(EMP_ACTOR, "platform-admin")
         .send(&app)
         .await;
     create.assert_status(StatusCode::CREATED);
@@ -345,6 +360,7 @@ async fn soft_deleted_note_hides_from_list_but_stays_in_table() {
     TestRequest::delete(format!(
         "/api/people/accounts/{ACCOUNT_ID}/notes/{note_id}?actor_id={EMP_ACTOR}"
     ))
+    .as_user(EMP_ACTOR, "platform-admin")
     .send(&app)
     .await
     .assert_status(StatusCode::NO_CONTENT);
@@ -375,6 +391,7 @@ async fn deleting_already_deleted_note_returns_404() {
         None,
         std::sync::Arc::new(boss_clock_client::WallClockClient),
         None,
+        std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     );
 
     let create = TestRequest::post(format!("/api/people/accounts/{ACCOUNT_ID}/notes"))
@@ -383,6 +400,7 @@ async fn deleting_already_deleted_note_returns_404() {
             "body": "x",
             "actor_id": EMP_ACTOR,
         }))
+        .as_user(EMP_ACTOR, "platform-admin")
         .send(&app)
         .await;
     let body: serde_json::Value = serde_json::from_slice(&create.body_bytes).unwrap();
@@ -392,6 +410,7 @@ async fn deleting_already_deleted_note_returns_404() {
     TestRequest::delete(format!(
         "/api/people/accounts/{ACCOUNT_ID}/notes/{note_id}?actor_id={EMP_ACTOR}"
     ))
+    .as_user(EMP_ACTOR, "platform-admin")
     .send(&app)
     .await
     .assert_status(StatusCode::NO_CONTENT);
@@ -400,6 +419,7 @@ async fn deleting_already_deleted_note_returns_404() {
     TestRequest::delete(format!(
         "/api/people/accounts/{ACCOUNT_ID}/notes/{note_id}?actor_id={EMP_ACTOR}"
     ))
+    .as_user(EMP_ACTOR, "platform-admin")
     .send(&app)
     .await
     .assert_status(StatusCode::NOT_FOUND);
@@ -418,6 +438,7 @@ async fn batch_account_team_persists_assignments() {
         None,
         std::sync::Arc::new(boss_clock_client::WallClockClient),
         None,
+        std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     );
 
     let body = serde_json::json!([
@@ -431,6 +452,7 @@ async fn batch_account_team_persists_assignments() {
     ]);
     let resp = TestRequest::post("/api/people/account-account-team/batch")
         .json(&body)
+        .as_user(EMP_ACTOR, "platform-admin")
         .send(&app)
         .await;
     resp.assert_status(StatusCode::OK);
@@ -457,6 +479,7 @@ async fn create_note_with_explicit_id_preserves_backdated_occurred_at() {
         None,
         std::sync::Arc::new(boss_clock_client::WallClockClient),
         None,
+        std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     );
 
     let url = format!("/api/people/accounts/{ACCOUNT_ID}/notes");
@@ -468,6 +491,7 @@ async fn create_note_with_explicit_id_preserves_backdated_occurred_at() {
             "body": "Opportunity opp-123 closed won — $150000",
             "occurred_at": "2022-06-15T12:00:00Z"
         }))
+        .as_user(EMP_ACTOR, "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::CREATED);
@@ -479,6 +503,7 @@ async fn create_note_with_explicit_id_preserves_backdated_occurred_at() {
             "body": "Service ticket opened — cooling alarm",
             "occurred_at": "2023-02-01T09:30:00Z"
         }))
+        .as_user(EMP_ALPHA, "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::CREATED);
@@ -514,6 +539,7 @@ async fn create_note_with_explicit_id_is_idempotent() {
         None,
         std::sync::Arc::new(boss_clock_client::WallClockClient),
         None,
+        std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     );
 
     let url = format!("/api/people/accounts/{ACCOUNT_ID}/notes");
@@ -526,11 +552,13 @@ async fn create_note_with_explicit_id_is_idempotent() {
     });
     TestRequest::post(&url)
         .json(&body)
+        .as_user(EMP_ACTOR, "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::CREATED);
     TestRequest::post(&url)
         .json(&body)
+        .as_user(EMP_ACTOR, "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::CREATED);

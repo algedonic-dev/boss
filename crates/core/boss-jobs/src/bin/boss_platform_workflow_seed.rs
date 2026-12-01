@@ -348,6 +348,42 @@ async fn main() -> Result<()> {
                 .join("\n")
         );
     }
+    // A station's `feeds` name constraints of the same bundle that declare
+    // a feed limit, and never lead back to it (backlog 277df300), refused
+    // here for the reason an edge is, by the function the live door asks.
+    let failures =
+        boss_jobs::stations::validate_station_feeds(declared_stations, declared_stations);
+    if !failures.is_empty() {
+        anyhow::bail!(
+            "station feed lint failed before any publish:\n{}",
+            failures
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+    // A station's crossing marks name steps and outcomes of this bundle's
+    // workflows, and no station stands in it (backlog 11fb5155), refused
+    // here for the reason an edge is. A renamed step would otherwise read
+    // as a station nothing crosses.
+    let failures: Vec<_> = boss_jobs::stations::validate_flow_mark_steps(declared_stations, &specs)
+        .into_iter()
+        .chain(boss_jobs::stations::validate_station_flow_marks(
+            declared_stations,
+            declared_stations,
+        ))
+        .collect();
+    if !failures.is_empty() {
+        anyhow::bail!(
+            "station crossing-mark lint failed before any publish:\n{}",
+            failures
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
     // A station's placement overlaps no sibling's on its parent's floor
     // (backlog e3a927c3), refused here for the reason an edge is: this
     // seed is the one door a platform station row is published through,

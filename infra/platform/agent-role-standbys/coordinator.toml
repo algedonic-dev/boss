@@ -1,0 +1,7 @@
+# Design 43dae74a, amended 2026-11-30. The standby signs as itself and
+# draws on its own account. These are policy inputs for the seat watcher.
+version = 1
+role = "coordinator"
+primary_agent = "agent-claude-b"
+eligible_provider = "anthropic"
+standby_agents = ["agent-claude"]

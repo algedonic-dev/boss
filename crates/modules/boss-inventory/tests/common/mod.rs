@@ -20,6 +20,8 @@
 use std::sync::Arc;
 
 use axum::Router;
+use axum::body::Body;
+use axum::http::Request;
 use boss_classes_client::ClassesClient;
 use boss_core::publisher::DomainPublisher;
 use boss_inventory::http::{InventoryApiState, router};
@@ -40,6 +42,17 @@ pub struct InventoryTestApp {
     /// `recorded_events()` instead of the bus (handlers no longer
     /// publish post-commit).
     pub inventory: Arc<InMemoryInventory>,
+}
+
+/// Every request signed: a write no one signed is refused
+/// (`every_procurement_write_asks_policy`), and what these tests judge is
+/// what a signed one does.
+async fn sign(mut req: Request<Body>) -> Request<Body> {
+    let user = boss_policy_client::User::service("inventory-test");
+    let user = serde_json::to_string(&user).unwrap();
+    req.headers_mut()
+        .insert("x-boss-user", user.parse().unwrap());
+    req
 }
 
 impl InventoryTestApp {
@@ -124,8 +137,9 @@ impl InventoryTestApp {
             clients: None,
             classes_client,
             clock: std::sync::Arc::new(boss_clock_client::WallClockClient),
+            policy: std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
         };
-        let router = router(state);
+        let router = router(state).layer(axum::middleware::map_request(sign));
         Self {
             router,
             bus,

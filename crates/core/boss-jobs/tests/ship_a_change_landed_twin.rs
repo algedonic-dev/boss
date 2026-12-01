@@ -131,6 +131,38 @@ async fn send(
     (status, json)
 }
 
+/// [`send`] carrying the keys a write judged, in the merge door's
+/// `x-boss-expect-metadata` header — the way `boss car fold` sends it.
+async fn send_expecting(
+    app: &axum::Router,
+    uri: &str,
+    body: Value,
+    expect: &serde_json::Map<String, Value>,
+) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method("PATCH")
+        .uri(uri)
+        .header("content-type", "application/json")
+        .header("x-boss-user", admin_header())
+        .header(
+            boss_jobs::step_metadata_write::EXPECT_HEADER,
+            boss_jobs::step_metadata_write::expectation_header(expect),
+        )
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.expect("router responds");
+    let status = resp.status();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    let json = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into()));
+    (status, json)
+}
+
 async fn get_job(app: &axum::Router, id: &str) -> Value {
     let (status, job) = send(app, "GET", &format!("/api/jobs/{id}"), None).await;
     assert_eq!(status, StatusCode::OK, "read failed: {job}");
@@ -246,6 +278,16 @@ async fn retire(app: &axum::Router, id: &str, r: &Retirement) -> Value {
     )
     .await;
     assert!(status.is_success(), "evidence: {status} {body}");
+    if let Some(unfold) = &w.unfold {
+        let (status, body) = send_expecting(
+            app,
+            &format!("/api/jobs/{id}/steps/{}/metadata", unfold.review_step),
+            unfold.body.clone(),
+            &unfold.expect,
+        )
+        .await;
+        assert!(status.is_success(), "unfold: {status} {body}");
+    }
     let review = w.held_review.clone().expect("the car is held");
     let (status, body) = send(
         app,
@@ -345,6 +387,284 @@ async fn a_landed_twin_without_its_proof_is_refused() {
         "a twin terminal with no carrier and no proof must be refused: {status} {body}"
     );
     assert_eq!(get_job(&app, &id).await["status"], "open");
+}
+
+/// 6e6ab9ac, design 2f75d67d Q1: a FOLDED car's hold is lifted by no
+/// one through the step merge door — the door every bare release, strike
+/// release and hand PATCH reaches, a person's included — and the refusal
+/// names the carrier. Two roads take it off, both recorded: the
+/// retirement its carrier's landing owes it (which writes the unfold
+/// before it lifts the hold, so the same door lets it through), and an
+/// explicit undo, after which the car is still held and releases as any
+/// held car does.
+#[tokio::test]
+async fn a_folded_cars_hold_comes_off_only_through_its_retirement_or_an_undo() {
+    use boss_jobs::car_fold::{FOLD_EVIDENCE, FOLDED_INTO, UNFOLDED, unfold_body};
+    let carrier = "a4d3f84e-0000-4000-8000-000000000000";
+    let app = app();
+    let fold = |id: String| {
+        let app = app.clone();
+        async move {
+            let car = get_job(&app, &id).await;
+            let review = slug(&car, "review")["id"].as_str().unwrap().to_string();
+            let (status, body) = send(
+                &app,
+                "PATCH",
+                &format!("/api/jobs/{id}/steps/{review}/metadata"),
+                Some(json!({ FOLDED_INTO: carrier, FOLD_EVIDENCE: "1 commit(s) carried" })),
+            )
+            .await;
+            assert!(status.is_success(), "fold: {status} {body}");
+            id
+        }
+    };
+    let release = |id: String| {
+        let app = app.clone();
+        async move {
+            let car = get_job(&app, &id).await;
+            let review = slug(&car, "review")["id"].as_str().unwrap().to_string();
+            send(
+                &app,
+                "PATCH",
+                &format!("/api/jobs/{id}/steps/{review}/metadata"),
+                Some(json!({ "hold": null })),
+            )
+            .await
+        }
+    };
+
+    let id = fold(held_car(&app, "fix/the-gate-builds-the-web-app-once").await).await;
+    let (status, body) = release(id.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body.to_string().contains("folded into car a4d3f84e"),
+        "the refusal names the carrier: {body}"
+    );
+    let car = get_job(&app, &id).await;
+    assert!(
+        slug(&car, "review")["metadata"]["hold"].is_string(),
+        "nothing was written: {car:#}"
+    );
+
+    // The undo: recorded, and the car stays held until released.
+    let unfold = unfold_body(&car, "emp-bootstrap-admin", "t", "no longer paired").unwrap();
+    let review = slug(&car, "review")["id"].as_str().unwrap().to_string();
+    let (status, body) = send(
+        &app,
+        "PATCH",
+        &format!("/api/jobs/{id}/steps/{review}/metadata"),
+        Some(unfold),
+    )
+    .await;
+    assert!(status.is_success(), "undo: {status} {body}");
+    let car = get_job(&app, &id).await;
+    let review_md = &slug(&car, "review")["metadata"];
+    assert!(review_md.get(FOLDED_INTO).is_none(), "{car:#}");
+    assert_eq!(review_md[UNFOLDED]["from"], carrier);
+    assert!(slug(&car, "review")["metadata"]["hold"].is_string());
+    let (status, body) = release(id.clone()).await;
+    assert!(
+        status.is_success(),
+        "an undone fold releases: {status} {body}"
+    );
+
+    // The retirement: it unfolds before it lifts, and closes the car.
+    let id = fold(held_car(&app, "fix/bun-cache-on-the-seed-volume-twin").await).await;
+    let closed = retire(
+        &app,
+        &id,
+        &Retirement::CarriedBy {
+            by: carrier.into(),
+            evidence: "1 commit(s) carried by car a4d3f84e".into(),
+        },
+    )
+    .await;
+    assert_eq!(closed["status"], "closed", "{closed:#}");
+    assert_eq!(closed["metadata"]["outcome"], "landed-twin");
+    let review_md = &slug(&closed, "review")["metadata"];
+    assert!(review_md.get(FOLDED_INTO).is_none(), "{closed:#}");
+    assert_eq!(review_md[UNFOLDED]["from"], carrier);
+    assert!(review_md.get("hold").is_none());
+}
+
+/// A carrier head the fold proves on, in full (review 8d84d014 F1).
+const CARRIER_HEAD: &str = "c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00";
+
+fn proof_at(carrier_head: &str) -> boss_jobs::car_fold::FoldProof {
+    boss_jobs::car_fold::FoldProof {
+        evidence: "1 commit(s) carried".into(),
+        source_head: "5005ce005005ce005005ce005005ce005005ce00".into(),
+        carrier_head: carrier_head.into(),
+    }
+}
+
+/// `id` given a green receipt landing `head`, the way a re-gate's
+/// `regate_receipt` lands on a car at the dock.
+async fn landing(app: &axum::Router, id: String, head: &str) -> String {
+    let (status, body) = send(
+        app,
+        "PATCH",
+        &format!("/api/jobs/{id}/metadata"),
+        Some(json!({ "regate_receipt": { "head": head } })),
+    )
+    .await;
+    assert!(status.is_success(), "receipt: {status} {body}");
+    id
+}
+
+/// REVIEW 8d84d014 F2, at the real merge door: a retirement planned on
+/// fold A, sent after A was undone and fold B committed, is REFUSED whole
+/// — B's marker, proof, claim and heads stand, and the hold stays on.
+/// The first cut's unjudged unfold cleared B with A's evidence.
+#[tokio::test]
+async fn a_retirement_planned_on_an_old_fold_cannot_erase_a_newer_one() {
+    use boss_jobs::car_fold::{FOLD_CLAIM, FOLD_EVIDENCE, FOLD_HEADS, FOLDED_INTO};
+    let app = app();
+    let id = held_car(&app, "fix/fold-retire-race").await;
+    let car = get_job(&app, &id).await;
+    let review = slug(&car, "review")["id"].as_str().unwrap().to_string();
+    let path = format!("/api/jobs/{id}/steps/{review}/metadata");
+    let mark = |into: &str, claim: &str, head: &str| {
+        json!({ FOLDED_INTO: into, FOLD_EVIDENCE: format!("carried by {into}"),
+                FOLD_CLAIM: claim, FOLD_HEADS: {"source": "s", "carrier": head} })
+    };
+    let a = "a0000000-0000-4000-8000-000000000000";
+    let b = "b0000000-0000-4000-8000-000000000000";
+    let (status, body) = send(&app, "PATCH", &path, Some(mark(a, "t1", "h1"))).await;
+    assert!(status.is_success(), "fold A: {status} {body}");
+    let as_read = get_job(&app, &id).await;
+    let w = retire_writes(
+        &as_read,
+        &Retirement::CarriedBy {
+            by: a.into(),
+            evidence: "1 commit(s) carried by car a0000000".into(),
+        },
+    )
+    .expect("the folded car is retirable");
+    let unfold = w
+        .unfold
+        .clone()
+        .expect("the retirement ends the fold it read");
+
+    // A is undone and B committed before the retirement's write.
+    let (status, body) = send(&app, "PATCH", &path, Some(mark(b, "t2", "h2"))).await;
+    assert!(status.is_success(), "fold B: {status} {body}");
+
+    let (status, body) = send_expecting(&app, &path, unfold.body.clone(), &unfold.expect).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let after = get_job(&app, &id).await;
+    let review_md = &slug(&after, "review")["metadata"];
+    assert_eq!(review_md[FOLDED_INTO], json!(b), "{after:#}");
+    assert_eq!(review_md[FOLD_CLAIM], json!("t2"));
+    assert_eq!(review_md[FOLD_HEADS]["carrier"], json!("h2"));
+    assert!(
+        review_md["hold"].is_string(),
+        "the hold stays on: {after:#}"
+    );
+}
+
+/// THE RACE (review e1dfd7f8 P1, Codex 2026-11-14). `boss car fold`
+/// reads both cars, then runs a git proof that can take minutes, then
+/// writes. The first cut planned on that first read: a car that read
+/// HELD got no hold write, only the marker, so a legitimate release
+/// landing during the proof (legitimate: no fold existed yet) left a car
+/// the verb then acknowledged as folded standing UNHELD, free to board on
+/// its own — the 10-16 slip the fold exists to stop.
+///
+/// Now the fold is ONE judged write on the review step, beside the hold.
+/// Driven at the real writes, through the real router: the release lands
+/// after the read and the planned write is refused whole, nothing
+/// written; planned again on a fresh read it carries a hold of its own
+/// and lands folded AND held. The other order is fenced too: a release
+/// judged on the step before the fold landed is refused at its write.
+#[tokio::test]
+async fn a_release_during_the_fold_proof_cannot_leave_the_fold_unheld() {
+    use boss_jobs::car_fold::{CARRIES, FOLDED_INTO, claim_writes, fold_writes};
+    let app = app();
+    let id = held_car(&app, "fix/fold-race-source").await;
+    let carrier = landing(
+        &app,
+        held_car(&app, "fix/fold-race-carrier").await,
+        CARRIER_HEAD,
+    )
+    .await;
+    let proof = proof_at(CARRIER_HEAD);
+    // The fold's first write: the car claimed on its carrier, judged on
+    // the carrier being unfolded (review c975bf9e P2).
+    let claim = claim_writes(
+        &get_job(&app, &id).await,
+        &get_job(&app, &carrier).await,
+        "t1",
+        &proof,
+    )
+    .unwrap();
+    let carrier_path = format!("/api/jobs/{carrier}/steps/{}/metadata", claim.review_step);
+    let (status, body) =
+        send_expecting(&app, &carrier_path, claim.body.clone(), &claim.expect).await;
+    assert!(status.is_success(), "the claim: {status} {body}");
+    assert_eq!(
+        slug(&get_job(&app, &carrier).await, "review")["metadata"][CARRIES][&id],
+        json!({"branch": "fix/fold-race-source", "claims": ["t1"], "head": CARRIER_HEAD})
+    );
+    let snapshot = get_job(&app, &id).await;
+    let carrier_snapshot = get_job(&app, &carrier).await;
+    let writes = fold_writes(&snapshot, &carrier_snapshot, &proof, "t1").unwrap();
+    assert!(
+        writes.body.get("hold").is_none(),
+        "a held car keeps its own hold: {writes:?}"
+    );
+    let path = format!("/api/jobs/{id}/steps/{}/metadata", writes.review_step);
+
+    // The proof is running; a release lands.
+    let (status, body) = send(&app, "PATCH", &path, Some(json!({ "hold": null }))).await;
+    assert!(
+        status.is_success(),
+        "the release before any fold: {status} {body}"
+    );
+
+    // The fold's write, planned on the first read: refused, nothing written.
+    let (status, body) = send_expecting(&app, &path, writes.body.clone(), &writes.expect).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let after = get_job(&app, &id).await;
+    let review_md = &slug(&after, "review")["metadata"];
+    assert!(
+        review_md.get(FOLDED_INTO).is_none(),
+        "no fold was recorded on a hold that moved: {after:#}"
+    );
+
+    // Planned again on a fresh read: it holds the car in the same write.
+    let fresh = fold_writes(&after, &get_job(&app, &carrier).await, &proof, "t1").unwrap();
+    let (status, body) = send_expecting(&app, &path, fresh.body.clone(), &fresh.expect).await;
+    assert!(
+        status.is_success(),
+        "the fold on a fresh read: {status} {body}"
+    );
+    let folded = get_job(&app, &id).await;
+    let review_md = &slug(&folded, "review")["metadata"];
+    assert_eq!(review_md[FOLDED_INTO], json!(carrier));
+    assert!(
+        review_md["hold"]
+            .as_str()
+            .is_some_and(|h| h.contains(&carrier[..8])),
+        "the fold is recorded and its car is HELD, naming the carrier: {folded:#}"
+    );
+
+    // A release judged before the fold (the hold on, no fold), landing
+    // after it: refused. Over one router the door's own read already sees
+    // the fold; the judgement the release carries is refused on
+    // `folded_into` as well, which is what fences a release whose read
+    // came first (`car_release`'s unit pin holds that key in its
+    // judgement).
+    let before_the_fold = boss_jobs::car_release::release_write_expectation(&after);
+    let mut stale = before_the_fold.clone();
+    stale.insert("hold".into(), review_md["hold"].clone());
+    let (status, body) = send_expecting(&app, &path, json!({ "hold": null }), &stale).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let still = get_job(&app, &id).await;
+    assert!(
+        slug(&still, "review")["metadata"]["hold"].is_string(),
+        "a folded car's hold stays on: {still:#}"
+    );
 }
 
 #[tokio::test]

@@ -2344,7 +2344,11 @@ mod tests {
             sess.employee_id.is_none(),
             "the emergency session must not depend on (or invent) an employee row"
         );
-        assert_eq!(sess.access_tier(), "user", "no tier elevation rides along");
+        assert_eq!(
+            sess.access_tier(boss_core::presence::now_epoch()),
+            "user",
+            "no tier elevation rides along"
+        );
         assert!(set_cookie.contains("HttpOnly"));
         assert!(set_cookie.contains(&format!("Max-Age={BREAK_GLASS_TTL_SECONDS}")));
         // And it decodes as a valid session under the same key.

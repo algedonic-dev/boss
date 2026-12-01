@@ -14,12 +14,16 @@ mod a_read_only_session_cannot_write;
 mod api;
 mod cross_site;
 mod dot_segments;
+#[cfg(test)]
+mod every_sessionless_answer_is_a_row;
 mod inquiries;
 mod plugin_files;
 mod proxy;
 mod public_reads;
 mod role_headers;
 mod site;
+mod site_intake;
+mod site_mode;
 mod sponsors;
 mod static_files;
 mod visits;
@@ -110,6 +114,14 @@ async fn main() -> Result<()> {
         )
         .compact()
         .init();
+
+    // `boss-gateway site` is the public website with no application in
+    // it (site_mode.rs, backlog 53486ae9), and is decided before the
+    // session key, the database or the machine token is named.
+    match site_mode::role(std::env::args().skip(1)).map_err(anyhow::Error::msg)? {
+        site_mode::Role::Site => return serve_site().await,
+        site_mode::Role::Gateway => {}
+    }
 
     // The port is boss-ports' `gateway` row, the same fact the LAN
     // machine door and the probe reader's table carry (backlog
@@ -354,6 +366,9 @@ async fn main() -> Result<()> {
         .await
         .context("binding the gateway loopback credential verifier")?;
     let shutdown = boss_policy_client::role_service::shutdown_signal().shared();
+    let intake_listen =
+        site_intake::listen_from(std::env::var(site_intake::LISTEN_ENV).ok().as_deref());
+    let intake_shutdown = shutdown.clone();
     // Keep verification on this separate loopback socket for the same
     // lifetime as the gateway, outside the public router and its proxy.
     let verify = axum::serve(verifier_listener, verifier).with_graceful_shutdown(shutdown.clone());
@@ -376,9 +391,59 @@ async fn main() -> Result<()> {
                 .await
                 .context("serving the loopback credential verifier")
         },
+        serve_intake(site_host, intake_listen, intake_shutdown),
     )?;
 
     Ok(())
+}
+
+/// The site pod's intake (site_intake.rs), on its own listener for the
+/// gateway's lifetime, outside the public router. No address named, or
+/// no site: nothing is built and nothing is bound. A bind or serve that
+/// fails is an error in the log and no more: the form is the site's, and
+/// the instance does not stop for it.
+async fn serve_intake(
+    site_host: Option<String>,
+    listen: Option<String>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<()> {
+    let (Some(host), Some(listen)) = (site_host, listen) else {
+        return Ok(());
+    };
+    let served = async {
+        let listener = TcpListener::bind(&listen).await?;
+        let intake = site_intake::router(site_intake::Intake::from_env(&host));
+        tracing::info!(listen = %listen, "site intake listening");
+        axum::serve(listener, intake)
+            .with_graceful_shutdown(shutdown)
+            .await
+    };
+    if let Err(e) = served.await {
+        tracing::error!(error = %e, listen = %listen, "site intake is not served; the site's form, views and roll are refused");
+    }
+    Ok(())
+}
+
+/// `boss-gateway site`: the website alone, until the pod is told to end.
+/// A SIGTERM lets the answers in flight finish, so a rolling update
+/// drops none.
+async fn serve_site() -> Result<()> {
+    let (listen, app) = site_mode::from_process().map_err(anyhow::Error::msg)?;
+    let listener = TcpListener::bind(&listen).await?;
+    tracing::info!(listen = %listen, "boss-gateway site starting");
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    })
+    .await
+    .context("serving the site")
 }
 
 fn gateway_http_router<S: Clone + Send + Sync + 'static>(
@@ -419,13 +484,10 @@ fn build_router_with_pool(
     // `public_reads::PUBLIC_BY_DESIGN` with its reason, registered by
     // `public_reads::mount` below (backlog bf1f5ad2, 2026-09-19). It
     // sat here as a route returning a constant, which made the set of
-    // sessionless answers "that module, plus this line".
+    // sessionless answers "that module, plus this line". The tenant
+    // manifest is a row there for the same reason (backlog 5adaf31f).
     let app = axum::Router::new()
         .route("/api/session", axum::routing::get(api::session))
-        .route(
-            "/api/tenant/manifest",
-            axum::routing::get(api::tenant_manifest),
-        )
         .route(
             "/api/finance/revenue-categories",
             axum::routing::get(api::revenue_categories),
@@ -1189,8 +1251,21 @@ async fn api_not_found(uri: axum::http::Uri) -> impl axum::response::IntoRespons
 
 /// Returns a JSON snapshot of per-endpoint latency percentiles
 /// recorded since gateway startup (or last reset).
-async fn handle_perf(State(state): State<Arc<AppState>>) -> axum::Json<perf::PerfSnapshot> {
-    axum::Json(state.perf.snapshot())
+///
+/// To a session: it names the paths the instance serves and how often
+/// each is asked, and until front door row B2 (backlog 5adaf31f) it told
+/// anyone. Its one reader is the monitoring page.
+async fn handle_perf(
+    State(state): State<Arc<AppState>>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if let Some(refusal) = proxy::writer_gate(&headers, &method, uri.path(), &state) {
+        return refusal;
+    }
+    axum::Json(state.perf.snapshot()).into_response()
 }
 
 /// Clears all recorded histograms. Useful before/after a specific

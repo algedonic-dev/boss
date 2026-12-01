@@ -51,9 +51,13 @@ class Delivery(unittest.TestCase):
                 'metadata':{'host':'forge','verb':'plan-dev-work-volume-expansion','args':['64Gi']},
                 'steps':[{'spec_slug':'execute','status':'completed','metadata':{'disposition':'answered','exit_code':'78','streams':{'stdout':stream(b''),'stderr':stream(stderr)}}}]}
         reference,carrier=E.from_packet(packet,REQUEST)
-        for requested in ('41Gi', '64Gi', '65Gi', '96Gi', '128Gi'):
+        for requested in ('41Gi', '64Gi', '65Gi', '96Gi', '128Gi', '129Gi', '256Gi', '300Gi'):
             packet['metadata']['args'] = [requested]
             self.assertEqual(E.from_packet(packet, REQUEST)[1]['exit'], 78)
+        for requested in ('40Gi', '301Gi', '0300Gi', '1000Gi', '300', '300Gi ', ''):
+            packet['metadata']['args'] = [requested]
+            with self.subTest(requested=requested), self.assertRaisesRegex(ValueError, 'not the fixed forge volume planner'):
+                E.from_packet(packet, REQUEST)
         packet['metadata']['args'] = ['64Gi']
         self.assertEqual(reference,ref)
         self.assertEqual(carrier['exit'],78)

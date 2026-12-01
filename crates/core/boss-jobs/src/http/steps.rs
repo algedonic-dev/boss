@@ -10,13 +10,16 @@ const NOMINATION_REQUESTED: &str = "nomination_requested";
 // A proxy may name the person it represents; an agent is itself the CPU.
 // Both create and update use this same predicate and record attribution
 // separately from authority, without changing the event's signed actor.
+// A request with no identity stands in for nobody (backlog f5dbc226): it
+// was listed here until 2026-12-01, so a headerless write was credited to
+// whoever its body named. It is credited to the platform, like any other
+// write `ambient_actor` can put no name to.
 fn writer_is_proxy_reported<R: JobsRepository, B: EventBus>(
     state: &JobsApiState<R, B>,
     user: &boss_policy_client::User,
 ) -> bool {
     let predicate = |candidate: &boss_policy_client::User| {
-        candidate.id == "anonymous"
-            || candidate.id.starts_with("automation:")
+        candidate.id.starts_with("automation:")
             || candidate.id.starts_with("rule:")
             || candidate.id.ends_with("-sim")
             || candidate.id.ends_with("-runner")
@@ -149,57 +152,6 @@ pub(super) async fn add_step<R: JobsRepository + 'static, B: EventBus + 'static>
         }
     }
 
-    // A STEP IS NOT BORN ACTIVE (backlog e639899a (1), the review of
-    // claim-door car 2). The registry guard below refuses only when the
-    // packet's pinned version READS, and the resolved-status check after
-    // it refused only completed and skipped — so on an unreadable version
-    // (no registry wired, an experiment arm's discarded draft) a step was
-    // posted Active naming anyone, past the claim CAS, the claim-for
-    // rule, the station gate, the budget and the calendar hold. Refused
-    // here, before any other judgement, as the PUT refuses the same move
-    // (`active_holder::opens_by_put`): a step becomes Active only through
-    // the claim door. Measured before this landed: none of 100,000
-    // `jobs.step.created` rows between 2026-09-19 and 2026-09-27 was born
-    // active, and nothing in the tree posts one.
-    if step.status == StepStatus::Active {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({
-                "error": "a posted step cannot be born active",
-                "refused_fields": ["status"],
-                "claim_door": format!(
-                    "/api/jobs/{job_id}/steps/{}/claim",
-                    step.id
-                ),
-                "hint": crate::active_holder::OPENING_HINT,
-            })),
-        )
-            .into_response();
-    }
-
-    // NOR HOLDING A BLANK (backlog d88d9601 (b)). A blank holder was
-    // stored as `Some("")`, which both claim CASes read as a holder, so a
-    // step posted `ready` with `assignee_id: ""` could never be claimed.
-    // The PUT stores a blank as nobody (`active_holder::stored`); this
-    // door REFUSES one, because a create has no stored holder to keep and
-    // the caller meant either someone or nobody — `null` says nobody.
-    if step
-        .assignee_id
-        .as_deref()
-        .is_some_and(|h| h.trim().is_empty())
-    {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({
-                "error": "a posted step's holder names someone or is null — never blank",
-                "refused_fields": ["assignee_id"],
-                "hint": "send `assignee_id: null` for a step nobody holds, or the id of \
-                         the one who does",
-            })),
-        )
-            .into_response();
-    }
-
     // A JOB'S STEP SET IS FIXED AT ADMISSION, because a step is
     // PROTOCOL — not because appending one breaks the engine. It used
     // to do both. Readiness was recomputed by pairing spec steps with
@@ -263,6 +215,59 @@ pub(super) async fn add_step<R: JobsRepository + 'static, B: EventBus + 'static>
                 return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
             }
         }
+    }
+
+    // A STEP IS NOT BORN ACTIVE (backlog e639899a (1), the review of
+    // claim-door car 2). The registry guard above refuses only when the
+    // packet's pinned version READS, and the resolved-status check below
+    // refused only completed and skipped — so on an unreadable version
+    // (no registry wired, an experiment arm's discarded draft) a step was
+    // posted Active naming anyone, past the claim CAS, the claim-for
+    // rule, the station gate, the budget and the calendar hold. Refused
+    // here, as the PUT refuses the same move
+    // (`active_holder::opens_by_put`): a step becomes Active only through
+    // the claim door. After the packet's own answers, so a missing packet
+    // says 404 and a spec'd one 409 whatever the step's shape (439ad3ed:
+    // both said 422 while this came first). Measured before this landed:
+    // none of 100,000 `jobs.step.created` rows between 2026-09-19 and
+    // 2026-09-27 was born active, and nothing in the tree posts one.
+    if step.status == StepStatus::Active {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({
+                "error": "a posted step cannot be born active",
+                "refused_fields": ["status"],
+                "claim_door": format!(
+                    "/api/jobs/{job_id}/steps/{}/claim",
+                    step.id
+                ),
+                "hint": crate::active_holder::OPENING_HINT,
+            })),
+        )
+            .into_response();
+    }
+
+    // NOR HOLDING A BLANK (backlog d88d9601 (b)). A blank holder was
+    // stored as `Some("")`, which both claim CASes read as a holder, so a
+    // step posted `ready` with `assignee_id: ""` could never be claimed.
+    // The PUT stores a blank as nobody (`active_holder::stored`); this
+    // door REFUSES one, because a create has no stored holder to keep and
+    // the caller meant either someone or nobody — `null` says nobody.
+    if step
+        .assignee_id
+        .as_deref()
+        .is_some_and(|h| h.trim().is_empty())
+    {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({
+                "error": "a posted step's holder names someone or is null — never blank",
+                "refused_fields": ["assignee_id"],
+                "hint": "send `assignee_id: null` for a step nobody holds, or the id of \
+                         the one who does",
+            })),
+        )
+            .into_response();
     }
 
     // A POSTED STEP CARRIES NO EVIDENCE (afbf4f73). A sign-off stamp is
@@ -426,7 +431,8 @@ pub(super) async fn add_step<R: JobsRepository + 'static, B: EventBus + 'static>
     // so step.created rows attribute to a person, not a process.
     // Otherwise the actor is the session's own identity — a human
     // operator, a named automation (`automation:<authority>`), or an
-    // agent session (`<mode>:<model>`); never anonymous.
+    // agent session (`<mode>:<model>`); a request with no identity is
+    // the platform's, whoever its body names.
     //
     // Agents deliberately do NOT belong in `is_automation`. This flag
     // means "the caller is a proxy standing in for a person, so honor
@@ -1716,8 +1722,7 @@ pub(super) async fn update_step_with_condition<
     // the tree now goes through the claim door (the web's Start, the
     // sim's workforce, the ops runner), so this is refused before any
     // other judgement, naming the door, and nothing is written. An
-    // Active step's own writes — a read-merge-write re-send of `active`,
-    // its completion — do not open it and are not judged here.
+    // Active step's own writes — a re-send of `active`, its completion — do not open it and are not judged here.
     if crate::active_holder::opens_by_put(old.status, step.status) {
         return (
             StatusCode::CONFLICT,
@@ -1737,9 +1742,8 @@ pub(super) async fn update_step_with_condition<
     // out of order (`blocked_by: []` emptied the list the gate reads),
     // or complete without the evidence the protocol asks for (`fields:
     // []`, or a `kind` whose bundle requires less and whose assurance
-    // floor is lower). Refused, like the `human_only` change below and
-    // for its reason — the caller learns the rule at the call; a body
-    // sending each back as read is not a move. Every read of these
+    // floor is lower). Refused rather than dropped — the caller learns
+    // the rule at the call; a body sending each back as read is not a move. Every read of these
     // below is from `old` as well, so the refusal is not the only
     // thing standing between a body and the gate.
     let reshaped = crate::step_metadata_write::reshaped_fields(&old, &step);
@@ -1782,7 +1786,7 @@ pub(super) async fn update_step_with_condition<
     // names a different value is REFUSED, naming the field, rather than
     // overwritten: the caller learns the rule at the call, where a
     // silently dropped date is a write that half-landed. A re-send of
-    // the stored value (a read-merge-write body) is not a date. One rule
+    // the stored value (a whole-row body) is not a date. One rule
     // on every partition — the simulated one included: the sim day is
     // the clock port's day (the sim clock where the instance runs
     // simulated time), and the one caller that ever sent a sim day in
@@ -1802,16 +1806,17 @@ pub(super) async fn update_step_with_condition<
             .into_response();
     }
 
-    // FOUR METADATA GUARDS LEFT THIS HANDLER WITH THE LAST METADATA BODY
-    // (backlog e39a9d2a, Stage 2's last car). The `authority_role`
-    // carry, the `human_only` change refusal (adac8fa4), the
-    // protocol-key refusal (b433bdf3) and the one-declared-writer
-    // refusal (f623e425) each judged what a body's `metadata` would do
-    // to an OPEN step. The refusal above now admits no metadata onto an
-    // open step at all, so each could only ever compare the stored row
-    // with itself; every one of them stands, unchanged, at the merge
-    // door (`patch_step_metadata`), which is where step metadata is
-    // written.
+    // SIX METADATA GUARDS LEFT THIS HANDLER WITH THE LAST METADATA BODY
+    // (backlog e39a9d2a, Stage 2's last car; the last two of them
+    // 13fd9670). The `authority_role` carry, the `human_only` change
+    // refusal (adac8fa4), the protocol-key refusal (b433bdf3), the
+    // one-declared-writer refusal (f623e425), the person's-record
+    // refusal (50f012ed) and the standing refusals (73ef81fa) each
+    // judged what a body's `metadata` would do to an OPEN step. The
+    // refusal above admits no body's metadata onto an open step, and the
+    // evidence a conditional write carries was judged above by the merge
+    // door's own rules (`metadata_patch_refusal`), where every one of
+    // them stands.
 
     // AN ACTIVE STEP KEEPS ITS HOLDER (backlog 650ebd0c, the review of
     // car e341f7cd). A claim is the Ready→Active CAS; nothing else may
@@ -2086,32 +2091,6 @@ pub(super) async fn update_step_with_condition<
     // protocol's materialised row, never from the body. The same scope
     // as the assurance guard: a skip satisfies `steps.x.done` exactly as
     // a completion does.
-    // ...AND ITS RECORD IS WRITTEN BY A PERSON (backlog 50f012ed): a PUT
-    // that stops short of completing must not carry the person's fields
-    // past the check above either. The merge door's rule, on the same
-    // stored row; context for the person stays writable. A status-only
-    // or assignment PUT changes no key and asks nothing of the roster.
-    if !is_terminal && crate::human_only::declared(&old.metadata) {
-        let refused =
-            crate::human_only::record_keys_changed(&old.metadata, &step.metadata, &old.fields);
-        if !refused.is_empty()
-            && let Err(why) =
-                crate::human_only::person_check(state.roster.as_deref(), &user.id).await
-        {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(crate::human_only::write_refusal_body(
-                    &step_id.to_string(),
-                    &old.title,
-                    &format!("PUT /api/jobs/{job_id}/steps/{step_id}"),
-                    &user.id,
-                    &why,
-                    &refused,
-                )),
-            )
-                .into_response();
-        }
-    }
     // HOW THIS COMPLETION WAS ASSURED, for the record (design 1ce67f7e).
     // Nothing recorded it: a presence step completed on a ticket and one
     // completed on its stamps left the same row and the same events, so
@@ -2153,8 +2132,7 @@ pub(super) async fn update_step_with_condition<
         // open states therefore changes nothing the hash covers; the
         // content goes through the merge door first, and the ceremony
         // is then run over it. The status-only completion the surfaces
-        // send (car 5b30ccf9) and a read-merge-write re-send of the
-        // stored keys change nothing, and pass.
+        // send (car 5b30ccf9) changes nothing, and passes.
         //
         // AND IT IS NOT SKIPPED. A skip satisfies `steps.<slug>.done`
         // as a completion does, but the sign-off contract and the
@@ -2298,40 +2276,6 @@ pub(super) async fn update_step_with_condition<
             format!("invalid step metadata: {msg}"),
         )
             .into_response();
-    }
-
-    // THE STANDING REFUSALS, ON A PUT THAT DOES NOT COMPLETE (backlog
-    // 73ef81fa, the gap car 1 left). The merge door judges a repeated
-    // anchor, a value over an inline bound, a binding to an anchor the
-    // step lacks and two of a one-of as the write lands; completion
-    // judges them again above. A PUT carrying metadata WITHOUT completing
-    // was judged by neither, so sending the whole bag here walked round
-    // the door. Judged for the keys this write CHANGES — a PUT must
-    // resend every stored key (the omission refusal above), so "sent"
-    // would be every field, and a reviewer's resolutions save would be
-    // refused over an exhibit an author wrote before these rules existed.
-    if step.status != StepStatus::Completed && body_obj.contains_key("metadata") {
-        let changed = |k: &str| step.metadata.get(k) != old.metadata.get(k);
-        // Against the fields the step STANDS with, as the merge door
-        // judges — a body that also rewrote `fields` does not get to
-        // choose the contract its own metadata is judged by.
-        let refusals = crate::step_registry::StepRegistry::standing_refusals(
-            &old.fields,
-            &step.metadata,
-            changed,
-        );
-        if !refusals.is_empty() {
-            let msg = refusals
-                .iter()
-                .map(|e| e.to_string())
-                .collect::<Vec<_>>()
-                .join("; ");
-            return (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!("invalid step metadata: {msg}"),
-            )
-                .into_response();
-        }
     }
 
     // Blocker gate (invariant I-4 — preconditions enforced). When the
@@ -3467,6 +3411,40 @@ async fn settle_after_step_write<R: JobsRepository + 'static, B: EventBus + 'sta
     Ok(())
 }
 
+/// The close a packet with every step finished is owed, for a caller that
+/// wrote no step of its own: the readiness sweep (backlog 7d75ba8f). A
+/// skip it recovers can be the packet's last open step, and the writer
+/// that died before the pass ran neither that nor the close — nor can a
+/// later sweep find it by its pending steps, because there are none. The
+/// same settle a re-send runs ([`Settling::Resent`]).
+pub(super) async fn settle_finished<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &Arc<JobsApiState<R, B>>,
+    job: &Job,
+    actor: &boss_core::actor::ActorId,
+) -> Result<(), String> {
+    let now = boss_clock_client::now_from(&state.clock).await;
+    let refused = match settle_after_step_write(
+        state,
+        &job.id,
+        Some(job),
+        Settling::Resent,
+        Some(now.date_naive()),
+        actor,
+        now,
+    )
+    .await
+    {
+        Ok(()) => return Ok(()),
+        Err(refused) => refused,
+    };
+    let status = refused.status();
+    let body = axum::body::to_bytes(refused.into_body(), 64 * 1024)
+        .await
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    Err(format!("closing the finished packet: {status}: {body}"))
+}
+
 /// The answer to a step write whose packet's readiness pass did not
 /// complete: a 500 naming the packet, saying the step itself was
 /// written, and naming the repair — the same request again, which is a
@@ -3663,8 +3641,7 @@ async fn metadata_patch_refusal<R: JobsRepository + 'static, B: EventBus + 'stat
 ) -> Option<Response> {
     let job_id = old.job_id;
     let step_id = old.id;
-    // `authority_role` is immutable across writes, same rule as the
-    // PUT: the persisted value wins, so a body can neither raise nor
+    // `authority_role` is immutable across writes: the persisted value wins, so a body can neither raise nor
     // lower the required sign-off authority — nor shed it with null.
     patch.remove("authority_role");
 
@@ -3688,8 +3665,7 @@ async fn metadata_patch_refusal<R: JobsRepository + 'static, B: EventBus + 'stat
         }
         serde_json::Value::Object(md)
     };
-    // `human_only` is the protocol's, same rule as the PUT (adac8fa4):
-    // deleting it here with `null`, or flipping it, and then PUTting the
+    // `human_only` is the protocol's (adac8fa4): deleting it here with `null`, or flipping it, and then PUTting the
     // status alone was the second road round the completion check.
     if crate::human_only::declaration_changed(&old.metadata, &merged_view) {
         return Some(
@@ -3708,8 +3684,8 @@ async fn metadata_patch_refusal<R: JobsRepository + 'static, B: EventBus + 'stat
     // fields here and then PUT the status (e39a9d2a), and the PUT's
     // completion check refuses only the flip — so an agent completing a
     // person's step landed its fields and was refused the status, and
-    // the record kept a write the step reserves for a person. The same
-    // person check as the PUT, on the actor that SIGNED this write, over
+    // the record kept a write the step reserves for a person. The
+    // person check, on the actor that SIGNED this write, over
     // every key it would change that is not context for the person
     // (`human_only::record_keys_changed` holds the rule and its why).
     // Open steps only: a terminal row is the adapter's refusal below.
@@ -4810,6 +4786,9 @@ pub(super) struct ClaimQuery {
     /// assignment marker records both. Absent, blank, or the caller's
     /// own id: an ordinary claim for oneself.
     claimed_for: Option<String>,
+    /// An explicit recovery choice on a named claim (design 11c82c25).
+    /// Omission leaves existing clients on the legacy route during rollout.
+    recovery_intent: Option<String>,
 }
 
 impl ClaimQuery {
@@ -4817,6 +4796,7 @@ impl ClaimQuery {
         Self {
             station: Some(station),
             claimed_for: None,
+            recovery_intent: None,
         }
     }
 }
@@ -4829,6 +4809,34 @@ pub(super) async fn claim_step<R: JobsRepository + 'static, B: EventBus + 'stati
     query: axum::extract::Query<ClaimQuery>,
 ) -> Response {
     claim_step_with_selection(state, path, user, caller, query, None).await
+}
+
+/// An authenticated self-claim with a deliberate resume choice (11c82c25).
+/// The route binds the choice before the existing claim door judges policy,
+/// the recovery window, and the transaction. No query can change the choice
+/// or name a different claimant.
+pub(super) async fn claim_step_resuming_recovery<
+    R: JobsRepository + 'static,
+    B: EventBus + 'static,
+>(
+    state: State<Arc<JobsApiState<R, B>>>,
+    path: Path<(String, String)>,
+    user: CurrentUser,
+    caller: Option<axum::Extension<crate::field_writer::CredentialedCaller>>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+) -> Response {
+    if query.is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "explicit recovery resumption takes no query parameters",
+        )
+            .into_response();
+    }
+    let query = ClaimQuery {
+        recovery_intent: Some(crate::recovery_hold::RESUME_RECOVERY_WIRE.to_owned()),
+        ..ClaimQuery::default()
+    };
+    claim_step_with_selection(state, path, user, caller, axum::extract::Query(query), None).await
 }
 
 /// The tree station `step`'s claim stands at, for the claim fact to
@@ -5733,6 +5741,13 @@ pub(super) async fn claim_step_with_selection<
         return refused;
     }
 
+    let requested_recovery_intent = q.recovery_intent.map(serde_json::Value::String);
+    let recovery_intent =
+        match crate::recovery_hold::claim_intent(requested_recovery_intent.as_ref()) {
+            Ok(intent) => intent,
+            Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+        };
+
     // THE BUDGET GATE (design c87fb59b car 3, backlog cb78818d). A step
     // with an agent block names what one run of it may spend
     // (`agent_budget_usd`, car 1's projection); an agent claiming it
@@ -5828,6 +5843,8 @@ pub(super) async fn claim_step_with_selection<
     if crate::agent_runs::claim_changes_holder(old.assignee_id.as_deref(), &holder, aliases) {
         claimed.metadata = crate::agent_runs::without_edge(&claimed.metadata);
     }
+    // A claimed step is no longer held for resources (44e1e770 C3).
+    claimed.metadata = crate::held_for_resources::without(&claimed.metadata);
     // A step declaring before-claim records is closed to them from its
     // first claim on (re-review 211cbae4 B1): both adapters write the
     // same mark in the CAS, and the event carries it so the log does.
@@ -5857,11 +5874,13 @@ pub(super) async fn claim_step_with_selection<
         Ok(actor) => actor.executor_kind(),
         Err(never) => match never {},
     };
-    let mut claim_fact = stamp.event(
-        events::STEP_UPDATED,
-        events::claim_fact_payload(&claimed, crate::recovery_hold::ClaimIntent::Ordinary)
-            .unwrap_or_default(),
-    );
+    let claim_payload = match events::claim_fact_payload(&claimed, recovery_intent) {
+        Ok(payload) => payload,
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+        }
+    };
+    let mut claim_fact = stamp.event(events::STEP_UPDATED, claim_payload);
     if let Some(body) = claim_fact.payload.as_object_mut() {
         body.insert(
             events::EXECUTOR_KIND_KEY.into(),
@@ -5896,6 +5915,17 @@ pub(super) async fn claim_step_with_selection<
     // boundary; this preflight cannot authorize a claim on its own.
     if let Some(job) = parent_job.as_ref()
         && let Err(error) = crate::qualified_slice::admit(job, &old, pinned_row)
+    {
+        return (StatusCode::CONFLICT, error.to_string()).into_response();
+    }
+    // Avoid reserving calendar time for a known named-claim refusal,
+    // including a request that omitted intent. The typed transaction
+    // judges the stored parent again under its locks. Station selection
+    // has its own recovery checks and its existing explicit check here.
+    if (selection.is_none() || requested_recovery_intent.is_some())
+        && let Some(job) = parent_job.as_ref()
+        && let Err(error) =
+            crate::recovery_hold::admit_claim(&job.metadata, stamp.timestamp, recovery_intent)
     {
         return (StatusCode::CONFLICT, error.to_string()).into_response();
     }
@@ -6123,7 +6153,14 @@ pub(super) async fn claim_step_with_selection<
     }
     let claimed_row = state
         .jobs
-        .claim_step_displacing_at(&step_id, &holder, &displaceable, &stamp, &claim_events)
+        .claim_step_displacing_with_intent_at(
+            &step_id,
+            &holder,
+            &displaceable,
+            Some(recovery_intent),
+            &stamp,
+            &claim_events,
+        )
         .await;
     settle_start_hold(
         &state,
@@ -6152,6 +6189,10 @@ pub(super) async fn claim_step_with_selection<
             // not in a worker's scheduling timeout.
             if let Some(why) = reason.sentence() {
                 body["why"] = serde_json::json!(why);
+            }
+            // What the asker records on the job's own step (44e1e770 C3).
+            if let Some(need) = crate::held_for_resources::need(&reason) {
+                body[crate::held_for_resources::KEY] = need;
             }
             if reason.reason == crate::flow_resources::CAPACITY_EXHAUSTED {
                 body["queued"] =
@@ -6186,6 +6227,9 @@ pub(super) async fn claim_step_with_selection<
         }
         Err(crate::port::JobsError::SelectionConflict(reason)) => {
             (StatusCode::CONFLICT, reason).into_response()
+        }
+        Err(error @ crate::port::JobsError::RecoveryHold(_)) => {
+            (StatusCode::CONFLICT, error.to_string()).into_response()
         }
         // A claim whose record would pass the packet budget, or a refusal
         // the bus could never carry (review 7f932036 P2): nothing was

@@ -428,6 +428,84 @@ class Retention(unittest.TestCase):
             self.assertEqual(report["state"], "mismatch")
             self.assertIn("member", report["reason"])
 
+    def test_reconcile_names_the_invalid_manifest_member_and_cause(self):
+        with tempfile.TemporaryDirectory(prefix="boss-observation-copy-") as temporary:
+            root, archive, source = self.fixture(temporary)
+            transaction = "1c" * 16
+            identity = self.module.snapshot(root, NAME)
+            receipt = self.module.archive_copy(root, archive, (identity,), transaction)
+            manifest = Path(receipt["manifest"])
+            payload = json.loads(manifest.read_text())
+            incomplete = dict(identity)
+            del incomplete["ctime_ns"]
+            self.assertEqual(self.module.reconcile(archive, transaction)["state"], "complete")
+            cases = (
+                ([7], "0 is not an object"),
+                ([identity, 7], "1 is not an object"),
+                ([dict(identity, name=7)], "0 name is not a string"),
+                ([dict(identity, name="unrelated.log")], "0 name is outside the observation family"),
+                ([dict(identity, sha256=7)], "0 sha256 is not 64 lowercase hex"),
+                ([dict(identity, sha256="A" * 64)], "0 sha256 is not 64 lowercase hex"),
+                ([dict(identity, inode=-1)], "0 field inode is negative"),
+                ([dict(identity, size=float(identity["size"]))],
+                 "0 field size is missing or not an integer"),
+                ([dict(identity, mtime_ns=True)], "0 field mtime_ns is missing or not an integer"),
+                ([incomplete], "0 field ctime_ns is missing or not an integer"),
+                ([dict(identity, mode=10**400)], "0 mode exceeds 0o7777"),
+                ([dict(identity, mode=0o644)], "0 mode 0o644 is not private"),
+            )
+            for index, (members, reason) in enumerate(cases):
+                with self.subTest(case=index, reason=reason):
+                    # Preserve the partial hard link and all archive bytes.
+                    manifest.write_text(json.dumps(dict(payload, members=members)))
+                    before = self.listing(archive)
+                    report = self.module.reconcile(archive, transaction)
+                    self.assertEqual(report["state"], "mismatch", report)
+                    self.assertEqual(report["reason"], f"manifest member {reason}")
+                    self.assertEqual(self.listing(archive), before)
+
+    def test_reconcile_rejects_a_duplicate_literal_member_even_when_both_digests_match(self):
+        with tempfile.TemporaryDirectory(prefix="boss-observation-copy-") as temporary:
+            root, archive, source = self.fixture(temporary)
+            transaction = "2c" * 16
+            identity = self.module.snapshot(root, NAME)
+            receipt = self.module.archive_copy(root, archive, (identity,), transaction)
+            path, manifest = Path(receipt["archive"]), Path(receipt["manifest"])
+            with tarfile.open(path, "r:gz") as saved:
+                member = saved.getmember(NAME)
+            with tarfile.open(path, "w:gz") as saved:
+                for _ in range(2):
+                    with source.open("rb") as content:
+                        saved.addfile(member, content)
+            payload = json.loads(manifest.read_text())
+            payload["members"].append(identity)
+            payload["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+            manifest.write_text(json.dumps(payload))
+            before = self.listing(archive)
+            report = self.module.reconcile(archive, transaction)
+            self.assertEqual(report["state"], "mismatch", report)
+            self.assertIn("duplicate member", report["reason"])
+            self.assertEqual(self.listing(archive), before)
+
+    def test_reconcile_applies_the_copy_payload_bound_excluding_tar_overhead(self):
+        with tempfile.TemporaryDirectory(prefix="boss-observation-copy-") as temporary:
+            root, archive, source = self.fixture(temporary)
+            other = root / OTHER
+            other.write_bytes(source.read_bytes())
+            other.chmod(0o600)
+            transaction = "3c" * 16
+            members = tuple(self.module.snapshot(root, name) for name in (NAME, OTHER))
+            logical_bytes = sum(member["size"] for member in members)
+            self.module.archive_copy(root, archive, members, transaction)
+            with patch.object(self.module, "MAX_BYTES", logical_bytes):
+                self.assertEqual(self.module.reconcile(archive, transaction)["state"], "complete")
+            before = self.listing(archive)
+            with patch.object(self.module, "MAX_BYTES", logical_bytes - 1):
+                report = self.module.reconcile(archive, transaction)
+            self.assertEqual(report["state"], "mismatch", report)
+            self.assertIn("aggregate byte bound", report["reason"])
+            self.assertEqual(self.listing(archive), before)
+
     def test_reconcile_reports_mismatch_when_a_partial_is_not_its_published_inode(self):
         with tempfile.TemporaryDirectory(prefix="boss-observation-copy-") as temporary:
             root, archive, source = self.fixture(temporary)

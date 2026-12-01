@@ -10,10 +10,11 @@ use serde::{Deserialize, Serialize};
 
 use boss_classes_client::ClassesClient;
 use boss_core::primitives::ClassRef;
-use boss_policy_client::CurrentUser;
+use boss_policy_client::{CurrentUser, controls};
 
 use super::InventoryApiState;
 use crate::port::InventoryRepository;
+use crate::procurement::signer::{Claimed, signed_write};
 use crate::types::{BillLine, VendorInvoice, VendorInvoiceStatus};
 
 pub(super) async fn ap_aging<R: InventoryRepository + 'static>(
@@ -116,8 +117,19 @@ async fn check_vi_status(
 pub(super) async fn upsert_vendor_invoice<R: InventoryRepository + 'static>(
     State(state): State<Arc<InventoryApiState<R>>>,
     CurrentUser(user): CurrentUser,
-    Json(invoice): Json<VendorInvoice>,
+    Claimed(invoice, claims): Claimed<VendorInvoice>,
 ) -> Response {
+    let signer = match signed_write(
+        state.policy.as_ref(),
+        &user,
+        controls::CREATE_PURCHASE_ORDER,
+        &claims,
+    )
+    .await
+    {
+        Ok(signer) => signer,
+        Err(refused) => return refused,
+    };
     // Optional-skip: only a *present* discrepancy_kind is validated.
     // A clean match (None) passes straight through.
     if let Some(kind) = &invoice.discrepancy_kind
@@ -135,7 +147,7 @@ pub(super) async fn upsert_vendor_invoice<R: InventoryRepository + 'static>(
     // Outbox phase 2: the full-row UPSERTED event + the approved/paid
     // transition events record inside the repository transaction
     // (transitions gated on their fact actually inserting).
-    let stamp = super::event_stamp(&state, &user).await;
+    let stamp = super::event_stamp(&state, signer).await;
     match state
         .inventory
         .upsert_vendor_invoice_at(&invoice, stamp.timestamp, &stamp)
@@ -174,8 +186,19 @@ pub(super) async fn create_vendor_invoice_from_po<R: InventoryRepository + 'stat
     State(state): State<Arc<InventoryApiState<R>>>,
     CurrentUser(user): CurrentUser,
     axum::extract::Path(po_id): axum::extract::Path<String>,
-    Json(req): Json<FromPoRequest>,
+    Claimed(req, claims): Claimed<FromPoRequest>,
 ) -> Response {
+    let signer = match signed_write(
+        state.policy.as_ref(),
+        &user,
+        controls::CREATE_PURCHASE_ORDER,
+        &claims,
+    )
+    .await
+    {
+        Ok(signer) => signer,
+        Err(refused) => return refused,
+    };
     let id = format!("vi-{po_id}");
     // Guard: the vendor's post must never DOWNGRADE an invoice the human
     // bill-approval step already advanced (to approved/paid). If a row for
@@ -248,7 +271,7 @@ pub(super) async fn create_vendor_invoice_from_po<R: InventoryRepository + 'stat
     // Received state → the repository records only the full-row
     // UPSERTED event in-tx (no approved/paid transition yet; that's
     // the human step).
-    let stamp = super::event_stamp(&state, &user).await;
+    let stamp = super::event_stamp(&state, signer).await;
     match state
         .inventory
         .upsert_vendor_invoice_at(&invoice, stamp.timestamp, &stamp)
@@ -280,8 +303,19 @@ pub(super) struct BatchPayResponse {
 pub(super) async fn batch_pay_vendor_invoices<R: InventoryRepository + 'static>(
     State(state): State<Arc<InventoryApiState<R>>>,
     CurrentUser(user): CurrentUser,
-    Json(req): Json<BatchPayRequest>,
+    Claimed(req, claims): Claimed<BatchPayRequest>,
 ) -> Response {
+    let signer = match signed_write(
+        state.policy.as_ref(),
+        &user,
+        controls::UPDATE_PURCHASE_ORDER,
+        &claims,
+    )
+    .await
+    {
+        Ok(signer) => signer,
+        Err(refused) => return refused,
+    };
     let limit = req.max_count.unwrap_or(500).clamp(1, 5000);
     let approved = match state
         .inventory
@@ -297,7 +331,7 @@ pub(super) async fn batch_pay_vendor_invoices<R: InventoryRepository + 'static>(
     // + PAID transition (drives the finance.bill.paid ledger
     // projection; payload identical to the old inline shape via
     // `bill_paid_payload`) record inside that upsert's transaction.
-    let stamp = super::event_stamp(&state, &user).await;
+    let stamp = super::event_stamp(&state, signer).await;
     let mut paid_ids = Vec::with_capacity(approved.len());
     let mut total: i64 = 0;
     for mut invoice in approved {

@@ -30,6 +30,7 @@ use crate::step_registry::StepRegistry;
 mod borders;
 mod census;
 mod claims_console;
+mod externalise;
 mod file_an_ops_request;
 mod file_the_request;
 mod flights;
@@ -37,6 +38,7 @@ mod jobs;
 mod kinds;
 mod lease_sweep;
 mod moves;
+mod operating_rules;
 mod plugins;
 mod pools;
 mod presence;
@@ -48,6 +50,8 @@ mod release;
 mod routes;
 mod rule_firings;
 mod sensor_regions;
+#[path = "operating_rule_show.rs"]
+mod show_operating_rule;
 mod signer;
 mod sim_clock;
 mod stations;
@@ -395,8 +399,8 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
         )
         .route("/api/jobs/live", get(jobs_live::<R, B>))
         // Per kind: packets ever, open by version, newest terminal —
-        // scoped to the caller, unlike the public window above
-        // (backlogs 112c0535, 5eacf6db; 9274e151).
+        // scoped to the caller, and never a stranger's to read
+        // (backlogs 112c0535, 5eacf6db).
         .route("/api/jobs/kinds", get(jobs_kinds::<R, B>))
         .route("/api/jobs/sim-clock/pause", post(sim_clock_pause::<R, B>))
         .route("/api/jobs/sim-clock/resume", post(sim_clock_resume::<R, B>))
@@ -479,6 +483,14 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
         .route(
             "/api/jobs/{id}/convert",
             get(preview_convert_job::<R, B>).post(convert_job::<R, B>),
+        )
+        // The evidence repair door: what a packet past its budget can
+        // move to the file store (GET), and the move (POST) (backlog
+        // 4f8783fb, `crate::externalise`).
+        .route(
+            "/api/jobs/{id}/externalise",
+            get(externalise::survey_externalisation::<R, B>)
+                .post(externalise::externalise_job::<R, B>),
         )
         // Release a car held for its review, on that review's verdict —
         // the one door `boss release --review` and the yard's Release
@@ -595,6 +607,24 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
             post(pools::publish_pool::<R, B>),
         )
         .route("/api/pools/{name}/retire", post(pools::retire_pool::<R, B>))
+        .route(
+            "/api/rules/_validate",
+            post(operating_rules::validate_operating_rule::<R, B>).layer(
+                axum::extract::DefaultBodyLimit::max(operating_rules::MAX_BODY_BYTES),
+            ),
+        )
+        .route(
+            "/api/rules/{name}/publish",
+            post(operating_rules::publish_operating_rule::<R, B>).layer(
+                axum::extract::DefaultBodyLimit::max(operating_rules::MAX_BODY_BYTES),
+            ),
+        )
+        .route(
+            "/api/rules/{name}/revert",
+            post(operating_rules::revert_operating_rule::<R, B>).layer(
+                axum::extract::DefaultBodyLimit::max(operating_rules::MAX_BODY_BYTES),
+            ),
+        )
         .route("/api/jobs/{id}/steps", get(list_steps::<R, B>))
         .route("/api/jobs/{id}/steps", post(add_step::<R, B>))
         .route("/api/jobs/{id}/steps/{step_id}", put(update_step::<R, B>))
@@ -644,6 +674,10 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
             post(claim_step::<R, B>),
         )
         .route(
+            "/api/jobs/{id}/steps/{step_id}/claim/resume-recovery",
+            post(claim_step_resuming_recovery::<R, B>),
+        )
+        .route(
             "/api/jobs/{id}/steps/{step_id}/resource-identity",
             post(bind_step_resource_identity::<R, B>),
         )
@@ -691,6 +725,7 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
         // the publish judge's rule, read ahead of it (backlog 5af64799).
         .route("/api/workflows/{kind}/passkey", get(kind_passkey::<R, B>))
         .route("/api/workflows/{kind}/retire", post(retire_kind::<R, B>))
+        .route("/api/rules/{name}", get(show_operating_rule::show::<R, B>))
         // Step UX plugin registry — see docs/architecture-decisions.md
         // §Step UX & frontend
         .route("/api/jobs/job-edges", get(list_job_edges))

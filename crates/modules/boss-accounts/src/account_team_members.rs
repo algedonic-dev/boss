@@ -39,6 +39,7 @@ use axum::{Json, Router};
 use boss_classes_client::ClassesClient;
 use boss_core::primitives::ClassRef;
 use boss_core::publisher::DomainPublisher;
+use boss_policy_client::{CurrentUser, PolicyClient, controls};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -46,6 +47,8 @@ use uuid::Uuid;
 
 use crate::account_notes::{AccountNoteKind, AccountNotePostedEvent, upsert_note};
 use crate::events::{ACCOUNT_NOTE_POSTED, ACCOUNT_TEAM_ASSIGNED, ACCOUNT_TEAM_UNASSIGNED};
+use crate::gate::read_accounts;
+use crate::signer::{Claimed, Claims, signed_write};
 
 /// Payload shape for `ACCOUNT_TEAM_ASSIGNED`. Pinned by the
 /// rebuilder; renaming fields requires a versioned event family
@@ -95,18 +98,6 @@ pub struct AssignAccountTeamRequest {
     pub role: String,
     #[serde(default)]
     pub notes: Option<String>,
-    /// Employee initiating the assignment. Used as `actor_id` on
-    /// the auto-posted account_notes row so the audit trail shows
-    /// who made the change. No session auth yet, same pattern as
-    /// `AssetEvent.actor_id` — frontend fills this in.
-    pub actor_id: String,
-}
-
-/// Query string for `DELETE /api/people/accounts/{id}/account-team/{role}`.
-/// Same rationale as the POST `actor_id`.
-#[derive(Debug, Clone, Deserialize)]
-pub struct UnassignQuery {
-    pub actor_id: String,
 }
 
 #[derive(Clone)]
@@ -125,6 +116,10 @@ pub struct AccountTeamState {
     /// member_attribute='account_team_role')`. `None` skips
     /// validation (tests + the in-memory adapter path).
     pub classes: Option<Arc<dyn ClassesClient>>,
+    /// What every door asks (the reads, backlog cda177ef; the writes,
+    /// 00c4d687). Not optional: a door that runs without a policy client
+    /// answers its caller unasked, which is the defect this field closes.
+    pub policy: Arc<dyn PolicyClient>,
 }
 
 pub fn account_team_router(
@@ -132,12 +127,14 @@ pub fn account_team_router(
     publisher: Option<DomainPublisher>,
     clock: std::sync::Arc<dyn boss_clock_client::ClockClient>,
     classes: Option<Arc<dyn ClassesClient>>,
+    policy: Arc<dyn PolicyClient>,
 ) -> Router {
     let state = AccountTeamState {
         pool: Arc::new(pool),
         publisher,
         clock,
         classes,
+        policy,
     };
     Router::new()
         .route(
@@ -197,9 +194,20 @@ pub(crate) async fn validate_role(
 
 async fn batch_assign_account_team(
     State(state): State<AccountTeamState>,
-    _headers: axum::http::HeaderMap,
-    Json(items): Json<Vec<BatchAccountTeamItem>>,
+    CurrentUser(user): CurrentUser,
+    Claimed(items, claims): Claimed<Vec<BatchAccountTeamItem>>,
 ) -> Response {
+    let signer = match signed_write(
+        state.policy.as_ref(),
+        &user,
+        controls::UPDATE_ACCOUNT,
+        &claims,
+    )
+    .await
+    {
+        Ok(signer) => signer,
+        Err(refused) => return refused,
+    };
     let now = boss_clock_client::now_from(&state.clock).await;
     let assigned_on = now.date_naive();
     let mut inserted = 0usize;
@@ -224,7 +232,7 @@ async fn batch_assign_account_team(
         };
         // Stamp minted before the row write: created_at and the
         // event's timestamp must be ONE instant or replay diverges.
-        let stamp = crate::events::event_stamp(&state.publisher).await;
+        let stamp = crate::events::event_stamp(&state.publisher, &signer).await;
         if let Err(e) = upsert_team_member(&mut *tx, &evt, stamp.timestamp).await {
             return (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response();
         }
@@ -286,8 +294,12 @@ where
 
 async fn list_account_team(
     State(state): State<AccountTeamState>,
+    CurrentUser(user): CurrentUser,
     Path(account_id): Path<String>,
 ) -> Response {
+    if let Err(refused) = read_accounts(state.policy.as_ref(), &user).await {
+        return refused;
+    }
     let rows: Result<Vec<AccountTeamMemberAssignment>, _> = sqlx::query_as(
         "SELECT id, account_id, employee_id, role, assigned_on, notes, created_at \
          FROM account_team_members \
@@ -306,10 +318,21 @@ async fn list_account_team(
 
 async fn assign_account_team(
     State(state): State<AccountTeamState>,
+    CurrentUser(user): CurrentUser,
     Path(account_id): Path<String>,
-    _headers: axum::http::HeaderMap,
-    Json(req): Json<AssignAccountTeamRequest>,
+    Claimed(req, claims): Claimed<AssignAccountTeamRequest>,
 ) -> Response {
+    let signer = match signed_write(
+        state.policy.as_ref(),
+        &user,
+        controls::UPDATE_ACCOUNT,
+        &claims,
+    )
+    .await
+    {
+        Ok(signer) => signer,
+        Err(refused) => return refused,
+    };
     if let Err(e) = validate_role(state.classes.as_ref(), &req.role).await {
         return (StatusCode::UNPROCESSABLE_ENTITY, e).into_response();
     }
@@ -347,7 +370,7 @@ async fn assign_account_team(
     // Stamp minted before the row writes: created_at on both rows
     // and the events' timestamps must be ONE instant or replay
     // diverges.
-    let stamp = crate::events::event_stamp(&state.publisher).await;
+    let stamp = crate::events::event_stamp(&state.publisher, &signer).await;
 
     // UPSERT on (account_id, role) so a re-assign cleanly replaces
     // the prior CS without an explicit DELETE round-trip.
@@ -372,7 +395,7 @@ async fn assign_account_team(
     let note_evt = AccountNotePostedEvent {
         id: format!("cn-{}", Uuid::new_v4().simple()),
         account_id: account_id.clone(),
-        actor_id: req.actor_id.clone(),
+        actor_id: signer.to_string(),
         kind: AccountNoteKind::new("interaction"),
         body,
         occurred_at: now,
@@ -413,10 +436,21 @@ async fn assign_account_team(
 
 async fn unassign_account_team(
     State(state): State<AccountTeamState>,
+    CurrentUser(user): CurrentUser,
     Path((account_id, role)): Path<(String, String)>,
-    _headers: axum::http::HeaderMap,
-    axum::extract::Query(query): axum::extract::Query<UnassignQuery>,
+    claims: Claims,
 ) -> Response {
+    let signer = match signed_write(
+        state.policy.as_ref(),
+        &user,
+        controls::UPDATE_ACCOUNT,
+        &claims,
+    )
+    .await
+    {
+        Ok(signer) => signer,
+        Err(refused) => return refused,
+    };
     if let Err(e) = validate_role(state.classes.as_ref(), &role).await {
         return (
             StatusCode::BAD_REQUEST,
@@ -456,14 +490,14 @@ async fn unassign_account_team(
     let note_evt = AccountNotePostedEvent {
         id: format!("cn-{}", Uuid::new_v4().simple()),
         account_id: account_id.clone(),
-        actor_id: query.actor_id.clone(),
+        actor_id: signer.to_string(),
         kind: AccountNoteKind::new("interaction"),
         body,
         occurred_at: now,
     };
     // Stamp minted before the note insert: created_at and the
     // events' timestamps must be ONE instant or replay diverges.
-    let stamp = crate::events::event_stamp(&state.publisher).await;
+    let stamp = crate::events::event_stamp(&state.publisher, &signer).await;
     if let Err(e) = upsert_note(&mut *tx, &note_evt, stamp.timestamp).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
     }
@@ -507,13 +541,11 @@ mod tests {
     fn assign_request_deserializes() {
         let json = r#"{
             "employee_id":"emp-007",
-            "role":"customer-success",
-            "actor_id":"emp-001"
+            "role":"customer-success"
         }"#;
         let req: AssignAccountTeamRequest = serde_json::from_str(json).unwrap();
         assert_eq!(req.employee_id, "emp-007");
         assert_eq!(req.role, "customer-success");
-        assert_eq!(req.actor_id, "emp-001");
         assert!(req.notes.is_none());
     }
 
@@ -522,25 +554,12 @@ mod tests {
         let json = r#"{
             "employee_id":"emp-007",
             "role":"customer-success",
-            "notes":"Took over from emp-003 after team reshuffle",
-            "actor_id":"emp-001"
+            "notes":"Took over from emp-003 after team reshuffle"
         }"#;
         let req: AssignAccountTeamRequest = serde_json::from_str(json).unwrap();
         assert_eq!(
             req.notes.as_deref(),
             Some("Took over from emp-003 after team reshuffle")
-        );
-    }
-
-    #[test]
-    fn assign_request_missing_actor_id_fails() {
-        // actor_id is mandatory because every team change needs an
-        // identifiable initiator for the auto-posted audit note.
-        let json = r#"{"employee_id":"emp-007","role":"customer-success"}"#;
-        let result: Result<AssignAccountTeamRequest, _> = serde_json::from_str(json);
-        assert!(
-            result.is_err(),
-            "missing actor_id should be rejected at the type layer"
         );
     }
 

@@ -21,12 +21,17 @@
 //! - 0 — projection matches replay byte-for-byte
 //! - 1 — divergence found (details on stderr)
 //! - 2 — operational error (DB unreachable, etc.)
+//! - 3 — nothing was compared, which is not a match
+//!
+//! Every locked period is named with what was compared of it: its facts
+//! with the log (`--deep`), its entries with the checksum the lock
+//! recorded, and that its entries were not re-posted.
 
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use boss_ledger::config::LedgerApiConfig;
-use boss_ledger::replay_check::{self, Divergence, FactDivergence};
+use boss_ledger::replay_check::{self, Divergence, FactDivergence, LockedPeriodCheck};
 use clap::Parser;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -174,15 +179,21 @@ async fn run_shallow(pool: &PgPool, max_print: usize) -> Result<()> {
         "replay-check complete"
     );
 
+    report_locked_periods(&report.locked_periods, max_print);
     if report.is_ok() {
         info!("OK — projection matches replay 1:1");
         return Ok(());
     }
+    if report.compared_nothing() {
+        exit_compared_nothing();
+    }
 
-    eprintln!(
-        "DIVERGENCE: {} entries differ between live and replay",
-        report.divergences.len()
-    );
+    if !report.divergences.is_empty() {
+        eprintln!(
+            "DIVERGENCE: {} entries differ between live and replay",
+            report.divergences.len()
+        );
+    }
     for (i, d) in report.divergences.iter().take(max_print).enumerate() {
         eprintln!("--- divergence {} ---", i + 1);
         print_entry_divergence(d);
@@ -221,11 +232,26 @@ async fn run_deep(pool: &PgPool, max_print: usize) -> Result<()> {
         "deep replay-check complete"
     );
 
+    report_locked_periods(&report.locked_periods, max_print);
     if report.is_ok() {
         info!("OK — facts AND entries reconstruct 1:1 from audit_log");
         return Ok(());
     }
 
+    let bad_values = report
+        .rebuild_report
+        .unprojectable
+        .iter()
+        .filter(|u| !u.error.is_missing_field());
+    if report.rebuild_report.events_skipped_bad_value > 0 {
+        eprintln!(
+            "UNPROJECTABLE: {} events owe a fact and hold a value no rule can read",
+            report.rebuild_report.events_skipped_bad_value
+        );
+        for u in bad_values.take(max_print) {
+            eprintln!("  {u}");
+        }
+    }
     if !report.fact_divergences.is_empty() {
         eprintln!(
             "FACT DIVERGENCE: {} facts differ between live and rebuild",
@@ -246,8 +272,37 @@ async fn run_deep(pool: &PgPool, max_print: usize) -> Result<()> {
             print_entry_divergence(d);
         }
     }
+    if report.compared_nothing() {
+        exit_compared_nothing();
+    }
 
     std::process::exit(1);
+}
+
+/// One line for every locked period, ok or not: what was compared of it
+/// and what was not. The facts that should have posted and did not are
+/// named under it.
+fn report_locked_periods(periods: &[LockedPeriodCheck], max_print: usize) {
+    for p in periods {
+        if p.is_ok() {
+            info!("{p}");
+            continue;
+        }
+        eprintln!("LOCKED PERIOD: {p}");
+        for (kind, table, id) in p.unposted.iter().take(max_print) {
+            eprintln!("  no entry: kind={kind} src={table}/{id}");
+        }
+    }
+}
+
+/// Neither side held anything, so there is no verdict to record as OK
+/// (backlog 21f1f91b).
+fn exit_compared_nothing() -> ! {
+    eprintln!(
+        "NOTHING COMPARED: no fact, no entry and no locked period's checksum on either side; \
+         this run says nothing about the ledger and is not OK"
+    );
+    std::process::exit(3);
 }
 
 /// Render one entry-level divergence to stderr. Shared by both modes.

@@ -6,6 +6,8 @@ mod a_lint_delta_runs_only_the_named_lints_on_the_car_merged_with_main;
 mod a_lint_that_cannot_answer_refuses_the_gate;
 #[path = "../a_manifest_the_converge_ignores_is_refused.rs"]
 mod a_manifest_the_converge_ignores_is_refused;
+#[path = "../a_policy_that_needs_a_newer_cilium_is_not_applied_blind.rs"]
+mod a_policy_that_needs_a_newer_cilium_is_not_applied_blind;
 #[path = "../a_preflight_says_which_files_the_gate_will_not_read.rs"]
 mod a_preflight_says_which_files_the_gate_will_not_read;
 #[path = "../build_image_retry.rs"]

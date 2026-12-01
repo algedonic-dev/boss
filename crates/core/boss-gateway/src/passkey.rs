@@ -790,7 +790,7 @@ pub async fn assert_begin(
     // The step's CURRENT content is what the passkey will approve.
     let job_url = format!("{}/api/jobs/{job_id}", state.jobs_base);
     let job: Value = {
-        let user_json = sess.user_json();
+        let user_json = sess.user_json(now_epoch());
         // Read as the session, never as the gateway: the employee sees
         // only what their own scope lets them (18b9e09d).
         let resp = sign_as_session(state.http.get(job_url), user_json)

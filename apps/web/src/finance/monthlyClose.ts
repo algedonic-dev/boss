@@ -17,10 +17,12 @@ import {
   loadCashFlow,
   loadIncomeStatement,
   loadTrialBalance,
+  whyFailed,
   type BalanceSheet,
   type CashFlowStatement,
   type IncomeStatement,
   type StatementLine,
+  type StatementRead,
   type TrialBalanceResponse,
   type TrialBalanceRow,
 } from './ledger';
@@ -190,6 +192,12 @@ export type CloseResult = Readonly<{
   warnings: ReadonlyArray<string>;
 }>;
 
+/// The warning for a statement left out, with why where the read says.
+function leftOut(name: string, read: StatementRead<unknown>): string {
+  const why = whyFailed(read);
+  return why ? `${name} failed to load — ${why}` : `${name} failed to load`;
+}
+
 /// Fetch the four statements in parallel and bundle into a ZIP. Any
 /// report that errors out is omitted — the others still go in, with
 /// the README listing what's missing. Failing silently would be
@@ -208,14 +216,14 @@ export async function buildMonthlyClosePackage(
   const files: ZipFile[] = [];
   const warnings: string[] = [];
 
-  if (tb) files.push({ name: 'trial-balance.csv', content: trialBalanceCsv(tb) });
-  else warnings.push('trial-balance failed to load');
-  if (is) files.push({ name: 'income-statement.csv', content: incomeStatementCsv(is) });
-  else warnings.push('income-statement failed to load');
-  if (bs) files.push({ name: 'balance-sheet.csv', content: balanceSheetCsv(bs) });
-  else warnings.push('balance-sheet failed to load');
-  if (cf) files.push({ name: 'cash-flow.csv', content: cashFlowCsv(cf) });
-  else warnings.push('cash-flow failed to load');
+  if (tb?.kind === 'ready') files.push({ name: 'trial-balance.csv', content: trialBalanceCsv(tb.data) });
+  else warnings.push(leftOut('trial-balance', tb));
+  if (is?.kind === 'ready') files.push({ name: 'income-statement.csv', content: incomeStatementCsv(is.data) });
+  else warnings.push(leftOut('income-statement', is));
+  if (bs?.kind === 'ready') files.push({ name: 'balance-sheet.csv', content: balanceSheetCsv(bs.data) });
+  else warnings.push(leftOut('balance-sheet', bs));
+  if (cf?.kind === 'ready') files.push({ name: 'cash-flow.csv', content: cashFlowCsv(cf.data) });
+  else warnings.push(leftOut('cash-flow', cf));
 
   const readmeContent =
     readme(range) +

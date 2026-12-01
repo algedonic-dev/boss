@@ -652,6 +652,19 @@ struct StationToml {
     /// read by the same exact-amount rule as `allocation`.
     #[serde(default)]
     borrow_limit: std::collections::BTreeMap<String, crate::resources::Quantity>,
+    /// The constraint's bound on the work its feed holds at once, and the
+    /// constraints a station's work feeds (backlog 277df300); the seed
+    /// judges the names across the bundle before any publish
+    /// ([`crate::stations::validate_station_feeds`]).
+    #[serde(default)]
+    feed_limit: Option<i32>,
+    #[serde(default)]
+    feeds: Vec<String>,
+    /// The steps that record what crosses it (backlog 11fb5155); the seed
+    /// judges them against the workflow bundle before any publish
+    /// ([`crate::stations::validate_flow_mark_steps`]).
+    #[serde(default)]
+    flow: Option<crate::stations::StationFlowMarks>,
     /// The Design token code the station's rail draws, declared on the
     /// root and its departments and inherited below (design c4854fd4).
     #[serde(default)]
@@ -818,6 +831,9 @@ fn station_toml_to_spec(toml: StationToml, source: &str) -> Result<StationSpec, 
         capacity: toml.capacity,
         allocation: toml.allocation,
         borrow_limit: toml.borrow_limit,
+        feed_limit: toml.feed_limit,
+        feeds: toml.feeds,
+        flow: toml.flow,
         line: toml.line,
         placement: toml.placement,
         lens: toml.lens,

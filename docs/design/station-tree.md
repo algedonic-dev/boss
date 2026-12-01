@@ -9,8 +9,8 @@ deliberately arbitrary, and §8 says what keeps it cheap to change.
 
 Reconciled with main and the estate registry on 2026-11-06: host pools
 take the registry's ids (`GET /api/estate/nodes`: `boss-gcp`, `forge`,
-`cp-1`, `cp-2`, `cp-3`, `w-1`, `w-2`), and the gates seat 2, the `bays`
-of today's `gates` row. The proposal's `build-1` is `w-1` and its
+`cp-1`, `cp-2`, `cp-3`, `w-1`, `w-2`), and the gates seated 2, the `bays`
+of that day's `gates` row (3 since 2026-11-08; §3's table). The proposal's `build-1` is `w-1` and its
 `forge-1` is `forge` (`conductor_reading_20261106_2025Z`).
 
 ---
@@ -186,7 +186,7 @@ Owning capacity is an allocation; keeping the box is a mandate.
 
 | station | from | reserved | note |
 |---|---|---|---|
-| gates | host:w-1 | 2 seats × per-seat (measure); disk above the floor | |
+| gates | host:w-1 | as of 2026-12-01, 3 seats holding 13 vCPU; disk above the floor | `infra/platform/stations/gates.toml` decides: `capacity` and `allocation` (2 seats when this was decided, 3 since 2026-11-08) |
 | forge | host:forge | the services' footprint (measure) | the box is Operations' to keep |
 | engineering (floating, for ad hoc) | host:w-1 | the remainder after gates and observers | workspaces draw here first |
 | deploy | host:cp-1..3 | per converge (measure) | |
@@ -199,6 +199,19 @@ A child's reserved allocation is subtracted from its parent's floating
 capacity at seed. An ad hoc station draws floating capacity from its
 department first, then from the root's remaining slack, and the record
 names which one satisfied it (the console's "on root slack" edge).
+
+### A constraint's feed
+
+A constraint's row may declare a `feed_limit`, and the stations whose work
+enters its line declare `feeds` naming it (design 09bf454d as David amended
+it on 2026-12-01, backlog 277df300). The limit bounds the work in front of
+the constraint: the runs in progress at the stations that feed it plus its
+own depth. It is judged at the feeding station's claim, so units not drawn
+there go to the stations downstream. The limit is the constraint's rate
+times the feeding work's time, plus a small buffer, so the constraint is
+neither starved nor buried. Both fields are data on the rows.
+`GET /api/stations/load` serves the count and `boss orient` prints it
+(f8ae2894); as of 2026-12-01 no claim is refused by it (22d20e93). `infra/platform/stations/README.md` states the fields.
 
 ### Executors
 

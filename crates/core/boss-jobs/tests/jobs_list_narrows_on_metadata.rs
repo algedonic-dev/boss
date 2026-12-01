@@ -179,6 +179,60 @@ async fn seed(jobs: &InMemoryJobs) {
 }
 
 #[tokio::test]
+async fn company_outcome_filters_backlog_items_before_pagination() {
+    let (app, jobs) = app();
+    for job in [
+        packet(1, "backlog-item", "unclassified", serde_json::json!({})),
+        packet(
+            2,
+            "backlog-item",
+            "explicit upkeep",
+            serde_json::json!({"company_outcome": "upkeep", "lane": "fast"}),
+        ),
+        packet(
+            3,
+            "backlog-item",
+            "front door",
+            serde_json::json!({"company_outcome": "public-front-door"}),
+        ),
+        packet(
+            4,
+            "ship-a-change",
+            "a car",
+            serde_json::json!({"outcome": "merged"}),
+        ),
+    ] {
+        jobs.create_job(&job).await.expect("seed");
+    }
+
+    let first = list(&app, "company_outcome=upkeep&limit=1").await;
+    let second = list(&app, "company_outcome=upkeep&limit=1&offset=1").await;
+    assert_eq!(first["total"], 2);
+    assert_eq!(second["total"], 2);
+    let mut upkeep = [titles(&first), titles(&second)].concat();
+    upkeep.sort();
+    assert_eq!(upkeep, ["explicit upkeep", "unclassified"]);
+
+    let front_door = list(&app, "company_outcome=public-front-door").await;
+    assert_eq!(front_door["total"], 1);
+    assert_eq!(titles(&front_door), ["front door"]);
+    let fast_upkeep = list(
+        &app,
+        "company_outcome=upkeep&metadata=%7B%22lane%22%3A%22fast%22%7D",
+    )
+    .await;
+    assert_eq!(fast_upkeep["total"], 1);
+    assert_eq!(titles(&fast_upkeep), ["explicit upkeep"]);
+    let other_kind = list(&app, "company_outcome=upkeep&kind=ship-a-change").await;
+    assert_eq!(other_kind["total"], 0);
+    assert_eq!(list(&app, "status=open").await["total"], 4);
+    assert_eq!(list(&app, "company_outcome=none-here").await["total"], 0);
+    let (status, body) = get(&app, "company_outcome=").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("company_outcome"), "{body}");
+}
+
+#[tokio::test]
 async fn metadata_has_returns_only_packets_carrying_the_key() {
     let (app, jobs) = app();
     seed(&jobs).await;

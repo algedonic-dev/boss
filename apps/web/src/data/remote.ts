@@ -63,6 +63,20 @@ export async function fetchRemote<T>(
   }
 }
 
+/// `fetchRemote` for a page that makes several reads, where each failure
+/// must say which one it was. A refused status and a `bodyParser` refusal
+/// carry the url already; a dead network and a body that is not JSON
+/// arrive in the runtime's words, which name nothing (backlog aaeb02d6).
+export async function fetchNamed<T>(
+  url: string,
+  parse: (url: string, raw: unknown) => T,
+): Promise<Exclude<Remote<T>, { kind: 'loading' }>> {
+  const result = await fetchRemote(url, (raw) => parse(url, raw));
+  return result.kind === 'failed' && !result.error.includes(url)
+    ? { ...result, error: `${url}: ${result.error}` }
+    : result;
+}
+
 /// The verb a page puts before a failed read's error: "the load read
 /// failed: …" or "the load read was refused: …". One spelling, so the
 /// pages that say it cannot drift apart.

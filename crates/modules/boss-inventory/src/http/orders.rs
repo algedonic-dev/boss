@@ -8,10 +8,11 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
-use boss_policy_client::CurrentUser;
+use boss_policy_client::{CurrentUser, controls};
 
 use super::InventoryApiState;
 use crate::port::{InventoryError, InventoryRepository};
+use crate::procurement::signer::{Claimed, signed_write};
 use crate::types::{PoStatus, PurchaseOrder, PurchaseOrderLine};
 
 pub(super) async fn list_orders<R: InventoryRepository + 'static>(
@@ -64,8 +65,19 @@ fn default_currency_http() -> String {
 pub(super) async fn create_order<R: InventoryRepository + 'static>(
     State(state): State<Arc<InventoryApiState<R>>>,
     CurrentUser(user): CurrentUser,
-    Json(body): Json<CreateOrderRequest>,
+    Claimed(body, claims): Claimed<CreateOrderRequest>,
 ) -> Response {
+    let signer = match signed_write(
+        state.policy.as_ref(),
+        &user,
+        controls::CREATE_PURCHASE_ORDER,
+        &claims,
+    )
+    .await
+    {
+        Ok(signer) => signer,
+        Err(refused) => return refused,
+    };
     let po_id = format!(
         "PO-{}",
         uuid::Uuid::new_v4().as_simple().to_string()[..8].to_uppercase()
@@ -102,7 +114,7 @@ pub(super) async fn create_order<R: InventoryRepository + 'static>(
     }
     // Outbox phase 2: PO_UPSERTED records inside the repository
     // transaction (header + lines + identity + event, atomically).
-    let stamp = super::event_stamp(&state, &user).await;
+    let stamp = super::event_stamp(&state, signer).await;
     match state
         .inventory
         .create_purchase_order_at(&po, stamp.timestamp, &stamp)
@@ -120,13 +132,24 @@ pub(super) async fn create_order<R: InventoryRepository + 'static>(
 pub(super) async fn batch_create_orders<R: InventoryRepository + 'static>(
     State(state): State<Arc<InventoryApiState<R>>>,
     CurrentUser(user): CurrentUser,
-    Json(body): Json<Vec<PurchaseOrder>>,
+    Claimed(body, claims): Claimed<Vec<PurchaseOrder>>,
 ) -> Response {
+    let signer = match signed_write(
+        state.policy.as_ref(),
+        &user,
+        controls::CREATE_PURCHASE_ORDER,
+        &claims,
+    )
+    .await
+    {
+        Ok(signer) => signer,
+        Err(refused) => return refused,
+    };
     let mut inserted = 0usize;
     // Outbox phase 2: one stamp for the batch; PO_UPSERTED records
     // inside each repository transaction, and every row-touch column
     // binds the stamp's wall time so a rebuild reproduces it.
-    let stamp = super::event_stamp(&state, &user).await;
+    let stamp = super::event_stamp(&state, signer).await;
     for po in &body {
         let now = stamp.timestamp;
         // The closed enum used to reject unknown statuses at
@@ -209,7 +232,13 @@ pub(super) async fn update_order_status<R: InventoryRepository + 'static>(
     // Outbox phase 2: PO_UPSERTED (post-update row state, read back
     // in-tx) + the PO_STATUS_CHANGED marker record inside the
     // repository transaction.
-    let stamp = super::event_stamp(&state, &user).await;
+    // The one write here that asks no policy yet (`procurement::signer`
+    // says why), so the one that still records an unsigned call as the
+    // platform's.
+    let actor = user
+        .ambient_actor()
+        .unwrap_or_else(|| boss_core::actor::ActorId::Automation("platform".into()));
+    let stamp = super::event_stamp(&state, actor).await;
     match state
         .inventory
         .update_po_status(&id, &body.status, &stamp)

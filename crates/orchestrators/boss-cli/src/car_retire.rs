@@ -331,7 +331,7 @@ pub(crate) fn with_retired_head(mut marker: Value, head: Option<&str>) -> Value 
 /// PURE: one commit's match, as the evidence and the terminal print it.
 /// `replay_by` and `net_by` are who accepted each judgement, kept apart
 /// so one acceptance never reads as the other.
-fn match_line(c: &Carried, replay_by: Option<&str>, net_by: Option<&str>) -> String {
+pub(crate) fn match_line(c: &Carried, replay_by: Option<&str>, net_by: Option<&str>) -> String {
     match c {
         Carried::Identical { twin, carrier } => format!(
             "{} = {} (patch-id {})",
@@ -819,7 +819,7 @@ pub(crate) fn whole_tree(repo: &Path, main: &str, head: &str) -> Result<WholeTre
 }
 
 /// Fill each replay's differing files.
-fn with_differences(repo: &Path, judged: Vec<Carried>) -> Result<Vec<Carried>, String> {
+pub(crate) fn with_differences(repo: &Path, judged: Vec<Carried>) -> Result<Vec<Carried>, String> {
     judged
         .into_iter()
         .map(|c| match c {
@@ -851,7 +851,7 @@ pub(crate) fn forge_main(repo: &Path) -> Result<String> {
 /// The head of the car being retired: the forge's branch head when the
 /// branch is still there (every commit on it must be carried), else the
 /// head its receipt vouches for.
-fn twin_head(repo: &Path, twin: &Value, branch: &str) -> Result<String> {
+pub(crate) fn twin_head(repo: &Path, twin: &Value, branch: &str) -> Result<String> {
     let reference = format!("refs/heads/{branch}");
     let forge = git(repo, &["ls-remote", "origin", &reference])
         .ok()
@@ -1286,6 +1286,86 @@ pub(crate) async fn read_via(door: &dyn Door, id: &str) -> Result<Value> {
         .with_context(|| format!("car {id} read back empty"))
 }
 
+/// The judgement a retirement's hold clear carries: the release door's
+/// keys as `car_json` read them, with NO fold — the retirement's own
+/// unfold landed first, and any fold standing now is one it did not read
+/// (review 8d84d014 F2).
+pub(crate) fn held_as_judged(car_json: &Value) -> serde_json::Map<String, Value> {
+    let mut expect = boss_jobs::car_release::release_write_expectation(car_json);
+    expect.insert(boss_jobs::car_fold::FOLDED_INTO.into(), Value::Null);
+    expect
+}
+
+/// PURE: the judged write that puts back what a retirement took off
+/// `car_json`'s review step — the hold when `lifted`, and the fold its
+/// unfold ended — as `(review step, body, expect)`, or `None` when it took
+/// nothing. JUDGED on the step reading exactly as the retirement left it,
+/// so a fold or hold someone wrote since is never overwritten with this
+/// read's (review 8d84d014 F2: the first cut's put-back wrote the old fold
+/// unjudged and discarded its answer).
+pub(crate) fn put_back_write(
+    car_json: &Value,
+    w: &car_retire::RetireWrites,
+    lifted: bool,
+) -> Option<(String, Value, serde_json::Map<String, Value>)> {
+    let review_md = car::find_step(car_json, car::REVIEW_SLUG, car::REVIEW)
+        .and_then(|s| s.get("metadata"))
+        .unwrap_or(&Value::Null);
+    let as_read = |key: &str| review_md.get(key).cloned().unwrap_or(Value::Null);
+    let mut back = serde_json::Map::new();
+    let mut expect = serde_json::Map::new();
+    if lifted
+        && let Some(reason) = review_md.get("hold").and_then(Value::as_str)
+        && let Value::Object(hold) = crate::steps::hold_patch(review_md, reason)
+    {
+        back.extend(hold);
+        if let Value::Object(lift) = crate::steps::release_patch_body() {
+            for (key, left) in lift {
+                back.entry(key.clone()).or_insert_with(|| as_read(&key));
+                expect.insert(key, left);
+            }
+        }
+    }
+    if let Some(unfold) = &w.unfold
+        && let Value::Object(ended) = &unfold.body
+    {
+        for (key, left) in ended {
+            back.insert(key.clone(), as_read(key));
+            expect.insert(key.clone(), left.clone());
+        }
+    }
+    let review = w
+        .held_review
+        .clone()
+        .filter(|_| lifted)
+        .or_else(|| w.unfold.as_ref().map(|u| u.review_step.clone()))?;
+    (!back.is_empty()).then_some((review, Value::Object(back), expect))
+}
+
+/// Put back what the retirement took off, judged ([`put_back_write`]),
+/// and say what the record now holds — never "put back" unless it was.
+async fn put_back(
+    door: &dyn Door,
+    id: &str,
+    car_json: &Value,
+    w: &car_retire::RetireWrites,
+    lifted: bool,
+) -> String {
+    let Some((review, body, expect)) = put_back_write(car_json, w, lifted) else {
+        return "nothing was taken off its review step".into();
+    };
+    match patch_step_metadata_expecting(door, id, &review, body, &expect).await {
+        Ok(Judged::Written) => "what it took off the review step (hold, fold) was put back".into(),
+        Ok(Judged::Moved) => "what it took off the review step was NOT put back: the step \
+             changed since this retirement wrote it, and its new state stands — read the packet"
+            .into(),
+        Err(e) => format!(
+            "what it took off the review step was NOT put back: {e:#} — the car may stand \
+             unheld; hold it now (`boss hold`)"
+        ),
+    }
+}
+
 /// The writes, in `retire_writes`' order, then the read-back that is the
 /// only confirmation: a 204 is a claim, the closed packet is the fact.
 /// Shared with `boss prove --disproved` (08664157), whose writes are the
@@ -1320,15 +1400,74 @@ pub(crate) async fn apply_via(
     )
     .await
     .context("recording the evidence on the terminal")?;
-    let held = w.held_review.as_deref();
-    if let Some(review) = held {
-        door.send(
-            Method::PATCH,
-            &format!("/api/jobs/{id}/steps/{review}/metadata"),
-            Some(crate::steps::release_patch_body()),
+    // A folded car's hold is lifted by no release (design 2f75d67d Q1),
+    // so its retirement ends the fold first, on the record (6e6ab9ac) —
+    // ONLY the fold it read: the write is judged on that fold's keys, so a
+    // newer fold committed since is refused here and stands (review
+    // 8d84d014 F2).
+    if let Some(unfold) = &w.unfold {
+        match patch_step_metadata_expecting(
+            door,
+            id,
+            &unfold.review_step,
+            unfold.body.clone(),
+            &unfold.expect,
         )
         .await
-        .context("releasing the hold")?;
+        // An answer that never came is no proof the write did not commit
+        // (review ecb0a95f N3): say what is known, and where to read the rest.
+        .context(
+            "ending the car's fold before its hold comes off (the evidence on the terminal \
+             landed; the fold's end may have landed — read the packet)",
+        )? {
+            Judged::Written => {}
+            Judged::Moved => bail!(
+                "car {id}'s fold changed since it was read — undone, or a newer fold committed — \
+                 so this retirement did not end it and nothing but the evidence on the `{slug}` \
+                 terminal was written. Read the packet, then retire again (review 8d84d014 F2)."
+            ),
+        }
+    }
+    let held = w.held_review.as_deref();
+    if let Some(review) = held {
+        // Judged on the hold as read and on there being NO fold — the one
+        // just ended, or none — so a fold committed after the read keeps
+        // its hold (review 8d84d014 F2).
+        let expect = held_as_judged(car_json);
+        match patch_step_metadata_expecting(
+            door,
+            id,
+            review,
+            crate::steps::release_patch_body(),
+            &expect,
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "releasing the hold (the evidence on the terminal landed{}; the release may have \
+                 landed — read the packet)",
+                if w.unfold.is_some() {
+                    " and the fold it read was ended"
+                } else {
+                    ""
+                }
+            )
+        })? {
+            Judged::Written => {}
+            Judged::Moved => {
+                let back = put_back(door, id, car_json, w, false).await;
+                bail!(
+                    "car {id}'s hold or fold changed since it was read, so its hold was not \
+                     lifted. The evidence on the `{slug}` terminal landed{}; {back}. Read the \
+                     packet, then retire again.",
+                    if w.unfold.is_some() {
+                        " and the fold it read was ended"
+                    } else {
+                        ""
+                    }
+                );
+            }
+        }
     }
     if let Err(e) = door
         .send(
@@ -1340,20 +1479,8 @@ pub(crate) async fn apply_via(
     {
         // Put the brake back on: a released duplicate with no terminal
         // would board the next train and red it on an empty diff.
-        let review_md = car::find_step(car_json, car::REVIEW_SLUG, car::REVIEW)
-            .and_then(|s| s.get("metadata"))
-            .unwrap_or(&Value::Null);
-        if let (Some(review), Some(reason)) = (held, review_md.get("hold").and_then(Value::as_str))
-        {
-            let _ = door
-                .send(
-                    Method::PATCH,
-                    &format!("/api/jobs/{id}/steps/{review}/metadata"),
-                    Some(crate::steps::hold_patch(review_md, reason)),
-                )
-                .await;
-        }
-        return Err(e.context("setting the terminal's marker (the hold was put back)"));
+        let back = put_back(door, id, car_json, w, held.is_some()).await;
+        return Err(e.context(format!("setting the terminal's marker ({back})")));
     }
     // The marker readied the terminal; the dispatcher completes a ready
     // outcome on its own, so it may already be done. Complete it here
@@ -1439,6 +1566,63 @@ pub(crate) mod tests {
     }
 
     const DAVID: &str = "David Auld <d@x> 1790262633";
+
+    /// REVIEW 8d84d014 F2: what a retirement of a FOLDED, held car writes
+    /// to take its brake off, and to put it back, is judged. The hold
+    /// clear is judged on the hold as read and on NO fold, so a fold
+    /// committed after the read keeps its hold; the put-back restores the
+    /// hold and the fold it ended only while the review step reads as the
+    /// retirement left it, so a newer fold is never overwritten by this
+    /// read's.
+    #[test]
+    fn a_retirements_hold_clear_and_put_back_are_judged() {
+        use boss_jobs::car_fold::{FOLD_CLAIM, FOLD_EVIDENCE, FOLD_HEADS, FOLDED_INTO, UNFOLDED};
+        let carrier = "a4d3f84e-0000-4000-8000-000000000000";
+        let car = json!({
+            "id": "ade746a1-0000-4000-8000-000000000000", "status": "open",
+            "workflow_version": 2, "metadata": {"branch": "fix/x"},
+            "steps": [
+                {"id": "s-build", "spec_slug": "build", "title": car::BUILD,
+                 "status": "completed"},
+                {"id": "s-review", "spec_slug": "review", "title": car::REVIEW,
+                 "status": "ready", "metadata": {
+                    "hold": "folded into car a4d3f84e", FOLDED_INTO: carrier,
+                    FOLD_EVIDENCE: "1 commit(s) carried", FOLD_CLAIM: "t1",
+                    FOLD_HEADS: {"source": "s", "carrier": "h"}}},
+                {"id": "s-twin", "spec_slug": car_retire::LANDED_TWIN_SLUG,
+                 "title": car_retire::LANDED_TWIN, "status": "pending"},
+            ],
+        });
+        let w = car_retire::retire_writes(
+            &car,
+            &Retirement::CarriedBy {
+                by: carrier.into(),
+                evidence: "1 commit(s) carried by car a4d3f84e".into(),
+            },
+        )
+        .unwrap();
+        let unfold = w.unfold.clone().expect("the fold it read is ended, judged");
+        assert_eq!(unfold.expect[FOLDED_INTO], json!(carrier));
+        assert_eq!(unfold.expect[FOLD_CLAIM], json!("t1"));
+
+        let cleared = held_as_judged(&car);
+        assert_eq!(cleared["hold"], json!("folded into car a4d3f84e"));
+        assert_eq!(cleared[FOLDED_INTO], Value::Null, "{cleared:?}");
+
+        let (review, body, expect) = put_back_write(&car, &w, true).unwrap();
+        assert_eq!(review, "s-review");
+        assert_eq!(body["hold"], json!("folded into car a4d3f84e"));
+        assert_eq!(body[FOLDED_INTO], json!(carrier));
+        assert_eq!(body[FOLD_CLAIM], json!("t1"));
+        assert_eq!(body[UNFOLDED], Value::Null, "{body}");
+        for key in ["hold", FOLDED_INTO, FOLD_CLAIM, FOLD_EVIDENCE, FOLD_HEADS] {
+            assert_eq!(expect.get(key), Some(&Value::Null), "{key}: {expect:?}");
+        }
+        assert_eq!(expect[UNFOLDED], unfold.body[UNFOLDED]);
+        // Only the fold, when the hold was never lifted.
+        let (_, body, expect) = put_back_write(&car, &w, false).unwrap();
+        assert!(body.get("hold").is_none() && !expect.contains_key("hold"));
+    }
 
     /// THE FOUR CARS' SHAPES, MEASURED 2026-09-24. One commit whose
     /// patch the carrier holds (the device-shop residue), one replayed

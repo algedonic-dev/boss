@@ -206,9 +206,11 @@ pub(super) async fn submit_on(
     source.remove("gate_source_reads");
     let mut source_reads = Vec::new();
     let qualified: Result<Option<Value>> = async {
-        let original =
-            source_claim::read_claim(http, &Value::Object(source.clone()), &mut source_reads)
-                .await?;
+        let claimed = Value::Object(source.clone());
+        if source_claim::machine_relaunch(&claimed, &actor) {
+            return Ok(None);
+        }
+        let original = source_claim::read_claim(http, &claimed, &mut source_reads).await?;
         if let Some(claim) = &original
             && !source_claim::same_actor(
                 http,

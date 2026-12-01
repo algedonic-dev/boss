@@ -772,6 +772,18 @@ const NOT_THE_ESTATE: &[Site] = &[
         "Forgejo repository authentication with the staged read-only broker token; this receiver must not hold or send the estate machine token",
     ),
     site(
+        "infra/gcp/probe-front-door.sh",
+        "\"https://$1$2\"",
+        1,
+        "183d241d: the company's public names asked from outside, as a stranger asks them; its own fixture pins that no credential and no environment reach curl, and a closed list in the tree is the only host it can name",
+    ),
+    site(
+        "infra/gcp/check-kanidm-exposure.sh",
+        "\"https://$HOST$1\"",
+        1,
+        "310872af: the identity provider's public name, asked as any browser asks it; its own fixture pins that no credential and no environment reach curl, and the one host is the closed list's in the tree",
+    ),
+    site(
         "infra/forge/publish-github-pr.sh",
         "\"$GITHUB_API/repos/$MIRROR_SLUG/$1\"",
         1,

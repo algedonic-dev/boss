@@ -155,6 +155,11 @@ fn the_steps_agents_execute_today_declare_their_agent_block() {
         // setting, at medium — the cars that need a high-effort read
         // before boarding are exactly the ones still held for one.
         "ship-a-change/landed-review reviewer $3.00 medium",
+        // A nonauthor's qualification of a landed car (design 4943a537,
+        // David 2026-11-30): the landed review's own setting, so no new
+        // rules document and no new bill, and the claim door's author
+        // refusal comes with the profile.
+        "car-qualification/qualify reviewer $3.00 medium",
         // The dev pod roll (backlog e505b3dc, 2026-10-29): the
         // conductor's steps — asks, reads and records, no car — at the
         // analyst setting, medium where it judges (the ask, the act, the

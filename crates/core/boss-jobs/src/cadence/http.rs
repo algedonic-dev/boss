@@ -88,8 +88,8 @@ async fn policy_check(
 
 /// The who + when a registry write hands the adapter — the
 /// `http::kinds::write_stamp` contract: the session's identity,
-/// falling back to the platform automation for a header-less
-/// internal call; `now` from the authoritative clock.
+/// falling back to the platform automation for a caller policy
+/// admitted whose id names nobody; `now` from the authoritative clock.
 async fn write_stamp(
     state: &CadenceApiState,
     user: &boss_policy_client::User,

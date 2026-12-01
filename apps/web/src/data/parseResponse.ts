@@ -121,6 +121,30 @@ export async function fetchPagedValidated<T>(
   };
 }
 
+/// A code the server holds as open text: the Class registry says which
+/// statuses exist and commerce which payment methods, so one this bundle
+/// has no word for is not a bad body (accounts/schemas.ts `tier`).
+export const code = <T extends string>() => z.custom<T>((v) => typeof v === 'string', 'expected string');
+
+/// A list whose table keys its rows by `key`: a repeated key throws
+/// there, so it is refused here. `what` names the key.
+export const keyed = <T>(row: ZodType<T>, key: (r: T) => string, what: string) =>
+  z.array(row).refine((rows) => new Set(rows.map(key)).size === rows.length, `${what} is repeated`);
+
+/// A read's body as `what`, or a throw naming the read and the first
+/// field that is wrong. The caller throws it inside the read's own
+/// catch, so a wrong body is a failed read: InvoicePage cast its body
+/// until backlog 3998026a, and one that was no invoice threw in its
+/// template, outside that catch, so the page died instead of failing.
+export const bodyParser = <T>(schema: ZodType<T>, what: string) =>
+  (url: string, raw: unknown): T => {
+    const parsed = schema.safeParse(raw);
+    if (parsed.success) return parsed.data;
+    const first = parsed.error.issues[0];
+    const at = first === undefined || first.path.length === 0 ? '' : `${first.path.join('.')}: `;
+    throw new Error(`${url}: the answer is not ${what} (${at}${first?.message ?? 'unknown'})`);
+  };
+
 /** Convenience re-export so domain schema files can import
  *  everything from one place. */
 export { z } from 'zod';

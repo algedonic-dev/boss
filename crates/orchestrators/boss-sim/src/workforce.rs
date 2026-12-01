@@ -60,6 +60,7 @@ use tracing::{debug, warn};
 
 use crate::actor_coverage::ActorCoverage;
 use crate::api_activity::{self, ActorKind, ApiActivity};
+use crate::output::live::signed_as_employee;
 
 /// Default duration for step kinds with no `typical_duration_hours`
 /// (generic / task / sub-job) — paces an untyped step as a full
@@ -1019,19 +1020,10 @@ impl Workforce {
     fn post_claim(&self, job_id: &str, step_id: &str, emp: &str) -> Result<()> {
         let path = format!("/api/jobs/{job_id}/steps/{step_id}/claim");
         let url = service_url(&self.api_base, &path);
-        let user = json!({
-            "id": emp,
-            "role": "system-sim",
-            "access_tier": "user",
-            "territory_account_ids": [],
-            "direct_report_ids": [],
-            "department": null,
-        })
-        .to_string();
         let resp = self
             .client
             .post(&url)
-            .header("x-boss-user", user)
+            .header("x-boss-user", signed_as_employee(emp))
             .send()
             .with_context(|| format!("POST {url}"))?;
         let ok = resp.status().is_success();

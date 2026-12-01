@@ -37,6 +37,21 @@
 //! READS THE ACCOUNT AGAIN so the packet records what is there, never
 //! what was sent. DRIFT is reported and alarmed, never corrected.
 //!
+//! THE POSTURE (design 8b43be21 A6, backlog bf4aad3a). Opening a front
+//! door to the public, and closing it again, are David's acts in the
+//! dashboard: a `public-launch` policy, decision bypass, include
+//! everyone, added to the application and deleted from it. Both were
+//! undone by this handler's own rule — a declared thing that is absent
+//! is created — so an application declares a `posture`. `closed`, the
+//! default, is the rule above. `open` is READ ONLY: nothing is created
+//! for it (an application, a policy, a CA) and nothing is deleted; the
+//! posture it reads rides the verdict, and a difference is DRIFT and
+//! alarms. And NO application, of either posture, is ever given a
+//! bypass policy: a declared bypass that is absent is named on the
+//! verdict and alarmed ([`observer_may_create`], and the adapter
+//! refuses one too). A posture that is neither word refuses the file
+//! before anything is read. The interlock below reads no posture.
+//!
 //! An application declaring `short_lived_ca = true` also gets its
 //! short-lived-certificate CA: generated when the account holds none
 //! for it, and its PUBLIC key recorded on the packet as `ssh_ca` either
@@ -97,7 +112,7 @@ use super::common::{
 };
 use super::credential_issuer::{
     AccessApp, AccessAppSpec, AccessApps, AccessPolicy, AccessPolicySpec, SecretStore,
-    ZoneRecordSpec, ZoneRecords, installed_tunnel_id,
+    ZoneRecordSpec, ZoneRecords, installed_tunnel_id, is_bypass,
 };
 
 /// The packet kind this handler completes a step of.
@@ -119,6 +134,12 @@ pub const INTERLOCK_TUNNEL: &str = "tunnel";
 /// The chore whose packet carries the converge's `tunnel_ingress` and
 /// `cloudflared` facts (infra/forge/cluster-deploy-runner.service).
 pub const CONVERGE_KIND: &str = "maintenance-cluster-converge";
+/// The one policy that opens an application (design 8b43be21,
+/// Cut-over): David adds it and David deletes it. Named, because the
+/// rollback is written as "delete the policy `public-launch`" — a
+/// bypass under another name opens the door and is not that policy, so
+/// it reads DRIFT.
+pub const PUBLIC_LAUNCH_POLICY: &str = "public-launch";
 /// How many open estate packets (backlog-items carrying
 /// `estate_finding`, c5ac71de) the dedup read is allowed to hold; a
 /// page shorter than the list's `total` is a truncated dedup and the
@@ -231,8 +252,68 @@ pub struct DeclaredApp {
     /// doc). Only an ssh door needs one.
     #[serde(default)]
     pub short_lived_ca: bool,
+    /// Whether the public is meant to be let by this application (see
+    /// the module doc). Absent is `closed`; any other word refuses the
+    /// file.
+    #[serde(default)]
+    pub posture: Posture,
     #[serde(default)]
     pub policy: Vec<DeclaredPolicy>,
+}
+
+/// What an application's declaration says about the public.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Posture {
+    /// The edge asks everyone who they are; what is declared and absent
+    /// is created, except a bypass.
+    #[default]
+    Closed,
+    /// David has let the public by. Reported, never written.
+    Open,
+}
+
+impl Posture {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Posture::Closed => "closed",
+            Posture::Open => "open",
+        }
+    }
+}
+
+/// THE ONE RULE for what this observer creates on an application: it
+/// never opens or closes one by itself (design 8b43be21 A6).
+fn observer_may_create(app: &DeclaredApp, policy: &DeclaredPolicy) -> bool {
+    app.posture == Posture::Closed && !is_bypass(&policy.decision)
+}
+
+/// The posture the account holds, read by effect and not by name: a
+/// bypass for everyone is `open` whoever called it what; a bypass for
+/// some, or for a rule kind the declaration has no word for, is
+/// `partly-open`.
+fn posture_read(app: Option<&AccessApp>) -> &'static str {
+    let Some(app) = app else { return "absent" };
+    let mut bypasses = app
+        .policies
+        .iter()
+        .filter(|p| is_bypass(&p.decision))
+        .peekable();
+    if bypasses.peek().is_none() {
+        "closed"
+    } else if bypasses.any(|p| p.include.iter().any(|r| r.get("everyone").is_some())) {
+        "open"
+    } else {
+        "partly-open"
+    }
+}
+
+/// The policy David adds at the opening: its name, a bypass, everyone
+/// and nobody else.
+fn is_public_launch(l: &AccessPolicy) -> bool {
+    l.name == PUBLIC_LAUNCH_POLICY
+        && is_bypass(&l.decision)
+        && include_rules(&l.include) == Some(BTreeSet::from(["everyone".to_string()]))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -329,6 +410,14 @@ pub fn parse_access_declaration(text: &str, zone: &str) -> Result<AccessDeclarat
             ));
         }
         for policy in &app.policy {
+            // What an open application declares is what stands when
+            // David deletes the bypass, so the bypass is not in it.
+            if app.posture == Posture::Open && is_bypass(&policy.decision) {
+                return Err(format!(
+                    "{ACCESS_DECLARATION}: application {:?} has posture open AND declares the bypass policy {:?} — the bypass is added and deleted in the dashboard, never declared",
+                    app.domain, policy.name
+                ));
+            }
             let inc = &policy.include;
             if inc.unmanaged && (!inc.emails.is_empty() || inc.everyone) {
                 return Err(format!(
@@ -409,7 +498,14 @@ fn live_app_json(a: &AccessApp) -> Json {
 /// and, when the drift is a declared policy the application lacks,
 /// `policies_absent` naming them — the one drift the handler applies
 /// (by creating the policy); every other drift is corrected from the
-/// read.
+/// read. A declared policy it lacks and the handler will not create
+/// ([`observer_may_create`]) is under `policies_not_created` instead.
+///
+/// Every declared entry carries `posture: {declared, read}`. A closed
+/// application's verdict does not depend on it: a bypass its policies
+/// declare MATCHes (the playground's `/auth`), and one they do not is
+/// DRIFT already. An open one MATCHes on its declared policies plus
+/// [`PUBLIC_LAUNCH_POLICY`] and nothing else.
 pub fn compare_access(declared: &[DeclaredApp], live: &[AccessApp]) -> Vec<Json> {
     let mut verdicts: Vec<Json> = declared
         .iter()
@@ -425,7 +521,23 @@ pub fn compare_access(declared: &[DeclaredApp], live: &[AccessApp]) -> Vec<Json>
                     "policies": d.policy.iter().map(declared_policy_json).collect::<Vec<_>>(),
                 },
             });
-            let Some(app) = live.iter().find(|a| a.domain == d.domain) else {
+            let found = live.iter().find(|a| a.domain == d.domain);
+            entry["posture"] = json!({"declared": d.posture.as_str(), "read": posture_read(found)});
+            // Absent from the account, and staying absent whatever this
+            // firing writes.
+            let not_created: Vec<&str> = d
+                .policy
+                .iter()
+                .filter(|p| !observer_may_create(d, p))
+                .map(|p| p.name.as_str())
+                .filter(|name| {
+                    !found.is_some_and(|a| a.policies.iter().any(|l| l.name.as_str() == *name))
+                })
+                .collect();
+            if !not_created.is_empty() {
+                entry["policies_not_created"] = json!(not_created);
+            }
+            let Some(app) = found else {
                 entry["verdict"] = json!("ABSENT");
                 return entry;
             };
@@ -435,12 +547,22 @@ pub fn compare_access(declared: &[DeclaredApp], live: &[AccessApp]) -> Vec<Json>
                 .iter()
                 .filter(|p| !app.policies.iter().any(|l| l.name == p.name))
                 .partition(|p| p.include.unmanaged);
-            let absent: Vec<&str> = absent.iter().map(|p| p.name.as_str()).collect();
+            let none_absent = absent.is_empty() && unmanaged_absent.is_empty();
+            let absent: Vec<&str> = absent
+                .iter()
+                .filter(|p| observer_may_create(d, p))
+                .map(|p| p.name.as_str())
+                .collect();
             let unmanaged_absent: Vec<&str> =
                 unmanaged_absent.iter().map(|p| p.name.as_str()).collect();
-            let policies_match = absent.is_empty()
-                && unmanaged_absent.is_empty()
-                && app.policies.len() == d.policy.len()
+            let launches = app.policies.iter().filter(|l| is_public_launch(l)).count();
+            let beside_the_declared = match d.posture {
+                Posture::Closed => 0,
+                Posture::Open => 1,
+            };
+            let policies_match = none_absent
+                && app.policies.len() == d.policy.len() + beside_the_declared
+                && (d.posture == Posture::Closed || launches == 1)
                 && d.policy
                     .iter()
                     .all(|p| app.policies.iter().any(|l| policy_matches(p, l)));
@@ -917,12 +1039,34 @@ impl Reading {
             s.push_str(" · applied: ");
             s.push_str(&self.applied.join("; "));
         }
+        let posture = self.posture_differs();
+        if !posture.is_empty() {
+            s.push_str(" · posture: ");
+            s.push_str(&posture.join("; "));
+        }
         let held = self.held();
         if !held.is_empty() {
             s.push_str(" · ");
             s.push_str(&held.join("; "));
         }
         s
+    }
+
+    /// Every finding whose application reads a posture its declaration
+    /// does not say, in words: the line a reader must not have to find
+    /// inside a verdict. A MATCH is not here — a closed application may
+    /// declare a bypass of its own (the playground's `/auth`).
+    fn posture_differs(&self) -> Vec<String> {
+        self.access
+            .iter()
+            .filter(|v| is_hard(v))
+            .filter_map(|v| {
+                let declared = v.pointer("/posture/declared")?.as_str()?;
+                let read = v.pointer("/posture/read")?.as_str()?;
+                let domain = v.get("domain")?.as_str()?;
+                (declared != read).then(|| format!("{domain} declared {declared}, reads {read}"))
+            })
+            .collect()
     }
 
     /// Only the verdicts that are findings — what an alarm carries.
@@ -1001,6 +1145,7 @@ pub fn alarm_body(zone: &str, observation_id: &str, r: &Reading, owner: &str) ->
                  values in `findings`; an Access finding carries scope: access); an ABSENT one \
                  is declared and not there. Either fix the zone/account or change the \
                  declaration — the observer applies only an ABSENT declared Access application \
+                 whose posture is closed, never a bypass policy, \
                  and, behind the Access interlock, a zone record declaring one (a record it \
                  could not apply is HELD on the observation, not here). The full per-record \
                  verdict list, UNDECLARED and HELD included, is on the observe step of packet \
@@ -1240,7 +1385,12 @@ impl DnsObserve {
     }
 
     /// Create every declared application the account lacks, and every
-    /// declared policy a present application lacks. Returns what was
+    /// declared policy a present application lacks, as far as
+    /// [`observer_may_create`] allows: nothing for an open application,
+    /// a bypass for none. An absent application that declares bypasses
+    /// and nothing else is not created either — without them it would
+    /// be a door shut on the path it was declared to leave open, which
+    /// is this observer closing one by itself. Returns what was
     /// written (for the packet), the domains created (for the gate),
     /// and every write the account REFUSED as a `REFUSED` verdict.
     ///
@@ -1274,6 +1424,11 @@ impl DnsObserve {
             .unwrap_or(0)
             .saturating_add(1);
         for d in declared {
+            let bypass_only =
+                !d.policy.is_empty() && d.policy.iter().all(|p| is_bypass(&p.decision));
+            if d.posture == Posture::Open || bypass_only {
+                continue;
+            }
             let verdict = verdicts
                 .iter()
                 .find(|v| v.get("domain").and_then(Json::as_str) == Some(d.domain.as_str()));
@@ -1329,7 +1484,7 @@ impl DnsObserve {
                 }
                 _ => Vec::new(),
             };
-            for (p, app_id) in &policies {
+            for (p, app_id) in policies.iter().filter(|(p, _)| observer_may_create(d, p)) {
                 let precedence = next_precedence;
                 next_precedence = next_precedence.saturating_add(1);
                 let written = self
@@ -1385,6 +1540,14 @@ impl DnsObserve {
             };
             let key = match self.access.short_lived_ca(account_id, &app.id).await {
                 Ok(Some(key)) => key,
+                Ok(None) if d.posture == Posture::Open => {
+                    refused.push(refused_verdict(
+                        &d.domain,
+                        &format!("create short-lived certificate CA on {}", d.domain),
+                        "refused by the observer: an application declared open is never written",
+                    ));
+                    continue;
+                }
                 Ok(None) => match self.access.create_short_lived_ca(account_id, &app.id).await {
                     Ok(key) => {
                         applied.push(format!(
@@ -1892,6 +2055,7 @@ mod tests {
             session_duration: "24h".into(),
             why: "test".into(),
             short_lived_ca: false,
+            posture: Posture::Closed,
             policy: vec![DeclaredPolicy {
                 name: policy.into(),
                 decision: "allow".into(),
@@ -1991,6 +2155,11 @@ mod tests {
             .find(|a| a.domain == "boss.algedonic.dev")
             .expect("boss. is declared");
         assert_eq!(boss.app_type, "self_hosted");
+        // Every application ships closed (bf4aad3a): the car that
+        // declares one open follows David's act, it does not precede it.
+        for app in &dec.application {
+            assert_eq!(app.posture, Posture::Closed, "{}", app.domain);
+        }
         assert!(
             boss.policy
                 .iter()
@@ -4479,6 +4648,518 @@ measured = "2026-09-20: read from the IdP"
         assert_eq!(findings[0]["declared"]["session_duration"], "24h");
         assert_eq!(findings[0]["live"]["session_duration"], "720h");
         assert_eq!(step_put(&w)["result"], "findings");
+    }
+
+    // ----- the posture (design 8b43be21 A6, bf4aad3a): the observer
+    //       never opens or closes an application by itself -----
+
+    /// The shipped declarations with access.toml edited, in a directory
+    /// of the test's own: the handler reads a directory, so this is the
+    /// parse and the comparison the observer runs, over another text.
+    fn declarations_with(test: &str, edit: impl Fn(String) -> String) -> Option<String> {
+        let dir = boss_testing::scratch_dir(test);
+        let shipped = boss_testing::repo_root().join("infra/cluster/dns");
+        for f in [COMPARATOR, "algedonic.dev.toml"] {
+            std::fs::copy(shipped.join(f), dir.join(f)).unwrap();
+        }
+        let text = std::fs::read_to_string(shipped.join(ACCESS_DECLARATION)).unwrap();
+        let edited = edit(text.clone());
+        assert_ne!(edited, text, "the edit took");
+        std::fs::write(dir.join(ACCESS_DECLARATION), edited).unwrap();
+        Some(dir.display().to_string())
+    }
+
+    /// `posture = <value>` on one application of the shipped file.
+    fn with_posture(text: String, domain: &str, value: &str) -> String {
+        let line = format!("domain = \"{domain}\"\n");
+        assert_eq!(text.matches(&line).count(), 1, "{domain} is declared once");
+        text.replace(&line, &format!("{line}posture = {value}\n"))
+    }
+
+    const WWW: &str = "www.algedonic.dev";
+
+    fn bypass(name: &str) -> AccessPolicy {
+        AccessPolicy {
+            id: format!("pol-{name}"),
+            name: name.to_string(),
+            decision: "bypass".into(),
+            include: vec![json!({"everyone": {}})],
+            precedence: 9,
+        }
+    }
+
+    /// The account as declared, with www. holding `policies` — or not
+    /// there at all.
+    fn account_with_www(policies: Option<Vec<AccessPolicy>>) -> Vec<AccessApp> {
+        let mut apps: Vec<AccessApp> = account_as_declared()
+            .into_iter()
+            .filter(|a| a.domain != WWW)
+            .collect();
+        if let Some(policies) = policies {
+            apps.push(live_app(WWW, policies));
+        }
+        apps
+    }
+
+    /// One firing over the declared zone: what it wrote to the account
+    /// and to the zone, and every write to the jobs API.
+    async fn observe(
+        declared: Option<String>,
+        apps: Vec<AccessApp>,
+        zone: Vec<Json>,
+    ) -> (Vec<String>, Vec<String>, Vec<(String, Json)>) {
+        let (jobs, captured) = stub_jobs_api("ready", vec![], LOCATION).await;
+        let zone = FakeZone::with(zone);
+        let access = FakeAccess::with(apps);
+        let h = handler(jobs, zone.clone(), access.clone(), secrets(), declared);
+        h.invoke(&zone_args(), &ctx())
+            .await
+            .expect("the observation completes");
+        (access.writes(), zone.writes(), writes(&captured))
+    }
+
+    fn access_verdict(body: &Json, domain: &str) -> Json {
+        body["access"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["domain"] == domain)
+            .cloned()
+            .unwrap_or_else(|| panic!("no access verdict for {domain}: {body}"))
+    }
+
+    /// EVERY WRITE OF THE TREE AS SHIPPED, on the account as recorded
+    /// (observation 4d50a6cf, 2026-11-29: five applications, six
+    /// policies) with one thing missing at a time. Every application
+    /// ships closed, so this is the list before the posture existed,
+    /// minus one kind of write: the bypass. `playground…/auth` declares
+    /// a bypass and nothing else, so it is neither re-created nor given
+    /// its policy back; it reads ABSENT or DRIFT and alarms until C3
+    /// takes its declaration away.
+    #[tokio::test]
+    async fn the_tree_as_shipped_writes_what_it_wrote_minus_the_bypass() {
+        let david = format!("[{{\"email\":{{\"email\":\"{DAVID}\"}}}}]");
+        let operators =
+            |d: &str| format!("create policy operators allow {david} on app-{d} precedence=2");
+        let visitors = |n: u32| {
+            format!(
+                "create policy visitors allow {david} on app-playground.algedonic.dev precedence={n}"
+            )
+        };
+        let onboarding = "Allow emails policy created by onboarding: 4/25/2026";
+        let cases: Vec<(&str, Option<&str>, Vec<String>)> = vec![
+            ("nothing", None, vec![]),
+            (
+                "boss.algedonic.dev",
+                None,
+                vec![
+                    "create app BOSS boss.algedonic.dev self_hosted 24h".into(),
+                    operators("boss.algedonic.dev"),
+                ],
+            ),
+            (
+                WWW,
+                None,
+                vec![
+                    "create app BOSS site www.algedonic.dev self_hosted 24h".into(),
+                    operators(WWW),
+                ],
+            ),
+            (
+                // As before this car: the ABSENT arm sends the unmanaged
+                // policy with nobody in it.
+                "playground.algedonic.dev",
+                None,
+                vec![
+                    "create app boss-playground playground.algedonic.dev self_hosted 24h".into(),
+                    format!(
+                        "create policy {onboarding} allow [] on app-playground.algedonic.dev precedence=2"
+                    ),
+                    visitors(3),
+                ],
+            ),
+            ("playground.algedonic.dev/auth", None, vec![]),
+            (
+                "dev.algedonic.dev",
+                None,
+                vec![
+                    "create app BOSS dev dev.algedonic.dev ssh 24h".into(),
+                    operators("dev.algedonic.dev"),
+                ],
+            ),
+            (
+                "boss.algedonic.dev",
+                Some("operators"),
+                vec![operators("boss.algedonic.dev")],
+            ),
+            (WWW, Some("operators"), vec![operators(WWW)]),
+            ("playground.algedonic.dev", Some(onboarding), vec![]),
+            (
+                "playground.algedonic.dev",
+                Some("visitors"),
+                vec![visitors(2)],
+            ),
+            (
+                "playground.algedonic.dev/auth",
+                Some("Authorization bypass"),
+                vec![],
+            ),
+            (
+                "dev.algedonic.dev",
+                Some("operators"),
+                vec![operators("dev.algedonic.dev")],
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (domain, policy, expected) in cases {
+            let mut apps = account_as_declared();
+            match policy {
+                None => apps.retain(|a| a.domain != domain),
+                Some(p) => {
+                    let app = apps.iter_mut().find(|a| a.domain == domain).unwrap();
+                    let held = app.policies.len();
+                    app.policies.retain(|l| l.name != p);
+                    assert_eq!(app.policies.len() + 1, held, "{domain} held {p}");
+                }
+            }
+            // The CA of the dev door is the account's, not this case's.
+            let mut access_apps = FakeAccess::all_cas(&account_as_declared());
+            access_apps.retain(|id, _| id == "app-dev.algedonic.dev");
+            let access = FakeAccess::build(Ok(apps), None, access_apps, None);
+            let zone = FakeZone::with(as_declared());
+            let (jobs, captured) = stub_jobs_api("ready", vec![], LOCATION).await;
+            let h = handler(
+                jobs,
+                zone.clone(),
+                access.clone(),
+                secrets(),
+                declarations(),
+            );
+            h.invoke(&zone_args(), &ctx()).await.unwrap();
+            let wrote = access.writes();
+            println!("missing {domain} {policy:?}: {wrote:?}");
+            if wrote != expected {
+                wrong.push(format!(
+                    "missing {domain} {policy:?}: wrote {wrote:?}, expected {expected:?}"
+                ));
+                continue;
+            }
+            assert!(
+                zone.writes().is_empty(),
+                "missing {domain} {policy:?}: {:?}",
+                zone.writes()
+            );
+            if domain == "playground.algedonic.dev/auth" {
+                let w = writes(&captured);
+                let body = step_put(&w);
+                assert_eq!(body["result"], "findings", "never silent: {body}");
+                let v = access_verdict(&body, domain);
+                let verdict = if policy.is_none() { "ABSENT" } else { "DRIFT" };
+                assert_eq!(v["verdict"], verdict);
+                assert_eq!(
+                    v["policies_not_created"],
+                    json!(["Authorization bypass"]),
+                    "{v}"
+                );
+                assert_eq!(w[0].0, "POST /api/jobs", "and alarmed: {w:?}");
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The gate half of A6's proof, for BOTH postures: with the bypass
+    /// absent, or present, the write list is empty — and an open
+    /// application is written in no state it can be read in. It MATCHes
+    /// in exactly one: the declared policies, and beside them the
+    /// `public-launch` bypass for everyone. Anything else is a finding
+    /// that says both postures, and an alarm.
+    #[tokio::test]
+    async fn the_write_list_is_empty_with_the_bypass_absent_or_present() {
+        let operators = || allow("operators", &[DAVID]);
+        let launch = || bypass("public-launch");
+        let mut named = bypass("public-launch");
+        named.include = email_rules(&[DAVID]);
+        let mut spelled = launch();
+        spelled.decision = "Bypass".into();
+        type Case = (
+            &'static str,
+            Option<Vec<AccessPolicy>>,
+            &'static str,
+            &'static str,
+        );
+        // (declared, www's policies as the account holds them, verdict, posture read)
+        let cases: Vec<Case> = vec![
+            ("closed", Some(vec![operators()]), "MATCH", "closed"),
+            ("closed", Some(vec![operators(), launch()]), "DRIFT", "open"),
+            ("open", Some(vec![operators(), launch()]), "MATCH", "open"),
+            ("open", Some(vec![operators(), spelled]), "MATCH", "open"),
+            ("open", Some(vec![operators()]), "DRIFT", "closed"),
+            ("open", Some(vec![launch()]), "DRIFT", "open"),
+            ("open", Some(vec![]), "DRIFT", "closed"),
+            ("open", None, "ABSENT", "absent"),
+            (
+                "open",
+                Some(vec![operators(), bypass("some other name")]),
+                "DRIFT",
+                "open",
+            ),
+            (
+                "open",
+                Some(vec![operators(), launch(), bypass("a second one")]),
+                "DRIFT",
+                "open",
+            ),
+            (
+                "open",
+                Some(vec![operators(), launch(), allow("more", &["x@y.dev"])]),
+                "DRIFT",
+                "open",
+            ),
+            (
+                "open",
+                Some(vec![operators(), named]),
+                "DRIFT",
+                "partly-open",
+            ),
+            (
+                "open",
+                Some(vec![allow("operators", &["x@y.dev"]), launch()]),
+                "DRIFT",
+                "open",
+            ),
+        ];
+        for (n, (posture, policies, verdict, read)) in cases.into_iter().enumerate() {
+            let what = format!("case {n}: {posture}, {policies:?}");
+            let declared = declarations_with(&format!("dns-observe-posture-{n}"), |t| {
+                with_posture(t, WWW, &format!("\"{posture}\""))
+            });
+            let (access, zone, w) =
+                observe(declared, account_with_www(policies), as_declared()).await;
+            assert!(access.is_empty(), "{what}: {access:?}");
+            assert!(zone.is_empty(), "{what}: {zone:?}");
+            let body = step_put(&w);
+            assert_eq!(body["applied"], json!([]), "{what}");
+            let v = access_verdict(&body, WWW);
+            assert_eq!(v["verdict"], verdict, "{what}: {v}");
+            assert_eq!(
+                v["posture"],
+                json!({"declared": posture, "read": read}),
+                "{what}"
+            );
+            let alarmed = w.iter().find(|(p, _)| p == "POST /api/jobs");
+            assert_eq!(alarmed.is_some(), verdict != "MATCH", "{what}: {w:?}");
+            if posture != read {
+                let (_, alarm) = alarmed.unwrap();
+                assert!(
+                    alarm["metadata"]["summary"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("{WWW} declared {posture}, reads {read}")),
+                    "{what}: the alarm's one line says the posture differs: {alarm}"
+                );
+                assert_eq!(
+                    alarm["metadata"]["findings"][0]["posture"], v["posture"],
+                    "{what}"
+                );
+            }
+            if verdict == "MATCH" {
+                let summary = body["summary"].as_str().unwrap();
+                assert!(!summary.contains("posture"), "{summary}");
+            }
+        }
+    }
+
+    /// An open application missing what it declares is told apart from
+    /// one this observer would repair: the missing policy is named, as
+    /// not created.
+    #[tokio::test]
+    async fn an_open_application_names_what_it_will_not_create() {
+        for (n, policies) in [None, Some(vec![bypass("public-launch")])]
+            .into_iter()
+            .enumerate()
+        {
+            let declared = declarations_with(&format!("dns-observe-open-names-{n}"), |t| {
+                with_posture(t, WWW, "\"open\"")
+            });
+            let (access, _, w) = observe(declared, account_with_www(policies), as_declared()).await;
+            assert!(access.is_empty(), "{access:?}");
+            let v = access_verdict(&step_put(&w), WWW);
+            assert_eq!(v["policies_not_created"], json!(["operators"]), "{v}");
+            assert!(v.get("policies_absent").is_none(), "{v}");
+        }
+    }
+
+    /// THE INTERLOCK IS UNCHANGED by the posture: no record without its
+    /// application, and none without an allow policy on it — a bypass
+    /// is not one. An open application that holds both still releases
+    /// its record.
+    #[tokio::test]
+    async fn an_open_application_holds_and_releases_its_record_as_a_closed_one_does() {
+        for (n, (policies, verdict, gate)) in [
+            (None, "HELD", "absent"),
+            (
+                Some(vec![bypass("public-launch")]),
+                "HELD",
+                "no-allow-policy",
+            ),
+            (
+                Some(vec![allow("operators", &[DAVID]), bypass("public-launch")]),
+                "MATCH",
+                "present",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let declared = declarations_with(&format!("dns-observe-open-interlock-{n}"), |t| {
+                with_posture(t, WWW, "\"open\"")
+            });
+            let before: Vec<Json> = as_declared()
+                .into_iter()
+                .filter(|r| r["name"] != WWW)
+                .collect();
+            let (access, zone, w) = observe(declared, account_with_www(policies), before).await;
+            assert!(access.is_empty(), "{access:?}");
+            assert_eq!(zone.len(), usize::from(verdict == "MATCH"), "{zone:?}");
+            let body = step_put(&w);
+            let www = body["verdicts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["name"] == WWW)
+                .cloned()
+                .unwrap();
+            assert_eq!(www["verdict"], verdict, "{www}");
+            assert_eq!(www["access"], gate, "{www}");
+        }
+    }
+
+    /// A short-lived CA is a write on the application too: an open one
+    /// that lacks it is told so, and nothing is generated.
+    #[tokio::test]
+    async fn an_open_application_is_given_no_certificate_authority() {
+        let (jobs, captured) = stub_jobs_api("ready", vec![], LOCATION).await;
+        let mut apps = account_as_declared();
+        let dev = apps
+            .iter_mut()
+            .find(|a| a.domain == "dev.algedonic.dev")
+            .unwrap();
+        dev.policies.push(bypass("public-launch"));
+        let access = FakeAccess::without_cas(apps);
+        let h = handler(
+            jobs,
+            FakeZone::with(as_declared()),
+            access.clone(),
+            secrets(),
+            declarations_with("dns-observe-open-ca", |t| {
+                with_posture(t, "dev.algedonic.dev", "\"open\"")
+            }),
+        );
+        h.invoke(&zone_args(), &ctx()).await.unwrap();
+        assert!(access.writes().is_empty(), "{:?}", access.writes());
+        let body = step_put(&writes(&captured));
+        assert_eq!(body["ssh_ca"], json!([]));
+        let refused: Vec<&Json> = body["access"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["verdict"] == "REFUSED")
+            .collect();
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(
+            refused[0]["error"].as_str().unwrap().contains("open"),
+            "{refused:?}"
+        );
+    }
+
+    /// A closed application that declares an allow AND a bypass: what is
+    /// missing is created without the bypass, so the application comes
+    /// back closed, reads DRIFT, and alarms. The decision's spelling is
+    /// not a way round it.
+    #[tokio::test]
+    async fn a_mixed_application_comes_back_without_its_bypass() {
+        let declared = declarations_with("dns-observe-mixed", |t| {
+            let line = "domain = \"www.algedonic.dev\"\n";
+            let (head, tail) = t.split_once(line).unwrap();
+            let allow = "[[application.policy]]\nname = \"operators\"\n";
+            let tail = tail.replacen(
+                allow,
+                &format!(
+                    "[[application.policy]]\nname = \"let them by\"\ndecision = \"Bypass \"\ninclude.everyone = true\n\n{allow}"
+                ),
+                1,
+            );
+            format!("{head}{line}{tail}")
+        });
+        let (access, zone, w) = observe(declared, account_with_www(None), as_declared()).await;
+        assert_eq!(
+            access,
+            vec![
+                "create app BOSS site www.algedonic.dev self_hosted 24h".to_string(),
+                format!(
+                    "create policy operators allow [{{\"email\":{{\"email\":\"{DAVID}\"}}}}] on app-www.algedonic.dev precedence=2"
+                ),
+            ]
+        );
+        assert!(zone.is_empty(), "{zone:?}");
+        let v = access_verdict(&step_put(&w), WWW);
+        assert_eq!(v["verdict"], "DRIFT", "{v}");
+        assert_eq!(v["policies_not_created"], json!(["let them by"]), "{v}");
+        assert_eq!(w[0].0, "POST /api/jobs", "{w:?}");
+    }
+
+    /// An absent posture is closed. One that is not `closed` or `open`
+    /// is neither: the file is refused by name, before the account or
+    /// the zone is read, and nothing is written — a typo on an opened
+    /// application must not read as closed and be repaired shut.
+    #[tokio::test]
+    async fn an_unknown_posture_refuses_the_file_and_writes_nothing() {
+        for (n, value) in ["\"opne\"", "\"Open\"", "\"bypass\"", "\"\"", "true", "[]"]
+            .into_iter()
+            .enumerate()
+        {
+            let (jobs, captured) = stub_jobs_api("ready", vec![], LOCATION).await;
+            let zone = FakeZone::with(as_declared());
+            let access = FakeAccess::with(account_with_www(None));
+            let h = handler(
+                jobs,
+                zone.clone(),
+                access.clone(),
+                secrets(),
+                declarations_with(&format!("dns-observe-unknown-posture-{n}"), |t| {
+                    with_posture(t, WWW, value)
+                }),
+            );
+            let err = h.invoke(&zone_args(), &ctx()).await.unwrap_err();
+            assert!(
+                matches!(&err, HandlerError::Permanent(m) if m.contains(ACCESS_DECLARATION) && m.contains("posture")),
+                "{value}: {err:?}"
+            );
+            assert_eq!(
+                *zone.reads.lock().unwrap() + *access.reads.lock().unwrap(),
+                0,
+                "{value}"
+            );
+            assert!(access.writes().is_empty() && zone.writes().is_empty());
+            assert!(writes(&captured).is_empty(), "{value}");
+        }
+    }
+
+    /// An open application's bypass is David's act, never the tree's to
+    /// list: a declaration that says both is refused, so what the file
+    /// declares is always what stands once the bypass is deleted.
+    #[test]
+    fn an_open_application_may_not_declare_the_bypass_itself() {
+        let text = std::fs::read_to_string(
+            boss_testing::repo_root().join("infra/cluster/dns/access.toml"),
+        )
+        .unwrap();
+        let open = with_posture(text, "playground.algedonic.dev/auth", "\"open\"");
+        let err = parse_access_declaration(&open, "algedonic.dev").unwrap_err();
+        assert!(
+            err.contains("playground.algedonic.dev/auth") && err.contains("bypass"),
+            "{err}"
+        );
     }
 
     // ----- refusals -----

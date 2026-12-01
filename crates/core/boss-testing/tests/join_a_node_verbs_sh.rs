@@ -1107,6 +1107,102 @@ fn node_pods_prints_each_pods_effective_request_and_the_nodes_allocated_block() 
     assert!(c.writes().is_empty(), "READ-ONLY: {:?}", c.calls());
 }
 
+#[test]
+fn node_pods_binds_allocation_evidence_to_the_exact_pod_and_controller() {
+    let c = Cluster::new("pods-allocation-evidence");
+    let pod = json!({
+        "metadata": {
+            "name": "gate-aa", "namespace": "boss-dev", "uid": "pod-uid-a",
+            "ownerReferences": [
+                {"kind": "Job", "name": "gate-aa", "uid": "job-uid-a", "controller": true}
+            ]
+        },
+        "spec": {"nodeName": "w-3", "containers": [
+            {"name": "gate", "image": "ci",
+             "resources": {"requests": {"cpu": "4251m", "memory": "11Gi"}}}
+        ]},
+        "status": {"phase": "Pending"}
+    });
+    let read = |pods: Value| {
+        c.state("pods-w-3", &pods.to_string());
+        let out = c.run(PODS, &["w-3"], &[]);
+        let output = text(&out);
+        assert!(out.status.success(), "{output}");
+        let records = output
+            .lines()
+            .filter_map(|line| line.strip_prefix("pod-allocation-v1 "))
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 1, "{output}");
+        let row: Value = serde_json::from_str(records[0]).expect("typed allocation record");
+        (row, output)
+    };
+
+    let mut terminated = pod.clone();
+    terminated["metadata"]["uid"] = json!("pod-uid-done");
+    terminated["metadata"]["name"] = json!("gate-old");
+    terminated["status"]["phase"] = json!("Succeeded");
+    let (row, output) = read(json!([pod, terminated]));
+    assert_eq!(row["status"], "read");
+    assert_eq!(row["node"], "w-3");
+    assert_eq!(row["node_uid"], "node-w-3");
+    assert_eq!(
+        row["allocated"],
+        json!({"cpu_cores": 4.251, "memory_bytes": 11811160064_u64})
+    );
+    assert_eq!(
+        row["allocatable"],
+        json!({"cpu_cores": 8, "memory_bytes": 66806009856_u64})
+    );
+    let start = row["observed_from"].as_str().unwrap();
+    let end = row["observed_to"].as_str().unwrap();
+    assert!(
+        start.ends_with('Z') && end.ends_with('Z') && start <= end,
+        "{row}"
+    );
+    assert_eq!(
+        row["pods"],
+        json!([{
+            "namespace":"boss-dev","name":"gate-aa","pod_uid":"pod-uid-a","phase":"Pending",
+            "controller":{"kind":"Job","name":"gate-aa","uid":"job-uid-a"},
+            "request":{"cpu_cores":4.251,"memory_bytes":11811160064_u64}
+        }])
+    );
+    assert!(output.contains("requests boss-dev/gate-aa Pending cpu 4.25 memory 11Gi"));
+
+    let mut duplicate = pod.clone();
+    duplicate["metadata"]["name"] = json!("gate-replaced");
+    let (row, output) = read(json!([pod, duplicate]));
+    assert_eq!(row["status"], "unknown");
+    assert!(row.get("pods").is_none(), "{row}");
+    assert!(output.contains("requests boss-dev/gate-aa Pending cpu 4.25 memory 11Gi"));
+
+    let mut unread_controller = pod.clone();
+    unread_controller["metadata"]["ownerReferences"][0]["uid"] = Value::Null;
+    let (row, _) = read(json!([unread_controller]));
+    assert_eq!(row["status"], "unknown");
+    assert!(row.get("allocated").is_none(), "{row}");
+
+    let mut wrong_node = pod.clone();
+    wrong_node["spec"]["nodeName"] = json!("w-2");
+    let (row, _) = read(json!([wrong_node]));
+    assert_eq!(row["status"], "unknown");
+    assert!(row.get("pods").is_none(), "{row}");
+
+    // A clock command can fail after writing a plausible timestamp.
+    write_exec(
+        &c.dir.join("bin/date"),
+        "#!/bin/sh\nprintf '%s\\n' 2026-11-30T12:34:56Z\nexit 1\n",
+    );
+    let (row, output) = read(json!([pod]));
+    assert_eq!(row["status"], "unknown");
+    assert_eq!(row["reason"], "forge sample clock is unreadable");
+    assert_eq!(row["observed_from"], Value::Null);
+    assert_eq!(row["observed_to"], Value::Null);
+    assert!(row.get("pods").is_none(), "{row}");
+    assert!(output.contains("requests boss-dev/gate-aa Pending cpu 4.25 memory 11Gi"));
+    assert!(c.writes().is_empty(), "READ-ONLY: {:?}", c.calls());
+}
+
 /// The dev-build worker pods of `node_pods_prints_each_pods_effective_request…`,
 /// as the kubelet's /stats/summary reports them one hour into a build.
 fn use_fixture(c: &Cluster) {
@@ -1564,7 +1660,7 @@ fn retained_worker_samples_correlate_only_with_unique_exact_run_receipts() {
     let source_head = "1111111111111111111111111111111111111111";
     let mut worker = json!({
         "id": run, "kind": "agent-run", "simulated": false,
-        "metadata": {"worker_session": {
+        "metadata": {"profile": "reviewer", "worker_session": {
             "schema": 1, "run": run, "session": session, "node": "w-1",
             "source_head": source_head, "native": {
                 "job": session, "job_uid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
@@ -1580,7 +1676,7 @@ fn retained_worker_samples_correlate_only_with_unique_exact_run_receipts() {
         })
     };
     let sample_path = scratch.join("samples.json");
-    let save_samples = |sample: &Value| {
+    let save_sample_at = |path: &Path, request: &str, sample: &Value| {
         let packet = json!({
             "id": request, "kind": "ops-request", "status": "closed", "simulated": false,
             "metadata": {"host": "forge", "verb": "node-pods", "args": ["w-1"]},
@@ -1591,22 +1687,28 @@ fn retained_worker_samples_correlate_only_with_unique_exact_run_receipts() {
                 "output": format!("pod-sample-v1 {sample}\nnode-pods: w-1 — 1 pod(s): Running\n")
             }}]
         });
-        write_file(&sample_path, &packet.to_string());
+        write_file(path, &packet.to_string());
     };
+    let save_samples = |sample: &Value| save_sample_at(&sample_path, request, sample);
     let worker_path = scratch.join("run.json");
-    let read = |paths: &[&Path]| {
+    let read = |paths: &[&Path], extra: &[&Path]| {
         let mut command = Command::new("python3");
         command.arg(repo_root().join("infra/forge/summarize-worker-samples.py"));
         for path in paths {
             command.arg("--worker-run").arg(path);
         }
-        let output = command.arg("w-1").arg(&sample_path).output().unwrap();
+        let output = command
+            .arg("w-1")
+            .arg(&sample_path)
+            .args(extra)
+            .output()
+            .unwrap();
         assert!(output.status.success(), "{}", text(&output));
         serde_json::from_slice::<Value>(&output.stdout).unwrap()
     };
     write_file(&worker_path, &worker.to_string());
     save_samples(&typed(&pod, pod_uid));
-    let joined = read(&[&worker_path]);
+    let joined = read(&[&worker_path], &[]);
     assert_eq!(
         joined["worker_identity"]["points"][0],
         json!({
@@ -1620,7 +1722,32 @@ fn retained_worker_samples_correlate_only_with_unique_exact_run_receipts() {
         typed(&pod, pod_uid)
     );
 
-    let duplicate = read(&[&worker_path, &worker_path]);
+    let second_path = scratch.join("second.json");
+    let third_path = scratch.join("third.json");
+    let mut second = typed(&pod, pod_uid);
+    second["cpu"] = json!({"time": "2026-11-29T16:29:19.000000001Z", "usageNanoCores": 4});
+    second["memory"]["time"] = json!("2026-11-29T16:29:17.0Z");
+    save_sample_at(
+        &second_path,
+        "deadbeef-0000-4000-8000-000000000003",
+        &second,
+    );
+    let mut third = second.clone();
+    third["cpu"]["usageNanoCores"] = json!(5);
+    third["memory"] = json!({"time": "2026-11-29T16:29:19.500000001Z", "workingSetBytes": 2048});
+    save_sample_at(&third_path, "deadbeef-0000-4000-8000-000000000004", &third);
+    let series = read(&[&worker_path], &[&third_path, &second_path]);
+    assert_eq!(
+        series["worker_identity"]["coverage"],
+        json!([{
+            "run": run, "pod_uid": pod_uid, "profile": "reviewer",
+            "cpu": {"source_times": 1, "conflicting_times": 1, "observed_span_seconds": 0.0, "largest_interval_seconds": null},
+            "memory": {"source_times": 2, "conflicting_times": 0, "observed_span_seconds": 2.500000001, "largest_interval_seconds": 2.500000001}
+        }])
+    );
+    assert_eq!(series["sizing_verdict"], "unqualified");
+
+    let duplicate = read(&[&worker_path, &worker_path], &[]);
     assert_eq!(
         duplicate["worker_identity"]["points"][0]["status"],
         "ambiguous"
@@ -1630,15 +1757,16 @@ fn retained_worker_samples_correlate_only_with_unique_exact_run_receipts() {
             .get("run")
             .is_none()
     );
+    assert_eq!(duplicate["worker_identity"]["coverage"], json!([]));
 
     save_samples(&typed(&pod, other_uid));
-    let reused_name = read(&[&worker_path]);
+    let reused_name = read(&[&worker_path], &[]);
     assert_eq!(
         reused_name["worker_identity"]["points"][0]["status"],
         "unmatched"
     );
     save_samples(&typed(&format!("{session}-12346"), pod_uid));
-    let mismatch = read(&[&worker_path]);
+    let mismatch = read(&[&worker_path], &[]);
     assert_eq!(
         mismatch["worker_identity"]["points"][0]["status"],
         "mismatch"
@@ -1647,7 +1775,7 @@ fn retained_worker_samples_correlate_only_with_unique_exact_run_receipts() {
     save_samples(&typed(&pod, pod_uid));
     worker["metadata"]["worker_session"]["run"] = json!(request);
     write_file(&worker_path, &worker.to_string());
-    let invalid = read(&[&worker_path]);
+    let invalid = read(&[&worker_path], &[]);
     assert_eq!(invalid["worker_identity"]["points"][0]["status"], "unread");
     assert_eq!(
         invalid["worker_identity"]["unread_inputs"]

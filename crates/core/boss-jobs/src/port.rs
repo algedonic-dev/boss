@@ -16,6 +16,10 @@ pub enum JobsError {
     ResourceRefused(crate::flow_resources::Refusal),
     #[error("immutable metadata refused: {0}")]
     ImmutableMetadata(String),
+    /// The evidence repair door refused; nothing was written (backlog
+    /// 4f8783fb, [`crate::externalise::prepare_for_door`]).
+    #[error("evidence externalisation refused: {0}")]
+    Externalisation(Box<crate::externalise::DoorRefusal>),
     #[error("job not found: {0}")]
     NotFound(JobId),
     #[error("step not found: {0}")]
@@ -535,6 +539,9 @@ pub struct JobFilter {
     /// refuses anything that is not a plain identifier so a dotted key
     /// cannot silently match nothing.
     pub metadata_has: Option<String>,
+    /// Keep backlog items with this effective `metadata.company_outcome`.
+    /// A missing or unreadable tag is upkeep. None leaves all kinds eligible.
+    pub company_outcome: Option<String>,
     /// Row-level policy scope — translated from `boss_policy_client::Predicate`
     /// by the HTTP handler before calling the adapter. Pushing it down
     /// into SQL here means scoped roles get accurate `total` counts
@@ -1081,6 +1088,10 @@ pub struct AssignmentRow {
     /// does.
     #[serde(default)]
     pub red_trains: u32,
+    /// Effective company outcome for backlog rows. Omitted for other
+    /// kinds and optional when reading a row from an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company_outcome: Option<String>,
     /// Validated recovery facts only; no packet metadata or authority.
     pub recovery_window: Option<crate::recovery_hold::Observation>,
     /// The current packet block as a short blocker id and optional step slug.
@@ -1106,6 +1117,10 @@ impl AssignmentRow {
             partition: job.partition,
             tags: job.tags.clone(),
             red_trains: crate::yard::red_trains_of(&job.metadata),
+            company_outcome: crate::company_outcome::assignment_tag(
+                &job.kind,
+                job.metadata.get(crate::company_outcome::KEY),
+            ),
             recovery_window: crate::recovery_hold::observation(&job.metadata),
             blocked_on: crate::block::describe(&job.metadata),
             step,
@@ -1488,6 +1503,18 @@ pub(crate) fn node_declared_event_with_disk(
 /// overloads pass no events (test-path ergonomics).
 #[async_trait]
 pub trait JobsRepository: Send + Sync {
+    /// Read the active row and the newest bounded page in one snapshot.
+    /// The optional cursor bounds the history page, independently of the active row.
+    async fn operating_rule_lineage(
+        &self,
+        _name: &str,
+        _before: Option<i32>,
+    ) -> Result<crate::rule_lineage::OperatingRuleLineage, JobsError> {
+        Err(JobsError::Storage(
+            "operating-rule registry unavailable".into(),
+        ))
+    }
+
     /// Complete current reservation ledger, or an explicit unavailable result.
     /// Adapters must read the same facts as their claim writer in one snapshot.
     async fn resource_occupancy(
@@ -1814,6 +1841,28 @@ pub trait JobsRepository: Send + Sync {
         judged_on: Option<&Job>,
         stamp: &boss_core::publisher::EventStamp,
     ) -> Result<Job, JobsError>;
+
+    /// Swap each named metadata value for the evidence reference to it
+    /// (backlog 4f8783fb, design 6ab85352 point 5), in ONE write under
+    /// the row's lock, recording the one
+    /// [`crate::events::JOB_EVIDENCE_EXTERNALISED`] event in the same
+    /// transaction. The row and its pinned workflow are read under that
+    /// lock and judged by [`crate::externalise::prepare_for_door`]: each
+    /// reference must hash equal to the value the row holds THEN, which
+    /// is the guard against a concurrent writer, and a key it does not
+    /// name keeps whatever that writer left. References already on the
+    /// row move nothing and record nothing, so a retry is safe.
+    async fn externalise_job_evidence_at(
+        &self,
+        id: &JobId,
+        prepared: &std::collections::BTreeMap<String, serde_json::Value>,
+        stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<crate::externalise::Externalised, JobsError> {
+        let _ = (id, prepared, stamp);
+        Err(JobsError::Storage(
+            "evidence externalisation is unsupported by this adapter".into(),
+        ))
+    }
 
     /// [`Self::update_job_at`] with `expect`, a precondition on the row's
     /// metadata judged under the same lock as the write
@@ -2770,9 +2819,8 @@ pub trait JobsRepository: Send + Sync {
     /// `Some` supplies a typed choice from an already authorized claim
     /// caller. Judge it against the committed parent under the claim locks
     /// at the server's claim stamp and record that choice with the stored step.
-    /// `None` preserves the legacy named-claim contract until a door is
-    /// qualified to supply an intent. The wire reader maps omission to
-    /// `Some(Ordinary)` at that future door.
+    /// The named HTTP door supplies `Ordinary` when the caller omits intent.
+    /// `None` preserves the legacy adapter contract for other callers.
     async fn claim_step_displacing_with_intent_at(
         &self,
         step_id: &StepId,
@@ -2828,6 +2876,16 @@ pub trait JobsRepository: Send + Sync {
     /// Same delivery guarantees as the in-write recording; its own
     /// small transaction.
     async fn record_events(&self, events: &[boss_core::event::Event]) -> Result<(), JobsError>;
+
+    /// Publish or revert one unheld rule and its audit fact in the same write.
+    async fn write_operating_rule(
+        &self,
+        _name: &str,
+        _mutation: crate::operating_rules::Mutation,
+        _stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<serde_json::Value, crate::operating_rules::WriteError> {
+        Err(crate::operating_rules::WriteError::Unavailable)
+    }
 
     /// Atomically retain the first comparison of one immutable observation.
     /// A repeated delivery is not another persistence sample.
@@ -3157,8 +3215,6 @@ pub trait JobsRepository: Send + Sync {
     /// `list_jobs` applies `JobFilter::scope`, so a caller's counts are
     /// the totals the list hands that caller (backlog 19f08bd6 — the
     /// summary counted every packet for any caller, a guest included).
-    /// `JobScope::All` is the unscoped count the public landing window
-    /// (`/api/jobs/live`) asks for by design.
     async fn count_jobs_by_kind(
         &self,
         status: Option<JobStatus>,

@@ -19,22 +19,30 @@ something new. The detailed technical references live alongside:
 
 ## The picture
 
-BOSS models a company as a state machine. The four foundational
-primitives are Subject, Job, Step, and Event (see [CLAUDE.md](../../CLAUDE.md#primitives)
-for the full vocabulary). This doc focuses on the **registry layer**
-that sits on top of them:
+BOSS models a company with the eight primitives of
+[factory-taxonomy-v2.md](factory-taxonomy-v2.md): resource pools, job
+packets, job steps, stations, executors, machines, protocols and the
+audit record. What a tenant authors is mostly **protocols**, and this
+doc is about the **registry layer** that stores them, in the names the
+code gives it:
 
 ```
-Subject  — identity-bearing thing the work is about
+Workflow — how a protocol is stored: a registry row holding a flat
+            set of steps + metadata schema + entitlements
+StepType — a kind of step a protocol may use: the registry entry
+            that defines its metadata schema + default UX (the
+            alphabet of legal transitions)
+Job      — a job packet: one bounded piece of work, pinned to the
+            protocol version it was opened under
+Step     — a job step: one unit of work inside a packet
+Subject  — what a packet is about, an identity-bearing thing
             (an account, an asset, an employee, a campaign)
-Job      — bounded unit of coordinated work, anchored on a Subject
-Step     — typed transition inside a Job
-StepType — entry in the registry that defines a Step's metadata
-            schema + default UX (the alphabet of legal transitions)
-Workflow  — entry in the registry that defines a workflow as a
-            flat set of Steps + metadata schema + entitlements (the
-            program written in the StepType alphabet)
+Event    — one entry in the audit record (`audit_log`)
 ```
+
+Stations and pools are registry rows too, and extending them is the
+station tree's business rather than this doc's: see
+[station-tree.md](station-tree.md) and `infra/platform/stations/`.
 
 A Workflow lists a flat set of Steps, each gated by a `ready_when`
 predicate; the DAG is implicit in those predicates (an edge A → B
@@ -57,9 +65,9 @@ ladder as you actually need:
 
 | You want to… | You author… | Code? | Where? |
 |---|---|---|---|
-| Run an existing workflow against a new Subject pool | Just open a Job | No | SPA, `/ux/jobs` |
-| Compose a new workflow from existing StepTypes | A Workflow row | No (data only) | `/it/registry` |
-| Add a new step kind with a custom UX surface | A StepPlugin (JS bundle) | JavaScript only | `infra/step-plugins/` |
+| Run an existing workflow on another Subject | Just open a Job | No | `POST /api/jobs`, or `boss job file` |
+| Compose a new workflow from existing StepTypes | A Workflow row | No (data only) | `/engineering/registry` |
+| Add a new step kind with a custom UX surface | A StepType entry + a StepPlugin (row + JS bundle) | TOML (carried by a rebuild) and JavaScript | `step_types.toml`, `infra/platform/step-plugins/`, `infra/step-plugins/` |
 | Add a new domain entity (Subject kind) | A new crate | Rust | `crates/modules/` |
 | Add a new event topic + projection | Cross-service contract | Rust | `crates/core/boss-core` events |
 
@@ -72,7 +80,7 @@ rare and only justified when you're modeling a fundamentally new
 ## Level 2 — Workflow authoring
 
 A Workflow is a row in the `workflows` table (authored at
-`/it/registry`). It declares:
+`/engineering/registry`). It declares:
 
 - `kind` — unique slug (e.g. `wholesale-keg-order`).
 - `subject_kinds` — which Subject types the Job can target.
@@ -92,20 +100,22 @@ Example brewery Workflows:
 - `morning-brew` — daily production cycle on the brewhouse.
   Steps: `trigger` (periodic) → `demand-gate` (demand-check,
   reads finished-goods inventory and forks) → `scheduling` →
-  `production-consume` → `task` × several → `production-produce`
-  → two `outcome` steps (`brew-completed` and `day-skipped`).
+  `production-consume` → `task` × several → `checklist` (quality) →
+  `packaging-allocate` → a `production-produce` per keg format it
+  chose → two `outcome` steps (`brew-completed` and `day-skipped`).
   The fork is a metadata predicate, not a step-kind change: the
   brew path's steps are `ready_when` the demand-check completed
   with `metadata.outcome = "brew"`, and `day-skipped` is
   `ready_when` it completed with `metadata.outcome = "oversupply"`.
 - `wholesale-keg-order` — recurring keg order from a
   wholesale customer. Steps: `trigger` (event-driven by
-  customer order) → `intake` → `acknowledgment` → `scheduling`
-  → `task` → `task` → `shipment` → `billing` → `outcome`.
+  customer order) → `order-intake` → `availability-gate` (the fork)
+  → `handoff` → `shipment` → `billing` → two `outcome` steps
+  (`delivered-invoiced` and `backordered`).
 - `sale` — wholesale account acquisition. Steps: `trigger`
   (operator-driven) → `outreach` → `qualification` →
-  `scheduling` → `outreach` → `quote` → `approval` → `outcome`
-  (`Account onboarded`).
+  `scheduling` → `outreach` → `quote` → `sign-off` → `outcome`
+  (`onboarded`).
 - `ap-payment-run` — daily bill-payment batch. Steps: `task`
   (pull due-bills aging report, the entry point — its
   `ready_when` is `"true"`) → `bill-payment-batch` (settle
@@ -184,9 +194,11 @@ to level 3. Two pieces ship together:
    bundled micro-library); the host ships zero framework runtime.
 
 The plugin registry is a row in `step_plugins` keyed `(kind,
-version)`, with a `frontend_url` naming the bundle — operator-
-authored at `/it/registry/step-plugins` or canonical-seeded via SQL.
-`boss-gateway` serves bundles from `/var/lib/boss/step-plugins/`
+version)`, with a `frontend_url` naming the bundle. A row ships as a
+file in `infra/platform/step-plugins/`, published by the platform
+seed when it is missing, or is published live through
+`POST /api/jobs/step-plugins`; `/engineering/registry/step-plugins`
+lists the active rows. `boss-gateway` serves bundles from `/var/lib/boss/step-plugins/`
 at `/plugins/*`. The full
 walk-through of authoring + deploying a plugin from scratch
 lives at `infra/step-plugins/README.md`.
@@ -195,9 +207,9 @@ lives at `infra/step-plugins/README.md`.
 
 ## The shipped StepType catalog
 
-The catalog is the **alphabet** of legal step transitions. v1
-ships 43 kinds across 5 categories (Coordination, Operations,
-Commercial, Logistics, Admin). The TOML rows are pure schema —
+The catalog is the **alphabet** of legal step transitions, in five
+categories (Coordination, Operations, Commercial, Logistics, Admin).
+The TOML rows are pure schema —
 which kinds need a module-tier service is no longer baked into the
 registry. A kind counts as "company-modeling" when a dispatcher
 rule's `on_event` matches `step.done.<kind>`

@@ -134,6 +134,7 @@ boss_testing::adapters_agree! {
         a_publish_with_no_draft_refuses_and_records_nothing,
         an_unviable_draft_refuses_publish_and_flips_nothing,
         an_edge_to_no_active_station_refuses_publish_and_flips_nothing,
+        a_feed_into_no_limit_refuses_publish_and_both_fields_read_back_as_written,
         retire_is_idempotent_and_keeps_history_readable,
         list_active_is_every_live_name_in_byte_order,
         a_declared_version_lands_as_declared_and_is_never_overwritten,
@@ -200,6 +201,11 @@ fn whole(name: &str) -> StationSpec {
         models: vec!["opus-5[1m]".into()],
     });
     s.rollup_parent = Some("suite-department".into());
+    s.id = Some("00000000-0000-4000-8000-00000000fee1".into());
+    s.mode = Some(boss_jobs::stations::StationMode::Standing);
+    s.feed_limit = Some(6);
+    s.feeds = vec!["suite-gates".into(), "suite-deploy".into()];
+    s.flow = Some(crossing_marks());
     s.lens = Some(StationLens {
         eyebrow: Some("Suite · Stations".into()),
         title: "Every field".into(),
@@ -208,6 +214,16 @@ fn whole(name: &str) -> StationSpec {
         with_steps: true,
     });
     s
+}
+
+/// The dock's shape of crossing marks, every key declared on one of them.
+fn crossing_marks() -> boss_jobs::stations::StationFlowMarks {
+    serde_json::from_value(serde_json::json!({
+        "arrived": {"kind": "suite-car", "step": "gate"},
+        "departed": {"kind": "suite-train", "step": "collect", "each": "boarded_jobs",
+                     "closed_outcome_in": ["arrived"]},
+    }))
+    .expect("marks read")
 }
 
 /// An UNVIABLE station: a key demanded present and absent at once, so
@@ -514,6 +530,91 @@ async fn an_edge_to_no_active_station_refuses_publish_and_flips_nothing<W: World
     publish(w, "suite-to").await;
     let live = publish(w, "suite-from").await;
     assert_eq!(live.edges, vec!["suite-to".to_string()], "{adapter}");
+}
+
+/// A feed must name a station some ACTIVE row declares with a limit
+/// (backlog 277df300), asked by publish itself against the rows the
+/// promotion sees. And the two fields read back as written through every
+/// write a row has — a draft promoted, and a declared version — on the row
+/// and on its fact, while a row that declares neither reads back with
+/// neither.
+async fn a_feed_into_no_limit_refuses_publish_and_both_fields_read_back_as_written<W: World>(
+    w: &W,
+    adapter: &str,
+) {
+    let placed = |name: &str, feed_limit: Option<i32>, feeds: &[&str]| StationSpec {
+        id: Some(format!("id-{name}")),
+        mode: Some(boss_jobs::stations::StationMode::Standing),
+        feed_limit,
+        feeds: feeds.iter().map(ToString::to_string).collect(),
+        ..viable(name)
+    };
+    draft(w, placed("suite-gates", None, &[]), 60).await;
+    publish(w, "suite-gates").await;
+    let unlimited = w.repo().get_active("suite-gates").await.expect("read");
+    assert_eq!(
+        (unlimited.feed_limit, unlimited.feeds.len()),
+        (None, 0),
+        "{adapter}: an absent limit reads absent"
+    );
+    draft(w, placed("suite-build", None, &["suite-gates"]), 120).await;
+    let before = fact_rows(w).await;
+    match w.repo().publish("suite-build", &author(), at(180)).await {
+        Err(StationError::Unviable(problems)) => {
+            assert_eq!(problems.len(), 1, "{adapter}: {problems:?}");
+            let message = problems[0].to_string();
+            assert!(
+                message.contains("[suite-build]") && message.contains("`suite-gates`"),
+                "{adapter}: the refusal names both: {message}"
+            );
+        }
+        other => panic!("{adapter}: a feed into no limit must be refused: {other:?}"),
+    }
+    assert_eq!(fact_rows(w).await, before, "{adapter}: no fact");
+
+    // The limit live, by a declared version as the seed writes one, and the
+    // same draft publishes.
+    let mut limited = placed("suite-gates", Some(6), &[]);
+    limited.version = 2;
+    w.repo()
+        .publish_declared(limited, &author(), at(240))
+        .await
+        .expect("a declared limit lands");
+    publish(w, "suite-build").await;
+    let mut declared = placed("suite-line", Some(1), &["suite-gates", "suite-build"]);
+    declared.version = 7;
+    w.repo()
+        .publish_declared(declared, &author(), at(300))
+        .await
+        .expect("a declared feed lands");
+    for (name, limit, feeds) in [
+        ("suite-gates", Some(6), vec![]),
+        ("suite-build", None, vec!["suite-gates".to_string()]),
+        (
+            "suite-line",
+            Some(1),
+            vec!["suite-gates".to_string(), "suite-build".to_string()],
+        ),
+    ] {
+        let live = w.repo().get_active(name).await.expect("read it back");
+        assert_eq!(
+            (live.feed_limit, &live.feeds),
+            (limit, &feeds),
+            "{adapter}: {name}"
+        );
+        let recorded = w.facts().await;
+        let (_, payload) = recorded
+            .iter()
+            .rev()
+            .find(|(kind, p)| kind == STATION_PUBLISHED && fact_spec(p).0.name == name)
+            .expect("its published fact");
+        let (spec, _) = fact_spec(payload);
+        assert_eq!(
+            (spec.feed_limit, &spec.feeds),
+            (limit, &feeds),
+            "{adapter}: the fact of {name}"
+        );
+    }
 }
 
 /// Retire flips the live row to retired and records one `retired`

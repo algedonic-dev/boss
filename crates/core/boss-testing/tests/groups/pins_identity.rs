@@ -29,3 +29,5 @@ mod no_test_reads_the_live_machine_token;
 mod only_the_seed_and_the_tier_door_write_an_automation_tier;
 #[path = "../the_agent_role_word_is_not_enforce_until_the_rows_are_read_back.rs"]
 mod the_agent_role_word_is_not_enforce_until_the_rows_are_read_back;
+#[path = "../the_anonymous_identity_is_spelled_once.rs"]
+mod the_anonymous_identity_is_spelled_once;

@@ -160,3 +160,42 @@ a box past the floor's edge, and a box on a row with no parent; the seed
 and the live publish door refuse a box that overlaps an active
 sibling's (`validate_station_placements`). Moving a station is a new
 `placement` and a version bump.
+
+**`feed_limit`** and **`feeds`** say how much work may stand in front of
+a constraint (backlog 277df300, design 09bf454d as David amended it on
+2026-12-01). The constraint declares `feed_limit`, the most work its feed
+may hold at once, and each station whose work enters that feed declares
+`feeds = ["<the constraint>"]`. The count is the runs in progress at every
+station that feeds it plus its own queue depth, waiting and being worked.
+It is judged at a claim of the feeding station's work step, which may
+start while the feed holds fewer. The two names hold no number and no
+station: moving the limit is the constraint's row and a version, and a
+second feeding station is its own row. A station with no `feed_limit`
+stops no one, so dropping the line turns the limit off. The viability
+lint refuses a limit below one or on an `actor` row, a feed named twice,
+and either field on a row with no `id`; the seed and the live publish
+door refuse a feed naming a station that is not active or declares no
+limit, and a station whose feeds lead back to itself
+(`validate_station_feeds`). They are capacity fields: they change by a
+car, and a tenant's row may carry neither. `GET /api/stations/load` serves
+each limited row's `feed` (the count, the limit, the room, and the runs and
+the depth it counted, or what could not be read) and `boss orient` prints
+it in one line (f8ae2894). As of 2026-12-01 no claim is refused by one
+(22d20e93).
+
+**`flow`** names the steps that record what crosses a station, for one
+whose own predicate cannot see its crossings afterwards (backlog
+11fb5155, design 5704c7dc). `GET /api/stations/flow` counts a station by
+the steps its predicate admits, read as the packet stands now; a loading
+dock holds a car until boarding writes `train` on it, so every boarded car
+was counted nowhere. Such a row declares two marks, `[station.flow.arrived]`
+and `[station.flow.departed]`, each a packet `kind` and the `step` of it
+whose completion is the crossing. `each` counts one per entry of a list on
+the packet (a train's `boarded_jobs`); `closed_outcome_in` drops a closed
+packet that ended any other way (a cancelled train's cars came back). The
+flow row then says `counted_from`, and reads unavailable, never 0, to a
+caller whose scope does not read every packet. The viability lint refuses
+a blank mark and marks on a per-actor row; the seed and the live publish
+door refuse them on a station with stations in it
+(`validate_station_flow_marks`), and the seed refuses a kind, step or
+outcome no bundled workflow declares (`validate_flow_mark_steps`).

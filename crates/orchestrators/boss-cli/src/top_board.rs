@@ -1312,7 +1312,7 @@ mod tests {
         let parent = "11111111-parent";
         let component = json!({"id":"22222222-car","status":"open","metadata":{"partial_item":parent,"branch":"fix/component"},"steps":[]});
         for carried in [
-            crate::orient::carried_items(&[component]),
+            crate::orient::carried_items(&[component], &Default::default()),
             Carried {
                 unread: true,
                 ..Default::default()

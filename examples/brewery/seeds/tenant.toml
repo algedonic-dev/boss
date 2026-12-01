@@ -240,7 +240,8 @@ it          = true   # IT integrations panel (Chase / Stripe / ADP / DOR)
 # (boss-gateway public_reads.rs) — a declaration cannot make a write
 # public. `/api/jobs/summary` left this list and that table (backlog
 # 19f08bd6): the landing never read it, and it counts only what the
-# caller may read, so a guest is refused.
+# caller may read, so a guest is refused. What a stranger reads through
+# an open path is policy_rules.toml's `public-window` rows (9274e151).
 public_reads = [
     "/api/workflows",           # + /api/workflows/{kind}
     "/api/jobs/live",

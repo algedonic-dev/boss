@@ -495,6 +495,23 @@ pub mod live {
     use boss_shipping::types::Shipment;
     use tracing::{info, warn};
 
+    /// The `x-boss-user` a write an employee makes is signed with: the
+    /// employee's own id, so the service records them, and the role
+    /// `system-sim` — the shape `boss_policy_client::is_sim_identity`
+    /// recognises, so a sim instance's policy bypass admits it as it
+    /// admits the sim's other calls.
+    pub(crate) fn signed_as_employee(emp: &str) -> String {
+        serde_json::json!({
+            "id": emp,
+            "role": "system-sim",
+            "access_tier": "user",
+            "territory_account_ids": [],
+            "direct_report_ids": [],
+            "department": null,
+        })
+        .to_string()
+    }
+
     /// Resolve the base URL for a given API path. Supports
     /// `direct://` (main stack) and `scratch://` (scratch stack,
     /// +1000 port offset).
@@ -1589,12 +1606,18 @@ pub mod live {
                 let url = service_url(&self.api_base, &path);
                 let body = serde_json::json!({
                     "id": n.id,
-                    "actor_id": n.actor_id,
                     "kind": n.kind,
                     "body": n.body,
                     "occurred_at": n.occurred_at.to_rfc3339(),
                 });
-                match self.client.post(&url).json(&body).send() {
+                // The author is who signs: the accounts service records
+                // the signed caller and refuses a body naming another
+                // (backlog af409641).
+                let signed = self
+                    .client
+                    .post(&url)
+                    .header("x-boss-user", signed_as_employee(&n.actor_id));
+                match signed.json(&body).send() {
                     Ok(r) if r.status().is_success() => {
                         self.stats.account_notes += 1;
                     }
@@ -2193,5 +2216,73 @@ mod emit_event_tests {
         // This proves c.d was treated as unrouted but a.b wasn't.
         // (Indirect — but we don't want to widen the public API just
         // for tests.)
+    }
+
+    /// A note is signed by the employee who wrote it, and its body names
+    /// no one: the accounts service records the signed caller and refuses
+    /// a body naming another (backlog af409641).
+    #[cfg(feature = "http")]
+    #[test]
+    fn an_account_note_is_signed_by_the_employee_who_wrote_it() {
+        use super::live::LiveApiOutput;
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let (mut users, mut len) = (Vec::new(), 0usize);
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                let Some((name, value)) = header.trim().split_once(':') else {
+                    break;
+                };
+                match name.to_ascii_lowercase().as_str() {
+                    "content-length" => len = value.trim().parse().unwrap(),
+                    "x-boss-user" => {
+                        users.push(serde_json::from_str::<serde_json::Value>(value).unwrap())
+                    }
+                    _ => {}
+                }
+            }
+            let mut body = vec![0u8; len];
+            reader.read_exact(&mut body).unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 201 Created\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+                )
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            (request, users, body)
+        });
+        let mut out = LiveApiOutput::new(
+            &base,
+            std::sync::Arc::new(boss_core::machine_token::Source::fixed(None)),
+        );
+        out.emit_account_note(&AccountNoteSnapshot {
+            id: "cn-1".into(),
+            account_id: "acc-1".into(),
+            actor_id: "emp-aa-007".into(),
+            kind: "call",
+            body: "spoke".into(),
+            occurred_at: chrono::DateTime::UNIX_EPOCH,
+        })
+        .unwrap();
+        out.end_of_day(chrono::NaiveDate::default()).unwrap();
+        let (request, users, body) = served.join().unwrap();
+        assert!(
+            request.starts_with("POST /api/people/accounts/acc-1/notes "),
+            "{request}"
+        );
+        let [user] = users.as_slice() else {
+            panic!("one signature, not {users:?}");
+        };
+        assert_eq!(user["id"], "emp-aa-007");
+        assert_eq!(user["role"], "system-sim");
+        assert_eq!(body.get("actor_id"), None, "{body}");
+        assert_eq!(out.stats.account_notes, 1);
     }
 }

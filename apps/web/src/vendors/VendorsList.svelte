@@ -10,26 +10,26 @@
   import SearchInput from '@boss/web-kit/ui/SearchInput.svelte';
   import EntityLink from '@boss/web-kit/ui/EntityLink.svelte';
   import { formatMoney } from '@boss/web-kit/ui/money';
-  import type { PurchaseOrder, Vendor, VendorInvoice } from './types';
+  import { loadPurchaseOrders } from '../po/api';
+  import type { PurchaseOrder } from '../po/types';
+  import { loadVendorInvoices, loadVendors, VENDORS_URL } from './api';
+  import type { Vendor, VendorInvoice } from './types';
   import { purchaseOrderIsOpen, vendorInvoiceIsPaid } from './vendor-status';
   import {
     emptyState,
-    failedRead,
+    loadingRead,
     okRead,
-    readStateOfLoad,
-    readStateOfResponse,
+    readStateOf,
     type ReadState,
   } from '../data/readState';
-  import { readRows } from '../data/shape';
   import ListEmpty from '../data/ListEmpty.svelte';
 
-  const VENDORS_URL = '/api/inventory/vendors';
-
-  let vendors = $state<Vendor[]>([]);
-  let pos = $state<PurchaseOrder[]>([]);
-  let bills = $state<VendorInvoice[]>([]);
-  let loading = $state(true);
-  let error = $state<string | null>(null);
+  let vendors = $state<ReadonlyArray<Vendor>>([]);
+  let pos = $state<ReadonlyArray<PurchaseOrder>>([]);
+  let bills = $state<ReadonlyArray<VendorInvoice>>([]);
+  let vendorsRead = $state<ReadState>(loadingRead);
+  let loading = $derived(vendorsRead.kind === 'loading');
+  let error = $derived(vendorsRead.kind === 'failed' ? vendorsRead.error : null);
   // The two reads the per-vendor counts are built from. Until backlog
   // 223ebcd6 a refused one was parsed as `[]`, so an inventory outage
   // painted every vendor as owing nothing with no line saying why; the
@@ -41,55 +41,20 @@
   let stateFilter = $state<string>('all');
   let query = $state('');
 
-  /// One side read, fetched AND parsed in its own try (backlog aaeb02d6).
-  /// Both used to share the vendors read's catch, so a network rejection
-  /// or an unparseable body on orders or invoices threw away a vendor
-  /// list that had answered and reported "Couldn't load vendors" — the
-  /// wrong read. Settling here, a side failure is its own line and the
-  /// vendor rows stand, the same as a refused one already did.
-  async function sideRead<T>(url: string): Promise<{ read: ReadState; rows: T[] }> {
-    try {
-      const resp = await fetch(url);
-      const read = readStateOfResponse(url, resp);
-      if (read.kind !== 'ok') return { read, rows: [] };
-      const body = await resp.json();
-      return { read, rows: Array.isArray(body) ? body : (body.data ?? []) };
-    } catch (e) {
-      return {
-        read: failedRead(`${url}: ${e instanceof Error ? e.message : String(e)}`),
-        rows: [],
-      };
-    }
-  }
-
+  // Each read is fetched AND checked in its own try (po/api.ts, ./api.ts),
+  // so a side failure is its own line and the vendor rows stand (backlog
+  // aaeb02d6), and a 200 that is not the list is a failure too (d0900959).
   $effect(() => {
     let cancelled = false;
-    loading = true;
     (async () => {
-      try {
-        const [vResp, orders, invoices] = await Promise.all([
-          fetch(VENDORS_URL),
-          sideRead<PurchaseOrder>('/api/inventory/orders'),
-          sideRead<VendorInvoice>('/api/inventory/vendor-invoices'),
-        ]);
-        if (!vResp.ok) throw new Error(`${VENDORS_URL}: HTTP ${vResp.status}`);
-        // A 200 that is not a list shape is a failed read, not "No
-        // vendors yet." (backlog 0ef5e008).
-        const vRows = readRows(VENDORS_URL, await vResp.json()) as Vendor[];
-        if (!cancelled) {
-          vendors = [...vRows];
-          pos = orders.rows;
-          bills = invoices.rows;
-          ordersRead = orders.read;
-          billsRead = invoices.read;
-          loading = false;
-        }
-      } catch (e) {
-        if (!cancelled) {
-          error = e instanceof Error ? e.message : String(e);
-          loading = false;
-        }
-      }
+      const [v, p, i] = await Promise.all([loadVendors(), loadPurchaseOrders(), loadVendorInvoices()]);
+      if (cancelled) return;
+      vendors = v.kind === 'ready' ? v.data : [];
+      pos = p.kind === 'ready' ? p.data : [];
+      bills = i.kind === 'ready' ? i.data : [];
+      ordersRead = readStateOf(p);
+      billsRead = readStateOf(i);
+      vendorsRead = readStateOf(v);
     })();
     return () => {
       cancelled = true;
@@ -136,7 +101,7 @@
   // Read failed, no vendors, or the filters hid them (backlog 0ef5e008).
   let listState = $derived(
     emptyState(
-      [{ source: VENDORS_URL, state: readStateOfLoad(loading, error) }],
+      [{ source: VENDORS_URL, state: vendorsRead }],
       vendors.length,
       visible.length,
     ),

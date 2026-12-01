@@ -7,6 +7,7 @@ use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::income::{Books, Income};
 use super::*;
 
 type AccountRow = (
@@ -110,14 +111,16 @@ pub(super) async fn trial_balance(
     State(state): State<Arc<LedgerApiState>>,
     Query(q): Query<TrialBalanceQuery>,
 ) -> Response {
-    // One query joining lines to entries (for the as_of filter) and to
-    // accounts (for name + normal_side).
+    // Every account in the chart, at zero where nothing was posted by
+    // `as_of`: the date narrows the activity, never the rows. It was a
+    // WHERE on the join, so a dated trial balance dropped the accounts
+    // an undated one draws (backlog 164f6f4c).
     let rows_result: Result<Vec<TrialBalanceRowTuple>, _> = sqlx::query_as(
         "SELECT a.code, a.name, a.kind, a.normal_side, \
                     COALESCE(SUM(d.debit_cents), 0)::bigint, COALESCE(SUM(d.credit_cents), 0)::bigint \
              FROM gl_accounts a \
              LEFT JOIN gl_account_daily d ON d.account_id = a.id \
-             WHERE ($1::date IS NULL OR d.posted_on <= $1) \
+                  AND ($1::date IS NULL OR d.posted_on <= $1) \
              GROUP BY a.code, a.name, a.kind, a.normal_side \
              ORDER BY a.code",
     )
@@ -170,15 +173,6 @@ pub(super) async fn trial_balance(
 
 // --- income statement -----------------------------------------------------
 
-/// Chart convention (docs/architecture-decisions.md §Finance &
-/// ledger): revenue = 4xxx,
-/// COGS = 5xxx, operating expenses = 6xxx. The income statement
-/// nets revenue − expenses over a date range; splitting the expense
-/// side into COGS and operating expenses gives us gross profit as
-/// an intermediate line (standard P&L shape).
-const COGS_CODE_PREFIX: &str = "5";
-const OPEX_CODE_PREFIX: &str = "6";
-
 type StatementRowTuple = (String, String, String, i64, i64);
 
 #[derive(Deserialize)]
@@ -193,6 +187,7 @@ pub(super) struct IncomeStatementQuery {
 
 #[derive(Serialize)]
 pub struct StatementLine {
+    /// Empty ([`crate::chart::NO_ACCOUNT_CODE`]) on a line no account backs.
     pub account_code: String,
     pub account_name: String,
     pub amount_cents: i64,
@@ -223,87 +218,22 @@ pub(super) async fn income_statement(
     });
     let to = q.to.unwrap_or(today);
 
-    // Pull every revenue + expense account's activity in the period.
-    // Revenue is credit-normal: amount = credit - debit. Expenses are
-    // debit-normal: amount = debit - credit. The SQL returns totals;
-    // we compute the signed amount per-row in Rust below.
-    let rows_result: Result<Vec<StatementRowTuple>, _> = sqlx::query_as(
-        "SELECT a.code, a.name, a.kind, \
-                COALESCE(SUM(d.debit_cents), 0)::bigint, \
-                COALESCE(SUM(d.credit_cents), 0)::bigint \
-         FROM gl_accounts a \
-         LEFT JOIN gl_account_daily d ON d.account_id = a.id \
-         WHERE a.kind IN ('revenue', 'expense') \
-           AND ($1::date IS NULL OR d.posted_on >= $1) \
-           AND ($2::date IS NULL OR d.posted_on <= $2) \
-         GROUP BY a.code, a.name, a.kind \
-         ORDER BY a.code",
-    )
-    .bind(from)
-    .bind(to)
-    .fetch_all(&state.pool)
-    .await;
-
-    let rows = match rows_result {
-        Ok(r) => r,
-        Err(e) => return storage_err(e),
+    let income = match Income::read(&state.pool, Books::Rollup, from, to).await {
+        Ok(income) => income,
+        Err(e) => return ledger_err(e),
     };
-
-    let mut revenue: Vec<StatementLine> = Vec::new();
-    let mut cogs: Vec<StatementLine> = Vec::new();
-    let mut opex: Vec<StatementLine> = Vec::new();
-
-    for (code, name, kind, debit_total, credit_total) in rows {
-        if kind == "revenue" {
-            let amount = credit_total - debit_total;
-            if amount == 0 {
-                continue;
-            }
-            revenue.push(StatementLine {
-                account_code: code,
-                account_name: name,
-                amount_cents: amount,
-            });
-        } else {
-            let amount = debit_total - credit_total;
-            if amount == 0 {
-                continue;
-            }
-            let line = StatementLine {
-                account_code: code.clone(),
-                account_name: name,
-                amount_cents: amount,
-            };
-            if code.starts_with(COGS_CODE_PREFIX) {
-                cogs.push(line);
-            } else if code.starts_with(OPEX_CODE_PREFIX) {
-                opex.push(line);
-            } else {
-                // Unknown expense bucket — lump under operating so it
-                // still lands in the report instead of silently
-                // disappearing. Log-worthy if it ever fires.
-                opex.push(line);
-            }
-        }
-    }
-
-    let total_revenue_cents: i64 = revenue.iter().map(|l| l.amount_cents).sum();
-    let total_cogs_cents: i64 = cogs.iter().map(|l| l.amount_cents).sum();
-    let total_operating_expenses_cents: i64 = opex.iter().map(|l| l.amount_cents).sum();
-    let gross_profit_cents = total_revenue_cents - total_cogs_cents;
-    let net_income_cents = gross_profit_cents - total_operating_expenses_cents;
 
     Json(IncomeStatementResponse {
         from,
         to,
-        revenue,
-        total_revenue_cents,
-        cogs,
-        total_cogs_cents,
-        gross_profit_cents,
-        operating_expenses: opex,
-        total_operating_expenses_cents,
-        net_income_cents,
+        revenue: income.revenue,
+        total_revenue_cents: income.revenue_cents,
+        cogs: income.cogs,
+        total_cogs_cents: income.cogs_cents,
+        gross_profit_cents: income.gross_profit_cents,
+        operating_expenses: income.operating_expenses,
+        total_operating_expenses_cents: income.operating_expenses_cents,
+        net_income_cents: income.net_cents,
         currency: "USD".to_string(),
     })
     .into_response()
@@ -403,9 +333,11 @@ pub(super) async fn balance_sheet(
             }
             "equity" => {
                 let balance = credit_total - debit_total;
-                // Equity lines always rendered (even at 0) so
-                // the section header isn't empty on a fresh
-                // tenant — matches the prior endpoint shape.
+                // An equity account posted to by `as_of` is drawn even
+                // at 0, unlike the two sections above. One with no
+                // activity by then has no row here: the WHERE drops
+                // it, and the page draws an empty section as "(none)"
+                // (backlog 10595eba).
                 equity.push(StatementLine {
                     account_code: code,
                     account_name: name,
@@ -425,11 +357,13 @@ pub(super) async fn balance_sheet(
     // Unclosed revenue − unclosed expense = net income that
     // hasn't been swept into retained earnings yet. Synthesized
     // as a single equity line so A = L + E holds before the
-    // first period close runs.
+    // first period close runs. No account backs it, so it carries no
+    // account's code: total equity counts it once, and the chart's own
+    // lines stay the only ones under a code (backlog b3b70d59).
     let unclosed_net_income_cents = unclosed_revenue_cents - unclosed_expense_cents;
     if unclosed_net_income_cents != 0 {
         equity.push(StatementLine {
-            account_code: "3100".to_string(),
+            account_code: crate::chart::NO_ACCOUNT_CODE.to_string(),
             account_name: "Current-period net income".to_string(),
             amount_cents: unclosed_net_income_cents,
         });
@@ -668,33 +602,17 @@ pub(super) async fn cash_flow_statement(
         cash_from_operations_cents + cash_from_investing_cents + cash_from_financing_cents;
     let reconciliation_gap_cents = actual_cash_delta - calculated_cash_delta;
 
-    // Net income from the income-statement P&L over the same
-    // period. Previously hardcoded to 0 with a
-    // "direct method has no net income" comment, which was
-    // misleading — operators reading the cash flow alongside
-    // P&L need net income for context even when the direct
-    // method computes operating cash without it. Compute as
-    // (revenue credits − expense debits) over the queried
-    // period. Equivalent to what income_statement() returns; we
-    // recompute here rather than nest endpoint calls.
-    let net_income_cents: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM( \
-             CASE \
-                 WHEN a.code LIKE '4%' THEN d.credit_cents - d.debit_cents \
-                 WHEN a.code LIKE '5%' OR a.code LIKE '6%' THEN -(d.debit_cents - d.credit_cents) \
-                 ELSE 0 \
-             END \
-         ), 0)::BIGINT \
-         FROM gl_account_daily d \
-         JOIN gl_accounts a ON a.id = d.account_id \
-         WHERE d.posted_on BETWEEN $1 AND $2 \
-           AND (a.code LIKE '4%' OR a.code LIKE '5%' OR a.code LIKE '6%')",
-    )
-    .bind(from)
-    .bind(to)
-    .fetch_one(&state.pool)
-    .await
-    .unwrap_or(0);
+    // Net income for context beside the direct method's cash, which is
+    // computed without it: the income statement's own figure over the
+    // same period, through the one definition of it. Until backlog
+    // 164f6f4c it was recomputed here by code prefix.
+    //
+    // A failed read is the statement's error, as every read above: it
+    // was answered as a net income of 0 (backlog 10595eba).
+    let net_income_cents = match Income::read(&state.pool, Books::Rollup, from, to).await {
+        Ok(income) => income.net_cents,
+        Err(e) => return ledger_err(e),
+    };
     let working_capital_adjustments: Vec<StatementLine> = Vec::new();
     let non_cash_adjustments: Vec<StatementLine> = Vec::new();
     let investing_activities = investing;

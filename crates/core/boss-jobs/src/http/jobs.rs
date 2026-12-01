@@ -111,6 +111,9 @@ pub(super) struct ListJobsQuery {
     /// (`metadata ? $n`). Letters, digits, underscore; a dotted path
     /// is refused because `?` does not walk one.
     metadata_has: Option<String>,
+    /// Filter backlog items by their company outcome slug, with
+    /// unclassified items included in `company_outcome=upkeep`.
+    company_outcome: Option<String>,
     /// `department=<code>` keeps the packets IN that department: those
     /// whose own `metadata.department` is `<code>`, and — when a packet
     /// names none — those of the kinds whose ACTIVE workflow row
@@ -468,6 +471,16 @@ pub(super) async fn list_jobs<R: JobsRepository + 'static, B: EventBus + 'static
         Ok(key) => key,
         Err(why) => return (StatusCode::BAD_REQUEST, why).into_response(),
     };
+    if q.company_outcome
+        .as_deref()
+        .is_some_and(|slug| !crate::company_outcome::is_slug(slug))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "company_outcome: expected a slug of up to 64 lowercase ASCII characters",
+        )
+            .into_response();
+    }
     let partition = match partition_from_query(q.partition.as_deref(), q.simulated) {
         Ok(p) => p,
         Err(why) => return (StatusCode::BAD_REQUEST, why).into_response(),
@@ -503,6 +516,7 @@ pub(super) async fn list_jobs<R: JobsRepository + 'static, B: EventBus + 'static
         terminal: q.terminal,
         metadata_contains,
         metadata_has,
+        company_outcome: q.company_outcome,
         scope,
         partition,
         ..Default::default()
@@ -1329,8 +1343,8 @@ pub(super) struct JobsSummaryQuery {
 /// and an allowed caller's counts are taken under the scope the list
 /// takes its rows under (the same `scope_to_predicate` →
 /// [`JobScope::from_predicate`] translation), so they equal what
-/// `/api/jobs?status=` totals for that caller. The public landing's
-/// open counts are `/api/jobs/live`, which stays unscoped by design.
+/// `/api/jobs?status=` totals for that caller. [`jobs_live`] asks the
+/// same door.
 pub(super) async fn jobs_summary<R: JobsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<JobsApiState<R, B>>>,
     CurrentUser(user): CurrentUser,
@@ -1444,13 +1458,12 @@ pub(super) async fn jobs_daily_flow<R: JobsRepository + 'static, B: EventBus + '
 /// kind's active one and which kinds have never run (backlogs 112c0535,
 /// 5eacf6db; page audit 9da74410).
 ///
-/// A packet read, not the public window. The decision on 112c0535 named
-/// a field beside `counts` on `/api/jobs/live`, but that endpoint answers
-/// a headerless caller by design and 9274e151 is still deciding whether
-/// it should answer that caller even what it does; packets-ever and the
-/// newest terminal are closed history, which 19f08bd6 took out of an
-/// anonymous caller's reach on the summary. So this asks the same door
-/// as [`jobs_summary`] and counts under the same scope.
+/// Its own read, not the public window. The decision on 112c0535 named a
+/// field beside `counts` on `/api/jobs/live`, but a tenant may declare
+/// that path public, and packets-ever and the newest terminal are closed
+/// history, which 19f08bd6 took out of an anonymous caller's reach on the
+/// summary. So this asks the same door as [`jobs_summary`] and counts
+/// under the same scope, on a path no tenant can declare.
 pub(super) async fn jobs_kinds<R: JobsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<JobsApiState<R, B>>>,
     CurrentUser(user): CurrentUser,
@@ -1472,19 +1485,34 @@ pub(super) async fn jobs_kinds<R: JobsRepository + 'static, B: EventBus + 'stati
 /// Public landing-page surface. Returns a small bundle of
 /// "what's the brewery doing right now": per-Workflow counts of
 /// open Jobs + a list of the most recently-opened in-flight
-/// Jobs with their current step. No auth — the gateway proxies
-/// this unauth so the public landing can render a live window
-/// into the operating company.
+/// Jobs with their current step.
+///
+/// A packet read like its siblings (design d9dd9123, backlog 9274e151,
+/// 2026-11-30): the counts and the feed are both taken under the CALLER's
+/// read scope, and a caller policy denies is refused 403, the headerless
+/// one included. It took no caller at all until then, and answered anyone
+/// who reached this port with every kind's open count and twelve titles.
+/// A stranger on an instance whose tenant declares this path arrives as
+/// `public:visitor` (boss-gateway public_reads.rs), reading what that
+/// tenant's policy grants `public-window`; core grants it nothing.
 pub(super) async fn jobs_live<R: JobsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<JobsApiState<R, B>>>,
+    CurrentUser(user): CurrentUser,
 ) -> Response {
-    use crate::port::{JobFilter, JobScope};
+    use crate::port::JobFilter;
+    let scope = match job_read_scope(&state, &user).await {
+        Ok(scope) => scope,
+        Err(refusal) => return refusal,
+    };
+    let scope = JobScope::from_predicate(
+        &user,
+        &boss_policy_client::scope_to_predicate(&scope, &user),
+    );
     // Counts by kind (open only — closed Jobs are history; the
-    // landing wants in-flight). Unscoped on purpose: this is the public
-    // window, and /api/jobs/summary is the scoped count (19f08bd6).
+    // landing wants in-flight).
     let by_kind = match state
         .jobs
-        .count_jobs_by_kind(Some(boss_core::job::JobStatus::Open), &JobScope::All)
+        .count_jobs_by_kind(Some(boss_core::job::JobStatus::Open), &scope)
         .await
     {
         Ok(pairs) => pairs,
@@ -1515,12 +1543,11 @@ pub(super) async fn jobs_live<R: JobsRepository + 'static, B: EventBus + 'static
         waiting_on: None,
         metadata_contains: None,
         metadata_has: None,
-        scope: JobScope::All,
-        // Unchanged on purpose. This feed currently shows every
-        // packet, 87% of which are the demo tenant's; narrowing it is
-        // a decision about what this surface is FOR, not part of
-        // adding the capability, so it is left to the caller that
-        // owns the surface.
+        company_outcome: None,
+        scope,
+        // Every partition the scope admits. What a stranger sees of it is
+        // the public-window grant's to narrow (design d9dd9123), and the
+        // scope vocabulary has no word for a partition yet.
         partition: None,
     };
     let jobs = match state.jobs.list_jobs(&filter, 12, 0).await {

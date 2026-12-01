@@ -27,6 +27,7 @@ ARCHIVE_BYTES = MAX_BYTES + MAX_FILES * 10240 + 10240
 MANIFEST_BYTES = 1024 * 1024
 FAMILY = re.compile(r"dev-build-[0-9a-f]{16}\.observation-[0-9a-f]{32}\.json")
 TRANSACTION = re.compile(r"[0-9a-f]{32}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
 # Every name one transaction can leave, in a fixed order. archive_copy writes
 # these and reconcile reads them, so the two cannot disagree on a name.
 ROLES = ("archive", "manifest", "archive-partial", "manifest-partial")
@@ -196,6 +197,39 @@ def _verify_stream(stream, members):
             pass
 
 
+def _check_members(members):
+    # Digest agreement alone cannot establish a unique literal path or supply
+    # the original identity fields needed for eventual reader restoration.
+    nonnegative = ("device", "inode", "size", "mode", "uid", "gid")
+    for index, row in enumerate(members):
+        witness = f"manifest member {index}"
+        if not isinstance(row, dict):
+            raise ValueError(f"{witness} is not an object")
+        name = row.get("name")
+        if not isinstance(name, str):
+            raise ValueError(f"{witness} name is not a string")
+        if FAMILY.fullmatch(name) is None:
+            raise ValueError(f"{witness} name is outside the observation family")
+        digest = row.get("sha256")
+        if not isinstance(digest, str) or SHA256.fullmatch(digest) is None:
+            raise ValueError(f"{witness} sha256 is not 64 lowercase hex")
+        for key in (*nonnegative, "mtime_ns", "ctime_ns"):
+            if type(row.get(key)) is not int:
+                raise ValueError(f"{witness} field {key} is missing or not an integer")
+        for key in nonnegative:
+            if row[key] < 0:
+                raise ValueError(f"{witness} field {key} is negative")
+        mode = row["mode"]
+        if mode > 0o7777:
+            raise ValueError(f"{witness} mode exceeds 0o7777")
+        if mode & 0o077:
+            raise ValueError(f"{witness} mode {mode:#o} is not private")
+    if len({row["name"] for row in members}) != len(members):
+        raise ValueError("manifest contains a duplicate member name")
+    if sum(row["size"] for row in members) > MAX_BYTES:
+        raise ValueError("manifest member aggregate byte bound exceeded")
+
+
 def archive_copy(root, destination, members, transaction):
     """Copy at most 64 explicit identities into a new durable archive/manifest.
 
@@ -216,9 +250,7 @@ def archive_copy(root, destination, members, transaction):
         # Copy caller data once; changing the caller's list cannot alter the
         # manifest midway through the transaction.
         members = tuple(dict(row) for row in members)
-        names = [row["name"] for row in members]
-        if len(set(names)) != len(names) or sum(row["size"] for row in members) > MAX_BYTES:
-            raise ValueError("duplicate member or aggregate byte bound exceeded")
+        _check_members(members)
         for row in members:
             if snapshot(root, row["name"]) != row:
                 raise ValueError("source differs from its explicit identity witness")
@@ -305,10 +337,12 @@ def _judge_published(paths, transaction):
             or payload.get("source_release") != "not-supported"):
         return None, "manifest does not name this transaction's archive"
     members = payload.get("members")
-    if (not isinstance(members, list) or not 1 <= len(members) <= MAX_FILES
-            or any(not isinstance(row, dict) or not isinstance(row.get("name"), str)
-                   or FAMILY.fullmatch(row["name"]) is None for row in members)):
-        return None, "manifest member list is outside the bounded observation family"
+    if not isinstance(members, list) or not 1 <= len(members) <= MAX_FILES:
+        return None, "manifest member count is outside the bounded observation list"
+    try:
+        _check_members(members)
+    except ValueError as error:
+        return None, str(error)
     with _open_artifact(paths["archive"]) as stream:
         if _digest(stream, limit=ARCHIVE_BYTES) != payload.get("sha256"):
             return None, "archive sha256 differs from its manifest"

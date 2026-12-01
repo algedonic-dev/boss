@@ -1,0 +1,22 @@
+{
+  "why": "The closed list the check-kanidm-exposure ops verb asks, whole (infra/gcp/check-kanidm-exposure.sh; backlog 310872af, row B4 of design 8b43be21). host, client and registered are the tree's own facts (infra/cluster/tunnel-origins.toml, infra/cluster/manifests/boss.yaml, infra/cluster/dns/access.toml), held equal to those files by crates/core/boss-testing/tests/check_kanidm_exposure_sh.rs. control is a redirect nothing could register, under a name nobody can own: its answer is what a refusal looks like. unregistered are the ways a registration goes wrong that a person would not notice. backup_dir is where docs/design/idm-kanidm.md says the sidecar ships, hourly; a newest file older than backup_stale_hours is a day's copies missed. A row changes here, in a reviewed car: never from a packet.",
+  "host": "id.algedonic.dev",
+  "client": "boss",
+  "registered": [
+    "https://boss.algedonic.dev/api/auth/oidc/callback",
+    "https://playground.algedonic.dev/api/auth/oidc/callback"
+  ],
+  "control": "https://unregistered.invalid/api/auth/oidc/callback",
+  "unregistered": [
+    {"id": "plain-http", "redirect": "http://boss.algedonic.dev/api/auth/oidc/callback"},
+    {"id": "another-path", "redirect": "https://boss.algedonic.dev/another-path"},
+    {"id": "a-longer-path", "redirect": "https://boss.algedonic.dev/api/auth/oidc/callback/more"},
+    {"id": "the-bare-origin", "redirect": "https://boss.algedonic.dev/"},
+    {"id": "another-port", "redirect": "https://boss.algedonic.dev:8443/api/auth/oidc/callback"},
+    {"id": "a-sibling-host", "redirect": "https://www.algedonic.dev/api/auth/oidc/callback"},
+    {"id": "a-longer-host", "redirect": "https://boss.algedonic.dev.invalid/api/auth/oidc/callback"},
+    {"id": "localhost", "redirect": "http://localhost/api/auth/oidc/callback"}
+  ],
+  "backup_dir": "/var/backups/kanidm",
+  "backup_stale_hours": 26
+}

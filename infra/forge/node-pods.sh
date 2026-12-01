@@ -12,15 +12,15 @@
 # reads them only to judge a drain, and prints none), so w-3's join
 # (aca68557) had no door to that answer.
 #
-# WHAT IT PRINTS (stdout, sorted by namespace/name, no clock): one line
-# per pod in every phase — a Succeeded probe is evidence too —
+# WHAT IT PRINTS: one inventory line per pod in every phase, sorted by
+# namespace/name. A Succeeded probe is evidence too.
 #
 #   pod <namespace>/<name> <phase> image <image>[,<image>…] [init <image>[,…]] owner <kind name>
 #
 # then each counted pod's request and, beside it, what the kubelet says
-# it uses (both blocks are described where they are printed, below),
-# and a closing line counting them by phase. The list is the API server's
-# own filter (`--field-selector spec.nodeName=<node>`) and never a scan.
+# it uses (both blocks are described below), a typed allocation record
+# with a forge wall-clock window, and a closing count by phase. The list
+# uses the API server's filter (`--field-selector spec.nodeName=<node>`).
 #
 # A WRONG TARGET ANSWERS INSTEAD OF ERRORING (CLAUDE.md §Doors): a field
 # selector on a node the cluster does not hold answers an empty list. So
@@ -56,6 +56,8 @@ case "$NODE_ROLE" in
 esac
 node_door
 # The Node first: an absent one fails here, never as an empty list below.
+allocation_clock=read
+allocation_from="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || allocation_clock=unknown
 node_get "$NODE"
 
 echo "node-pods: $NODE — READ-ONLY; nothing is written"
@@ -65,6 +67,7 @@ if ! $K get pods -A --field-selector "spec.nodeName=$NODE" -o json --request-tim
     echo "CANNOT ANSWER — kubectl get pods on $NODE: $(tr '\n' ' ' < "$WORK/pods.err")"
     node_fail "the pods on $NODE could not be read, and an unread node is not an empty one"
 fi
+allocation_to="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || allocation_clock=unknown
 if ! jq -r '[.items[]
         | ([.metadata.ownerReferences[]? | select(.controller != false)] | .[0] // null) as $o
         | { ref: "\(.metadata.namespace)/\(.metadata.name)",
@@ -159,6 +162,81 @@ if ! jq -r --slurpfile node "$WORK/node.json" --arg name "$NODE" "$REQ_JQ" \
 fi
 echo "== requests on $NODE (the pods the scheduler counts; largest CPU first) =="
 cat "$WORK/requests"
+echo
+
+# Retain the identities behind the rounded request display for a later
+# same-window join (2b7c78f8). The timestamps bound sequential reads
+# to UTC seconds. These are the Pod's own controller
+# references. An independent Job read must still confirm its identity.
+# kubectl's assembled Pod list has no usable server revision here.
+# shellcheck disable=SC2016 # jq's $vars, not the shell's
+ALLOCATION_JQ="$DEFS_JQ"'
+def need($condition; $reason):
+  if $condition then . else error({reason: $reason}) end;
+def identity:
+  type == "string" and length > 0 and length <= 253 and test("^[A-Za-z0-9._-]+$");
+def request($cpu; $memory):
+  {cpu_cores: $cpu, memory_bytes: $memory}
+  | need($cpu >= 0 and $cpu <= 9007199254740991 and $memory >= 0
+         and $memory <= 9007199254740991 and ($memory | floor) == $memory;
+         "request quantities are outside the evidence range");
+def allocation_pod:
+  need(.spec.nodeName == $name; "pod assignment does not match the Node")
+  | need((.metadata.name | identity) and (.metadata.namespace | identity)
+         and (.metadata.uid | identity); "pod identity is unreadable")
+  | (.status.phase // "Unknown") as $phase
+  | need($phase == "Running" or $phase == "Pending" or $phase == "Unknown";
+         "counted pod phase is unreadable")
+  | need(.metadata.ownerReferences == null or
+         (.metadata.ownerReferences | type == "array" and all(.[];
+           type == "object" and (.controller == null or (.controller | type == "boolean"))));
+         "pod owner references are unreadable")
+  | [.metadata.ownerReferences[]? | select(.controller == true)] as $owners
+  | need(($owners | length) <= 1; "multiple controllers for one pod")
+  | ($owners[0] // null) as $owner
+  | need($owner == null or (($owner.kind | identity) and ($owner.name | identity)
+         and ($owner.uid | identity)); "controller identity is unreadable")
+  | {namespace: .metadata.namespace, name: .metadata.name, pod_uid: .metadata.uid,
+     phase: $phase,
+     controller: ($owner | if . == null then null else {kind, name, uid} end),
+     request: request(effective("cpu"); effective("memory"))};
+def clock_read:
+  $clock == "read" and $from != "" and $to != "" and $from <= $to;
+def allocation_evidence:
+  need(clock_read; "forge sample clock is unreadable")
+  | need(($node | length) == 1 and $node[0].kind == "Node" and $node[0].metadata.name == $name
+         and ($node[0].metadata.uid | identity); "Node identity is unreadable")
+  | need((.kind == "List" or .kind == "PodList") and (.items | type == "array")
+         and (.metadata.continue == null or .metadata.continue == "");
+         "assigned pod list is incomplete or unreadable")
+  | [.items[] | select((.status.phase // "Unknown") as $p | $p != "Succeeded" and $p != "Failed")] as $counted
+  | need(($counted | length) <= 128; "allocation evidence exceeds 128 pods")
+  | ($counted | map(allocation_pod) | sort_by([.namespace, .name])) as $pods
+  | need(($pods | unique_by(.pod_uid) | length) == ($pods | length)
+         and ($pods | unique_by([.namespace, .name]) | length) == ($pods | length);
+         "duplicate pod UID or namespace/name")
+  | $node[0].status.allocatable as $allocatable
+  | {status: "read", node_uid: $node[0].metadata.uid, pods: $pods,
+     allocatable: request(($allocatable.cpu | qty); ($allocatable.memory | qty)),
+     allocated: request(($pods | map(.request.cpu_cores) | add // 0);
+                        ($pods | map(.request.memory_bytes) | add // 0))};
+(try allocation_evidence catch {status: "unknown",
+  reason: (if type == "object" then .reason else "allocation witnesses could not be read" end)})
+  + {node: $name, clock_source: "forge-host-wall-clock",
+     observed_from: (if clock_read then $from else null end),
+     observed_to: (if clock_read then $to else null end)}
+'
+if jq -c --slurpfile node "$WORK/node.json" --arg name "$NODE" \
+        --arg clock "$allocation_clock" --arg from "$allocation_from" \
+        --arg to "$allocation_to" "$ALLOCATION_JQ" \
+        "$WORK/pods.json" > "$WORK/allocation.json" 2> "$WORK/allocation.jq" \
+        && [ "$(wc -c < "$WORK/allocation.json")" -le 16384 ]; then
+    printf 'pod-allocation-v1 %s\n' "$(cat "$WORK/allocation.json")"
+else
+    jq -nr --arg node "$NODE" \
+        '"pod-allocation-v1 " + ({status: "unknown", node: $node,
+          reason: "allocation witnesses exceeded the output bound or could not be read"} | tojson)'
+fi
 echo
 
 # WHAT THE PODS USE, BESIDE WHAT THEY ASK (backlog 3469d336). A dev-build

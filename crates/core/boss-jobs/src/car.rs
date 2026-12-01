@@ -326,6 +326,12 @@ pub const AUTO_RELEASE: &str = "auto_release";
 /// release --review`.
 pub const RELEASE: &str = "release";
 
+/// The review-step key a refresh records the release it KEPT under:
+/// `{sha, review, by, why}`, written in place of a hold that release had
+/// already answered at that head ([`crate::car_refresh`], backlog
+/// ee1deebf). A record only: nothing reads it as a release.
+pub const RELEASE_KEPT: &str = "release_kept";
+
 /// The source of the head against which a CHANGES repair is judged.
 /// An operator's observational head and a previous gate receipt cannot
 /// substitute for a review binding (8bd1bcf5, review ef68a7b7).
@@ -3009,7 +3015,8 @@ pub const REGATE_OWED_PAID: &str = "regate_owed_paid";
 /// write ([`regate_owed_payment`], review a1ae0317 of car a1a65381).
 ///
 /// PRIVATE: a door outside this module writes a re-gate only through
-/// [`regate`], which hands it the review hold the car's new head owes.
+/// [`regate`], which hands it the review hold the car's new head owes
+/// and the carriage hold of a carrier, judged at the same head.
 fn regate_patch(receipt: &Receipt, note: &str, delivery_channel: Option<&str>) -> Value {
     let mut patch = json!({
         "regate_receipt": receipt.raw,
@@ -3041,10 +3048,14 @@ fn regate_patch(receipt: &Receipt, note: &str, delivery_channel: Option<&str>) -
 }
 
 /// Everything a door that REPLACES a parked car's green owes the record:
-/// the job patch (`regate_patch`) and, when the car stands held for a
-/// review of some other head, the write that carries that hold to the
-/// head this green vouches for ([`carried_hold`]).
-#[must_use = "a refresh that drops its hold leaves the car held at a head nobody can review"]
+/// the job patch (`regate_patch`); when the car stands held for a review
+/// of some other head, the write that carries that hold to the head this
+/// green vouches for ([`carried_hold`]); and, when the car is an unheld
+/// carrier one of whose folds was proved on another head, the hold that
+/// says so ([`crate::car_fold::carriage_hold`]).
+#[must_use = "a refresh that drops its hold leaves the car held at a head nobody can review, and \
+              one that drops its carriage hold leaves a carrier the conductor skips with no \
+              reason on any record (review 5c2f0b26 B1-residual)"]
 #[derive(Debug, Clone, PartialEq)]
 pub struct Regate {
     /// The job-metadata patch: the receipt verbatim, the skip cleared.
@@ -3055,19 +3066,32 @@ pub struct Regate {
     /// door that writes a hold of its own on the same step (a gate's
     /// `--hold`, the ops-verb judge's) sends that one instead.
     pub hold: Option<CarriedHold>,
+    /// The judged review-step write that holds an unproven carrier, sent
+    /// BEFORE [`Regate::patch`] and only where there is no [`Regate::hold`]
+    /// and the door writes no hold of its own. `None` when every fold was
+    /// proved at this head, nothing is carried, the car is held already or
+    /// its review is finished. So a carrier held for a review never has
+    /// both: its review hold moves, keeping its reason, and the carriage
+    /// is not lost with it — no release lifts ANY hold of a carrier whose
+    /// carriage is unproven ([`crate::car_fold::refuse_release`]), and the
+    /// conductor does not board it.
+    pub carriage: Option<crate::car_fold::FoldWrites>,
 }
 
 /// The ONE builder of a re-gate, for every door that refreshes a parked
 /// car with a fresh green: `boss park`, the auto-park handler and `boss
 /// rerail --finish`.
 ///
-/// WHY THE HOLD RIDES HERE (backlog 34d62912). The three doors shared the
-/// receipt write and wired its guards one by one, so a door could miss
-/// one, and `boss park` did: it wrote the receipt and left `hold_sha` at
-/// the old head, where `boss dispatch` read a standing CHANGES verdict
-/// and admitted a repair on a car that owed a review (backlog 31376c5f).
-/// With the patch private, no door can build a car's new green without
-/// being handed the hold that goes with it.
+/// WHY THE HOLDS RIDE HERE (backlogs 34d62912 and 6e6ab9ac). The three
+/// doors shared the receipt write and wired its guards one by one, so a
+/// door could miss one, and `boss park` missed both: it left `hold_sha`
+/// at the old head, where `boss dispatch` read a standing CHANGES verdict
+/// and admitted a repair on a car that owed a review (backlog 31376c5f),
+/// and it refreshed a carrier onto a head none of its folds was proved
+/// on, which then stopped boarding with no reason anywhere (review
+/// 5c2f0b26 B1-residual). With the patch private, no door can build a
+/// car's new green without being handed the holds that go with it, judged
+/// at the same head.
 pub fn regate(
     car: &Value,
     receipt: &Receipt,
@@ -3077,6 +3101,7 @@ pub fn regate(
     Regate {
         patch: regate_patch(receipt, note, delivery_channel),
         hold: carried_hold(car, &receipt.head),
+        carriage: crate::car_fold::carriage_hold(car, &receipt.head),
     }
 }
 
@@ -4447,6 +4472,175 @@ mod regate_tests {
     #[test]
     fn a_car_naming_no_branch_is_not_parked() {
         assert!(!is_parked(&car("c1", "", "ready", Value::Null)));
+    }
+
+    /// REVIEW 5c2f0b26 B1-residual (backlog 6e6ab9ac): the one re-gate
+    /// builder hands every door the carriage hold a carrier owes at the
+    /// head the green vouches for — and nothing for a car carrying no
+    /// fold, or one whose folds were proved at that head.
+    #[test]
+    fn the_regate_hands_its_door_the_carriage_hold_at_the_receipts_head() {
+        let proved_at = |head: &str| {
+            let mut c = car("carrier", "fix/carrier", "ready", Value::Null);
+            c["steps"][1]["id"] = json!("carrier-review");
+            c["steps"][1]["metadata"] = json!({ crate::car_fold::CARRIES: {
+                "ade746a1-772c-4699-a52e-e6a8152c0c08": {
+                    "branch": "fix/folded", "claims": ["t1"], "head": head } } });
+            c
+        };
+        let r = receipt();
+        let plain = regate(&car("c1", "fix/x", "ready", Value::Null), &r, "why", None);
+        assert_eq!(plain.patch, regate_patch(&r, "why", None));
+        assert_eq!(plain.carriage, None, "nothing carried");
+        assert_eq!(
+            regate(&proved_at(&r.head), &r, "why", None).carriage,
+            None,
+            "proved at this head"
+        );
+        let held = regate(
+            &proved_at("1111111111111111111111111111111111111111"),
+            &r,
+            "why",
+            None,
+        );
+        let w = held.carriage.expect("the unproven carrier is held");
+        assert_eq!(w.review_step, "carrier-review");
+        let why = crate::stranded::marked(&w.body, "hold").expect("with a reason");
+        assert!(why.contains("ade746a1") && why.contains(&r.head), "{why}");
+        assert_eq!(held.patch["regate_receipt"], GREEN);
+    }
+
+    /// A CARRIER'S REGATE NEVER OWES TWO WRITES TO ONE STEP. Held for a
+    /// review, the review hold moves and there is no carriage hold; held
+    /// by a person, a STOP, a red train or an unread diff, there is
+    /// neither, and the hold is not touched. Unheld, the carriage hold
+    /// alone. Whichever it is, no release lifts it at the new head while
+    /// the carriage is unproven (backlogs 6e6ab9ac, 34d62912).
+    #[test]
+    fn a_held_carriers_regate_moves_its_review_hold_or_nothing_and_stays_unreleasable() {
+        let r = receipt();
+        let h1 = "1111111111111111111111111111111111111111";
+        let carrier = |md: Value| {
+            let mut c = car("carrier", "fix/carrier", "ready", Value::Null);
+            c["steps"][1]["id"] = json!("carrier-review");
+            c["steps"][1]["metadata"] = md;
+            c["steps"][1]["metadata"][crate::car_fold::CARRIES] = json!({
+                "ade746a1-772c-4699-a52e-e6a8152c0c08": {
+                    "branch": "fix/folded", "claims": ["t1"], "head": h1 } });
+            c
+        };
+        let moved = json!({ HOLD_SHA: r.head });
+        for (md, hold, carriage) in [
+            (
+                json!({ "hold": "waits for a review", HOLD_SHA: h1 }),
+                Some(&moved),
+                false,
+            ),
+            (
+                json!({ "hold": "operator STOP", OPERATOR_STOP: true, HOLD_SHA: h1 }),
+                Some(&moved),
+                false,
+            ),
+            (
+                json!({ "hold": "waits for a review", HOLD_SHA: r.head }),
+                None,
+                false,
+            ),
+            (json!({ "hold": "David reads this one first" }), None, false),
+            (
+                json!({ "hold": "operator STOP", OPERATOR_STOP: true }),
+                None,
+                false,
+            ),
+            (
+                json!({ "hold": judged_red_hold_head("34ee0219") }),
+                None,
+                false,
+            ),
+            (json!({ "hold": "the diff could not be read" }), None, false),
+            (json!({}), None, true),
+        ] {
+            let before = carrier(md.clone());
+            let asked = regate(&before, &r, "why", None);
+            assert_eq!(asked.hold.as_ref().map(|h| &h.body), hold, "{md}");
+            assert_eq!(asked.carriage.is_some(), carriage, "{md}");
+            // As the record reads once a door has sent what it was handed.
+            let mut after = before;
+            let body = asked
+                .hold
+                .map(|h| h.body)
+                .or(asked.carriage.map(|w| w.body))
+                .unwrap_or_else(|| json!({}));
+            after["steps"][1]["metadata"]
+                .as_object_mut()
+                .unwrap()
+                .extend(body.as_object().unwrap().clone());
+            after["metadata"]["regate_receipt"] = asked.patch["regate_receipt"].clone();
+            let held = &after["steps"][1]["metadata"];
+            assert!(crate::stranded::marked(held, "hold").is_some(), "{md}");
+            assert!(crate::car_fold::refuse_release(&after).is_err(), "{md}");
+        }
+    }
+
+    /// THE FOURTH DOOR (review 5c2f0b26 B1-residual). `regate_patch` is
+    /// private, so a door that writes a re-gate goes through [`regate`];
+    /// this pins that each one that does also reads the carriage hold it
+    /// is handed, so no door can write a carrier's new green and drop the
+    /// hold — the way `boss park` did. The three known doors are named as
+    /// the control: a scan that found none would pass on nothing.
+    // tree-wide pin — it walks crates/, whose boss-cli and dispatcher
+    // files no changed-file map attributes to this crate, so every scoped
+    // gate runs it (`tree_wide_pins` in infra/gate.sh; backlog bc978312).
+    #[test]
+    fn every_door_that_regates_reads_the_carriage_hold() {
+        fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    if p.file_name().is_some_and(|n| n != "target") {
+                        rust_files(&p, out);
+                    }
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let root = boss_testing::repo_root();
+        let mut files = Vec::new();
+        rust_files(&root.join("crates"), &mut files);
+        // Assembled, so this test's own text is no call.
+        let call = format!("car::{}(", "regate");
+        let read = format!(".{}", "carriage");
+        let mut doors = Vec::new();
+        for f in &files {
+            let Ok(src) = std::fs::read_to_string(f) else {
+                continue;
+            };
+            if !src.contains(&call) {
+                continue;
+            }
+            let rel = f.strip_prefix(&root).unwrap_or(f).display().to_string();
+            assert!(
+                src.contains(&read),
+                "{rel} builds a re-gate through boss_jobs::car::regate and never reads its \
+                 carriage hold — a carrier it refreshes onto an unproven head would stop \
+                 boarding with no reason on any record (review 5c2f0b26 B1-residual)"
+            );
+            doors.push(rel);
+        }
+        for known in [
+            "crates/orchestrators/boss-cli/src/park.rs",
+            "crates/orchestrators/boss-cli/src/rerail.rs",
+            "crates/orchestrators/boss-dispatcher-handlers/src/handlers/jobs_auto_park.rs",
+        ] {
+            assert!(
+                doors.iter().any(|d| d == known),
+                "{known} not found: {doors:?}"
+            );
+        }
     }
 
     #[test]

@@ -19,11 +19,14 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use boss_core::publisher::DomainPublisher;
+use boss_policy_client::{CurrentUser, PolicyClient, controls};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
 use crate::events::{SUPPORT_CASE_OPENED, SUPPORT_CASE_UPDATED};
+use crate::gate::read_accounts;
+use crate::signer::{Claimed, signed_write};
 
 /// Payload for `SUPPORT_CASE_UPDATED`. Every field is `Option<>`
 /// so an unchanged column round-trips as `None` (the rebuilder
@@ -48,17 +51,23 @@ pub struct SupportCasesState {
     /// audit_log timestamps follow the deployment's sim/wall mode
     /// instead of leaking wallclock.
     pub clock: std::sync::Arc<dyn boss_clock_client::ClockClient>,
+    /// What every door asks (the reads, backlog cda177ef; the writes,
+    /// 00c4d687). Not optional: a door that runs without a policy client
+    /// answers its caller unasked, which is the defect this field closes.
+    pub policy: Arc<dyn PolicyClient>,
 }
 
 pub fn support_cases_router(
     pool: PgPool,
     publisher: Option<DomainPublisher>,
     clock: std::sync::Arc<dyn boss_clock_client::ClockClient>,
+    policy: Arc<dyn PolicyClient>,
 ) -> Router {
     let state = SupportCasesState {
         pool: Arc::new(pool),
         publisher,
         clock,
+        policy,
     };
     Router::new()
         .route(
@@ -106,8 +115,12 @@ struct UpdateCaseInput {
 
 async fn list_cases(
     State(state): State<SupportCasesState>,
+    CurrentUser(user): CurrentUser,
     Query(filter): Query<ListFilter>,
 ) -> Response {
+    if let Err(refused) = read_accounts(state.policy.as_ref(), &user).await {
+        return refused;
+    }
     let limit = filter.limit.unwrap_or(500).clamp(1, 5000);
 
     let rows: Result<Vec<SupportCase>, _> = match (filter.status, filter.account_id) {
@@ -172,16 +185,27 @@ async fn list_cases(
 
 async fn create_case(
     State(state): State<SupportCasesState>,
-    _headers: axum::http::HeaderMap,
-    Json(req): Json<SupportCase>,
+    CurrentUser(user): CurrentUser,
+    Claimed(req, claims): Claimed<SupportCase>,
 ) -> Response {
+    let signer = match signed_write(
+        state.policy.as_ref(),
+        &user,
+        controls::UPDATE_ACCOUNT,
+        &claims,
+    )
+    .await
+    {
+        Ok(signer) => signer,
+        Err(refused) => return refused,
+    };
     let mut tx = match state.pool.begin().await {
         Ok(tx) => tx,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
     // Stamp minted before the row write: created_at and the event's
     // timestamp must be ONE instant or replay diverges.
-    let stamp = crate::events::event_stamp(&state.publisher).await;
+    let stamp = crate::events::event_stamp(&state.publisher, &signer).await;
     let inserted = match upsert_case(&mut *tx, &req, stamp.timestamp).await {
         Ok(n) => n > 0,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -249,10 +273,21 @@ where
 
 async fn update_case(
     State(state): State<SupportCasesState>,
+    CurrentUser(user): CurrentUser,
     Path(id): Path<String>,
-    _headers: axum::http::HeaderMap,
-    Json(req): Json<UpdateCaseInput>,
+    Claimed(req, claims): Claimed<UpdateCaseInput>,
 ) -> Response {
+    let signer = match signed_write(
+        state.policy.as_ref(),
+        &user,
+        controls::UPDATE_ACCOUNT,
+        &claims,
+    )
+    .await
+    {
+        Ok(signer) => signer,
+        Err(refused) => return refused,
+    };
     let evt = SupportCaseUpdateEvent {
         id: id.clone(),
         status: req.status,
@@ -274,7 +309,7 @@ async fn update_case(
     }
     // OUTBOX (phase 2): the updated event records with the update
     // (the NotFound above returns pre-recording).
-    let stamp = crate::events::event_stamp(&state.publisher).await;
+    let stamp = crate::events::event_stamp(&state.publisher, &signer).await;
     let event = stamp.event(
         SUPPORT_CASE_UPDATED,
         serde_json::to_value(&evt).unwrap_or_default(),

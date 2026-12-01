@@ -79,10 +79,14 @@ mod the_playground_crawl_record_takes_its_result_as_data;
 mod the_privileged_namespace_holds_one_workload;
 #[path = "../the_public_mirror_url_lives_once.rs"]
 mod the_public_mirror_url_lives_once;
+#[path = "../the_repair_door_moves_no_key_a_reader_spells.rs"]
+mod the_repair_door_moves_no_key_a_reader_spells;
 #[path = "../the_shared_dsl_prose_tracks_its_evaluator.rs"]
 mod the_shared_dsl_prose_tracks_its_evaluator;
 #[path = "../the_sim_bypass_has_one_door.rs"]
 mod the_sim_bypass_has_one_door;
+#[path = "../the_site_intake_is_fenced_before_it_listens.rs"]
+mod the_site_intake_is_fenced_before_it_listens;
 #[path = "../the_standalone_pvc_roster_comes_from_the_manifests.rs"]
 mod the_standalone_pvc_roster_comes_from_the_manifests;
 #[path = "../the_vsm_mapping_outlives_its_code.rs"]

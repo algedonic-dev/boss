@@ -62,6 +62,36 @@ fn the_retro_collect_step_requires_the_tier_mix_reading() {
     }
 }
 
+/// The timings are quoted from the verb that computes them (backlog
+/// dd4d5f51): four retros wrote 24 scripts for them, and one reported
+/// three figures nobody had counted. A nonzero exit is not quoted.
+#[test]
+fn the_retro_analyze_step_quotes_the_stages_verb() {
+    let wf = protocol_retro();
+    let analyze = wf
+        .steps
+        .iter()
+        .find(|s| s.title == "analyze")
+        .expect("protocol-retro declares an analyze step");
+    let procedure = analyze
+        .metadata_defaults
+        .get("procedure")
+        .and_then(|v| v.as_str())
+        .expect("analyze carries a procedure");
+    for phrase in [
+        "boss channels --stages --since",
+        "--until",
+        "`stage_timings` verbatim",
+        "DISAGREE",
+        "never a flake verdict",
+    ] {
+        assert!(
+            procedure.contains(phrase),
+            "analyze's procedure names `{phrase}`"
+        );
+    }
+}
+
 /// Beside the core-changes count (bd93d2be) and the tier mix sits the
 /// DIRECTION the work on the core should take (backlog 4332f3cf,
 /// design 93d2bddb): a change that REMOVES a defect class buys one core

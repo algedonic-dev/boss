@@ -266,6 +266,8 @@ fn check_agent_block_is_runnable(
 ///   the station registry. Admitting it would publish a step no queue
 ///   will ever hold — precisely the orphan this design exists to make
 ///   impossible — so it is refused, naming the car that lifts it.
+/// - **Declared for nobody.** `audience = { individual = "" }` names no
+///   actor, so nothing is derived from it (439ad3ed).
 /// - **Declared at a station that does not exist** — judged only when
 ///   the caller holds the active station rows (`stations` is `Some`;
 ///   [`gate_active_at`]). `selectors_for` maps ANY station name to a
@@ -305,6 +307,16 @@ fn check_audience_is_declared_once(
         ));
     }
     let derived = crate::audience::selectors_for(audience);
+    if derived.is_empty() && matches!(audience, crate::audience::Audience::Individual(_)) {
+        errs.push(err(
+            spec,
+            &step.title,
+            "declares an `individual` audience that names nobody (a blank id) — the step would \
+             be born held by no one. Name the actor's id, or declare a `role` or `station`."
+                .to_string(),
+        ));
+        return;
+    }
     if derived.is_empty() {
         errs.push(WorkflowLintError {
             workflow: spec.kind.clone(),
@@ -1976,6 +1988,26 @@ mod tests {
         let errs = validate_workflow(&spec, &reg);
         assert_eq!(errs.len(), 1, "{errs:?}");
         assert_eq!(errs[0].step, "finish");
+    }
+
+    /// Backlog 439ad3ed (2): `individual = ""` names nobody, so no reader
+    /// derives a holder from it, and the refusal says so rather than
+    /// offering `individual` as the shape to declare.
+    #[test]
+    fn a_person_audience_that_names_nobody_is_refused() {
+        use crate::audience::Audience;
+        let reg = StepRegistry::v1();
+        for blank in ["", " "] {
+            let spec = with_audience(Audience::Individual(blank.into()), None);
+            let errs = validate_workflow(&spec, &reg);
+            assert_eq!(errs.len(), 1, "{blank:?}: {errs:?}");
+            assert_eq!(errs[0].step, "finish");
+            assert!(
+                errs[0].reason.contains("names nobody"),
+                "{}",
+                errs[0].reason
+            );
+        }
     }
 
     /// Backlog e9bb77b3: with the roster in hand, a station audience must

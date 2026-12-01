@@ -4537,6 +4537,67 @@ sys.exit(mod.cli())
                 self.assertTrue(all(call[0] == "get" for call in calls))
                 self.assertEqual(len(list(root.glob(name + ".observation-*.json"))), len(calls), "every read keeps its receipt")
 
+    def test_observation_publication_orders_originals_under_the_session_lock(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            name, objects, _, _ = self.recovery_fixture(root)
+            session = self.mod.Session(name, "job-uid", name + "-pod", "pod-uid",
+                                       "container-id", "a" * 40, "volume-uid")
+            save = self.mod.save_record
+            case = {"job": "job", "pod": "pod", "pvc": "volume"}
+
+            def transport(argv):
+                return subprocess.CompletedProcess(argv, 0, json.dumps(objects[case[argv[1]]]).encode(), b"")
+
+            def save_while_locked(path, record):
+                with self.assertRaises(BlockingIOError):
+                    with self.mod.controller_lock(root / (name + ".observation.lock"), wait=False):
+                        self.fail("a second controller took the publication lock")
+                save(path, record)
+
+            with patch.object(self.mod, "save_record", side_effect=save_while_locked):
+                self.assertEqual(self.mod.observe(session, root, transport), objects["pod"])
+            records = sorted((self.mod.load_record(p) for p in root.glob(name + ".observation-*.json")),
+                             key=lambda row: row["publication_order"]["monotonic_ns"])
+            self.assertEqual([row["argv"][1] for row in records], ["job", "pod", "pvc"])
+            self.assertEqual(len({(row["publication_order"]["boot_id"], row["publication_order"]["time_namespace"])
+                                  for row in records}), 1)
+            self.assertTrue(all(row["publication_order"]["job_uid"] == session.job_uid for row in records))
+
+    def test_unread_observation_clock_preserves_the_original_without_an_order(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            name, objects, _, _ = self.recovery_fixture(root)
+            session = self.mod.Session(name, "job-uid", name + "-pod", "pod-uid",
+                                       "container-id", "a" * 40, "volume-uid")
+            case = {"job": "job", "pod": "pod", "pvc": "volume"}
+
+            def transport(argv):
+                return subprocess.CompletedProcess(argv, 0, json.dumps(objects[case[argv[1]]]).encode(), b"")
+
+            with patch.object(self.mod, "BOOT_ID", root / "unavailable-boot-id"):
+                self.assertEqual(self.mod.observe(session, root, transport), objects["pod"])
+            records = [self.mod.load_record(p) for p in root.glob(name + ".observation-*.json")]
+            self.assertEqual(len(records), 3)
+            for row in records:
+                self.assertIsNone(row["publication_order"])
+                self.assertEqual(json.loads(base64.b64decode(row["stdout_base64"])), objects[case[row["argv"][1]]])
+
+    def test_observation_clock_refuses_shifted_or_unjoined_time_namespaces(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            offsets = Path(tmp) / "offsets"
+            offsets.write_text("monotonic          10         0\nboottime            0         0\n")
+            session = self.mod.Session("dev-build-0123456789abcdef", "job-uid", "pod", "pod-uid",
+                                       "container-id", "a" * 40, "volume-uid")
+            with patch.object(self.mod, "TIME_NAMESPACE_OFFSETS", offsets):
+                self.assertIsNone(self.mod.observation_publication_order(session))
+                offsets.write_text("monotonic           0         0\nboottime            0         0\n")
+                with patch.object(self.mod.os, "readlink", side_effect=["time:[1]", "time:[2]"]):
+                    self.assertIsNone(self.mod.observation_publication_order(session))
+
     def test_stop_finds_an_unadmitted_worker_by_its_acknowledged_launch(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

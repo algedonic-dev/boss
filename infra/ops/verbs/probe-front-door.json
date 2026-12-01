@@ -1,0 +1,11 @@
+{
+  "about": "READ-ONLY: what the company's public names answer, asked from OUTSIDE (infra/gcp/probe-front-door.sh; backlog 183d241d, row A1 of design 8b43be21, decided by David 2026-11-29). WHY: Cloudflare Access is to come off www and later boss, and until this verb nothing in the estate had asked either name a question from the internet. boss-gcp is the vantage because it reaches the public names over its own internet route and needs no new host. Takes no arguments: the whole question is the closed list infra/gcp/front-door.json in the checkout (host, method GET, path, expected status, text that must be absent, and whether a 302 must be Access's own login redirect for that host), and a list of any other shape is refused whole before a name is resolved. It is not a scanner. SENDS NO CREDENTIAL: curl runs under env -i with no curlrc, netrc, cookie or proxy, follows no redirect, speaks HTTPS alone, and reads at most 256 KiB in 10 seconds an answer, 240 seconds a run. It prints each row's status, resolved address, body size and redirect target without its query, never a body. A name that resolves here to any address that is not public is refused unsent, so a LAN or WireGuard road cannot pass as the outside; the address asked is the address judged. One CONTROL row is deliberately wrong (a status nothing answers) and the run fails unless the judge reports it for that reason. Its verdict line is `READ — rows <n>, wrong <w>, unanswered <u>, control_reported <0|1>`; exit 0 only when every row answered as expected and the control was reported, exit 1 with the rows named on any wrong or missing answer, exit 78 refused (an argument, a list it does not accept, or a machine that is not boss-gcp by the address it holds). Filed every day by the dispatcher rule probe-front-door-daily and judged by watch-probe-front-door, which files one urgent alarm for any run that is not clean. It opens and closes nothing: no Access application or policy is read or written by it. Timeout 300: the run's own 240 seconds plus the last row's bound. Pinned by crates/core/boss-testing/tests/probe_front_door_sh.rs.",
+  "hosts": [
+    "boss-gcp"
+  ],
+  "argv": [
+    "infra/gcp/probe-front-door.sh"
+  ],
+  "params": [],
+  "timeout": 300
+}

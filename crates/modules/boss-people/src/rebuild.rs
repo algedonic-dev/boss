@@ -53,8 +53,8 @@ pub async fn rebuild_people(pool: &PgPool) -> Result<RebuildReport, RebuildError
     // TRUNCATE … CASCADE so we wipe every table that FKs to
     // employees in one shot. Many out-of-scope tables reference
     // employees (payroll_run_lines, account_team_members,
-    // account_notes.actor_id, requisitions.hiring_manager_id, …);
-    // a plain DELETE would block on the first non-CASCADE FK.
+    // requisitions.hiring_manager_id, …); a plain DELETE would block
+    // on the first non-CASCADE FK.
     // CASCADE accepts that those out-of-scope tables get wiped too —
     // they'll be repopulated by their own rebuilders or stay empty
     // until they ship one. For a fresh-bootstrap rebuild path

@@ -44,7 +44,19 @@
   import { safeLinkHref } from '@boss/web-kit/links';
   import { session } from '@boss/web-kit/session/session.svelte';
 
-  let { part }: Readonly<{ part: 'track' | 'dock' | 'garage' }> = $props();
+  let { part, heldCar }: Readonly<{ part: 'track' | 'dock' | 'garage'; heldCar?: string }> = $props();
+
+  // The row mounts after the yard read. Keyed polling updates keep the
+  // existing row, so focus follows the link without resetting on each read.
+  function focusHeldRow(row: HTMLTableRowElement, selected: boolean) {
+    function show(targeted: boolean) {
+      if (!targeted) return;
+      row.focus({ preventScroll: true });
+      row.scrollIntoView({ block: 'nearest' });
+    }
+    show(selected);
+    return { update: show };
+  }
 
   let status = $state<Remote<YardStatus>>({ kind: 'loading' });
   // One clock for every relative stamp on the page, taken when the data
@@ -269,15 +281,18 @@
       {/if}
       <table class="ys-table">
         <thead>
-          <tr><th>branch</th><th>reason</th><th>review</th><th>reds</th><th>since</th><th></th></tr>
+          <tr><th>car</th><th>reason</th><th>review</th><th>reds</th><th>since</th><th></th></tr>
         </thead>
         <tbody>
           {#each s.held_cars as h (h.id)}
             {@const d = h.release ?? null}
             {@const owed = heldCarOwed(h)}
             {@const answer = released[h.id]}
-            <tr>
-              <td class="ys-mono">{h.branch ?? '—'}</td>
+            <tr tabindex={h.id === heldCar ? -1 : undefined} use:focusHeldRow={h.id === heldCar}>
+              <td>
+                <div>{h.title}</div>
+                {#if h.branch}<div class="ys-mono ys-dim">{h.branch}</div>{/if}
+              </td>
               <td>{h.reason}</td>
               <td class="ys-review">
                 {#if owed}<div>{owed}</div>{/if}
@@ -466,6 +481,7 @@
     border-bottom: 1px solid var(--hairline); padding: 4px 12px 4px 0;
   }
   .ys-table td { padding: 6px 12px 6px 0; border-bottom: 1px solid var(--hairline); }
+  .ys-table tr:focus { outline: 2px solid var(--focus); outline-offset: -2px; }
   .ys-mono { font-family: var(--font-mono); }
   .ys-dim { color: var(--static); }
   .ys-reds { color: var(--warn); }

@@ -154,6 +154,16 @@ fn isolated_native_worker() {
             }
             return;
         }
+        if input.operation == "conductor-relaunch" {
+            crate::train::qualification_relaunch(
+                &input.jobs,
+                input.manifest.as_deref().unwrap(),
+                input.checkout.as_deref().unwrap(),
+                &input.packet,
+            )
+            .await;
+            return;
+        }
         if input.operation == "conductor" {
             crate::train::qualification_launch(
                 &input.jobs,
@@ -1164,7 +1174,15 @@ impl Fixture {
             command
                 .current_dir(checkout)
                 .env("BOSS_JOBS_URL", &configuration.jobs)
-                .env("BOSS_ACTOR", "agent-test")
+                .env(
+                    "BOSS_ACTOR",
+                    // The sweep signs as the conductor's unit names it.
+                    if configuration.operation == "conductor-relaunch" {
+                        identity::CONDUCTOR
+                    } else {
+                        "agent-test"
+                    },
+                )
                 .env_remove("BOSS_AGENT_RUN")
                 // The wrapper below is found by name; a door's absolute
                 // kubectl would bypass it (7ed1251a).
@@ -5255,6 +5273,190 @@ async fn a_lint_delta_takes_a_place_the_twin_guard_does_not_withdraw() {
         matches!(judged(reason), GatedGuard::Forced(_)),
         "{reason:?}"
     );
+}
+
+/// BACKLOG fc994023, design e8abd8b3. A lost car gate's relaunch was the
+/// one car-class launch that neither queued nor held a place: with every
+/// bay busy it was refused unfiled each pass, 65 to 177 times per loss on
+/// 2026-10-17 and 18, and handed back after six hours. Through the sweep's
+/// own path, with the bays FULL, it now files one gate-run, takes its
+/// place and records RELAUNCHED with no refusal, and the resident launches
+/// it when a bay frees.
+///
+/// The lost run carries its builder's `agent_run`, as 16 of the 18 live
+/// relaunches did, and the relaunch carries it on so its green lands that
+/// run. The source claim is the BUILDER's to make and was spent on the
+/// lost gate, so the conductor can neither borrow it nor bind it a second
+/// time: run open or already closed, the relaunch takes its place without
+/// one. The exemption is the conductor's own: control below.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_gates_relaunch_takes_a_place_under_a_full_bound_and_the_resident_launches_it() {
+    use boss_jobs::lost_gate as lg;
+    for builder in ["", "run-closed"] {
+        let label = |what: &str| format!("lost-relaunch-{what}-{builder}");
+        let fixture = Fixture::configured(None, true).await;
+        let (run, _) = fixture.source_claim(builder).await;
+        let mut input = fixture.ordinary_input("conductor-relaunch");
+        let checkout = PathBuf::from(input.checkout.clone().unwrap());
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&checkout)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["checkout", "-b", "lost"]);
+        std::fs::write(checkout.join("lost.rs"), "fn only_here() {}\n").unwrap();
+        git(&["add", "lost.rs"]);
+        git(&[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "Work main lacks",
+        ]);
+        let head = git(&["rev-parse", "HEAD"]);
+
+        let original = fixture
+            .repo
+            .get_job(&boss_core::job::JobId::from_uuid(
+                Uuid::parse_str(&fixture.input.packet).unwrap(),
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        let now = chrono::Utc::now();
+        let mut lost = original.clone();
+        lost.id = boss_core::job::JobId::from_uuid(Uuid::new_v4());
+        lost.status = boss_core::job::JobStatus::Closed;
+        lost.opened_at = Some(now - chrono::Duration::minutes(30));
+        lost.metadata = json!({"branch":"lost","sha":head,"agent_run":run,
+            "park_summary":"the lost car","park_partial_item":"item-1"});
+        fixture.repo.create_job(&lost).await.unwrap();
+        let mut verdict = boss_core::job::Step::new(lost.id, "task", "Record the gate verdict", 1);
+        verdict.spec_slug = Some("record-verdict".into());
+        verdict.status = boss_core::job::StepStatus::Completed;
+        verdict.completed_at = Some(now - chrono::Duration::minutes(10));
+        verdict.metadata = json!({"verdict":"lost"});
+        fixture.repo.add_step(&verdict).await.unwrap();
+        let lost_id = lost.id.to_string();
+
+        for name in ["gate-a", "gate-b", "gate-c"] {
+            fixture.native.jobs.lock().await.insert(
+                name.into(),
+                stored_gate_job(name, &Uuid::new_v4().to_string()),
+            );
+        }
+        input.packet = lost_id.clone();
+        let swept = fixture
+            .finish(
+                fixture.spawn_input(&label("sweep"), &input),
+                &label("sweep"),
+            )
+            .await;
+        let diag = std::fs::read_to_string(
+            fixture
+                ._files
+                .path()
+                .join(format!("{}.stderr", label("sweep"))),
+        )
+        .unwrap_or_default();
+        assert!(swept, "the sweep answers the lost run: {diag}");
+        assert_eq!(fixture.native.accepted.load(Ordering::SeqCst), 0);
+
+        let client =
+            crate::machine_http::MachineClient::unstamped(reqwest::Client::builder().no_proxy())
+                .unwrap();
+        let doors = qualification_doors(&client, &input);
+        let mut row = read_on(&doors, &lost_id).await.unwrap();
+        let stamp = row["metadata"][lg::STAMP].clone();
+        assert_eq!(stamp["action"], lg::RELAUNCHED, "{stamp} {diag}");
+        assert!(row["metadata"].get(lg::REFUSALS).is_none(), "{row}");
+        let filed = stamp["run"].as_str().unwrap().to_owned();
+        row = read_on(&doors, &filed).await.unwrap();
+        let metadata = &row["metadata"];
+        assert_eq!(metadata[lg::RELAUNCH_OF], lost_id.as_str());
+        let submission = model::submission(metadata)
+            .unwrap()
+            .expect("a durable place in the gate line");
+        assert_eq!(submission.submitted_by, identity::CONDUCTOR);
+        assert_eq!(submission.intent.mode, "--auto");
+        assert_eq!(submission.intent.head, head);
+        assert_eq!(submission.source["agent_run"], run.as_str());
+        assert_eq!(submission.source["park_summary"], "the lost car");
+        assert_eq!(submission.source["gate_queue_selection"], "lost-relaunch");
+        assert!(submission.source.get("gate_source_claim").is_none());
+        assert!(model::waiting_for_native(metadata));
+
+        // CONTROL: the exemption is the conductor's. The same source under
+        // any other requester is judged on its claim and refused.
+        let source = Value::Object(submission.source.clone());
+        assert!(
+            source_claim::verify(&doors, &source, identity::CONDUCTOR, &mut vec![])
+                .await
+                .is_ok()
+        );
+        assert!(
+            source_claim::verify(&doors, &source, "agent-other", &mut vec![])
+                .await
+                .is_err()
+        );
+        let mut plain = source.clone();
+        plain.as_object_mut().unwrap().remove(lg::RELAUNCH_OF);
+        assert!(
+            source_claim::verify(&doors, &plain, identity::CONDUCTOR, &mut vec![])
+                .await
+                .is_err(),
+            "a conductor request that is no relaunch keeps the claim check"
+        );
+
+        // A bay frees: the resident launches it.
+        fixture.native.jobs.lock().await.clear();
+        let mut resident = input.clone();
+        resident.operation = "supervise".into();
+        resident.packet = filed.clone();
+        let launched = fixture
+            .finish(
+                fixture.spawn_input(&label("resident"), &resident),
+                &label("resident"),
+            )
+            .await;
+        let diag = std::fs::read_to_string(
+            fixture
+                ._files
+                .path()
+                .join(format!("{}.stderr", label("resident"))),
+        )
+        .unwrap_or_default();
+        assert!(launched, "{diag}");
+        assert_eq!(fixture.native.accepted.load(Ordering::SeqCst), 1);
+
+        // Lost again, from the line: the second loss is handed back naming
+        // both runs, read through the queued run's own submission.
+        let mut second = read_on(&doors, &filed).await.unwrap();
+        second["status"] = json!("closed");
+        second["steps"] = json!([{"spec_slug":"record-verdict","status":"completed",
+            "completed_at":now.to_rfc3339(),"metadata":{"verdict":"lost"}}]);
+        let answered = lg::answer(&lg::Facts {
+            lost: &second,
+            branch_head: Ok(Some(&head)),
+            others: &[],
+            landed: lg::Landed::No,
+            car: lg::CarStanding::NoCar,
+            now,
+        });
+        assert!(
+            matches!(&answered, Some(lg::Answer::FileFailure { first, second, .. })
+                if *first == lost_id && *second == filed),
+            "{answered:?}"
+        );
+    }
 }
 
 /// ONE ORDER, NOW THAT THE DOCK'S RE-GATE IS A RESIDENT REQUEST. Design

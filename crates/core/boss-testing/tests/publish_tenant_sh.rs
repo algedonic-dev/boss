@@ -337,9 +337,7 @@ export)
     [ -d "$STUB_LIVE" ] || { echo "GET /api/classes: connection refused" >&2; exit 1; }
     echo "boss tenant export $3 (tenant_id algedonic)"
     cp -r "$STUB_LIVE"/. .
-    # The real report's line per file it read (tenant_export.rs
-    # render_changes); a registry it has no read of (departments) is in
-    # no line, as in the real one.
+    # The report has a line for each file the fixture exports.
     (cd "$STUB_LIVE" && find . -type f | sed 's#^\./##' | sort) | while read -r f; do
         printf '  %-9s %-24s  1 row(s)\n' changed "$f"
     done
@@ -383,7 +381,7 @@ esac
 /// hold one row the tree declares differently (the drift a take resolves
 /// one registry at a time), classes one row the tree does not declare (a
 /// platform row), and locations the SAME row in another layout.
-/// departments is in the tree and the export has no read of it.
+/// The default fixture omits the live department read.
 const TREE_CLASSES: &str = "[\n  { \"subject_kind\": \"employee\", \"code\": \"engineer\", \"display_name\": \"Engineer (tree)\" }\n]\n";
 const TREE_AGENTS: &str = "# The agents the company runs.\n[[agent]]\nid = \"agent-a\"\nrole = \"builder\"\ndisplay_name = \"Agent A\"\n";
 const TREE_LOCATIONS: &str = "# One office. Hand-written: this comment, the key order and the\n# quoting are not the export's.\n[[location]]\nname = 'HQ'\nid = \"loc-hq\"\n\ntimezone = \"UTC\"\n";
@@ -410,7 +408,7 @@ fn fixture() -> Fixture {
     put(&work.join("seeds/locations.toml"), TREE_LOCATIONS);
     put(
         &work.join("seeds/departments.toml"),
-        "[[department]]\ncode = \"it\"\ndisplay_name = \"IT\"\n",
+        "[[department]]\ncode = \"it\"\ndisplay_name = \"IT\"\nfunction = \"support\"\n",
     );
     git(&work, &["add", "-A"]);
     git(&work, &["commit", "-q", "-m", "tenant main"]);
@@ -860,11 +858,8 @@ fn rows_that_differ_only_in_layout_are_the_same_and_the_plan_fits_the_runners_ca
     );
 }
 
-/// Review c757cf5d F3. `boss tenant export` has no read of departments,
-/// so a take of it would overwrite live rows the signed plan neither
-/// showed nor guarded — and the plan said "no difference". Departments
-/// was the 2026-09-25 hand publish this verb replaces; it is refused
-/// until the export reads it, rather than signed blind.
+/// Review c757cf5d F3. An export missing the department read leaves the
+/// plan unable to guard a take. The fixture simulates that missing read.
 #[test]
 fn a_take_of_a_registry_the_export_does_not_read_is_refused() {
     let f = fixture();
@@ -883,6 +878,36 @@ fn a_take_of_a_registry_the_export_does_not_read_is_refused() {
     let (code, out, err) = f.plan("none");
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("seeds/departments.toml: NOT READ"), "{out}");
+    assert!(f.publishes().is_empty());
+}
+
+#[test]
+fn live_department_retirement_and_order_appear_in_the_plan() {
+    let f = fixture();
+    put(
+        &f.live.join("seeds/departments.toml"),
+        "[[department]]\ncode = \"it\"\ndisplay_name = \"IT\"\nfunction = \"support\"\n\
+         sort_order = 5\nretired = true\n",
+    );
+
+    let (code, out, err) = f.plan("none");
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(
+        out.contains("differ, the publish keeps the live row (not taken): department[code=it]"),
+        "{out}"
+    );
+
+    let (code, out, err) = f.plan("departments");
+    assert_eq!(code, 0, "{out}\n{err}");
+    for line in [
+        "OVERWRITTEN department[code=it]",
+        "- retired = false",
+        "+ retired = true",
+        "- sort_order = 0",
+        "+ sort_order = 5",
+    ] {
+        assert!(out.contains(line), "{out}");
+    }
     assert!(f.publishes().is_empty());
 }
 

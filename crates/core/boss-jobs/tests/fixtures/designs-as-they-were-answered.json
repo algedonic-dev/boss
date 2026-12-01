@@ -1,0 +1,111 @@
+[
+  {
+    "design": "83cd9401-3ca7-473e-92d3-27a70ad92f61",
+    "answers": "4692cd2f-f790-4790-be66-f6d5bfab0df1",
+    "title": "Logo directions for Algedonic, LLC: four marks that cross nature and factory",
+    "review": "completed",
+    "no_open_questions": "false",
+    "questions": [
+      {
+        "anchor": "Q1",
+        "title": "[direction] Which direction, if any, to take further: Heart cut, Grown post, Float or Siding?",
+        "proposal": "Grown post, with one more round of drawing and a trademark search before any use. Look at exhibit E1 (logos.html; also attached to packet 4692cd2f with logos.png and logos-svg.zip). Heart cut is the one to take instead if the mark should carry what algedonic means. None is a fine answer, and so is a line on what is wrong with all four."
+      }
+    ],
+    "resolutions": [
+      {
+        "anchor": "Q1",
+        "decision": "None of the four, not yet. Next round: marks built on feedback, the idea behind the name. Algedonic is Stafford Beer's word for the pain/pleasure signal that runs straight to the top of a viable system, a nervous system for a company. Directions to explore:\n1. The loop: a single closed line that senses and returns: a feedback loop drawn as one stroke, organic in its curve, exact in its closure.\n2. The nerve: a neuron or dendrite, branching like a tree or mycelium, whose branches end in square, built terminals: nature growing into structure.\n3. The governor: the classic mechanical feedback device (Watt's flyball governor), reduced to a calm, almost botanical mark.\n4. Recursion: a system within a system within a system (Beer's model: stations inside stations), as nested forms that read as one.\n\nKeep the restraint of the desk aesthetic: one colour first, ink on washi, at most one vermilion accent, which suits the \"signal\". Show each in use on the www header, small and large, as before."
+      }
+    ]
+  },
+  {
+    "design": "eb004073-4511-4355-8f3c-9fcbea4a6e97",
+    "answers": "b4964fa9-71cb-48e0-a96e-bac36d2c8152",
+    "title": "Data cars keep riding the next train: a data car is not separated from a software consist",
+    "review": "completed",
+    "no_open_questions": "false",
+    "questions": [
+      {
+        "anchor": "Q1",
+        "title": "[mechanics] Should boarding separate data cars from software cars?",
+        "proposal": "No. A data car rides the next train, mixed or not, and nothing is built. Evidence: none of 854 planned trains took the data route, and the speed measured came from what the train changed (27 docs-only trains, all planned software: 41 s median to converge against 411 s), and 3 cars in ten days would have earned the route alone, each costing an extra train gate. The test that settles it: re-read the delivery_plan of every train and judge the six data cars by their own files, as the design records. The number: data-stamped cars that ride a mixed train and whose own files delivery-plan.py judges data, counted over ten days; it was 3. Re-check on 2026-12-30: reopen this if it is 10 or more AND at least one train has completed on delivery evidence of basis data. Ten is one car a day, a chosen bar and not a measured break-even."
+      }
+    ],
+    "resolutions": [
+      {
+        "anchor": "Q1",
+        "decision": "Can’t data cars essentially deploy as soon as they are tested and the test should be already provided by the software consuming the data?\n\nI want to keep pushing on a faster ‘change’ pathway for data-only changes."
+      }
+    ]
+  },
+  {
+    "design": "31b3fb6e-fc43-46f4-938d-0a9b0376acb2",
+    "answers": "c7e78a8e-9a8a-4736-b323-091cf2bd0e36",
+    "title": "A slow jobs write is already timed outside the audit log: its row names the packet, and an hourly rule alarms on it before the 72 hours end",
+    "review": "completed",
+    "no_open_questions": "false",
+    "questions": [
+      {
+        "anchor": "Q1",
+        "title": "[mechanics] The slow-write alarm bound",
+        "proposal": "20 seconds on the hourly maximum jobs write (handler to response headers). Settled by the live series of 2026-11-27T21Z to 2026-11-30T20Z: 20 s was exceeded in 2 of 72 hours, 15 s in 10, 10 s in 22, 30 s in 1. Re-check 2026-12-14: above 3 hours in 72 the bound stays and the cause is open work; at none, lower it to the smallest tabled value exceeded in at most 3 hours."
+      }
+    ],
+    "resolutions": [
+      {
+        "anchor": "Q1",
+        "decision": "20 seconds on the hourly maximum jobs write (handler to response headers). Settled by the live series of 2026-11-27T21Z to 2026-11-30T20Z: 20 s was exceeded in 2 of 72 hours, 15 s in 10, 10 s in 22, 30 s in 1. Re-check 2026-12-14: above 3 hours in 72 the bound stays and the cause is open work; at none, lower it to the smallest tabled value exceeded in at most 3 hours."
+      }
+    ]
+  },
+  {
+    "design": "788a8963-d8a5-409d-a049-508fedda4f45",
+    "answers": "a2f6587b-d9b1-4911-8343-4f57b72c5e80",
+    "title": "A dev worker keeps following only descendants; a rewritten head rejoins the worker through one merge",
+    "review": "completed",
+    "no_open_questions": "false",
+    "questions": [
+      {
+        "anchor": "Q1",
+        "title": "May the dev-build worker binding follow a head that does not descend from the one it holds (squash, amend, reset, side branch)?",
+        "proposal": "Recommended: NO. Keep the ancestry refusal that design ac162341 approved. A rewritten head rejoins the worker with one command, git merge -s ours on the held head, which builder rule 5 already names: it keeps the builder tree, the door then ships only the tree difference, and trains squash the extra merge away. This item builds a test proving that recovery (same-tree squash, changed-tree amend, and a merge that does not include the held head still refused); 78d2ecb3 makes the refusal name it. Alternative YES: resync diffs tree to tree for a non-descendant head under every existing refusal, refuses a head already in the followed chain, records rewrite plus both tree ids, held for adversarial review - more controller code on the file that binds candidate code, for a case the merge already covers."
+      }
+    ],
+    "resolutions": [
+      {
+        "anchor": "Q1",
+        "decision": "Recommended: NO. Keep the ancestry refusal that design ac162341 approved. A rewritten head rejoins the worker with one command, git merge -s ours on the held head, which builder rule 5 already names: it keeps the builder tree, the door then ships only the tree difference, and trains squash the extra merge away. This item builds a test proving that recovery (same-tree squash, changed-tree amend, and a merge that does not include the held head still refused); 78d2ecb3 makes the refusal name it."
+      }
+    ]
+  },
+  {
+    "design": "ccdee4b3-5f21-4e25-84df-9faaf301398b",
+    "answers": "eb1406bc-2335-4d24-ac2a-58079bba3009",
+    "title": "A run whose worker is lost with its node: classify loss from the Job, retire it on the record, re-admit only a run whose session survived",
+    "review": "completed",
+    "no_open_questions": "false",
+    "questions": [
+      {
+        "anchor": "Q1-same-run-readmission-after-worker-loss",
+        "title": "May a run whose session survived get a fresh worker after its worker is proven lost?",
+        "proposal": "Recommended YES, narrowly. When the run is open, its recorded host is the current dev pod (its claim-holding session is alive), its building claim is held by the same actor, and D1 has classified the old worker lost and D2 has retired it with a receipt, its own --started may admit ONE fresh worker on the same locked tree at the tree exact head, through ordinary admission (forge check, placement on the billed node). This adds a worker-lost cause class to the existing capacity re-admission chain and its bound of 2 (design 4e79c324), and records the rebind (old binding, loss record, new binding) on the run. Why yes: the tree, not the worker, holds the work; the claim-holding process is provably unchanged; the run keeps its claim, slot and gate chain instead of a re-dispatch. Alternative NO: a lost worker is always terminal for the run; the run ends died and a fresh dispatched run binds the same tree, which works on main today once the worker is retired. NO keeps the one-worker-per-admitted-run invariant intact and costs a re-dispatch per node loss."
+      }
+    ],
+    "resolutions": [
+      {
+        "anchor": "Q1-same-run-readmission-after-worker-loss",
+        "decision": "Recommended YES, narrowly. When the run is open, its recorded host is the current dev pod (its claim-holding session is alive), its building claim is held by the same actor, and D1 has classified the old worker lost and D2 has retired it with a receipt, its own --started may admit ONE fresh worker on the same locked tree at the tree exact head, through ordinary admission (forge check, placement on the billed node). This adds a worker-lost cause class to the existing capacity re-admission chain and its bound of 2 (design 4e79c324), and records the rebind (old binding, loss record, new binding) on the run. Why yes: the tree, not the worker, holds the work; the claim-holding process is provably unchanged; the run keeps its claim, slot and gate chain instead of a re-dispatch."
+      }
+    ]
+  },
+  {
+    "design": "d3671edb-428b-40a2-a7d7-cab0f751e766",
+    "answers": "7a6c39ff-e63b-4c1d-8887-ff0dd7e27d25",
+    "title": "A prose door refuses a dated time the clock has not reached",
+    "review": "skipped",
+    "no_open_questions": "true",
+    "questions": [],
+    "resolutions": []
+  }
+]

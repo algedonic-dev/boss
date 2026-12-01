@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 
 use boss_dispatcher::rules::handler::{Handler, HandlerError, InvocationContext};
 use boss_jobs::car::{self, Receipt};
+use boss_jobs::car_refresh;
 
 use super::common::{
     Judged, StepEvent, api_client, dispatcher_actor_header, get_json, owner_for_filing,
@@ -57,6 +58,33 @@ pub struct JobsAutoPark {
     /// through the port (backlog 3c23662d), resolved once per filing by
     /// `common::owner_for_filing`; never a literal.
     owner: Arc<dyn boss_core::platform_owner::PlatformOwner>,
+}
+
+/// What `boss_jobs::car_refresh` reads this handler's record with: a 404
+/// is absence, and every other refusal is an error, never absence.
+struct SorReads<'a> {
+    handler: &'a JobsAutoPark,
+    rule: &'a str,
+}
+
+#[async_trait]
+impl car_refresh::Reads for SorReads<'_> {
+    async fn get(&self, path: &str) -> anyhow::Result<Option<Value>> {
+        let url = format!("{}{path}", self.handler.base());
+        let resp = self
+            .handler
+            .client
+            .get(&url)
+            .header("x-boss-user", dispatcher_actor_header(self.rule))
+            .header("x-sim-origin", sim_origin_value())
+            .send()
+            .await?;
+        match resp.status() {
+            reqwest::StatusCode::NOT_FOUND => Ok(None),
+            status if !status.is_success() => anyhow::bail!("GET {url} returned {status}"),
+            _ => Ok(Some(resp.json().await?)),
+        }
+    }
 }
 
 impl JobsAutoPark {
@@ -273,6 +301,80 @@ impl JobsAutoPark {
         .await
     }
 
+    /// Keep the release a green's refresh would hold the car over: `true`
+    /// when the hold this gate carries was answered at this head before
+    /// its green, so it is not placed again, and the review step says so
+    /// (`boss_jobs::car_refresh`, backlog ee1deebf). `false` is every
+    /// other refresh, a read that failed included, and the hold is then
+    /// written as before. Only a BOUND hold is asked about: an unread
+    /// diff's is nobody's release. A step that moved since the read is
+    /// the same retryable refusal [`Self::hold_car`] answers.
+    async fn keep_release(
+        &self,
+        car: &Value,
+        inputs: &AutoParkInputs,
+        patch: &Value,
+        by: &str,
+        rule: &str,
+    ) -> Result<bool, HandlerError> {
+        let head = inputs.receipt.head.as_str();
+        let Some(hold) = inputs.hold.as_deref().filter(|_| inputs.hold_bound) else {
+            return Ok(false);
+        };
+        if car_refresh::released_at(car, head).is_none() {
+            return Ok(false);
+        }
+        let refresh = car_refresh::Refresh {
+            head,
+            hold,
+            patch,
+            by,
+        };
+        let reads = SorReads {
+            handler: self,
+            rule,
+        };
+        let kept = match car_refresh::kept_release(&reads, car, &refresh).await {
+            Ok(kept) => kept,
+            Err(why) => {
+                tracing::info!(rule = %rule, branch = %inputs.branch, head = %head, why = %why,
+                    "the car's release does not answer this refresh: its hold is placed");
+                return Ok(false);
+            }
+        };
+        self.record_kept(car, kept, rule).await?;
+        tracing::info!(rule = %rule, branch = %inputs.branch, head = %head,
+            "the car's release at this head answers the gate's hold: it was not placed again");
+        Ok(true)
+    }
+
+    /// The write that says a refresh kept the car's release, landing only
+    /// while the review step reads as it was judged.
+    async fn record_kept(
+        &self,
+        car: &Value,
+        kept: car_refresh::Kept,
+        rule: &str,
+    ) -> Result<(), HandlerError> {
+        let car_id = car.get("id").and_then(Value::as_str).unwrap_or_default();
+        let url = format!(
+            "{}/api/jobs/{car_id}/steps/{}/metadata",
+            self.base(),
+            kept.step_id
+        );
+        let patch = reqwest::Method::PATCH;
+        if write_json_expecting(&self.client, patch, &url, &kept.body, &kept.expect, rule).await?
+            == Judged::Moved
+        {
+            return Err(HandlerError::Downstream(format!(
+                "car {car_id}'s review step changed between this refresh's read and the record \
+                 that it keeps the release there, so nothing was written and the car was not \
+                 refreshed; a redelivery judges it again (backlog ee1deebf)"
+            )));
+        }
+        Ok(())
+    }
+
     /// Put the gate's `--hold` onto `car`'s review step ([`hold_write`]),
     /// or, for an unheld gate, carry a live review hold to the refreshed
     /// head (backlog 6b12a70f) or do nothing. A car that cannot carry the hold
@@ -291,10 +393,11 @@ impl JobsAutoPark {
         &self,
         car: &Value,
         inputs: &AutoParkInputs,
+        carriage: Option<boss_jobs::car_fold::FoldWrites>,
         rule: &str,
     ) -> Result<(), HandlerError> {
         let Some((path, body, judged)) =
-            hold_write(car, inputs).map_err(HandlerError::Permanent)?
+            hold_write(car, inputs, carriage).map_err(HandlerError::Permanent)?
         else {
             return Ok(());
         };
@@ -325,17 +428,25 @@ impl JobsAutoPark {
                     let car_id = car.get("id").and_then(Value::as_str).unwrap_or_default();
                     return Err(HandlerError::Downstream(format!(
                         "car {car_id}'s review step changed between this refresh's read and its \
-                        hold write — its hold state is no longer the one judged \
-                         ({judged:?}), so nothing was written and the car was not refreshed; a \
-                         redelivery judges the hold it carries now (backlog cd1f68c6)"
+                         hold write — its hold state or its carried claims are no longer the \
+                         ones judged ({judged:?}), so nothing was written and the car was not \
+                         refreshed; a redelivery judges the hold it carries now (backlog \
+                         cd1f68c6)"
                     )));
                 }
             }
         }
-        match inputs.hold.as_deref() {
-            Some(hold) => tracing::info!(rule = %rule, branch = %inputs.branch, hold = %hold,
+        match (
+            inputs.hold.as_deref(),
+            body.get("hold").and_then(Value::as_str),
+        ) {
+            (Some(hold), _) => tracing::info!(rule = %rule, branch = %inputs.branch, hold = %hold,
                 "the gate carried --hold: the car stands at the dock held until boss release"),
-            None => tracing::info!(rule = %rule, branch = %inputs.branch,
+            (None, Some(carriage)) => tracing::warn!(rule = %rule, branch = %inputs.branch,
+                head = %inputs.receipt.head, hold = %carriage,
+                "a carrier refreshed onto a head no fold was proved on is held with the reason \
+                 (review ecb0a95f B1)"),
+            (None, None) => tracing::info!(rule = %rule, branch = %inputs.branch,
                 head = %inputs.receipt.head,
                 "the car's review hold now names the refreshed head: a review of it releases \
                  the car (backlog 6b12a70f)"),
@@ -581,7 +692,16 @@ type HoldWrite = (String, Value, Option<serde_json::Map<String, Value>>);
 /// the merge door lands it only on a step that still reads so (backlog
 /// cd1f68c6). `hold_car` also compares the hold before writing the
 /// gate's own bound head (backlog 949438f1).
-fn hold_write(car: &Value, inputs: &AutoParkInputs) -> Result<Option<HoldWrite>, String> {
+///
+/// `carriage` is the hold the re-gate builder handed back for this
+/// refresh (`car::regate`, review 5c2f0b26 B1-residual) — `None` on the
+/// filing path, where the car has no green head a fold could have been
+/// proved on yet (`car_fold::claim_writes` refuses a carrier without one).
+fn hold_write(
+    car: &Value,
+    inputs: &AutoParkInputs,
+    carriage: Option<boss_jobs::car_fold::FoldWrites>,
+) -> Result<Option<HoldWrite>, String> {
     let car_id = car.get("id").and_then(Value::as_str).unwrap_or_default();
     let open = car::find_step(car, car::REVIEW_SLUG, car::REVIEW).filter(|s| {
         !matches!(
@@ -600,13 +720,31 @@ fn hold_write(car: &Value, inputs: &AutoParkInputs) -> Result<Option<HoldWrite>,
     // review of that head releases it. `car::carried_hold` is the hold
     // `car::regate` hands every refresh door beside its receipt.
     let Some(reason) = inputs.hold.as_deref() else {
-        return Ok(review.and(car::carried_hold(car, head)).map(|carried| {
-            (
-                format!("/api/jobs/{car_id}/steps/{}/metadata", carried.step_id),
-                carried.body,
-                Some(carried.judged),
-            )
-        }));
+        return Ok(review
+            .and(car::carried_hold(car, head))
+            .map(|carried| {
+                (
+                    format!("/api/jobs/{car_id}/steps/{}/metadata", carried.step_id),
+                    carried.body,
+                    Some(carried.judged),
+                )
+            })
+            // A CARRIER REFRESHED ONTO A HEAD NO FOLD WAS PROVED ON IS HELD,
+            // WITH THE REASON (review ecb0a95f B1, backlog 6e6ab9ac): the
+            // conductor does not board it, and this hold is how the dock row,
+            // the yard and orient say so. Only where the car would otherwise
+            // stand unheld; one decider, the re-gate builder's, which hands
+            // `boss park` and `boss rerail --finish` the same hold.
+            .or_else(|| {
+                review?;
+                carriage.map(|w| {
+                    (
+                        format!("/api/jobs/{car_id}/steps/{}/metadata", w.review_step),
+                        w.body,
+                        Some(w.expect),
+                    )
+                })
+            }));
     };
     let Some(step_id) = review else {
         return Err(format!(
@@ -762,17 +900,14 @@ fn owed_payment(car: &Value, inputs: &AutoParkInputs) -> Option<Value> {
 /// `regate_*` beside the receipt that superseded the first one; and the
 /// item provenance, since a re-gate may be the run where the builder
 /// first said which item this car is a piece of.
-fn refresh_patch(car: &Value, inputs: &AutoParkInputs, note: &str) -> Value {
-    // The hold this re-gate owes is sent already: the refresh calls
-    // `hold_car` first, and `hold_write` asks the same `car::carried_hold`
-    // unless the gate brought a hold of its own.
-    let car::Regate { mut patch, .. } = car::regate(
+fn refresh_patch(car: &Value, inputs: &AutoParkInputs, note: &str) -> car::Regate {
+    let mut regate = car::regate(
         car,
         &inputs.receipt,
         note,
         inputs.delivery_channel.as_deref(),
     );
-    if let Some(m) = patch.as_object_mut() {
+    if let Some(m) = regate.patch.as_object_mut() {
         m.extend(inputs.proof.clone());
         m.extend(inputs.flake.clone());
         m.extend(inputs.agent_run.clone());
@@ -790,7 +925,7 @@ fn refresh_patch(car: &Value, inputs: &AutoParkInputs, note: &str) -> Value {
         m.extend(clear_stale_item_answer(car, inputs));
         m.extend(supersede(car, inputs));
     }
-    patch
+    regate
 }
 
 /// PURE: why a green verdict must NOT park — the shared predicate
@@ -1761,7 +1896,6 @@ impl Handler for JobsAutoPark {
             // A held re-gate holds the car it refreshes, FIRST: the car
             // is already at the dock, so the fresh receipt must not make
             // it boardable a moment before the brake is on.
-            self.hold_car(parked, &inputs, &ctx.rule_name).await?;
             let note = format!(
                 "re-gated in place: green at {} (gate-run {}) — receipt machine-copied to \
                  regate_receipt by the auto-park handler; the frozen gate step stays as the \
@@ -1769,7 +1903,20 @@ impl Handler for JobsAutoPark {
                 &inputs.receipt.head[..12.min(inputs.receipt.head.len())],
                 ev.job_id
             );
-            let patch = refresh_patch(parked, &inputs, &note);
+            // The review hold this re-gate owes is the one `hold_write`
+            // asks of `car::carried_hold` itself, for the adopt path has
+            // no re-gate to hand it one; the carriage hold is handed over.
+            let car::Regate {
+                patch, carriage, ..
+            } = refresh_patch(parked, &inputs, &note);
+            let by = format!("gate-run {}", ev.job_id);
+            if !self
+                .keep_release(parked, &inputs, &patch, &by, &ctx.rule_name)
+                .await?
+            {
+                self.hold_car(parked, &inputs, carriage, &ctx.rule_name)
+                    .await?;
+            }
             write_json(
                 &self.client,
                 reqwest::Method::PATCH,
@@ -2018,7 +2165,7 @@ impl Handler for JobsAutoPark {
         // best-effort: a trust-boundary car that lost its hold boards
         // unreviewed, so a failure stops here, the gate step stays open,
         // and the car stays short of the dock (backlog 486dde37).
-        self.hold_car(&car, &inputs, &ctx.rule_name).await?;
+        self.hold_car(&car, &inputs, None, &ctx.rule_name).await?;
 
         // In order (scope → build → gate): each completion re-evaluates
         // readiness so the next is ready. A step the OPEN already
@@ -2206,7 +2353,7 @@ mod tests {
             &green_step_meta(),
         )
         .unwrap();
-        let patch = refresh_patch(&car, &inputs, "refreshed");
+        let patch = refresh_patch(&car, &inputs, "refreshed").patch;
         assert_eq!(
             patch.get(car::BACKLOG_ITEM),
             Some(&Value::Null),
@@ -2234,7 +2381,7 @@ mod tests {
             let mut gr = gate_run(intent);
             gr["metadata"]["park_summary"] = json!("repair");
             let inputs = auto_park_inputs(&gr, &green_step_meta()).unwrap();
-            let patch = refresh_patch(&car, &inputs, "n");
+            let patch = refresh_patch(&car, &inputs, "n").patch;
             assert!(patch.get(car::BACKLOG_ITEM).is_none());
             assert!(patch.get("item_answer_superseded").is_none());
         }
@@ -2245,7 +2392,7 @@ mod tests {
             &green_step_meta(),
         )
         .unwrap();
-        let patch = refresh_patch(&car, &inputs, "n");
+        let patch = refresh_patch(&car, &inputs, "n").patch;
         assert_eq!(patch.get(car::BACKLOG_ITEM), Some(&Value::Null));
         assert_eq!(patch[car::PARTIAL_ITEM], "old-parent");
     }
@@ -2273,7 +2420,7 @@ mod tests {
             auto_park_inputs(&gate_run(json!({"park_summary": "repair"})), &meta).unwrap()
         };
         let after = green_from("2026-10-17T23:30:00.000Z");
-        let patch = refresh_patch(&car, &after, "re-gated in place");
+        let patch = refresh_patch(&car, &after, "re-gated in place").patch;
         assert!(
             patch.get(car::REGATE_OWED).is_none() && patch.get(car::REGATE_OWED_PAID).is_none(),
             "the plain merge pays nothing: {patch}"
@@ -2333,7 +2480,7 @@ mod tests {
             "park_expect": "ok",
         }));
         let inputs = auto_park_inputs(&gr, &green_step_meta()).expect("parks");
-        let patch = refresh_patch(&json!({}), &inputs, "re-gated in place");
+        let patch = refresh_patch(&json!({}), &inputs, "re-gated in place").patch;
         assert_eq!(
             patch["regate_summary"],
             "rebuilt: now does the other thing. detail."
@@ -2359,7 +2506,7 @@ mod tests {
         // words must survive a later one that said nothing.
         let bare = gate_run(json!({ "park_summary": "only a summary." }));
         let inputs = auto_park_inputs(&bare, &green_step_meta()).expect("parks");
-        let patch = refresh_patch(&json!({}), &inputs, "n");
+        let patch = refresh_patch(&json!({}), &inputs, "n").patch;
         assert_eq!(patch["regate_summary"], "only a summary.");
         assert!(patch.get("regate_test").is_none(), "{patch}");
         assert!(patch.get("regate_verified").is_none(), "{patch}");
@@ -2384,7 +2531,7 @@ mod tests {
         let body = car_body_with_proof(&inputs, "emp-owner");
         assert_eq!(body["metadata"]["flake_of"], "aaaa1111-0000");
         assert_eq!(body["metadata"]["flaky_checks"], json!(["test"]));
-        let patch = refresh_patch(&json!({}), &inputs, "re-gated in place");
+        let patch = refresh_patch(&json!({}), &inputs, "re-gated in place").patch;
         assert_eq!(patch["flake_of"], "aaaa1111-0000");
         assert_eq!(patch["flaky_checks"], json!(["test"]));
     }
@@ -2432,6 +2579,7 @@ mod tests {
         assert!(body["metadata"].get("flake_of").is_none(), "{body}");
         assert!(
             refresh_patch(&json!({}), &inputs, "n")
+                .patch
                 .get("flake_of")
                 .is_none()
         );
@@ -2531,7 +2679,7 @@ mod tests {
             "5b1d2c3e-0000-4000-8000-000000000001"
         );
         assert_eq!(
-            refresh_patch(&json!({}), &got, "n")["agent_run"],
+            refresh_patch(&json!({}), &got, "n").patch["agent_run"],
             "5b1d2c3e-0000-4000-8000-000000000001"
         );
         let car = json!({ "metadata": { "branch": "fix/x" } });
@@ -2558,6 +2706,7 @@ mod tests {
             );
             assert!(
                 refresh_patch(&json!({}), &got, "n")
+                    .patch
                     .get("agent_run")
                     .is_none()
             );
@@ -2581,7 +2730,7 @@ mod tests {
         let car = json!({ "metadata": { "branch": "fix/x" } });
         for md in [
             car_body_with_proof(&got, "emp-owner")["metadata"].clone(),
-            refresh_patch(&json!({}), &got, "n"),
+            refresh_patch(&json!({}), &got, "n").patch,
             adopt_patch(&car, &got),
         ] {
             assert_eq!(md["software_tiers"], json!(["core", "frontend"]));
@@ -2594,7 +2743,7 @@ mod tests {
         let got = auto_park_inputs(&plain, &green_step_meta()).expect("parks");
         for md in [
             car_body_with_proof(&got, "o")["metadata"].clone(),
-            refresh_patch(&json!({}), &got, "n"),
+            refresh_patch(&json!({}), &got, "n").patch,
             adopt_patch(&car, &got),
         ] {
             assert!(md.get("software_tiers").is_none());
@@ -2627,7 +2776,10 @@ mod tests {
             "branch": "fix/x",
             (car::WAITS_ON): {"on": "an older wording", "seen": null, (car::WAITS_ON_OWNER): "emp-david"},
         }});
-        for md in [refresh_patch(&car, &got, "n"), adopt_patch(&car, &got)] {
+        for md in [
+            refresh_patch(&car, &got, "n").patch,
+            adopt_patch(&car, &got),
+        ] {
             assert_eq!(
                 md[car::WAITS_ON],
                 json!({"on": "a release", "seen": "true", (car::WAITS_ON_OWNER): "emp-david"})
@@ -2640,7 +2792,7 @@ mod tests {
         let got = auto_park_inputs(&plain, &green_step_meta()).expect("parks");
         for md in [
             car_body_with_proof(&got, "o")["metadata"].clone(),
-            refresh_patch(&car, &got, "n"),
+            refresh_patch(&car, &got, "n").patch,
             adopt_patch(&car, &got),
         ] {
             assert!(md.get(car::WAITS_ON).is_none(), "{md}");
@@ -2842,7 +2994,7 @@ mod tests {
         let md = car_body_with_proof(&got, "emp-owner")["metadata"].clone();
         assert_eq!(md[car::ALSO_ANSWERS], also, "filed: {md}");
         let car = json!({ "id": "c", "metadata": { "branch": "feat/x" } });
-        let refreshed = refresh_patch(&car, &got, "note");
+        let refreshed = refresh_patch(&car, &got, "note").patch;
         assert_eq!(refreshed[car::ALSO_ANSWERS], also, "refreshed: {refreshed}");
         let adopted = adopt_patch(&car, &got);
         assert_eq!(adopted[car::ALSO_ANSWERS], also, "adopted: {adopted}");
@@ -2857,6 +3009,7 @@ mod tests {
         assert!(md.get(car::ALSO_ANSWERS).is_none(), "{md}");
         assert!(
             refresh_patch(&car, &got, "n")
+                .patch
                 .get(car::ALSO_ANSWERS)
                 .is_none()
         );
@@ -4625,7 +4778,7 @@ mod held_park_tests {
     #[test]
     fn the_hold_lands_on_the_review_step_in_the_shape_every_reader_reads() {
         let inputs = auto_park_inputs(&held_gate_run(), &green_meta()).unwrap();
-        let (path, body, judged) = hold_write(&fresh_car(), &inputs)
+        let (path, body, judged) = hold_write(&fresh_car(), &inputs, None)
             .expect("a pending review takes the hold")
             .expect("a held gate owes the car its hold");
         assert_eq!(path, "/api/jobs/stub-created/steps/s-review/metadata");
@@ -4648,14 +4801,68 @@ mod held_park_tests {
         // A car already at the dock (review ready) is held the same way.
         let mut parked = fresh_car();
         parked["steps"][3]["status"] = json!("ready");
-        assert!(hold_write(&parked, &inputs).unwrap().is_some());
+        assert!(hold_write(&parked, &inputs, None).unwrap().is_some());
         // afc5147c: a green refresh must move an existing hold, too.
         parked["steps"][3]["metadata"] = json!({"hold":"old reason", car::HOLD_SHA:"old-head"});
-        let (_, refreshed, _) = hold_write(&parked, &inputs).unwrap().unwrap();
+        let (_, refreshed, _) = hold_write(&parked, &inputs, None).unwrap().unwrap();
         parked["steps"][3]["metadata"] = refreshed;
         assert_eq!(
             boss_jobs::car_release::hold_sha(&parked),
             Some(inputs.receipt.head.as_str())
+        );
+    }
+
+    /// REVIEW ecb0a95f B1 (backlog 6e6ab9ac): an unheld green refreshing
+    /// a CARRIER onto a head none of its folds was proved on holds it on
+    /// its review step, with the reason, in the shape every hold reader
+    /// reads — so the dock row, the yard and orient say why it does not
+    /// board, instead of the conductor skipping it with no record. Judged
+    /// on the hold and the claims as read. At the proved head, nothing.
+    #[test]
+    fn a_refreshed_carrier_whose_fold_was_proved_elsewhere_is_held_with_the_reason() {
+        let mut gr = held_gate_run();
+        gr["metadata"].as_object_mut().unwrap().remove("hold");
+        let inputs = auto_park_inputs(&gr, &green_meta()).unwrap();
+        assert_eq!(inputs.hold, None, "an unheld green");
+        let mut parked = fresh_car();
+        parked["steps"][3]["status"] = json!("ready");
+        let claim = |head: &str| {
+            json!({ boss_jobs::car_fold::CARRIES: {
+                "ade746a1-772c-4699-a52e-e6a8152c0c08": {
+                    "branch": "fix/the-gate-builds-the-web-app-once",
+                    "claims": ["t1"], "head": head } } })
+        };
+        parked["steps"][3]["metadata"] = claim(&inputs.receipt.head);
+        assert_eq!(
+            hold_write(
+                &parked,
+                &inputs,
+                refresh_patch(&parked, &inputs, "n").carriage
+            ),
+            Ok(None),
+            "proved at this head"
+        );
+        let before = claim("1111111111111111111111111111111111111111");
+        parked["steps"][3]["metadata"] = before.clone();
+        let (path, body, judged) = hold_write(
+            &parked,
+            &inputs,
+            refresh_patch(&parked, &inputs, "n").carriage,
+        )
+        .unwrap()
+        .expect("the refreshed carrier is held");
+        assert_eq!(path, "/api/jobs/stub-created/steps/s-review/metadata");
+        let why = boss_jobs::stranded::marked(&body, "hold")
+            .expect("the refreshed carrier carries a visible reason");
+        assert!(
+            why.contains("ade746a1") && why.contains(&inputs.receipt.head),
+            "{why}"
+        );
+        let judged = judged.expect("judged on the row it read");
+        assert_eq!(judged["hold"], Value::Null);
+        assert_eq!(
+            judged[boss_jobs::car_fold::CARRIES],
+            before[boss_jobs::car_fold::CARRIES]
         );
     }
 
@@ -4666,7 +4873,7 @@ mod held_park_tests {
         parked["steps"][3]["status"] = json!("ready");
         let before = json!({"hold":"operator STOP", "operator_stop":true, car::HOLD_SHA:"old-head", "releaser":"emp-david"});
         parked["steps"][3]["metadata"] = before.clone();
-        let (_, body, judged) = hold_write(&parked, &inputs).unwrap().unwrap();
+        let (_, body, judged) = hold_write(&parked, &inputs, None).unwrap().unwrap();
         assert_eq!(judged, None, "a gate's own bound hold names its own head");
         let mut after = before;
         for (k, v) in body.as_object().unwrap() {
@@ -4698,14 +4905,14 @@ mod held_park_tests {
         let before = json!({"hold": "operator STOP", car::OPERATOR_STOP: true,
                             car::HOLD_SHA: "old-head", car::RELEASER: "emp-david"});
         parked["steps"][3]["metadata"] = before.clone();
-        let (_, body, judged) = hold_write(&parked, &inputs)
+        let (_, body, judged) = hold_write(&parked, &inputs, None)
             .unwrap()
             .expect("the retained review obligation follows the refresh");
         assert_eq!(body, json!({ car::HOLD_SHA: b }), "the head alone");
         assert_eq!(judged, Some(car::hold_as_judged(&before)));
         // A STOP placed where no review hold stood carries no head to move.
         parked["steps"][3]["metadata"] = json!({"hold": "operator STOP", car::OPERATOR_STOP: true});
-        assert_eq!(hold_write(&parked, &inputs), Ok(None));
+        assert_eq!(hold_write(&parked, &inputs, None), Ok(None));
     }
 
     /// AN UNBOUND GATE HOLD OVER AN OPERATOR STOP keeps the STOP's reason
@@ -4726,7 +4933,7 @@ mod held_park_tests {
         let before = json!({"hold": "operator STOP", car::OPERATOR_STOP: true,
                             car::HOLD_SHA: "old-head"});
         parked["steps"][3]["metadata"] = before.clone();
-        let (_, body, judged) = hold_write(&parked, &inputs).unwrap().unwrap();
+        let (_, body, judged) = hold_write(&parked, &inputs, None).unwrap().unwrap();
         assert_eq!(
             body,
             json!({ "hold": "operator STOP", car::HOLD_SHA: b }),
@@ -4749,7 +4956,7 @@ mod held_park_tests {
         gr["metadata"][car::HOLD_UNBOUND] = json!(true);
         let inputs = auto_park_inputs(&gr, &green_meta()).unwrap();
         assert!(!inputs.hold_bound);
-        let (_, body, judged) = hold_write(&fresh_car(), &inputs).unwrap().unwrap();
+        let (_, body, judged) = hold_write(&fresh_car(), &inputs, None).unwrap().unwrap();
         assert_eq!(body, json!({ "hold": REASON }));
         assert_eq!(judged, None, "nothing to carry, so nothing judged");
         // Over a car already released at the dock, it deletes the head
@@ -4759,7 +4966,7 @@ mod held_park_tests {
         released["steps"][3]["status"] = json!("ready");
         released["steps"][3]["metadata"] =
             json!({ car::HOLD_SHA: "1111", car::RELEASE: {"sha": "1111"} });
-        let (_, body, _) = hold_write(&released, &inputs).unwrap().unwrap();
+        let (_, body, _) = hold_write(&released, &inputs, None).unwrap().unwrap();
         assert_eq!(body, json!({ "hold": REASON, car::HOLD_SHA: null }));
         // The mark absent, or false: a review hold, bound.
         gr["metadata"][car::HOLD_UNBOUND] = json!(false);
@@ -4786,7 +4993,7 @@ mod held_park_tests {
                         before[car::OPERATOR_STOP] = json!(true);
                     }
                     parked["steps"][3]["metadata"] = before.clone();
-                    let (_, body, judged) = hold_write(&parked, &bound)
+                    let (_, body, judged) = hold_write(&parked, &bound, None)
                         .expect("the review binding can coexist with the prior hold")
                         .expect("the review binding must be written");
                     let mut expect = car::hold_as_judged(&before);
@@ -4800,7 +5007,7 @@ mod held_park_tests {
                         json!({ car::HOLD_SHA: bound.receipt.head }),
                         "existing hold metadata stays as recorded"
                     );
-                    assert_eq!(hold_write(&parked, &unbound), Ok(None));
+                    assert_eq!(hold_write(&parked, &unbound, None), Ok(None));
                 }
             }
         }
@@ -4813,7 +5020,7 @@ mod held_park_tests {
         let inputs = auto_park_inputs(&held_gate_run(), &green_meta()).unwrap();
         let before = json!({"hold": car::judged_red_hold_head("34ee0219")});
         parked["steps"][3]["metadata"] = before.clone();
-        let (_, body, judged) = hold_write(&parked, &inputs).unwrap().unwrap();
+        let (_, body, judged) = hold_write(&parked, &inputs, None).unwrap().unwrap();
         assert_eq!(body, json!({ car::HOLD_SHA: inputs.receipt.head }));
         let mut expected = car::hold_as_judged(&before);
         expected.insert(car::OPERATOR_STOP.into(), Value::Null);
@@ -4830,12 +5037,12 @@ mod held_park_tests {
             .unwrap();
         let inputs = auto_park_inputs(&gr, &green_meta()).unwrap();
         assert_eq!(inputs.hold, None);
-        assert_eq!(hold_write(&fresh_car(), &inputs), Ok(None));
+        assert_eq!(hold_write(&fresh_car(), &inputs, None), Ok(None));
         // Nor does a released one (`false` / blank are no marker).
         for released in [json!(false), json!(""), Value::Null] {
             gr["metadata"]["hold"] = released;
             let inputs = auto_park_inputs(&gr, &green_meta()).unwrap();
-            assert_eq!(hold_write(&fresh_car(), &inputs), Ok(None));
+            assert_eq!(hold_write(&fresh_car(), &inputs, None), Ok(None));
         }
     }
 
@@ -4870,7 +5077,7 @@ mod held_park_tests {
         });
         let stale = boss_jobs::car_release::hold_sha(&parked).unwrap();
         assert!(boss_jobs::car_release::vouches(&run, &parked, stale).is_err());
-        let (path, body, judged) = hold_write(&parked, &inputs)
+        let (path, body, judged) = hold_write(&parked, &inputs, None)
             .unwrap()
             .expect("a refresh that moves the car's head moves the hold's head");
         assert_eq!(path, "/api/jobs/stub-created/steps/s-review/metadata");
@@ -4894,11 +5101,11 @@ mod held_park_tests {
         boss_jobs::car_release::vouches(&run, &parked, &b)
             .expect("the review of B releases the car refreshed to B");
         // Already at B: nothing to move.
-        assert_eq!(hold_write(&parked, &inputs), Ok(None));
+        assert_eq!(hold_write(&parked, &inputs, None), Ok(None));
         // A hold bound to no head (a hand hold, a red-train hold) binds
         // none on a refresh either: it is not a review's.
         parked["steps"][3]["metadata"] = json!({ "hold": "David only" });
-        assert_eq!(hold_write(&parked, &inputs), Ok(None));
+        assert_eq!(hold_write(&parked, &inputs, None), Ok(None));
     }
 
     /// A held gate whose car has no open review cannot be held, and must
@@ -4908,11 +5115,11 @@ mod held_park_tests {
         let inputs = auto_park_inputs(&held_gate_run(), &green_meta()).unwrap();
         let mut done = fresh_car();
         done["steps"][3]["status"] = json!("completed");
-        let err = hold_write(&done, &inputs).unwrap_err();
+        let err = hold_write(&done, &inputs, None).unwrap_err();
         assert!(err.contains(REASON), "{err}");
         let mut none = fresh_car();
         none["steps"].as_array_mut().unwrap().pop();
-        assert!(hold_write(&none, &inputs).is_err());
+        assert!(hold_write(&none, &inputs, None).is_err());
     }
 
     /// END TO END: the car is filed, the hold is written onto its review
@@ -5054,6 +5261,168 @@ mod held_park_tests {
         );
     }
 
+    // -- a release the refresh did not change is kept (ee1deebf) --------
+
+    const RELEASED_CAR: &str = "777774ad-6300-4af7-897c-11fd602b6f6d";
+    const RELEASED_STEP: &str = "eecde0b4-eeed-4ca0-8383-2f4627493de4";
+    const REVIEW_RUN: &str = "8bdce764-73d9-4bf9-a55e-ba4cb49ff405";
+
+    fn released_md() -> Value {
+        json!({ car::HOLD_SHA: "deadbeef", "agent_run": REVIEW_RUN,
+                car::RELEASE: {"sha": "deadbeef", "review": REVIEW_RUN, "verdict": "release",
+                               "by": "automation:rule:r", "at": "2026-12-01T05:16:39Z"} })
+    }
+
+    /// The far side of one refresh: car 777774ad at the dock with `md` on
+    /// its review step, and the records the kept release is proved on.
+    async fn refreshed_over(md: Value, gate_run: Value) -> Vec<(String, Value)> {
+        let review = json!({"id": REVIEW_RUN, "kind": "agent-run", "steps": [],
+            "metadata": {"agent": "agent-claude", "packet": RELEASED_CAR, "step": "review",
+                "review": {"car": RELEASED_CAR, "reviewed_sha": "deadbeef",
+                           "verdict": "release", "at": "2026-12-01T05:16:38Z"}}});
+        let event = |md: Value| json!({"payload": {"step_id": RELEASED_STEP, "metadata": md}});
+        let held = json!({"hold": REASON, car::HOLD_SHA: "deadbeef", "agent_run": REVIEW_RUN});
+        let parked = json!({
+            "id": RELEASED_CAR, "kind": "ship-a-change", "status": "open", "workflow_version": 7,
+            "metadata": {"branch": "fix/x", "summary": "does a thing.", "proof_probe": "echo ok",
+                         "proof_expect": "ok", "built_by": "codex@algedonic.dev",
+                         "partial_item": "b8e75382-0000-0000-0000-000000000000"},
+            "steps": [
+                {"id": "s-scope", "spec_slug": "scope", "title": car::SCOPE,
+                 "status": "completed", "metadata": {"summary": "does a thing.", "excludes": "not that"}},
+                {"id": "s-build", "spec_slug": "build", "title": car::BUILD,
+                 "status": "completed", "metadata": {}},
+                {"id": "s-gate", "spec_slug": "gate", "title": car::GATE, "status": "completed",
+                 "metadata": {"verified": "seen", "receipt": {"head": "0ldhead"}}},
+                {"id": RELEASED_STEP, "spec_slug": "review", "title": car::REVIEW,
+                 "status": "active", "metadata": md},
+            ],
+        });
+        let stub = serve(vec![
+            ("/api/jobs/5e1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f", gate_run),
+            (
+                "/api/jobs/777774ad-6300-4af7-897c-11fd602b6f6d/events?limit=1000",
+                json!({"data": [event(held), event(md)]}),
+            ),
+            (
+                "/api/jobs/8bdce764-73d9-4bf9-a55e-ba4cb49ff405",
+                review.clone(),
+            ),
+            (
+                "/api/jobs/777774ad-6300-4af7-897c-11fd602b6f6d",
+                parked.clone(),
+            ),
+            (
+                "/api/jobs?kind=agent-run",
+                json!({"data": [review], "total": 1}),
+            ),
+            (
+                "/api/agents",
+                json!({"data": [{"id": "agent-codex",
+                "aliases": ["codex@algedonic.dev"]}], "total": 1}),
+            ),
+            (
+                "/api/workflows/ship-a-change/versions/7",
+                json!({"kind": "ship-a-change",
+                "version": 7, "status": "active", "steps": [{"title": "review"}]}),
+            ),
+            (
+                "/api/jobs?status=open",
+                json!({"data": [parked], "total": 1}),
+            ),
+            ("/api/jobs?status=closed", empty_listing()),
+        ])
+        .await;
+        let ctx = InvocationContext {
+            event_timestamp: Some(chrono::Utc::now()),
+            rule_name: "jobs.auto-park".into(),
+            triggering_event_id: "evt-green-held".into(),
+            triggering_topic: "step.done.gate-verdict".into(),
+            event_payload: json!({"job_id": GATE_RUN, "step_id": "s-verdict",
+                "kind": "gate-verdict", "metadata": green_meta()}),
+        };
+        let owner = Arc::new(boss_core::platform_owner::Fixed("emp-owner".into()));
+        JobsAutoPark::new(stub.base.clone(), owner)
+            .invoke(&[], &ctx)
+            .await
+            .expect("the green refreshes the car");
+        let car = format!("/api/jobs/{RELEASED_CAR}");
+        stub.sent()
+            .into_iter()
+            .filter(|(path, _)| path.contains(&car))
+            .collect()
+    }
+
+    /// CAR 777774ad, 2026-12-01: released at 81caaeb1 at 05:16:39Z, its
+    /// gate green there at 05:32:08Z, and the refresh wrote the gate's
+    /// hold over the release. The refresh now records that it kept the
+    /// release, in place of the hold and before the receipt; an unread
+    /// diff's hold, and a hold in words the release never answered, are
+    /// placed over it as before, and so is one over a car held again.
+    #[tokio::test]
+    async fn a_refresh_at_the_released_head_records_the_release_and_places_no_hold() {
+        let step = format!("PATCH /api/jobs/{RELEASED_CAR}/steps/{RELEASED_STEP}/metadata");
+        let sent = refreshed_over(released_md(), held_gate_run()).await;
+        assert_eq!(sent[0].0, step, "{sent:?}");
+        let kept = sent[0].1.as_object().unwrap();
+        assert_eq!(kept.len(), 1, "no hold is placed: {kept:?}");
+        assert_eq!(kept[car::RELEASE_KEPT]["sha"], "deadbeef");
+        assert_eq!(kept[car::RELEASE_KEPT]["review"], REVIEW_RUN);
+        assert_eq!(
+            kept[car::RELEASE_KEPT]["by"],
+            json!(format!("gate-run {GATE_RUN}"))
+        );
+        assert_eq!(
+            sent[1].0,
+            format!("PATCH /api/jobs/{RELEASED_CAR}/metadata")
+        );
+        assert!(sent[1].1.get("regate_receipt").is_some(), "{sent:?}");
+
+        let mut unbound = held_gate_run();
+        unbound["metadata"][car::HOLD_UNBOUND] = json!(true);
+        let mut new_words = held_gate_run();
+        new_words["metadata"]["hold"] = json!("trust-boundary car (area policy)");
+        let mut held_again = released_md();
+        held_again["hold"] = json!(REASON);
+        for (md, gate_run) in [
+            (released_md(), unbound),
+            (released_md(), new_words),
+            (held_again, held_gate_run()),
+        ] {
+            let words = gate_run["metadata"]["hold"].clone();
+            let sent = refreshed_over(md, gate_run).await;
+            assert_eq!(sent[0].0, step, "{sent:?}");
+            assert_eq!(sent[0].1["hold"], words, "{sent:?}");
+            assert!(sent[0].1.get(car::RELEASE_KEPT).is_none(), "{sent:?}");
+        }
+    }
+
+    /// The record of a kept release lands only on the step it was judged
+    /// on: a hold landing between the read and the write refuses it, the
+    /// receipt is not written, and the hold stands.
+    #[tokio::test]
+    async fn a_kept_release_is_not_recorded_over_a_hold_it_did_not_read() {
+        let kept = |expect: Value| boss_jobs::car_refresh::Kept {
+            step_id: String::new(),
+            body: json!({ car::RELEASE_KEPT: {"sha": "deadbeef"} }),
+            expect: expect.as_object().unwrap().clone(),
+        };
+        let (base, jobs, judged, step_id) = held_car_served().await;
+        use boss_jobs::JobsRepository as _;
+        let mut k = kept(json!({"hold": null, car::HOLD_SHA: HELD_AT}));
+        k.step_id = step_id.to_string();
+        let owner = Arc::new(boss_core::platform_owner::Fixed("emp-owner".into()));
+        let handler = JobsAutoPark::new(base, owner);
+        let err = handler
+            .record_kept(&judged, k, "jobs.auto-park")
+            .await
+            .expect_err("the step is held now");
+        assert!(!err.is_permanent(), "a redelivery judges again: {err}");
+        assert!(err.to_string().contains("nothing was written"), "{err}");
+        let md = jobs.get_step(&step_id).await.unwrap().unwrap().metadata;
+        assert_eq!(md, held_car_metadata(), "the hold stands, unmarked");
+    }
+
     // -- the refresh writes only on the hold it judged (cd1f68c6) -------
     //
     // The REAL jobs router over an in-memory store on a local socket, so
@@ -5151,7 +5520,10 @@ mod held_park_tests {
             base,
             Arc::new(boss_core::platform_owner::Fixed("emp-owner".into())),
         );
-        let answer = handler.hold_car(&judged, inputs, "jobs.auto-park").await;
+        let carriage = refresh_patch(&judged, inputs, "n").carriage;
+        let answer = handler
+            .hold_car(&judged, inputs, carriage, "jobs.auto-park")
+            .await;
         let md = jobs.get_step(&step_id).await.unwrap().unwrap().metadata;
         (answer, md)
     }
@@ -5257,6 +5629,84 @@ mod held_park_tests {
                 md, expected,
                 "{concurrent}: the concurrent authority stands"
             );
+        }
+    }
+
+    /// BOTH HOLDS OWED, AND THE RACE (backlogs 6e6ab9ac, 34d62912): an
+    /// unheld green refreshing a carrier held for a review moves that
+    /// hold and writes no carriage hold over it; a release that lands
+    /// after the read refuses the refresh with nothing written; and a
+    /// person's, a STOP, a red train's and an unread diff's hold on the
+    /// same carrier take no write at all.
+    #[tokio::test]
+    async fn a_refresh_of_a_carrier_owing_both_holds_loses_neither() {
+        use boss_jobs::JobsRepository as _;
+        let inputs = unheld_refresh();
+        let carrying = |mut md: Value| {
+            md[boss_jobs::car_fold::CARRIES] = json!({
+                "ade746a1-772c-4699-a52e-e6a8152c0c08": {
+                    "branch": "fix/a", "claims": ["t1"], "head": HELD_AT } });
+            md
+        };
+        let released =
+            json!({ "hold": null, car::RELEASE: { "sha": HELD_AT, "review": "7cb2438c" } });
+        for race in [None, Some(released)] {
+            let (base, jobs, mut judged, step_id) = held_car_served().await;
+            let stamp = boss_core::publisher::EventStamp::new(
+                "jobs",
+                boss_core::actor::ActorId::Automation("concurrent".into()),
+            );
+            let md = carrying(held_car_metadata());
+            let merge = |v: &Value| v.as_object().unwrap().clone();
+            jobs.merge_step_metadata_at(&step_id, &merge(&md), &stamp)
+                .await
+                .unwrap();
+            judged["steps"][0]["metadata"] = md.clone();
+            let mut expected = md;
+            if let Some(race) = &race {
+                jobs.merge_step_metadata_at(&step_id, &merge(race), &stamp)
+                    .await
+                    .unwrap();
+                expected.as_object_mut().unwrap().extend(merge(race));
+                expected.as_object_mut().unwrap().remove("hold");
+            } else {
+                expected[car::HOLD_SHA] = json!(inputs.receipt.head);
+            }
+            let handler = JobsAutoPark::new(
+                base,
+                Arc::new(boss_core::platform_owner::Fixed("emp-owner".into())),
+            );
+            let carriage = refresh_patch(&judged, &inputs, "n").carriage;
+            assert_eq!(carriage, None, "held for a review: no carriage hold");
+            let answer = handler
+                .hold_car(&judged, &inputs, carriage, "jobs.auto-park")
+                .await;
+            let md = jobs.get_step(&step_id).await.unwrap().unwrap().metadata;
+            assert_eq!(answer.is_err(), race.is_some(), "{answer:?}");
+            assert_eq!(md, expected);
+            // Judged again, released and at an unproven head: the carriage.
+            if let Err(e) = answer {
+                assert!(e.to_string().contains("nothing was written"), "{e}");
+                judged["steps"][0]["metadata"] = md;
+                let carriage = refresh_patch(&judged, &inputs, "n").carriage;
+                let (_, body, _) = hold_write(&judged, &inputs, carriage)
+                    .unwrap()
+                    .expect("held for its carriage");
+                let why = boss_jobs::stranded::marked(&body, "hold").expect("a reason");
+                assert!(why.contains("ade746a1"), "{why}");
+            }
+        }
+        for hold in [
+            json!({ "hold": "David reads this one first" }),
+            json!({ "hold": "operator STOP", car::OPERATOR_STOP: true }),
+            json!({ "hold": car::judged_red_hold_head("34ee0219") }),
+            json!({ "hold": "the diff could not be read" }),
+        ] {
+            let mut parked = fresh_car();
+            parked["steps"][3]["status"] = json!("ready");
+            parked["steps"][3]["metadata"] = carrying(hold.clone());
+            let carriage = refresh_patch(&parked, &inputs, "n").carriage;
+            assert_eq!(hold_write(&parked, &inputs, carriage), Ok(None), "{hold}");
         }
     }
 

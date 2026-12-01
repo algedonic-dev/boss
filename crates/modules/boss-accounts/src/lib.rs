@@ -34,7 +34,11 @@ pub mod accounts;
 #[cfg(feature = "accounts-api")]
 pub mod accounts_api_config;
 #[cfg(feature = "postgres")]
+mod gate;
+#[cfg(feature = "postgres")]
 pub mod rebuild;
+#[cfg(feature = "postgres")]
+mod signer;
 #[cfg(feature = "postgres")]
 pub mod support_cases;
 

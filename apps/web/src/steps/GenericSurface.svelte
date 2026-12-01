@@ -12,6 +12,7 @@
   } from '../jobs/types';
   import type { SpecStep } from '../jobs/fork';
   import type { Employee } from '../people/types';
+  import { executorKind } from '../data/actor';
   import { releaseStep, saveStep, startStep } from './stepWrite';
   import {
     completeWithPresence,
@@ -22,6 +23,7 @@
     type ShownStep,
   } from './presence';
   import { PROCEDURE_KEY } from './procedure';
+  import type { StepRefusals } from './refusals.svelte';
   import {
     editableValues,
     editedAnswers,
@@ -73,6 +75,10 @@
     step: StepData;
     jobId: string;
     onUpdate: () => void;
+    /// Where this step's refused write is kept and read from. The host
+    /// holds it, so a refusal that arrives after the rail moved on is
+    /// still on this step when the rail comes back.
+    refusals: StepRefusals;
     /// The step's case — the decision-context panel — rendered by the
     /// dispatcher INSIDE this card, under the title and above the
     /// form. It used to sit above the card, so the order on screen
@@ -80,7 +86,12 @@
     /// step asks for came fifth (feedback 26ae4d44).
     children?: Snippet;
   }>;
-  let { step, jobId, onUpdate, children }: Props = $props();
+  // ONE INSTANCE, ONE STEP: the host mounts this inside `{#key step.id}`
+  // (backlog 59b3de0b), so every edit, baseline and write in flight below
+  // belongs to the step it was drawn for and goes with it. After an await
+  // the instance may be gone and `step` the one now on screen, so a
+  // gesture reads the step it was aimed at before its first await.
+  let { step, jobId, onUpdate, refusals, children }: Props = $props();
 
   const initialDueOn =
     typeof step.metadata.due_on === 'string' ? step.metadata.due_on : '';
@@ -203,25 +214,36 @@
     (step.fields ?? []).length > 0 && (step.status === 'ready' || step.status === 'active'),
   );
 
-  let notes = $state(step.notes ?? '');
+  let notes = $state(untrack(() => step.notes ?? ''));
+  /// The notes the page last knew the record held, the due date's
+  /// baseline again: a gesture sends the notes only when the operator
+  /// edited them. Sent every time, the copy this page was drawn with
+  /// reverted a newer notes write under the operator's name, and a
+  /// passkey's shown shape does not cover notes, so nothing caught it
+  /// (backlog 59b3de0b). Untouched notes follow the record, as an
+  /// untouched box does.
+  let notesBaseline = $state(untrack(() => step.notes ?? ''));
+  $effect(() => {
+    const live = step.notes ?? '';
+    untrack(() => {
+      if (notes !== notesBaseline) return;
+      notes = live;
+      notesBaseline = live;
+    });
+  });
   let assigneeId = $state(step.assignee_id ?? '');
   let dueOn = $state(initialDueOn);
   let saving = $state(false);
   /// A refused write, rendered inline. The surface keeps its state
   /// exactly as the user left it so the same click can retry; it
-  /// never pretends the write landed (packet cc9d7fc6).
-  let writeError = $state<string | null>(null);
-  $effect(() => {
-    // The surface instance is reused when the rail switches steps —
-    // an error from step A must not render under step B.
-    void step.id;
-    writeError = null;
-  });
-  /// The picker follows the step it shows (backlog 848477c3): the same
-  /// reuse carried step A's pick onto step B, and every Save, Start and
-  /// Complete sends it. Re-read when the step or its stored holder
-  /// changes — the key is a string, so a re-fetch of the same values
-  /// does not wipe a pick in progress.
+  /// never pretends the write landed (packet cc9d7fc6). It stands until
+  /// this step's next gesture: an effect cleared it on every new `step`
+  /// object, so the re-read after a refused passkey ceremony wiped the
+  /// refusal it had just drawn (backlog 14f4a98c).
+  let writeError = $derived(refusals.of(step.id));
+  /// The picker follows the stored holder (backlog 848477c3): every
+  /// Save, Start and Complete sends it. The key is a string, so a
+  /// re-fetch of the same values does not wipe a pick in progress.
   let holderKey = $derived(`${step.id}\u0000${step.assignee_id ?? ''}`);
   $effect(() => {
     void holderKey;
@@ -230,6 +252,7 @@
   /// An active step's holder is fixed until it is released (backlogs
   /// 650ebd0c, 0f42efa0), so the picker is not offered there.
   let locked = $derived(holderLocked(step));
+  let agentHeld = $derived(locked && executorKind(step.assignee_id) === 'robot');
   let terminal = $derived(_isTerminal(step.status));
 
   let employees = $state<Employee[]>([]);
@@ -277,6 +300,7 @@
     );
     fieldBaseline = { ...fieldBaseline, ...Object.fromEntries(answers) };
     if ('due_on' in sent) dueOnBaseline = typeof sent.due_on === 'string' ? sent.due_on : '';
+    if (typeof sent.notes === 'string') notesBaseline = sent.notes;
   }
   let dirty = $derived(assigneeDirty || dueOnDirty);
 
@@ -317,9 +341,10 @@
     metadata: shownAfter(step.metadata, pending ?? {}),
   });
   let signed = $derived(signedRows(onScreen));
-  // A destroyed surface, or one the rail has moved to another step,
-  // shows nothing of the step a gesture began on (backlogs d82b5f60,
-  // 7c53b1bf): its ceremony refuses and its prompt is taken down.
+  // A destroyed surface — the rail moved to another step, or the page
+  // was left — shows nothing of the step a gesture began on (backlogs
+  // d82b5f60, 7c53b1bf): its ceremony refuses and its prompt is taken
+  // down.
   let destroyed = false;
   let gesture: AbortController | null = null;
   onDestroy(() => {
@@ -327,14 +352,6 @@
     gesture?.abort();
   });
   let scrolling = $state<Readonly<Record<string, boolean>>>({});
-  let shownStepId = $derived(step.id);
-  $effect(() => {
-    void shownStepId;
-    gesture?.abort();
-    gesture = null;
-    pending = null;
-    scrolling = {};
-  });
   function watchOverflow(node: HTMLElement, row: { key: string; text: string }) {
     let key = row.key;
     const check = (): void => {
@@ -363,25 +380,25 @@
   /// status (backlogs c0b56fd9, 42e7c6b9) — then the completion, bare,
   /// which the server answers by asking for the tap.
   async function completeWithPasskey(
+    details: Readonly<Record<string, unknown>>,
     metadata: Readonly<Record<string, unknown>>,
   ): Promise<void> {
     // The step this click was aimed at, captured before the first await
     // and the only step any write below names (d82b5f60).
     const target = { id: step.id, title: step.title, metadata: { ...step.metadata } };
     const job = jobId;
+    const told = refusals;
     const controller = new AbortController();
     gesture = controller;
     try {
       // Drawn before anything is written or signed (D3).
       pending = metadata;
       await tick();
-      const details = { notes: notes ?? undefined, ...gestureFields(step, assigneeId) };
-      const wrote = await saveStep(job, target.id, { ...details, metadata });
-      if (wrote.kind === 'failed') {
-        writeError = wrote.error;
+      const wrote = await save(job, target.id, details, metadata);
+      if (wrote !== null) {
+        told.set(target.id, wrote);
         return;
       }
-      landed(metadata);
       const done = await completeWithPresence(
         job,
         target.id,
@@ -389,13 +406,29 @@
         () => (!destroyed && step.id === target.id && passkeyAsked ? onScreen : null),
         controller.signal,
       );
-      if (done.kind === 'failed') writeError = done.error;
+      if (done.kind === 'failed') told.set(target.id, done.error);
       // The answer DID land either way: the host re-reads the step.
       onUpdate();
     } finally {
       pending = null;
       if (gesture === controller) gesture = null;
     }
+  }
+
+  /// The write a gesture makes before it claims or completes: the refusal,
+  /// or null when it landed. With nothing edited there is nothing to send
+  /// and no request is made — the notes used to make every one a write.
+  async function save(
+    job: string,
+    id: string,
+    details: Readonly<Record<string, unknown>>,
+    metadata: Readonly<Record<string, unknown>>,
+  ): Promise<string | null> {
+    if (Object.keys(details).length + Object.keys(metadata).length === 0) return null;
+    const res = await saveStep(job, id, { ...details, metadata });
+    if (res.kind === 'failed') return res.error;
+    landed({ ...details, ...metadata });
+    return null;
   }
 
   /// `status` is the one the gesture moves the step to — Complete — and
@@ -405,8 +438,15 @@
   /// saves what the page holds and then claims through the claim door,
   /// for the holder the picker shows (design 611fbffd, clause b).
   async function persist(status?: string, start = false): Promise<void> {
+    // The step and the holder this click was aimed at, read before the
+    // first await: after it, `step` is whichever step is on screen, and
+    // a Start claimed that one (backlog 59b3de0b).
+    const target = step.id;
+    const job = jobId;
+    const told = refusals;
+    const holder = claimedFor(assigneeId);
     saving = true;
-    writeError = null;
+    told.set(target, null);
     try {
       // Only the keys this surface owns go to the merge door — never a
       // spread of the step's metadata (backlog e39a9d2a). A cleared due
@@ -423,22 +463,22 @@
         // drawn) is not sent either.
         ...editedAnswers(fieldValues, fieldBaseline, readOnlyNames),
       };
-      if (status === 'completed' && passkeyAsked) {
-        await completeWithPasskey(metadata);
+      const passkey = status === 'completed' && passkeyAsked;
+      const details = {
+        ...(notes !== notesBaseline ? { notes } : {}),
+        ...gestureFields(step, assigneeId, passkey ? undefined : status),
+      };
+      if (passkey) {
+        await completeWithPasskey(details, metadata);
         return;
       }
-      const body = {
-        notes: notes ?? undefined,
-        ...gestureFields(step, assigneeId, status),
-        metadata,
-      };
-      let res = await saveStep(jobId, step.id, body);
-      if (res.kind === 'ok') landed(metadata);
-      if (res.kind === 'ok' && start) {
-        res = await startStep(jobId, step.id, claimedFor(assigneeId));
+      let refused = await save(job, target, details, metadata);
+      if (refused === null && start) {
+        const claimed = await startStep(job, target, holder);
+        if (claimed.kind === 'failed') refused = claimed.error;
       }
-      if (res.kind === 'failed') {
-        writeError = res.error;
+      if (refused !== null) {
+        told.set(target, refused);
         return;
       }
       onUpdate();
@@ -456,13 +496,15 @@
   async function release(): Promise<void> {
     const why = askReleaseReason();
     if (why === null) return;
+    const target = step.id;
+    const told = refusals;
     saving = true;
-    writeError = null;
+    told.set(target, null);
     try {
       const by = session.value.kind === 'ready' ? session.value.user.id : null;
       const res = await releaseStep(jobId, step, why, by);
       if (res.kind !== 'ok') {
-        writeError = res.error;
+        told.set(target, res.error);
         return;
       }
       onUpdate();
@@ -623,23 +665,25 @@
         </label>
         {/if}
       {/each}
-      <div class="step-ask-actions">
-        <!-- Labelled with its effect — the route the chosen answer
-             takes — and, when it cannot be pressed, the field it is
-             waiting on, in the row rather than a hover title. -->
-        <button
-          class="btn btn-primary"
-          onclick={() => persist('completed')}
-          disabled={saving || missingRequired.length > 0}
-        >
-          {completeText}
-        </button>
-        {#if needs}
-          <span class="step-ask-needs">{needs}</span>
-        {:else}
-          <span class="step-ask-needs step-ask-legend">* required</span>
-        {/if}
-      </div>
+      {#if !agentHeld}
+        <div class="step-ask-actions">
+          <!-- Labelled with its effect — the route the chosen answer
+               takes — and, when it cannot be pressed, the field it is
+               waiting on, in the row rather than a hover title. -->
+          <button
+            class="btn btn-primary"
+            onclick={() => persist('completed')}
+            disabled={saving || missingRequired.length > 0}
+          >
+            {completeText}
+          </button>
+          {#if needs}
+            <span class="step-ask-needs">{needs}</span>
+          {:else}
+            <span class="step-ask-needs step-ask-legend">* required</span>
+          {/if}
+        </div>
+      {/if}
     </div>
   {/if}
 
@@ -655,12 +699,14 @@
         <option value={e.id}>{e.name} · {e.role}</option>
       {/each}
     </select>
-    {#if step.assignee_id && !assigneeDirty}
+    {#if agentHeld}
+      <span class="step-meta-row small step-holder-locked">Held by {step.assignee_id}</span>
+    {:else if step.assignee_id && !assigneeDirty}
       <span class="step-meta-row small">
         ({empNames.get(step.assignee_id) ?? step.assignee_id})
       </span>
     {/if}
-    {#if locked}
+    {#if locked && !agentHeld}
       <span class="step-meta-row small step-holder-locked">{HOLDER_LOCKED_NOTE}</span>
     {/if}
   </div>
@@ -734,7 +780,16 @@
         Start
       </button>
     {/if}
-    {#if locked}
+    {#if agentHeld}
+      {#key holderKey}
+        <details>
+          <summary>Operator actions</summary>
+          <button class="btn" onclick={release} disabled={saving}>
+            Release this step
+          </button>
+        </details>
+      {/key}
+    {:else if locked}
       <!-- The release the note beside the picker names: the step goes
            back to ready, nobody's, and the next holder claims it. The
            server's policy decides who may; the page is behind the
@@ -748,7 +803,7 @@
         Release
       </button>
     {/if}
-    {#if !terminal && step.status === 'active' && !hasAsk}
+    {#if !terminal && step.status === 'active' && !hasAsk && !agentHeld}
       <!-- A step with no contract completes here; one WITH a contract
            completes from the ask above, where the answer is. -->
       <button

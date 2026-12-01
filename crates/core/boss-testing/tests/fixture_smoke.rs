@@ -40,6 +40,9 @@
 //! Keep it cheap and keep it about the FIXTURE. Anything that tests a
 //! crate's behaviour belongs in that crate.
 
+#[path = "fixtures/operating_rule_versions_sql.rs"]
+mod operating_rule_versions;
+
 /// The whole shared fixture, end to end: the harness agrees to run, the
 /// schema directory loads in order, and the tables the rest of the suite
 /// assumes are actually there.

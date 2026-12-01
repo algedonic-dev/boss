@@ -25,7 +25,7 @@
 //! SCOPE-ALL DOORS (the release review of car 1, LOW, 2026-09-29). Some
 //! doors admit a grant only at scope `all`, because what they act on has
 //! no owner a narrower scope could match: the estate, a policy rule, the
-//! commerce and asset writes that carry no row predicate, every registry
+//! commerce doors and asset writes that carry no row predicate, every registry
 //! row written through `writes::require_registry_write`, and the
 //! schedule materialiser, which writes every employee's week. Coverage
 //! counted a holder at the widest scope any rule grants, so a tenant
@@ -113,14 +113,25 @@ macro_rules! controls {
 
 controls! {
     // account — a file attached to a Subject is read and written as
-    // `account` (boss-content files).
-    READ_ACCOUNT: Read "account";
-    UPDATE_ACCOUNT: Update "account";
+    // `account` (boss-content files), at any scope. The account data
+    // reads — the directory, contacts, facts, team, notes and support
+    // cases — have no row predicate and admit only scope `all` (backlog
+    // cda177ef), so, the strictest deciding, the read is `all`. So are
+    // the writes (backlog 00c4d687): the account's own create and
+    // delete, and the update its contacts, team, notes and support cases
+    // are written and removed by.
+    READ_ACCOUNT: Read "account", all;
+    CREATE_ACCOUNT: Create "account", all;
+    UPDATE_ACCOUNT: Update "account", all;
+    DELETE_ACCOUNT: Delete "account", all;
 
-    // agreement and invoice — commerce writes with no row predicate, so
-    // a narrower grant is refused (backlog f922edea).
+    // agreement and invoice — commerce reads and writes with no row
+    // predicate, so a narrower grant is refused (backlogs f922edea, the
+    // writes; cda177ef, the reads, the summary and open AR included).
+    READ_AGREEMENT: Read "agreement", all;
     CREATE_AGREEMENT: Create "agreement", all;
     UPDATE_AGREEMENT: Update "agreement", all;
+    READ_INVOICE: Read "invoice", all;
     CREATE_INVOICE: Create "invoice", all;
     UPDATE_INVOICE: Update "invoice", all;
 
@@ -204,6 +215,16 @@ controls! {
     PUBLISH_POOL: Publish "pool";
     RETIRE_POOL: Retire "pool";
 
+    // part and purchase-order — the inventory writes (boss-inventory
+    // `procurement::signer`, backlog 134b88e6): stock, vendors, orders
+    // and bills. The vendor CRM — contacts, interactions, account team,
+    // contracts — is written and removed by the one update (bfc23f84).
+    // No row predicate.
+    UPDATE_PART: Update "part", all;
+    CREATE_PURCHASE_ORDER: Create "purchase-order", all;
+    UPDATE_PURCHASE_ORDER: Update "purchase-order", all;
+    DELETE_PURCHASE_ORDER: Delete "purchase-order", all;
+
     READ_SCHEDULE: Read "schedule";
     CREATE_SCHEDULE: Create "schedule", all;
     UPDATE_SCHEDULE: Update "schedule";
@@ -279,7 +300,7 @@ mod tests {
     /// a control read as held.
     #[test]
     fn the_scope_all_doors_are_declared_scope_all() {
-        let doors: [(Pair, &str); 40] = [
+        let doors: [(Pair, &str); 50] = [
             (
                 READ_MANUAL_INVENTORY,
                 "boss-content manual_baseline_http inventory",
@@ -296,10 +317,20 @@ mod tests {
             (DELETE_POLICY_RULE, "boss-policy authority::may"),
             (UPDATE_ASSET, "boss-assets require_asset_update_on"),
             (READ_ASSET, "boss-assets require_asset_read_on"),
+            (READ_ACCOUNT, "boss-accounts gate::read_accounts"),
+            (CREATE_ACCOUNT, "boss-accounts gate::require"),
+            (UPDATE_ACCOUNT, "boss-accounts gate::require"),
+            (DELETE_ACCOUNT, "boss-accounts gate::require"),
+            (READ_INVOICE, "boss-commerce require_on"),
+            (READ_AGREEMENT, "boss-commerce require_on"),
             (CREATE_INVOICE, "boss-commerce require_on"),
             (UPDATE_INVOICE, "boss-commerce require_on"),
             (CREATE_AGREEMENT, "boss-commerce require_on"),
             (UPDATE_AGREEMENT, "boss-commerce require_on"),
+            (UPDATE_PART, "boss-inventory procurement signer"),
+            (CREATE_PURCHASE_ORDER, "boss-inventory procurement signer"),
+            (UPDATE_PURCHASE_ORDER, "boss-inventory procurement signer"),
+            (DELETE_PURCHASE_ORDER, "boss-inventory procurement signer"),
             (READ_STEP, "boss-jobs the in-flight plugin count"),
             (UPDATE_STEP, "boss-jobs the resource lease sweep"),
             (CREATE_CLASS, "the registry ladder: boss-classes"),

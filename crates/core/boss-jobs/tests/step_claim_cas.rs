@@ -266,6 +266,173 @@ async fn http_slice_unknown_refuses_before_any_claim_event_and_legacy_still_star
 }
 
 #[tokio::test]
+async fn named_http_claim_requires_deliberate_resumption_of_a_waiting_recovery() {
+    use axum::http::{Request, StatusCode};
+    use boss_core::publisher::DomainPublisher;
+    use boss_jobs::http::{JobsApiState, router};
+    use boss_policy_client::{Action, FakePolicyClient, Resource, Scope, User};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let held = json!({"recovered_at": Utc::now().to_rfc3339(), "held_days": 7});
+    let elapsed = json!({
+        "recovered_at": (Utc::now() - chrono::Duration::days(8)).to_rfc3339(),
+        "held_days": 7
+    });
+    for (suffix, metadata, permitted, status, recorded_intent) in [
+        (
+            "?recovery_intent=resume_recovery",
+            held.clone(),
+            true,
+            StatusCode::OK,
+            Some("resume_recovery"),
+        ),
+        ("", held.clone(), true, StatusCode::CONFLICT, None),
+        (
+            "",
+            json!({"held_days": 7}),
+            true,
+            StatusCode::CONFLICT,
+            None,
+        ),
+        ("", elapsed, true, StatusCode::OK, None),
+        ("", json!(null), true, StatusCode::OK, None),
+        (
+            "?recovery_intent=ordinary",
+            json!({}),
+            true,
+            StatusCode::OK,
+            None,
+        ),
+        (
+            "?recovery_intent=ordinary",
+            held.clone(),
+            true,
+            StatusCode::CONFLICT,
+            None,
+        ),
+        (
+            "?recovery_intent=resume_recovery",
+            json!({"held_days": 7}),
+            true,
+            StatusCode::CONFLICT,
+            None,
+        ),
+        (
+            "?recovery_intent=",
+            held.clone(),
+            true,
+            StatusCode::BAD_REQUEST,
+            None,
+        ),
+        (
+            "?recovery_intent=resume_recovery",
+            held.clone(),
+            false,
+            StatusCode::FORBIDDEN,
+            None,
+        ),
+        (
+            "/resume-recovery",
+            held.clone(),
+            true,
+            StatusCode::OK,
+            Some("resume_recovery"),
+        ),
+        (
+            "/resume-recovery",
+            json!({"held_days": 7}),
+            true,
+            StatusCode::CONFLICT,
+            None,
+        ),
+        (
+            "/resume-recovery",
+            held.clone(),
+            false,
+            StatusCode::FORBIDDEN,
+            None,
+        ),
+        (
+            "/resume-recovery?recovery_intent=ordinary",
+            held,
+            true,
+            StatusCode::BAD_REQUEST,
+            None,
+        ),
+    ] {
+        let (jobs, id) = seeded_step(StepStatus::Ready, None).await;
+        let step = jobs.get_step(&id).await.unwrap().unwrap();
+        let mut job = jobs.get_job(&step.job_id).await.unwrap().unwrap();
+        job.metadata = metadata;
+        jobs.update_job_at(&job, JobStatus::Open, Utc::now(), &[])
+            .await
+            .unwrap();
+        let jobs = Arc::new(jobs);
+        let bus = boss_testing::RecordingEventBus::new();
+        let policy = Arc::new(
+            FakePolicyClient::builder()
+                .allow("worker", Action::Read, Resource::job(), Scope::All)
+                .allow("worker", Action::Update, Resource::step(), Scope::All)
+                .build(),
+        );
+        let state = JobsApiState::minimal(
+            jobs.clone(),
+            bus.clone(),
+            DomainPublisher::new(bus, "jobs"),
+            policy,
+            Arc::new(boss_clock_client::WallClockClient),
+        );
+        let user = User {
+            id: "emp-a".into(),
+            role: if permitted { "worker" } else { "viewer" }.into(),
+            access_tier: boss_policy_client::AccessTier::User,
+            territory_account_ids: vec![],
+            direct_report_ids: vec![],
+            department: None,
+        };
+        let before = jobs.recorded_events().len();
+        let response = router(state)
+            .oneshot(
+                Request::post(format!("/api/jobs/{}/steps/{id}/claim{suffix}", job.id))
+                    .header("x-boss-user", serde_json::to_string(&user).unwrap())
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{suffix}, permitted={permitted}");
+        if status == StatusCode::CONFLICT {
+            use http_body_util::BodyExt;
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let problem = std::str::from_utf8(&body).unwrap();
+            assert!(problem.contains("recovery window"));
+        }
+        let stored = jobs.get_step(&id).await.unwrap().unwrap();
+        let events = jobs.recorded_events();
+        let written = &events[before..];
+        if status == StatusCode::OK {
+            assert_eq!(stored.status, StepStatus::Active);
+            assert_eq!(stored.assignee_id.as_deref(), Some("emp-a"));
+            let fact = written
+                .iter()
+                .find(|event| event.kind == boss_jobs::events::STEP_UPDATED)
+                .expect("the admitted claim records a step fact");
+            assert_eq!(fact.payload["_actor"], "emp-a");
+            assert_eq!(
+                fact.payload.get("_claim_intent").and_then(Value::as_str),
+                recorded_intent
+            );
+            assert!(stored.metadata.get("_claim_intent").is_none());
+        } else {
+            assert_eq!(stored, step);
+            assert!(written.is_empty(), "{suffix}: refusal wrote an event");
+        }
+    }
+}
+
+#[tokio::test]
 async fn ordinary_step_writers_cannot_forge_slice_reservations() {
     let (jobs, id) = seeded_step(StepStatus::Ready, None).await;
     let stamp = boss_core::publisher::EventStamp::new(

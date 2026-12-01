@@ -1,6 +1,7 @@
 //! An evidence externalisation, judged against the originals it replaced
-//! (backlog 4f8783fb, design 6ab85352 point 5 — the reader half of the
-//! repair door, shipped before its writer).
+//! (backlog 4f8783fb, design 6ab85352 point 5): the repair door's own
+//! judgement ([`prepare_for_door`], behind `/api/jobs/{id}/externalise`)
+//! and the replay's ([`judge`]), over one set of rules.
 //!
 //! WHY IT EXISTS. A packet that grew past its budget before the budget
 //! existed — 6cd6c935 refused a short note at 983,662 bytes against the
@@ -18,7 +19,7 @@
 //! it), and no other key may move. The originals stay byte for byte in
 //! the earlier state events; this proves the reference names them.
 //!
-//! The reader ships first (builder rule 21.4, readers before writers): a
+//! The reader shipped first (builder rule 21.4, readers before writers): a
 //! replay that met this kind before this module skipped it as unknown,
 //! so the row it describes would silently not be rebuilt.
 
@@ -30,6 +31,7 @@ use boss_core::{
     job::Job,
     publisher::EventStamp,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// The key of the state event's payload that lists the metadata keys the
@@ -60,6 +62,8 @@ pub enum Disagreement {
     Mismatch { key: String, error: EvidenceError },
     #[error("key {0:?} changed but is not listed as moved")]
     Unlisted(String),
+    #[error("the event also changed Job fields outside metadata")]
+    JobFieldsChanged,
     #[error("key {0:?} is declared by the job's pinned workflow")]
     DeclaredKey(String),
     #[error("pinned job metadata contract refused the externalisation: {0}")]
@@ -131,6 +135,21 @@ pub fn judge(before: &Value, after: &Value, moved: &[String]) -> Result<(), Disa
         .filter(|key| !listed.contains(key.as_str()))
         .find(|key| before.get(*key) != after.get(*key))
         .map_or(Ok(()), |key| Err(Disagreement::Unlisted(key.clone())))
+}
+
+/// Judge the full replay row. Once the replacements have been verified,
+/// the expected Job is the previous row with those metadata bytes.
+pub(crate) fn judge_replayed_job(
+    mut before: Job,
+    after: &Job,
+    moved: &[String],
+) -> Result<(), Disagreement> {
+    judge(&before.metadata, &after.metadata, moved)?;
+    before.metadata = after.metadata.clone();
+    if &before != after {
+        return Err(Disagreement::JobFieldsChanged);
+    }
+    Ok(())
 }
 
 fn json_reference(key: &str, value: Option<&Value>) -> Result<EvidenceRef, Disagreement> {
@@ -311,6 +330,301 @@ pub fn prepare_job_externalisation(
     Ok(Some(PreparedExternalisation { job, event }))
 }
 
+/// The smallest encoded value the door moves. The flags, shas, dates and
+/// numbers readers compare in place — a split's share, a payment mark, a
+/// branch — are far below it, and a reference is itself about 230 bytes,
+/// so moving one would spend a stored file to save nothing.
+pub const MIN_MOVED_BYTES: usize = 1024;
+
+/// Keys the door never moves, whoever asks. Each has ONE writer, and the
+/// metadata merge door refuses it or judges it for everyone else; moving
+/// one here would be a way around that judgement. The `_` family
+/// (bindings, stamps) is refused by prefix in [`held`], and the keys a
+/// reader parses in place are [`crate::read_in_place`]'s.
+const RESERVED: &[&str] = &[
+    crate::corrections::CORRECTIONS_KEY,
+    crate::repin::REPINS_KEY,
+    crate::opened_by::OPENED_BY_KEY,
+    crate::execution_inputs::CLASSIFICATIONS_KEY,
+    crate::priority::PRIORITY_CHANGES_KEY,
+    crate::resources::RUN_PROFILE_KEY,
+    crate::gate_handoff::KEY,
+    crate::job_outcome::OUTCOME_KEY,
+    crate::car::OWED_PROOF,
+    crate::car::PROOF_OWED,
+    crate::field_writer::HOST_KEY,
+];
+
+/// What the door reads off the packet's pinned workflow: the metadata it
+/// declares, and its steps as JSON text, whose predicates read metadata
+/// in place.
+#[derive(Debug, Clone)]
+pub struct PinnedProtocol {
+    pub schema: Value,
+    pub steps: String,
+}
+
+impl PinnedProtocol {
+    /// Off a registry row, when it was ever published: a draft declares
+    /// nothing a packet may be judged by.
+    pub fn of(spec: &crate::registry::WorkflowSpec) -> Option<Self> {
+        let steps = serde_json::to_string(&spec.steps).ok()?;
+        spec.status.was_published().then(|| Self {
+            schema: spec.metadata_schema.clone(),
+            steps,
+        })
+    }
+}
+
+/// Why the repair door did not move what it was asked to. Nothing was
+/// written.
+#[derive(Debug, thiserror::Error)]
+pub enum DoorRefusal {
+    #[error(
+        "the packet's pinned workflow could not be read, so what it declares is unknown and nothing is moved"
+    )]
+    NoProtocol,
+    #[error("key {0:?} is reserved: its own writer judges every change to the value")]
+    Reserved(String),
+    #[error("key {0:?} is read in place: a reader that met a reference there could not resolve it")]
+    ReadInPlace(String),
+    #[error("key {0:?} is scratch, purged when the packet closes; evidence is kept forever")]
+    Scratch(String),
+    #[error("key {0:?} is read in place by a step of the packet's pinned workflow")]
+    ReadByProtocol(String),
+    #[error("key {key:?} encodes to {bytes} bytes, under the {MIN_MOVED_BYTES} the door moves")]
+    Small { key: String, bytes: usize },
+    #[error(
+        "the packet's state event encodes to {event_bytes} bytes, under the {} at which it needs \
+         this repair",
+        crate::packet_budget::WARN_AT
+    )]
+    UnderWarning { event_bytes: usize },
+    #[error(transparent)]
+    Preparation(#[from] PreparationError),
+}
+
+impl DoorRefusal {
+    /// The row is not the one the references were prepared on: another
+    /// writer moved it, and a fresh read is the next step.
+    pub fn row_moved(&self) -> bool {
+        matches!(
+            self,
+            Self::Preparation(PreparationError::Invalid(
+                Disagreement::Absent(_)
+                    | Disagreement::AlreadyReference(_)
+                    | Disagreement::Mismatch { .. }
+            ))
+        )
+    }
+
+    pub fn over_budget(&self) -> bool {
+        matches!(self, Self::Preparation(PreparationError::OverBudget(_)))
+    }
+}
+
+/// Why `key` may never be moved off a packet under `protocol`, whatever
+/// its value.
+fn held(protocol: &PinnedProtocol, key: &str) -> Option<DoorRefusal> {
+    if RESERVED.contains(&key) || key.starts_with('_') {
+        Some(DoorRefusal::Reserved(key.into()))
+    } else if crate::scratch::is_scratch(key) {
+        Some(DoorRefusal::Scratch(key.into()))
+    } else if protocol.steps.contains(&format!("metadata.{key}")) {
+        // A substring, so a longer key's mention holds its prefix too:
+        // it can only refuse more, and the refusal names the key.
+        Some(DoorRefusal::ReadByProtocol(key.into()))
+    } else if crate::read_in_place::is_read(key) {
+        Some(DoorRefusal::ReadInPlace(key.into()))
+    } else {
+        None
+    }
+}
+
+/// What the packet's ordinary state event encodes to now.
+fn event_bytes(current: &Job, stamp: &EventStamp) -> Result<usize, PreparationError> {
+    let event = stamp
+        .clone()
+        .with_partition(current.partition)
+        .event(crate::events::JOB_UPDATED, serde_json::to_value(current)?);
+    Ok(boss_events::outbox::encoded_len(&event).unwrap_or(usize::MAX))
+}
+
+/// [`prepare_job_externalisation`] as the repair door asks it: only on a
+/// packet past [`crate::packet_budget::WARN_AT`], and never of a key
+/// [`held`] holds. `current` and `protocol` are the transaction's own
+/// locked reads; a protocol it could not read refuses. `None` means every
+/// reference is already on the row, so a retry stages nothing.
+pub fn prepare_for_door(
+    protocol: Option<&PinnedProtocol>,
+    current: &Job,
+    prepared: &BTreeMap<String, Value>,
+    stamp: &EventStamp,
+) -> Result<Option<PreparedExternalisation>, DoorRefusal> {
+    let protocol = protocol.ok_or(DoorRefusal::NoProtocol)?;
+    for (key, reference) in prepared {
+        if let Some(refusal) = held(protocol, key) {
+            return Err(refusal);
+        }
+        if let Some(value) = current.metadata.get(key).filter(|v| *v != reference) {
+            let bytes = crate::packet_budget::metadata_bytes(value);
+            if bytes < MIN_MOVED_BYTES && EvidenceRef::from_value(value).is_none() {
+                return Err(DoorRefusal::Small {
+                    key: key.clone(),
+                    bytes,
+                });
+            }
+        }
+    }
+    let write = prepare_job_externalisation(&protocol.schema, current, prepared, stamp)?;
+    if write.is_some() {
+        let event_bytes = event_bytes(current, stamp).map_err(DoorRefusal::Preparation)?;
+        if event_bytes < crate::packet_budget::WARN_AT {
+            return Err(DoorRefusal::UnderWarning { event_bytes });
+        }
+    }
+    Ok(write)
+}
+
+/// One value the door would move.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Movable {
+    pub key: String,
+    pub bytes: usize,
+    /// The sha256 of the value's `json-v1` bytes: what its reference will
+    /// name, and what the log's copy of the original hashes to.
+    pub sha256: String,
+    /// The bytes the row gives back when a reference stands in its place.
+    pub saves: usize,
+}
+
+/// One value the door would refuse, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    pub key: String,
+    pub why: String,
+}
+
+/// What the door would do to a packet as it stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Survey {
+    pub event_bytes: usize,
+    pub warn_at: usize,
+    pub budget: usize,
+    pub bound: usize,
+    /// Largest first.
+    pub movable: Vec<Movable>,
+    /// Each inline value of at least [`MIN_MOVED_BYTES`] the door holds.
+    pub held: Vec<Held>,
+}
+
+/// Survey a packet for the door: which values it would move, largest
+/// first, and which large ones it would refuse. The judge is the write's
+/// own ([`plan_for_write`]), asked of the candidates together and, where
+/// it refuses, of each half — so the preview cannot admit a key the write
+/// would not, and one held key among hundreds costs a few asks.
+pub fn survey(
+    protocol: Option<&PinnedProtocol>,
+    current: &Job,
+    stamp: &EventStamp,
+) -> Result<Survey, DoorRefusal> {
+    let protocol = protocol.ok_or(DoorRefusal::NoProtocol)?;
+    let mut out = Survey {
+        event_bytes: event_bytes(current, stamp).map_err(DoorRefusal::Preparation)?,
+        warn_at: crate::packet_budget::WARN_AT,
+        budget: crate::packet_budget::BUDGET,
+        bound: crate::packet_budget::BOUND,
+        movable: Vec::new(),
+        held: Vec::new(),
+    };
+    let mut candidates = Vec::new();
+    for (key, value) in current.metadata.as_object().into_iter().flatten() {
+        let bytes = serde_json::to_vec(value).map_err(PreparationError::Encode)?;
+        if bytes.len() < MIN_MOVED_BYTES || EvidenceRef::from_value(value).is_some() {
+            continue;
+        }
+        if let Some(why) = held(protocol, key) {
+            out.held.push(Held {
+                key: key.clone(),
+                why: why.to_string(),
+            });
+            continue;
+        }
+        // The reference a writer would store, under an id of the same
+        // length as any the store answers.
+        let reference = EvidenceRef {
+            file_id: uuid::Uuid::nil(),
+            sha256: boss_core::evidence::sha256_hex(&bytes),
+            size_bytes: bytes.len() as u64,
+            mime: boss_core::evidence::JSON_MIME.into(),
+            encoding: Encoding::JsonV1,
+        };
+        let stands = reference.to_value();
+        candidates.push((
+            Movable {
+                key: key.clone(),
+                bytes: bytes.len(),
+                saves: bytes
+                    .len()
+                    .saturating_sub(crate::packet_budget::metadata_bytes(&stands)),
+                sha256: reference.sha256,
+            },
+            stands,
+        ));
+    }
+    // A row whose own contract cannot be read refuses every key alike;
+    // asked once, not once per key.
+    let unreadable = crate::metadata_immutability::validate_protocol(
+        &protocol.schema,
+        &current.metadata,
+        &current.metadata,
+        None,
+    )
+    .and_then(|()| {
+        crate::metadata_immutability::preserve(&current.metadata, &current.metadata, false)
+    });
+    if let Err(why) = unreadable {
+        out.held.extend(candidates.into_iter().map(|(m, _)| Held {
+            key: m.key,
+            why: why.clone(),
+        }));
+        return Ok(out);
+    }
+    let mut asks = vec![candidates.as_slice()];
+    while let Some(ask) = asks.pop() {
+        if ask.is_empty() {
+            continue;
+        }
+        let prepared: BTreeMap<String, Value> = ask
+            .iter()
+            .map(|(m, reference)| (m.key.clone(), reference.clone()))
+            .collect();
+        match plan_for_write(&protocol.schema, &current.metadata, &prepared) {
+            Ok(_) => out.movable.extend(ask.iter().map(|(m, _)| m.clone())),
+            Err(why) if ask.len() == 1 => out.held.push(Held {
+                key: ask[0].0.key.clone(),
+                why: why.to_string(),
+            }),
+            Err(_) => {
+                let (left, right) = ask.split_at(ask.len() / 2);
+                asks.extend([left, right]);
+            }
+        }
+    }
+    out.movable
+        .sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.key.cmp(&b.key)));
+    out.held.sort_by(|a, b| a.key.cmp(&b.key));
+    Ok(out)
+}
+
+/// What the door left: the row, and the keys this call moved. Empty when
+/// every reference was already there, so nothing was written.
+#[derive(Debug, Clone)]
+pub struct Externalised {
+    pub job: Job,
+    pub moved: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,6 +670,42 @@ mod tests {
         .with_partition(Partition::Shadow);
         job.metadata = json!({"original": "a".repeat(90_000), "padding": ""});
         (job, stamp)
+    }
+
+    /// The metadata merge door's reserved keys live in its own source
+    /// and in [`RESERVED`]; a key added there and not here would open
+    /// this door around it (CLAUDE.md §9a).
+    #[test]
+    fn the_door_holds_every_key_the_merge_door_judges() {
+        let door = include_str!("http/jobs.rs");
+        let (_, door) = door
+            .split_once("async fn patch_job_metadata_inner")
+            .unwrap();
+        let (door, _) = door.split_once("\nstruct JudgedMove").unwrap();
+        let here = include_str!("externalise.rs");
+        let (_, list) = here.split_once("const RESERVED").unwrap();
+        let (list, _) = list.split_once("];").unwrap();
+        let mut judged = std::collections::BTreeSet::new();
+        for call in ["patch.contains_key(", "patch.get(", "patch.remove("] {
+            for site in door.split(call).skip(1) {
+                let argument = site
+                    .split(')')
+                    .next()
+                    .unwrap()
+                    .trim_matches(['&', ' ', '\n']);
+                judged.insert(argument.to_owned());
+            }
+        }
+        // The wrapped-body check names a shape, not a packet's key.
+        assert!(judged.remove("\"metadata\""), "{judged:?}");
+        assert!(judged.len() >= 9, "the scan reads the door: {judged:?}");
+        for key in &judged {
+            assert!(list.contains(key), "{key} is judged there and movable here");
+        }
+        assert!(
+            list.contains("crate::field_writer::HOST_KEY"),
+            "the host is judged through refuse_host_move, by no such call"
+        );
     }
 
     #[test]

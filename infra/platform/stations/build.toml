@@ -73,11 +73,19 @@
 # held equal by
 # the_build_station_stands_under_engineering_and_seats_the_robot_slots_it_holds.
 # Nothing else changed.
+#
+# Version 6 (backlog 277df300, design 09bf454d R1 as David amended it on
+# 2026-12-01; bumped from the LIVE newest, v5, read 2026-12-01 04:49Z on
+# GET /api/stations): `feeds`, the constraints this station's runs in
+# progress count against. A build's car enters the gates' line, so a run
+# building is work already in the gates' feed (gates.toml v10, its
+# `feed_limit`). Nothing counts it yet (f8ae2894) and no claim is refused
+# by it (22d20e93). Nothing else changed.
 # ---------------------------------------------------------------------------
 
 [[station]]
 name = "build"
-version = 5
+version = 6
 status = "active"
 title = "Build — changes waiting for a builder or being built"
 kind = "group"
@@ -88,6 +96,7 @@ mode = "standing"
 placement = { x = 300, y = 270, w = 230, h = 300 }
 capacity = 10
 allocation = { "robots:opus" = 0, "robots:sol" = 0 }
+feeds = ["gates"]
 
 [station.predicate]
 kind = "backlog-item"

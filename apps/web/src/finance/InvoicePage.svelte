@@ -18,6 +18,7 @@
     type InvoiceLineItem,
     type RevenueCategory,
   } from './types';
+  import { parseInvoice } from './schemas';
   import { formatMoney } from '@boss/web-kit/ui/money';
   import type { Account } from '../accounts/types';
   import { fetchAccountsPage } from '../accounts/api';
@@ -36,13 +37,13 @@
   let accounts = $state<Account[]>([]);
 
   $effect(() => {
-    const id = invoiceId;
+    const url = `/api/commerce/invoices/${encodeURIComponent(invoiceId)}`;
     let cancelled = false;
     fetchState = { kind: 'loading' };
     (async () => {
       try {
         const [invResp, pPaged] = await Promise.all([
-          fetch(`/api/commerce/invoices/${encodeURIComponent(id)}`),
+          fetch(url),
           fetchAccountsPage(),
         ]);
         if (cancelled) return;
@@ -52,7 +53,10 @@
           return;
         }
         if (!invResp.ok) throw new Error(`commerce API: ${invResp.status}`);
-        const invoice = (await invResp.json()) as Invoice;
+        const invoice = parseInvoice(url, await invResp.json());
+        // Asked again: the reader may have moved to another invoice while
+        // this one's body was still arriving (backlog 3998026a).
+        if (cancelled) return;
         fetchState = { kind: 'ready', invoice };
       } catch (e) {
         if (!cancelled) {

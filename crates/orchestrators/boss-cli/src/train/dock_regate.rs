@@ -86,6 +86,8 @@
 //! (`gate::reservation::line_order`; 7c2ad89b is the inverse starvation).
 //! The board still waits for none of it.
 
+use std::collections::BTreeMap;
+
 use super::*;
 
 /// The job-metadata key that records a dock re-gate on the car. One
@@ -362,6 +364,8 @@ pub(crate) struct RegateStamp {
     pub gate_run: String,
     /// Why the replay was refused; empty otherwise.
     pub refused: String,
+    /// Present only when git found unresolved paths at these exact inputs.
+    pub conflict: Option<crate::freshness::ReplayConflictHeads>,
     /// The paths main changed that touched the car (a sample).
     pub touched: Vec<String>,
     /// How many there were.
@@ -431,6 +435,9 @@ impl RegateStamp {
             from: text("from"),
             gate_run: text("gate_run"),
             refused: text("refused"),
+            conflict: s
+                .get("conflict")
+                .and_then(|value| serde_json::from_value(value.clone()).ok()),
             touched_count: s
                 .get("touched_count")
                 .and_then(Value::as_u64)
@@ -467,8 +474,172 @@ impl RegateStamp {
         if !self.regate_of.is_empty() || !self.prior_failed.is_empty() {
             v["prior_failed"] = json!(self.prior_failed);
         }
+        if let Some(conflict) = &self.conflict {
+            v["conflict"] = json!(conflict);
+        }
         v
     }
+
+    /// Keep the existing refusal prose, but distinguish conflict evidence
+    /// from every other refusal by its producer's type.
+    pub(crate) fn with_refused_replay(mut self, error: &anyhow::Error) -> Self {
+        self.refused = format!("{error:#}")
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        self.conflict = error
+            .downcast_ref::<crate::freshness::ReplayConflict>()
+            .map(|conflict| conflict.heads.clone());
+        self
+    }
+}
+
+/// Qualify the replay conflict Git witnessed against the car's carried
+/// head and both refs from one forge read (09530543). The result is
+/// evidence for a reader. Repair admission still needs its own binding.
+pub(crate) fn current_replay_conflict(
+    car: &Value,
+    forge_heads: &BTreeMap<&str, &str>,
+) -> Option<crate::freshness::ReplayConflictHeads> {
+    let is_open = car.get("status").and_then(Value::as_str) == Some("open");
+    if !is_open || !boss_jobs::car::is_parked(car) {
+        return None;
+    }
+
+    // The refusal writer explicitly leaves these fields empty. The
+    // general stamp reader also defaults malformed legacy fields to
+    // empty, so consult the literal fields before using the witness.
+    let metadata = car.get("metadata")?;
+    let stamp = metadata.get(BASE_REGATE)?;
+    if stamp.get("head").and_then(Value::as_str) != Some("")
+        || stamp.get("gate_run").and_then(Value::as_str) != Some("")
+    {
+        return None;
+    }
+
+    let conflict = RegateStamp::of(car)?.conflict?;
+    let branch = metadata.get("branch")?.as_str()?;
+    let receipt = crate::receipt::select_receipt(car)?;
+    let full_commit = |sha: &str| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit());
+    if !full_commit(&conflict.main)
+        || !full_commit(&conflict.head)
+        || forge_heads.get("main").copied()? != conflict.main
+        || forge_heads.get(branch).copied() != Some(conflict.head.as_str())
+        || receipt.get("head").and_then(Value::as_str) != Some(conflict.head.as_str())
+    {
+        return None;
+    }
+    Some(conflict)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReplayStampAttribution {
+    Conductor(uuid::Uuid),
+    OtherWriter { actor: String, event: uuid::Uuid },
+    SameHeadsRestamp,
+    MissingPredecessor,
+    InconclusiveHistory,
+}
+
+/// Attribute the current replay stamp to its introducing audit event.
+/// Full job snapshots carry older metadata forward, so a later write
+/// by the conductor can merely repeat a stamp it never observed.
+pub(crate) fn conductor_replay_conflict_event(
+    car: &Value,
+    forge_heads: &BTreeMap<&str, &str>,
+    events: &[Value],
+) -> ReplayStampAttribution {
+    use boss_jobs::events::{
+        JOB_CLOSED_OVER_BOUND, JOB_CREATED, JOB_EVIDENCE_EXTERNALISED, JOB_UPDATED,
+    };
+
+    use ReplayStampAttribution::{
+        Conductor, InconclusiveHistory, MissingPredecessor, OtherWriter, SameHeadsRestamp,
+    };
+
+    let (Some(conflict), Some(id), Some(branch), Some(stamp)) = (
+        current_replay_conflict(car, forge_heads),
+        car.get("id").and_then(Value::as_str),
+        car.pointer("/metadata/branch").and_then(Value::as_str),
+        car.get("metadata")
+            .and_then(|metadata| metadata.get(BASE_REGATE)),
+    ) else {
+        return InconclusiveHistory;
+    };
+    let mut snapshots = events.iter().rev().filter(|event| {
+        matches!(
+            event.get("kind").and_then(Value::as_str),
+            Some(JOB_UPDATED | JOB_CREATED | JOB_CLOSED_OVER_BOUND | JOB_EVIDENCE_EXTERNALISED)
+        )
+    });
+    let Some(mut writer) = snapshots.next() else {
+        return InconclusiveHistory;
+    };
+    if replay_job_snapshot(writer, id, branch).and_then(|metadata| metadata.get(BASE_REGATE))
+        != Some(stamp)
+    {
+        return InconclusiveHistory;
+    }
+    for prior in snapshots {
+        let Some(metadata) = replay_job_snapshot(prior, id, branch) else {
+            return InconclusiveHistory;
+        };
+        let prior_stamp = metadata.get(BASE_REGATE);
+        if prior_stamp == Some(stamp) {
+            writer = prior;
+            continue;
+        }
+        // Editing another stamp field cannot validate a conflict carried
+        // through from an earlier unattributed snapshot.
+        let prior_conflict = prior_stamp.and_then(|stamp| stamp.get("conflict"));
+        let same_heads = prior_conflict.is_some_and(|prior| {
+            prior.get("main").and_then(Value::as_str) == Some(conflict.main.as_str())
+                && prior.get("head").and_then(Value::as_str) == Some(conflict.head.as_str())
+        });
+        if same_heads {
+            return SameHeadsRestamp;
+        }
+        let Some(actor) = writer.get("actor").and_then(Value::as_str) else {
+            return InconclusiveHistory;
+        };
+        let event = writer
+            .get("event_id")
+            .and_then(Value::as_str)
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .filter(|event| !event.is_nil());
+        let Some(event) = event else {
+            return InconclusiveHistory;
+        };
+        if writer.get("kind").and_then(Value::as_str) != Some(JOB_UPDATED)
+            || actor.trim().is_empty()
+            || writer.pointer("/payload/_actor").and_then(Value::as_str) != Some(actor)
+        {
+            return InconclusiveHistory;
+        }
+        return if actor == crate::identity::CONDUCTOR {
+            Conductor(event)
+        } else {
+            OtherWriter {
+                actor: actor.to_string(),
+                event,
+            }
+        };
+    }
+    // A tail that begins with the stamp in place did not show its writer.
+    MissingPredecessor
+}
+
+fn replay_job_snapshot<'a>(event: &'a Value, id: &str, branch: &str) -> Option<&'a Value> {
+    let row = event.get("payload")?;
+    let metadata = row.get("metadata")?;
+    (event.get("source")?.as_str()? == "jobs"
+        && event.get("job_id")?.as_str()? == id
+        && row.get("id")?.as_str()? == id
+        && row.get("kind")?.as_str()? == boss_jobs::regions::CAR_KIND
+        && row.get("status")?.as_str()? == "open"
+        && metadata.get("branch")?.as_str()? == branch)
+        .then_some(metadata)
 }
 
 /// What the dock does about a car whose receipt vouches for the head it
@@ -2165,6 +2336,30 @@ mod tests {
         assert_eq!(
             RegateStamp::of(&json!({"metadata": {BASE_REGATE: {"head": "x"}}})),
             None
+        );
+    }
+
+    #[test]
+    fn the_replay_conflict_keeps_both_measured_heads_when_the_stamp_is_rewritten() {
+        let at: DateTime<Utc> = "2026-11-30T05:40:00Z".parse().unwrap();
+        let main = "a".repeat(40);
+        let head = "b".repeat(40);
+        let conflict = json!({"main":main,"head":head});
+        let mut stamp = json!({
+            "main":main, "head":"", "gate_run":"",
+            "refused":"boss gate --rebase: REFUSED — replay hit a conflict",
+            "conflict":conflict,
+        });
+        let rewrite = |stamp: &Value| {
+            RegateStamp::of(&json!({"metadata": {BASE_REGATE: stamp}}))
+                .expect("read stamp")
+                .to_value(at)
+        };
+        assert_eq!(rewrite(&stamp)["conflict"], conflict);
+        stamp.as_object_mut().unwrap().remove("conflict");
+        assert!(
+            rewrite(&stamp).get("conflict").is_none(),
+            "prose is not evidence"
         );
     }
 

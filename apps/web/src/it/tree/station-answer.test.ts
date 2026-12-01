@@ -158,7 +158,7 @@ describe('needs you: the human-required view, over the protocols this station ho
     const l = needsYouList(needs([car, job('a', 'ready')]), NOW);
     if (l.kind !== 'lines') throw new Error('no lines');
     expect(l.count).toEqual({ kind: 'count', n: 2, floor: false });
-    expect(l.lines.map((line) => [line.id, line.href])).toEqual([['rv', '/alarms?at=dock#held-cars'], ['st-a', '/ux/jobs/a/steps/st-a']]);
+    expect(l.lines.map((line) => [line.id, line.href])).toEqual([['rv', '/alarms?at=dock&car=car'], ['st-a', '/ux/jobs/a/steps/st-a']]);
     expect(l.lines.map((line) => line.href)).toEqual([needHref(car, rv), needHref({ id: 'a' }, { id: 'st-a' })]);
   });
   test('the band says the count in words, a floor as at least, and unread with why', () => {

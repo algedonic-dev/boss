@@ -5,6 +5,19 @@ import { formatMoney } from '@boss/web-kit/ui/money';
 import { appToday } from '@boss/web-kit/sim-clock';
 import { failedRead, failedWithReason, okRead, type ReadState } from '../data/readState';
 import { fetchRemote, type Remote } from '../data/remote';
+import {
+  parseAccounts,
+  parseBalanceSheet,
+  parseCashFlow,
+  parseDeferredRevenueRunoff,
+  parseDirectCashFlow,
+  parseEntries,
+  parseEntryDetail,
+  parseIncomeStatement,
+  parsePeriods,
+  parseTaxLiability,
+  parseTrialBalance,
+} from './schemas';
 
 const API_BASE = '/api/ledger';
 
@@ -171,7 +184,8 @@ export type DeferredRevenueRunoff = {
 
 export type TaxFiling = {
   id: string;
-  kind: 'sales' | 'income' | 'payroll_941' | 'payroll_940';
+  /// A tax_kinds row: open to every tenant, so any word may come.
+  kind: string;
   jurisdiction: string;
   period_start: string;
   period_end: string;
@@ -233,25 +247,42 @@ export type ManualEntryResponse = {
 // Fetchers
 // ---------------------------------------------------------------------------
 
-async function getJson<T>(url: string): Promise<T | null> {
+/// A statement read: null when the ledger refused it, which every tab
+/// draws as its failure line, else what it read or why it could not.
+export type StatementRead<T> = Exclude<Remote<T>, { kind: 'loading' }> | null;
+
+/// One GET whose body is checked before any page draws it. Until backlog
+/// 5dbf54fa this cast a 2xx body to whatever the caller named, so a
+/// statement missing a total drew "—" where the money goes. A refusal
+/// stays the null it was: that site is a judged allowance of the lint
+/// a-failed-read-is-not-an-empty-one, and not this item's.
+async function getParsed<T>(
+  url: string,
+  parse: (url: string, raw: unknown) => T,
+): Promise<StatementRead<T>> {
   try {
     const r = await fetch(url);
     if (!r.ok) return null;
-    return (await r.json()) as T;
-  } catch {
-    return null;
+    return { kind: 'ready', data: parse(url, await r.json()) };
+  } catch (e) {
+    return { kind: 'failed', error: e instanceof Error ? e.message : String(e) };
   }
+}
+
+/// Why a statement could not be read, where the read says.
+export function whyFailed(read: StatementRead<unknown>): string {
+  return read?.kind === 'failed' ? read.error : '';
 }
 
 export function loadIncomeStatement(
   from: string | null,
   to: string | null,
-): Promise<IncomeStatement | null> {
+): Promise<StatementRead<IncomeStatement>> {
   const params = new URLSearchParams();
   if (from) params.set('from', from);
   if (to) params.set('to', to);
   const qs = params.toString();
-  return getJson<IncomeStatement>(`${API_BASE}/income-statement${qs ? `?${qs}` : ''}`);
+  return getParsed(`${API_BASE}/income-statement${qs ? `?${qs}` : ''}`, parseIncomeStatement);
 }
 
 /// The /finance headline's figures, read from the ledger's income
@@ -308,62 +339,66 @@ export function headlineText(read: Remote<Headline>): Readonly<{ title: string; 
   };
 }
 
-export function loadBalanceSheet(asOf: string | null): Promise<BalanceSheet | null> {
+export function loadBalanceSheet(asOf: string | null): Promise<StatementRead<BalanceSheet>> {
   const url = asOf
     ? `${API_BASE}/balance-sheet?as_of=${encodeURIComponent(asOf)}`
     : `${API_BASE}/balance-sheet`;
-  return getJson<BalanceSheet>(url);
+  return getParsed(url, parseBalanceSheet);
 }
 
 export function loadDeferredRevenueRunoff(
   asOf: string | null,
   months: number,
-): Promise<DeferredRevenueRunoff | null> {
+): Promise<StatementRead<DeferredRevenueRunoff>> {
   const params = new URLSearchParams();
   if (asOf) params.set('as_of', asOf);
   params.set('months', String(months));
-  return getJson<DeferredRevenueRunoff>(
+  return getParsed(
     `${API_BASE}/deferred-revenue-runoff?${params.toString()}`,
+    parseDeferredRevenueRunoff,
   );
 }
 
 export function loadCashFlow(
   from: string | null,
   to: string | null,
-): Promise<CashFlowStatement | null> {
+): Promise<StatementRead<CashFlowStatement>> {
   const params = new URLSearchParams();
   if (from) params.set('from', from);
   if (to) params.set('to', to);
   const qs = params.toString();
-  return getJson<CashFlowStatement>(`${API_BASE}/cash-flow${qs ? `?${qs}` : ''}`);
+  return getParsed(`${API_BASE}/cash-flow${qs ? `?${qs}` : ''}`, parseCashFlow);
 }
 
 export function loadCashFlowDirect(
   from: string | null,
   to: string | null,
-): Promise<DirectCashFlowStatement | null> {
+): Promise<StatementRead<DirectCashFlowStatement>> {
   const params = new URLSearchParams();
   params.set('method', 'direct');
   if (from) params.set('from', from);
   if (to) params.set('to', to);
-  return getJson<DirectCashFlowStatement>(`${API_BASE}/cash-flow?${params.toString()}`);
+  return getParsed(`${API_BASE}/cash-flow?${params.toString()}`, parseDirectCashFlow);
 }
 
-export function loadTrialBalance(asOf: string | null): Promise<TrialBalanceResponse | null> {
+export function loadTrialBalance(asOf: string | null): Promise<StatementRead<TrialBalanceResponse>> {
   const url = asOf ? `${API_BASE}/trial-balance?as_of=${asOf}` : `${API_BASE}/trial-balance`;
-  return getJson<TrialBalanceResponse>(url);
+  return getParsed(url, parseTrialBalance);
 }
 
-/// One GET whose failure is kept, reason and all. `getJson` answers
-/// null for a failure, which the statement tabs can tell from a body
-/// (a statement is never null); a LIST cannot, and folding its null
-/// into [] is how a ledger outage read "No periods yet." (backlog
-/// 1a2b67c9, page audit 3f964c57). Same shape as WarehousePage's read.
-async function readJson<T>(url: string): Promise<{ read: ReadState; body: T | null }> {
+/// One GET whose failure is kept beside its rows, reason and all:
+/// folding a failed list into [] is how a ledger outage read "No periods
+/// yet." (backlog 1a2b67c9, page audit 3f964c57). A 2xx body that is not
+/// the list is a failed read too (backlog 5dbf54fa). Same shape as
+/// WarehousePage's read.
+async function readParsed<T>(
+  url: string,
+  parse: (url: string, raw: unknown) => T,
+): Promise<{ read: ReadState; body: T | null }> {
   try {
     const r = await fetch(url);
     if (!r.ok) return { read: failedWithReason(r.status, await r.text()), body: null };
-    return { read: okRead, body: (await r.json()) as T };
+    return { read: okRead, body: parse(url, await r.json()) };
   } catch (e) {
     return { read: failedRead(e instanceof Error ? e.message : String(e)), body: null };
   }
@@ -374,7 +409,7 @@ async function readJson<T>(url: string): Promise<{ read: ReadState; body: T | nu
 export type PeriodsRead = Readonly<{ read: ReadState; periods: ReadonlyArray<Period> }>;
 
 export async function loadPeriods(): Promise<PeriodsRead> {
-  const { read, body } = await readJson<Period[]>(`${API_BASE}/periods`);
+  const { read, body } = await readParsed(`${API_BASE}/periods`, parsePeriods);
   return { read, periods: body ?? [] };
 }
 
@@ -384,19 +419,25 @@ export async function loadPeriods(): Promise<PeriodsRead> {
 export async function loadEntryIdForFact(
   factId: string,
 ): Promise<Readonly<{ read: ReadState; entryId: string | null }>> {
-  const { read, body } = await readJson<LedgerEntry[]>(
+  const { read, body } = await readParsed(
     `${API_BASE}/entries?fact_id=${encodeURIComponent(factId)}&limit=1`,
+    parseEntries,
   );
   return { read, entryId: body?.[0]?.id ?? null };
 }
 
-export async function loadAccounts(): Promise<Account[]> {
-  const body = await getJson<Account[]>(`${API_BASE}/accounts`);
-  return body ?? [];
+/// The chart of accounts and whether the read that built it worked, as
+/// `loadPeriods` answers: until backlog 5dbf54fa a failure was [], an
+/// account picker with nothing in it.
+export type AccountsRead = Readonly<{ read: ReadState; accounts: ReadonlyArray<Account> }>;
+
+export async function loadAccounts(): Promise<AccountsRead> {
+  const { read, body } = await readParsed(`${API_BASE}/accounts`, parseAccounts);
+  return { read, accounts: body ?? [] };
 }
 
-export function loadTaxLiability(): Promise<TaxLiabilitySummary | null> {
-  return getJson<TaxLiabilitySummary>(`${API_BASE}/tax-liability`);
+export function loadTaxLiability(): Promise<StatementRead<TaxLiabilitySummary>> {
+  return getParsed(`${API_BASE}/tax-liability`, parseTaxLiability);
 }
 
 export const ENTRIES_PER_ACCOUNT_CAP = 200;
@@ -419,8 +460,9 @@ export async function loadEntriesForAccount(
 ): Promise<EntriesPage> {
   if (!accountCode) return { data: [], capped: false, read: okRead };
   const probe = ENTRIES_PER_ACCOUNT_CAP + 1;
-  const { read, body } = await readJson<LedgerEntry[]>(
+  const { read, body } = await readParsed(
     `${API_BASE}/entries?account_code=${accountCode}&limit=${probe}`,
+    parseEntries,
   );
   const rows = body ?? [];
   if (rows.length > ENTRIES_PER_ACCOUNT_CAP) {
@@ -429,9 +471,8 @@ export async function loadEntriesForAccount(
   return { data: rows, capped: false, read };
 }
 
-export function loadEntryDetail(entryId: string | null): Promise<LedgerEntryDetail | null> {
-  if (!entryId) return Promise.resolve(null);
-  return getJson<LedgerEntryDetail>(`${API_BASE}/entries/${entryId}`);
+export function loadEntryDetail(entryId: string): Promise<StatementRead<LedgerEntryDetail>> {
+  return getParsed(`${API_BASE}/entries/${entryId}`, parseEntryDetail);
 }
 
 // ---------------------------------------------------------------------------

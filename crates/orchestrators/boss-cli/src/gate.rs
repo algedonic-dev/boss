@@ -2209,7 +2209,8 @@ impl ParkIntent {
                  coverage, and gate again.\n\n\
                  If the claim is a PRESENCE — the gate DID state this caller, which the log \
                  answers correctly — park the car with --park-proof-event '<the fact that \
-                 proves it>' instead, and once it lands prove it by hand: \
+                 proves it>' instead, and once it lands an agent that did not build it \
+                 qualifies it (`boss dispatch <car> --qualify`) and records, from that run: \
                  {by_hand}",
                 heading = boss_jobs::probe::gate_log_alone_heading(kind),
                 reading = boss_jobs::probe::gate_log_alone_reading(kind),
@@ -5651,43 +5652,7 @@ pub async fn run(
         for d in &done.dropped {
             println!("boss gate: {}", d.line());
         }
-        // The move is stated in the past tense ONLY when the forge was
-        // re-read and holds it (18909a43): a push git accepted is an
-        // answer, not an effect, and this line once said "04ca1ae7 →
-        // 64ecfe32 (pushed with a lease)" of a branch that still read
-        // 04ca1ae7. A branch that did NOT end at the replayed head no
-        // longer reaches here at all — `rebase_onto_main` retries and
-        // then refuses — so the only remaining doubt is a forge that
-        // could not be re-read, and that doubt is printed.
-        // A car that already carried a merge of main was merged forward,
-        // not replayed (28eedb03): say which move happened.
-        let (moved, pushed) = if done.merged {
-            (
-                format!("merged origin/main into {branch} (it already carries a merge of main)"),
-                "pushed as a fast-forward of the old head",
-            )
-        } else {
-            (
-                format!(
-                    "replayed {} commit(s) of {branch} onto origin/main",
-                    done.replayed
-                ),
-                "pushed with a lease on the old head",
-            )
-        };
-        println!(
-            "boss gate: --rebase {moved} — {} → {} ({pushed}{}; your own worktree still has the \
-             old head: `git fetch origin && git reset --hard origin/{branch}` there when you are \
-             done)",
-            &done.old_head[..8.min(done.old_head.len())],
-            &done.new_head[..8.min(done.new_head.len())],
-            if done.confirmed {
-                " and read back: the forge's branch holds it"
-            } else {
-                ", but the forge could NOT be re-read to confirm the branch holds it — check \
-                 with `git ls-remote origin` before trusting this line"
-            }
-        );
+        println!("{}", done.line(branch));
         base_obs = crate::freshness::observe(std::path::Path::new("."), branch);
         // The packet records the head that is GATED — the replayed one.
         // First live use (2026-09-12, dfc747c5) recorded the pre-rebase

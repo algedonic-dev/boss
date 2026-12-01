@@ -99,6 +99,20 @@ test('the feedback track reports what is real, not what flatters', async ({ page
   await expect(track.getByText('/ux/jobs')).toHaveCount(0);
 });
 
+test('a full window of feedback says its counts cover only the newest', async ({ page }) => {
+  // 421437e5: the read asks for the newest 100 and the foot said "so
+  // far" whatever it got back.
+  await guestSession(page);
+  const rows = Array.from({ length: 100 }, (_, i) => ({ ...FEEDBACK[i % 2 === 0 ? 2 : 0], id: `w${i}` }));
+  await page.route(/\/api\/jobs\?kind=user-feedback/, (r) =>
+    r.fulfill({ json: { data: rows, total: 140 } }));
+  await page.goto('/me');
+
+  const foot = page.locator('.guest-track-foot');
+  await expect(foot).toContainText(/100 pieces of feedback among the newest 100\s+packets, 50 of them\s+built and shipped/);
+  await expect(foot).not.toContainText('so far');
+});
+
 test('a guest at / sees the registry company station, with a working personal Home link', async ({ page }) => {
   await guestSession(page);
   await page.route(STATIONS_TREE, (r) => {

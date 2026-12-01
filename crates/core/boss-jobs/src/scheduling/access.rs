@@ -14,12 +14,11 @@
 //! any grant, an employee reads their own schedule.
 //!
 //! A HEADERLESS caller is `anonymous` at role `guest` in
-//! `CurrentUser`. `crate::trust::is_trusted` admits exactly that caller
-//! on the operator-machinery doors (a loopback sibling), and it is
-//! deliberately not consulted here (e84de48e is that decision): no
-//! grant names `guest` on `schedule`, and an anonymous request is
-//! nobody's self, so it is refused. So is the guest session, which
-//! carries the read-only role and no employee id.
+//! `CurrentUser`. No door trusts that caller (e84de48e), and the
+//! operator-machinery trust is not consulted here: no grant names
+//! `guest` on `schedule`, and an anonymous request is nobody's self,
+//! so it is refused. So is the guest session, which carries the
+//! read-only role and no employee id.
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};

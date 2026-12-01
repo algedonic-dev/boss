@@ -237,7 +237,9 @@ async fn answer(site: &Site, method: &Method, path: &str) -> Response {
     }
 }
 
-fn not_found() -> Response {
+/// A path that names nothing: the site's plain-text miss, and the whole
+/// of what answers behind the site in its own pod (site_mode.rs).
+pub(crate) fn not_found() -> Response {
     (StatusCode::NOT_FOUND, "not found\n").into_response()
 }
 

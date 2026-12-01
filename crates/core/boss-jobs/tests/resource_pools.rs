@@ -1,3 +1,6 @@
+#[cfg(feature = "postgres")]
+mod unmarked_stations;
+
 use boss_core::actor::ActorId;
 use boss_jobs::pools::{InMemoryPools, PgPools, PoolRegistry, PoolSpec, seed_pools};
 use chrono::{DateTime, Utc};
@@ -467,6 +470,7 @@ ready_when="steps.start.done"
 terminal={outcome="done"}
 "#,
     );
+    let stations = unmarked_stations::unmarked_stations(&scratch);
     let declared =
         boss_jobs::pools::load_pools(boss_jobs::pools::platform_pools_path()).expect("bundle");
     for _ in 0..2 {
@@ -484,7 +488,7 @@ terminal={outcome="done"}
                 // bundle sits beside it: pair the real pools with the
                 // real stations.
                 .arg("--stations-path")
-                .arg(boss_jobs::station_seed::platform_stations_path())
+                .arg(&stations)
                 // And the real stations name real automatons, which the
                 // seed refuses unless a registered automation answers to
                 // each (backlog d0cf2cdc): pair them with the real
@@ -720,6 +724,7 @@ ready_when="steps.start.done"
 terminal={outcome="done"}
 "#,
     );
+    let stations = unmarked_stations::unmarked_stations(&scratch);
     let pools = scratch.join("pools");
     boss_testing::create_dir(&pools);
     let row = |station: &str| {
@@ -740,7 +745,7 @@ terminal={outcome="done"}
             .arg("--pools-path")
             .arg(pools)
             .arg("--stations-path")
-            .arg(boss_jobs::station_seed::platform_stations_path())
+            .arg(&stations)
             .output()
             .expect("actual seed executable")
     };

@@ -52,8 +52,9 @@
 //!     stamps at every turn start and end so the age-out never closes a
 //!     live factory. A supervisor that is alive while the model is not is
 //!     still a factory that builds nothing, and its writes (a turn start
-//!     at least every 30 min while it backs off a limit) would otherwise
-//!     hold this alarm off forever. The Claude prompt hook's heartbeat
+//!     at least every 30 min while it climbs the ladder, or one at the
+//!     reset a provider's limit named, 4d092b09) would otherwise hold
+//!     this alarm off forever. The Claude prompt hook's heartbeat
 //!     (`last_active_at`, `prompt_count`) carries no such key: a session
 //!     being prompted is the actor speaking;
 //!   - it is not MOVING (finding 2): no step of its agent-runs was
@@ -131,10 +132,11 @@
 //! IT DOES NOT REPORT THROUGH ITS SUBJECT. The alarm is owned by the
 //! platform owner and assigned to nobody — routing it to the actor that
 //! stopped would be an alarm only the silent can read — and the owner is
-//! TOLD by a `direct` inbox message beside the filing, re-sent under the
-//! same collapsing id while the alarm holds (`common::tell_owner`,
-//! backlog 35dabc3d: a79f9097 fired at 08:01Z on 2026-11-17, assigned to
-//! nobody, and its only reader was the session that had stopped). It
+//! TOLD by a `direct` inbox message beside the filing and beside each
+//! relapse, re-sent under that occurrence's collapsing id while the alarm
+//! holds (`common::tell_owner_keyed`, backlogs 0aadb486 and 35dabc3d:
+//! a79f9097 fired at 08:01Z on 2026-11-17, assigned to nobody, and its
+//! only reader was the session that had stopped). It
 //! files and withdraws, and never routes: releasing the silent factory's claims is
 //! the conductor's act on a read of the alarm (the failover half of
 //! 628dc540's decision). Its text sends the conductor to check worker
@@ -160,9 +162,9 @@ use serde_json::{Value as Json, json};
 
 use super::alarm_item::{self, Occurrence, Raised};
 use super::common::{
-    Hold, api_client, complete_step, empty_roster_refusal, get_json, held_evidence, hold,
+    Failures, Hold, api_client, complete_step, empty_roster_refusal, get_json, held_evidence, hold,
     hold_end_note, hold_note, hold_priority, hold_window, jobs_where, jobs_where_slim,
-    owner_for_filing, recovery_note, retraction, rows_or_refuse, tell_owner, told_recovered,
+    owner_for_filing, recovery_note, retraction, rows_or_refuse, tell_owner_keyed, told_recovered,
     with_lane, with_note, withdrawal_fields, write_json,
 };
 use super::jobs_idle_actor_watch::{Actor, actors, containment, own_rows, query};
@@ -1306,159 +1308,182 @@ impl Handler for JobsSilentSessionWatch {
         };
         let (cutoff, deferred_cutoff) = (reach(b.bound())?, reach(b.worker_deferral())?);
         let (mut filed, mut held_open, mut withdrawn) = (0usize, 0usize, 0usize);
+        let mut failures = Failures::default();
         for actor in &actors {
-            let alarm = alarms.get(&actor.id);
-            let mut held = runs_held(&open_runs, actor);
-            held.extend(claimed(&self.queue(actor, rule).await?, actor));
-            if held.is_empty() && alarm.is_none() {
-                continue;
-            }
-            let mut readings = Vec::new();
-            let (sessions, session_open) = self.sessions(actor, rule).await?;
-            for session in sessions {
-                if let Some(r) = reading(&session, &self.events(&session, rule).await?, actor, &b) {
-                    readings.push(r);
+            // One actor's failed read, filing, withdrawal or message ends
+            // that actor's judgement and no other's (backlog 7805b035).
+            let judged: Result<(), HandlerError> = async {
+                let alarm = alarms.get(&actor.id);
+                let mut held = runs_held(&open_runs, actor);
+                held.extend(claimed(&self.queue(actor, rule).await?, actor));
+                if held.is_empty() && alarm.is_none() {
+                    return Ok(());
                 }
-            }
-            let runs = runs_of(&open_runs, actor);
-            let worker_bound = runs.iter().any(worker_live);
-            // Read whether or not an alarm is open: the movement that
-            // stops a filing also withdraws one (backlog 7de4cc46).
-            let since = if worker_bound {
-                deferred_cutoff
-            } else {
-                cutoff
-            };
-            let moved = self.movement(actor, &runs, since, rule).await?;
-            let file = |r: Option<&Reading>| {
-                alarm_body(
-                    &actor.id,
-                    Heard {
-                        reading: r,
-                        session_open,
-                        worker_bound,
-                        restarted: restarted(&readings),
-                    },
-                    &held,
-                    &b,
-                    &owner,
-                    now,
-                    rule,
-                )
-            };
-            // An alarm told the actor RECOVERED stands for no live
-            // silence: the tick is judged as if none were open, and a
-            // silence it would file is a relapse appended to that alarm
-            // (backlog f4b0ad41) — it held instead, so the packet went on
-            // saying RECOVERED over a silent actor.
-            let standing = alarm.filter(|a| alarm_item::already_recorded(Some(a), None));
-            let act = judge(
-                &readings,
-                &held,
-                moved.as_ref(),
-                worker_bound,
-                standing,
-                now,
-                &b,
-            );
-            let body = match &act {
-                Act::File(r) => Some(file(Some(r))),
-                Act::FileUnheard => Some(file(None)),
-                Act::Withdraw(_) | Act::WithdrawMoving(_) => {
-                    if let Some(alarm) = alarm
-                        && let Some(evidence) = withdrawal_evidence(&actor.id, &act, alarm, now)
+                let mut readings = Vec::new();
+                let (sessions, session_open) = self.sessions(actor, rule).await?;
+                for session in sessions {
+                    if let Some(r) =
+                        reading(&session, &self.events(&session, rule).await?, actor, &b)
                     {
-                        // Held open RECOVERED, not closed (f4b0ad41).
-                        self.withdraw(alarm, &evidence, now, window, rule).await?;
-                        held_open += 1;
+                        readings.push(r);
                     }
-                    None
                 }
-                Act::Hold => {
-                    // A RECOVERED alarm whose actor has not gone silent
-                    // again: the hold, which withdraws it once its window
-                    // has passed with no relapse (backlog f4b0ad41). It
-                    // is not standing, so nobody is told of it.
-                    if let Some(alarm) = alarm.filter(|a| told_recovered(a)) {
-                        let quiet = format!(
-                            "At {} {HANDLER} read no silence of {} past its {}-minute bound.",
-                            now.to_rfc3339(),
-                            actor.id,
-                            b.silent_minutes
-                        );
-                        if self.withdraw(alarm, &quiet, now, window, rule).await? {
-                            withdrawn += 1;
+                let runs = runs_of(&open_runs, actor);
+                let worker_bound = runs.iter().any(worker_live);
+                // Read whether or not an alarm is open: the movement that
+                // stops a filing also withdraws one (backlog 7de4cc46).
+                let since = if worker_bound {
+                    deferred_cutoff
+                } else {
+                    cutoff
+                };
+                let moved = self.movement(actor, &runs, since, rule).await?;
+                let file = |r: Option<&Reading>| {
+                    alarm_body(
+                        &actor.id,
+                        Heard {
+                            reading: r,
+                            session_open,
+                            worker_bound,
+                            restarted: restarted(&readings),
+                        },
+                        &held,
+                        &b,
+                        &owner,
+                        now,
+                        rule,
+                    )
+                };
+                // An alarm told the actor RECOVERED stands for no live
+                // silence: the tick is judged as if none were open, and a
+                // silence it would file is a relapse appended to that alarm
+                // (backlog f4b0ad41) — it held instead, so the packet went on
+                // saying RECOVERED over a silent actor.
+                let standing = alarm.filter(|a| alarm_item::already_recorded(Some(a), None));
+                let act = judge(
+                    &readings,
+                    &held,
+                    moved.as_ref(),
+                    worker_bound,
+                    standing,
+                    now,
+                    &b,
+                );
+                let body = match &act {
+                    Act::File(r) => Some(file(Some(r))),
+                    Act::FileUnheard => Some(file(None)),
+                    Act::Withdraw(_) | Act::WithdrawMoving(_) => {
+                        if let Some(alarm) = alarm
+                            && let Some(evidence) = withdrawal_evidence(&actor.id, &act, alarm, now)
+                        {
+                            // Held open RECOVERED, not closed (f4b0ad41).
+                            self.withdraw(alarm, &evidence, now, window, rule).await?;
+                            held_open += 1;
                         }
+                        None
                     }
-                    // An open alarm is assigned to nobody, so its owner
-                    // is told directly; the re-send collapses on its id,
-                    // and repairs a send that failed after the filing
-                    // (backlog 35dabc3d). A withdrawal tells no one.
-                    else if let Some(alarm) = alarm {
-                        tell_owner(
-                            &self.client,
-                            &self.messages_base,
-                            SCOPE,
-                            text(alarm, "id"),
-                            alarm,
-                            text(alarm, "owner_id"),
-                            rule,
-                        )
-                        .await?;
+                    Act::Hold => {
+                        // A RECOVERED alarm whose actor has not gone silent
+                        // again: the hold, which withdraws it once its window
+                        // has passed with no relapse (backlog f4b0ad41). It
+                        // is not standing, so nobody is told of it.
+                        if let Some(alarm) = alarm.filter(|a| told_recovered(a)) {
+                            let quiet = format!(
+                                "At {} {HANDLER} read no silence of {} past its {}-minute bound.",
+                                now.to_rfc3339(),
+                                actor.id,
+                                b.silent_minutes
+                            );
+                            if self.withdraw(alarm, &quiet, now, window, rule).await? {
+                                withdrawn += 1;
+                            }
+                        }
+                        // An open alarm is assigned to nobody, so its owner
+                        // is told directly; the re-send collapses on its
+                        // newest occurrence's id, and repairs a send that
+                        // failed after the filing or the relapse (backlog
+                        // 35dabc3d). A withdrawal tells no one. And it is
+                        // owed its priority: every other act reaches
+                        // `hold_priority` on its own, and a restore that
+                        // failed beside the relapse's note would otherwise
+                        // leave it at scheduled, out of the pull, for as
+                        // long as the actor stays silent (backlog 394ad4b9).
+                        else if let Some(alarm) = alarm {
+                            let id = text(alarm, "id");
+                            failures.note(
+                                format!("the priority of {id}"),
+                                hold_priority(&self.client, self.base(), alarm, rule).await,
+                            );
+                            tell_owner_keyed(
+                                &self.client,
+                                &self.messages_base,
+                                SCOPE,
+                                &alarm_item::message_key(id, alarm_item::occurrences(alarm)),
+                                id,
+                                alarm,
+                                text(alarm, "owner_id"),
+                                rule,
+                            )
+                            .await?;
+                        }
+                        None
                     }
-                    None
-                }
-            };
-            if let Some(body) = body {
-                // A relapse carries the new silence whole, so the next
-                // tick measures from it rather than from the old one.
-                let refresh = alarm
-                    .and_then(|_| body["metadata"].as_object().cloned())
-                    .unwrap_or_default();
-                let evidence = match &act {
-                    Act::File(r) => format!("{} silent since {}", actor.id, r.since.to_rfc3339()),
-                    _ => format!(
-                        "{} holds claimed work with no session to hear it on",
-                        actor.id
-                    ),
                 };
-                let occ = Occurrence::new(now.to_rfc3339(), evidence);
-                let raised = alarm_item::raise_minted(
-                    &self.client,
-                    self.base(),
-                    alarm,
-                    body.clone(),
-                    &occ,
-                    refresh,
-                    rule,
-                )
-                .await?;
-                // The owner is told of a new alarm and of a relapse on an
-                // open one, under the alarm's collapsing id (35dabc3d).
-                let (id, to) = match &raised {
-                    Raised::Filed(id) => (id.clone().unwrap_or_default(), owner.clone()),
-                    Raised::Appended(id) | Raised::Held(id) => (
-                        id.clone(),
-                        alarm
-                            .map(|a| text(a, "owner_id"))
-                            .unwrap_or_default()
-                            .to_string(),
-                    ),
-                };
-                tell_owner(
-                    &self.client,
-                    &self.messages_base,
-                    SCOPE,
-                    &id,
-                    &body,
-                    &to,
-                    rule,
-                )
-                .await?;
-                if matches!(raised, Raised::Filed(_)) {
-                    filed += 1;
+                if let Some(body) = body {
+                    // A relapse carries the new silence whole, so the next
+                    // tick measures from it rather than from the old one.
+                    let refresh = alarm
+                        .and_then(|_| body["metadata"].as_object().cloned())
+                        .unwrap_or_default();
+                    let evidence = match &act {
+                        Act::File(r) => {
+                            format!("{} silent since {}", actor.id, r.since.to_rfc3339())
+                        }
+                        _ => format!(
+                            "{} holds claimed work with no session to hear it on",
+                            actor.id
+                        ),
+                    };
+                    let occ = Occurrence::new(now.to_rfc3339(), evidence);
+                    let raised = alarm_item::raise_minted(
+                        &self.client,
+                        self.base(),
+                        alarm,
+                        body.clone(),
+                        &occ,
+                        refresh,
+                        rule,
+                    )
+                    .await?;
+                    // The owner is told of a new alarm and of a relapse on an
+                    // open one (35dabc3d), each under an id of its own: one
+                    // id per alarm dropped every relapse's (0aadb486).
+                    let of_open = || alarm.map(|a| text(a, "owner_id")).unwrap_or_default();
+                    let recorded = alarm.map(alarm_item::occurrences).unwrap_or(1);
+                    let (id, to, occurrence) = match &raised {
+                        Raised::Filed(id) => {
+                            filed += 1;
+                            (id.as_deref().unwrap_or_default(), owner.as_str(), 1)
+                        }
+                        Raised::Appended(id) => (id.as_str(), of_open(), recorded + 1),
+                        Raised::Held(id) => (id.as_str(), of_open(), recorded),
+                    };
+                    tell_owner_keyed(
+                        &self.client,
+                        &self.messages_base,
+                        SCOPE,
+                        &alarm_item::message_key(id, occurrence),
+                        id,
+                        &body,
+                        to,
+                        rule,
+                    )
+                    .await?;
                 }
+                Ok(())
             }
+            .await;
+            failures.note(format!("the alarm for {}", actor.id), judged);
         }
         tracing::info!(
             rule,
@@ -1467,10 +1492,11 @@ impl Handler for JobsSilentSessionWatch {
             filed,
             held_open,
             withdrawn,
+            failed = failures.len(),
             "{HANDLER}: read {} actor(s)",
             actors.len()
         );
-        Ok(())
+        failures.into_result()
     }
 }
 
@@ -2164,6 +2190,122 @@ mod tests {
             at(LAST_WRITE).to_rfc3339(),
             "the relapse carries the new silence"
         );
+    }
+
+    fn owned(mut alarm: Json) -> Json {
+        alarm["owner_id"] = json!("emp-owner");
+        alarm["title"] = json!("SILENT SESSION");
+        alarm["priority"] = json!("urgent");
+        alarm
+    }
+
+    fn message_ids(stub: &listing_stub::Stub) -> Vec<String> {
+        stub.sent()
+            .iter()
+            .filter(|(p, _)| p == "POST /api/messages/send")
+            .map(|(_, b)| b["id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// A RELAPSE REACHES ITS OWNER (backlog 0aadb486): the message is
+    /// keyed by the occurrence. Keyed by the alarm alone it carried the
+    /// id of the filing's message, and the messages store dropped it
+    /// (`ON CONFLICT (id) DO NOTHING`). The held tick after it re-sends
+    /// under the SAME id, so a send that failed is repaired once.
+    #[tokio::test]
+    async fn a_relapse_tells_the_owner_under_its_own_message_id() {
+        for (held, key) in [(None, "al-1:2"), (Some(3), "al-1:4")] {
+            let mut alarm = owned(held_alarm("2026-10-27T21:45:00+00:00"));
+            if let Some(n) = held {
+                alarm["metadata"][alarm_item::OCCURRENCES] = json!(n);
+            }
+            let stub =
+                listing_stub::serve(stub_routes(vec![alarm.clone()], measured_window())).await;
+            handler(&stub).invoke(&args(), &ctx(NOW)).await.unwrap();
+            assert_eq!(message_ids(&stub), vec![format!("{SCOPE}:{key}:emp-owner")]);
+
+            let alarm = super::super::common::with_note(&alarm, &stub.sent()[0].1);
+            let stub = listing_stub::serve(stub_routes(vec![alarm], measured_window())).await;
+            handler(&stub).invoke(&args(), &ctx(NOW)).await.unwrap();
+            assert_eq!(stub.writes(), vec!["POST /api/messages/send"]);
+            assert_eq!(message_ids(&stub), vec![format!("{SCOPE}:{key}:emp-owner")]);
+        }
+    }
+
+    /// EVERY PASS OWES THE PRIORITY (backlog 394ad4b9): the relapse's
+    /// note landed and its restore failed, so the standing alarm is at
+    /// scheduled under the hold's own lowering. The next tick restores it.
+    #[tokio::test]
+    async fn a_standing_alarm_whose_restore_failed_is_restored_next_tick() {
+        let mut alarm = owned(open_alarm(LAST_WRITE));
+        alarm["priority"] = json!("scheduled");
+        alarm["metadata"]["priority_changes"] = json!([{
+            "from": "urgent", "to": "scheduled", "by": "automation:dispatcher",
+            "at": "2026-10-27T21:45:01Z",
+            "why": format!("{}: held RECOVERED from 2026-10-27T21:45:00+00:00",
+                super::super::common::HOLD_LOWERING),
+        }]);
+        let stub = listing_stub::serve(stub_routes(vec![alarm], measured_window())).await;
+        handler(&stub).invoke(&args(), &ctx(NOW)).await.unwrap();
+        let sent = stub.sent();
+        let restored = sent
+            .iter()
+            .find(|(p, _)| p == "PUT /api/jobs/al-1/priority")
+            .unwrap_or_else(|| panic!("restored: {sent:?}"));
+        assert_eq!(restored.1["priority"], "urgent");
+        assert!(
+            sent.iter()
+                .all(|(p, _)| p != "PATCH /api/jobs/al-1/metadata"),
+            "{sent:?}"
+        );
+    }
+
+    /// A second actor behind codex, holding a claimed step and no
+    /// session: the tick files it as unheard.
+    fn with_an_unheard_actor(mut routes: Vec<(&'static str, Json)>) -> Vec<(&'static str, Json)> {
+        let z = "agent-z";
+        let of_z = |pairs: &[(&str, &str)]| -> &'static str {
+            let mut all = pairs.to_vec();
+            let who = containment(SESSION_ACTOR, z);
+            all.push(("metadata", &who));
+            Box::leak(format!("/api/jobs?{}", query(&all)).into_boxed_str())
+        };
+        for (route, body) in &mut routes {
+            if *route == "/api/agents" {
+                body["data"].as_array_mut().unwrap().push(json!({"id": z}));
+            } else if *route == "/api/jobs/assignments" {
+                body["data"].as_array_mut().unwrap().push(json!({
+                    "job_id": "z-item", "job_title": "z build", "workflow": "backlog-item",
+                    "priority": "urgent", "step": {"id": "z-build", "status": "active",
+                        "assignee_id": z, "spec_slug": "build"}}));
+            }
+        }
+        routes.insert(0, (of_z(&[("kind", SESSION_KIND)]), listing(vec![])));
+        routes
+    }
+
+    /// FILING OWES NOTHING TO THE MESSAGES SERVICE (backlog 7805b035): a
+    /// failed message about one actor — a held alarm's or a new one's —
+    /// stops no later actor's alarm, and the tick ends in the failure.
+    #[tokio::test]
+    async fn a_failed_message_stops_no_later_actors_alarm() {
+        for alarms in [vec![owned(open_alarm(LAST_WRITE))], vec![]] {
+            let routes = with_an_unheard_actor(stub_routes(alarms, measured_window()));
+            let stub = listing_stub::serve(routes).await;
+            stub.refuse("POST /api/messages/send");
+            let err = handler(&stub).invoke(&args(), &ctx(NOW)).await.unwrap_err();
+            assert!(
+                matches!(err, HandlerError::Downstream(ref m) if m.contains("/api/messages/send")),
+                "{err}"
+            );
+            assert!(
+                stub.sent()
+                    .iter()
+                    .any(|(p, b)| p == "POST /api/jobs" && b["metadata"][ACTOR_KEY] == "agent-z"),
+                "{:?}",
+                stub.writes()
+            );
+        }
     }
 
     #[tokio::test]

@@ -2362,12 +2362,12 @@ tree_wide_unreported() { # <log> <name>...
     done
 }
 
-# Run the records in TREE_WIDE: BUILD each crate's pins in one
-# `cargo test --no-run`, then RUN them several at a time — one `cargo
-# test` per tests/ file, and one per unit-test binary with its pins as
-# filters. Every run's output is captured and printed whole, in order,
-# once all have ended — a filtered run has to be READ to know it ran
-# anything.
+# Run the records in TREE_WIDE: prepare crates with several selected
+# targets in one `cargo test --no-run`, then run their targets several at
+# a time. A crate with one selected target builds and runs it in the same
+# package-scoped Cargo command. Unit-test binaries take their named pins as
+# filters. Every run's output is captured and printed whole, in order, once
+# all have ended — a filtered run has to be READ to know it ran anything.
 #
 # SEVERAL AT A TIME (backlog 19347752). Run one after another, the pins
 # were the slowest check a scoped gate or `--lint` paid for nothing:
@@ -2448,13 +2448,16 @@ run_declared_pins() { # <label> <whole|module> <crate selector name>...
             targets+=("$sel")
             if [ "$sel" = lib ]; then sels+=(--lib); else sels+=(--bin "${sel#bin:}"); fi
         done
-        # `--no-fail-fast` here keeps compiling the crate's other pins
-        # past one that does not compile, so its error hides none of
-        # theirs (gate_sh's every_cargo_test_the_gate_runs_carries_no_fail_fast).
-        if ! cargo test -p "$crate" "${sels[@]}" --all-features --no-fail-fast --no-run; then
-            echo "gate: ${label}s in ${crate} did not build, so none of them ran: $(printf '%s\n' "${recs[@]}" | awk -v c="$crate" '$1 == c { printf "%s ", $3 }')" >&2
-            rc=1
-            continue
+        # Module filters need their inventory. Multi-target packages keep
+        # a shared build, with --no-fail-fast exposing each build failure.
+        # A whole pin with one selector has neither reason for another
+        # Cargo invocation, even when several pins name the same binary.
+        if [ "$grouping" = module ] || (( ${#targets[@]} + ${#test_targets[@]} > 1 )); then
+            if ! cargo test -p "$crate" "${sels[@]}" --all-features --no-fail-fast --no-run; then
+                echo "gate: ${label}s in ${crate} did not build, so none of them ran: $(printf '%s\n' "${recs[@]}" | awk -v c="$crate" '$1 == c { printf "%s ", $3 }')" >&2
+                rc=1
+                continue
+            fi
         fi
         # The unit-test binaries first: one is often the longest run
         # (boss-dispatcher-handlers' lib, ~27 s), so it starts early.

@@ -86,7 +86,7 @@ pub use rebuild::{RebuildReport, rebuild};
 #[cfg(feature = "postgres")]
 pub use rebuild_facts::{
     ProjectedFact, ProjectionError, ProjectionRule, ProjectionRules, RebuildFactsReport,
-    project_event, rebuild_facts, rebuild_facts_in_tx,
+    UnprojectableEvent, project_event, rebuild_facts, rebuild_facts_in_tx,
 };
 
 #[cfg(feature = "postgres")]
@@ -105,7 +105,7 @@ pub use rebuild_bank_settlements::{
 #[cfg(feature = "postgres")]
 pub use replay_check::{
     DeepReplayCheckReport, Divergence, EntryShape, FactDivergence, FactKey, FactShape, LineShape,
-    ReplayCheckReport, replay_check, replay_check_from_audit_log,
+    LockedPeriodCheck, ReplayCheckReport, replay_check, replay_check_from_audit_log,
 };
 
 #[cfg(feature = "postgres")]

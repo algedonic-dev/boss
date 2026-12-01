@@ -13,10 +13,17 @@
 
   let clock = $derived<SimClockState | null>(simClock.value);
   let wallNow = $state<Date | null>(null);
+  // The poll was refused AND the stream is gone: nothing keeps the store
+  // fresh, so the reading says so instead of passing for the time. The
+  // read asks policy (9274e151); the stream, which asks none, is what a
+  // caller with no packet read normally runs on.
+  let polling = $state(false);
+  let refused = $state(false);
 
   async function fallbackPoll(): Promise<void> {
     try {
       const r = await fetch('/api/jobs/live');
+      refused = r.status === 403;
       if (!r.ok) return;
       const body = (await r.json()) as { sim_clock?: SimClockState | null };
       simClock.set(body.sim_clock ?? null);
@@ -44,10 +51,12 @@
           es.close();
           es = null;
           if (pollId === null) pollId = window.setInterval(fallbackPoll, 20_000);
+          polling = true;
         }
       };
     } catch {
       pollId = window.setInterval(fallbackPoll, 20_000);
+      polling = true;
     }
     return () => {
       es?.close();
@@ -98,6 +107,7 @@
   <span class="system-time" title="System time — the clock the model runs on">
     <span class="system-time-label">System time</span>
     <span class="system-time-val">{display}</span>
+    {#if polling && refused}<span class="system-time-label">not updating: clock read refused</span>{/if}
     {#if isSim}
       <span class="plate" class:plate-busy={!clock?.paused} class:plate-troubled={clock?.paused}>
         {clock?.paused ? 'Sim · paused' : 'Sim'}

@@ -71,6 +71,23 @@ pub(crate) async fn qualification_delta(jobs: &str, manifest: &str, branch: &str
         .expect("the delta takes a place");
 }
 
+/// The lost-car sweep's own answer to one lost run, over a real clone
+/// whose forge holds the lost head (backlog fc994023).
+#[cfg(test)]
+pub(crate) async fn qualification_relaunch(jobs: &str, manifest: &str, clone: &str, lost: &str) {
+    let mut conductor = tests::settle_conductor(jobs.to_owned());
+    conductor.cfg.gate_manifest = manifest.to_owned();
+    conductor.cfg.gate_namespace = "fixture".into();
+    conductor.cfg.clone = clone.to_owned();
+    let run = conductor.get_job(lost).await.expect("the lost run reads");
+    let head = run["metadata"]["sha"].as_str().expect("the lost run's sha");
+    conductor.forge = tests::forge_at(head);
+    conductor
+        .relaunch_lost_car_gate(&run, lost, Utc::now())
+        .await
+        .expect("the lost run is answered");
+}
+
 // ---------------------------------------------------------------------------
 // The conductor
 // ---------------------------------------------------------------------------
@@ -3176,6 +3193,9 @@ impl Conductor {
             )
         });
         let clone = self.cfg.clone.as_str();
+        // A git that cannot be spawned is UNKNOWN too, never a `?` (backlog
+        // 531093d2): it returned with nothing written to the lost run, the
+        // silence f39eedf2 removed for the forge read above.
         let ancestor = sh_unchecked(&[
             "git",
             "-C",
@@ -3184,24 +3204,28 @@ impl Conductor {
             "--is-ancestor",
             &sha,
             "origin/main",
-        ])?
-        .status
-        .success();
+        ])
+        .map(|out| out.status.success());
         // By content too (backlog 6a39558a): a change that landed under a
         // twin branch has a sha main never held, so the ancestry check
         // reads it as unlanded and the relaunch parked it again. Merge it
         // into the forge's main in memory — `boss car retire`'s whole-tree
         // proof — and an unreadable answer is UNKNOWN, never "not landed".
-        let landed = if ancestor {
-            lg::Landed::Ancestor
-        } else {
-            let repo = Path::new(clone);
-            match crate::car_retire::forge_main(repo).and_then(|main| {
-                crate::car_retire::whole_tree(repo, &main, &sha).map_err(anyhow::Error::msg)
-            }) {
-                Ok(t) if t.on_main() => lg::Landed::InMainTree { tree: t.main_tree },
-                Ok(_) => lg::Landed::No,
-                Err(e) => lg::Landed::Unknown(short_cause(&e, ROWS_REFUSAL_QUOTE)),
+        let landed = match ancestor {
+            Err(e) => lg::Landed::Unknown(format!(
+                "git merge-base could not run: {}",
+                short_cause(&e, ROWS_REFUSAL_QUOTE)
+            )),
+            Ok(true) => lg::Landed::Ancestor,
+            Ok(false) => {
+                let repo = Path::new(clone);
+                match crate::car_retire::forge_main(repo).and_then(|main| {
+                    crate::car_retire::whole_tree(repo, &main, &sha).map_err(anyhow::Error::msg)
+                }) {
+                    Ok(t) if t.on_main() => lg::Landed::InMainTree { tree: t.main_tree },
+                    Ok(_) => lg::Landed::No,
+                    Err(e) => lg::Landed::Unknown(short_cause(&e, ROWS_REFUSAL_QUOTE)),
+                }
             }
         };
         let open: Vec<Value> = cars
@@ -3270,8 +3294,14 @@ impl Conductor {
             Some(Answer::Relaunch { branch, sha, marks }) => {
                 let attempt = lg::stamp(lg::ATTEMPTING, now, None, None, None);
                 self.api(Method::PATCH, &path, Some(attempt)).await?;
+                // A PLACE IN THE GATE LINE, not a blind retry (backlog
+                // fc994023, design e8abd8b3): until 2026-12-01 this was the
+                // one car gate launched past the line, so under a full
+                // bound it was refused every pass — 177 times over six
+                // hours for lost run 0e7a03d7. The line owns it from here;
+                // `line_order` stands it in the front tier.
                 let launched = self
-                    .launch_gate(&branch, &sha, crate::gate::Requester::Car, marks)
+                    .queue_gate(&branch, &sha, crate::gate::Requester::Car.mode(), marks)
                     .await;
                 match launched {
                     Ok(new) => {
@@ -4941,9 +4971,9 @@ impl Conductor {
     }
 
     /// File a gate-run for `branch@sha`, stamp `marks` on it, and create
-    /// its Job — a train's gate, main's full gate, and a lost gate's
-    /// relaunch. The dock's re-gate and delta take a place in the line
-    /// instead (`queue_gate`, backlog 09530543).
+    /// its Job — a train's gate and main's full gate. The dock's re-gate
+    /// and delta (backlog 09530543) and a lost car gate's relaunch
+    /// (fc994023) take a place in the line instead (`queue_gate`).
     async fn launch_gate(
         &self,
         branch: &str,
@@ -5050,9 +5080,9 @@ impl Conductor {
 
     /// File a gate-run for `branch@sha` and give it a place in the durable
     /// gate line, which the resident supervisor launches in its turn
-    /// (backlog 09530543) — the dock's re-gate and its lint delta. The
-    /// cluster is not asked for a bay: the line's order is decided in one
-    /// place, for a builder's gate and the dock's alike. Refused under the
+    /// (backlog 09530543) — the dock's re-gate and its lint delta, and a
+    /// lost car gate's relaunch (backlog fc994023). The cluster is not asked for a bay: the line's order is decided in one
+    /// place, for a builder's gate and the conductor's alike. Refused under the
     /// gates hold, as every conductor launch is; the hold standing after
     /// the place is taken keeps it there (`supervisor::hold_back`).
     async fn queue_gate(
@@ -6949,7 +6979,8 @@ impl Conductor {
         if !self.cfg.auto_cancel {
             log(format!(
                 "train {}: {reason} — NOT cancelling: auto-cancel is off \
-                 (BOSS_TRAIN_AUTO_CANCEL=0); it holds the track until `boss train cancel {}`",
+                 (BOSS_TRAIN_AUTO_CANCEL=0); it holds the track until `boss train cancel {} \
+                 --reason '<why>'`",
                 id8(tid),
                 id8(tid)
             ));
@@ -9021,11 +9052,7 @@ impl Conductor {
         let rebased = match crate::freshness::rebase_onto_main(Path::new(&self.cfg.clone), branch) {
             Ok(r) => r,
             Err(e) if dock_regate::replay_refused(&e) => {
-                let refused = format!("{e:#}");
-                let stamp = dock_regate::RegateStamp {
-                    refused: refused.lines().next().unwrap_or_default().to_string(),
-                    ..stamp
-                };
+                let stamp = stamp.with_refused_replay(&e);
                 return Some(DockHold {
                     reason: dock_regate::refused_reason(jid, &stamp),
                     stamp: Some(stamp.to_value(Utc::now())),
@@ -12698,8 +12725,14 @@ mod tests {
     /// holds no other gate-run or car for the branch: the metadata
     /// writes it made, and how many jobs it POSTed.
     async fn lost_twin_pass(clone: &str, sha: &str) -> (Vec<Value>, usize) {
+        lost_pass_under(clone, sha, None).await
+    }
+
+    /// The same pass, with the gates hold the API answers.
+    async fn lost_pass_under(clone: &str, sha: &str, hold: Option<Value>) -> (Vec<Value>, usize) {
         use axum::{
             Json, Router,
+            extract::RawQuery,
             routing::{get, patch},
         };
         use std::sync::{
@@ -12714,7 +12747,12 @@ mod tests {
         let app = Router::new()
             .route(
                 "/api/jobs",
-                get(|| async { Json(json!({"total":0,"data":[]})) }).post(move || {
+                get(move |RawQuery(q): RawQuery| {
+                    let held = q.is_some_and(|q| q.contains("kind=station-hold"));
+                    let rows: Vec<Value> = hold.clone().filter(|_| held).into_iter().collect();
+                    async move { Json(json!({"total":rows.len(),"data":rows})) }
+                })
+                .post(move || {
                     count.fetch_add(1, Ordering::SeqCst);
                     async { Json(json!({"id":"unexpected"})) }
                 }),
@@ -12808,6 +12846,16 @@ mod tests {
             "an unlanded change is still relaunched: {written:?}"
         );
 
+        // Under a gates hold it takes no place: refused unfiled, the hold
+        // recorded on the lost run, the attempt cleared (design e8abd8b3
+        // D5).
+        let (written, posts) = lost_pass_under(&clone, unlanded.trim(), Some(the_hold())).await;
+        assert_eq!(posts, 0, "{written:?}");
+        let refused = written.last().unwrap();
+        assert!(refused[lg::STAMP].is_null(), "{written:?}");
+        let cause = refused[lg::REFUSALS]["last"][0]["cause"].as_str().unwrap();
+        assert!(cause.contains("held: retire-a-user-volume"), "{cause}");
+
         // UNKNOWN never parks: a clone that cannot be read holds.
         let dark = boss_testing::scratch::scratch_path("lost-twin-dark-clone");
         let (written, posts) = lost_twin_pass(&dark.display().to_string(), twin.trim()).await;
@@ -12822,6 +12870,26 @@ mod tests {
                 .contains("could not be read"),
             "{refusal}"
         );
+    }
+
+    /// Backlog 531093d2: the ancestry read's `?` returned before anything
+    /// was written to the lost run, so a git that could not be spawned let
+    /// the loss age out of its window with no record — the silence
+    /// f39eedf2 removed for the forge read, one line below it. The fixture
+    /// makes the spawn itself fail (an argument carrying NUL never execs),
+    /// and the loss is HELD: one refusal naming the spawn, no launch.
+    #[tokio::test]
+    async fn a_lost_gate_whose_ancestry_git_cannot_spawn_is_held_and_says_so() {
+        use boss_jobs::lost_gate as lg;
+        let sha = "a".repeat(40);
+        let (written, posts) = lost_twin_pass("no\0clone", &sha).await;
+        assert_eq!(posts, 0, "{written:?}");
+        assert_eq!(written.len(), 1, "a hold attempts nothing: {written:?}");
+        let refusal = &written[0][lg::REFUSALS];
+        assert_eq!(refusal["count"], 1, "{refusal}");
+        let cause = refusal["last"][0]["cause"].as_str().unwrap();
+        assert!(cause.contains("git merge-base could not run"), "{cause}");
+        assert!(cause.contains("could not be read"), "{cause}");
     }
 
     #[tokio::test]
@@ -19070,6 +19138,15 @@ mod tests {
         async fn cancel_ci_runs(&self, _pr_index: &str, _head_sha: &str) -> Result<usize> {
             bail!("not exercised")
         }
+    }
+
+    /// A forge on which every branch's head is `head`.
+    pub(super) fn forge_at(head: &str) -> Box<dyn Forge> {
+        Box::new(SweepForge {
+            deleted: Default::default(),
+            head: head.into(),
+            performs_deletes: false,
+        })
     }
 
     /// The retirement sweep against a jobs API and a forge, both faked:

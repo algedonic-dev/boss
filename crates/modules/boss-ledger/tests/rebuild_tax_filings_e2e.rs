@@ -406,6 +406,136 @@ async fn repeat_create_emits_exactly_one_creation_event() {
     assert_eq!(report.filings_written, 1);
 }
 
+/// `income` is the kind that books its liability when it is filed, so it
+/// is the one whose creation posts an entry. No prior-quarter activity is
+/// on the books, so the amount is the one sent.
+fn income_filing_body(id: &str) -> Value {
+    serde_json::json!({
+        "id": id,
+        "kind": "income",
+        "jurisdiction": "US-FEDERAL",
+        "period_start": "2026-04-01",
+        "period_end": "2026-06-30",
+        "due_on": "2026-07-15",
+        "amount_cents": 210_000i64,
+    })
+}
+
+/// What one filing puts on the books: rows, creation events, accrual
+/// events, accrual facts, and the journal lines those facts posted.
+async fn on_the_books(db: &TestDb) -> [i64; 5] {
+    let row: (i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM tax_filings), \
+                (SELECT count(*) FROM event_outbox WHERE kind = 'ledger.tax.filing.created'), \
+                (SELECT count(*) FROM event_outbox WHERE kind = 'ledger.tax.accrued'), \
+                (SELECT count(*) FROM financial_facts WHERE kind = 'finance.tax.accrued'), \
+                (SELECT count(*) FROM gl_journal_lines l \
+                   JOIN gl_journal_entries e ON e.id = l.journal_entry_id \
+                   JOIN financial_facts f ON f.id = e.fact_id \
+                  WHERE f.kind = 'finance.tax.accrued')",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    row.into()
+}
+
+/// The accrual's lines, by fact: what a replay of the log must reproduce.
+async fn accrual_lines(db: &TestDb) -> Vec<(Uuid, String, i64, i64, chrono::NaiveDate)> {
+    sqlx::query_as(
+        "SELECT f.id, a.code, l.debit_cents, l.credit_cents, e.posted_on \
+         FROM gl_journal_lines l \
+         JOIN gl_accounts a ON a.id = l.account_id \
+         JOIN gl_journal_entries e ON e.id = l.journal_entry_id \
+         JOIN financial_facts f ON f.id = e.fact_id \
+         WHERE f.kind = 'finance.tax.accrued' ORDER BY a.code",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap()
+}
+
+/// A filing and its accrual entry are one write (backlog 953e94db). The
+/// row used to commit first, so a refused accrual answered an error over
+/// a filing that stayed, and the repeat POST found the row and answered
+/// 200 without ever booking the liability. Both ends of the accrual are
+/// refused here, its posting and its last write; each leaves nothing, the
+/// retry books the whole filing, and nothing after that adds to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filing_whose_accrual_fails_lands_nothing_and_the_retry_books_both_once() {
+    const NOTHING: [i64; 5] = [0; 5];
+    // One of each, and the entry's two lines.
+    const BOOKED: [i64; 5] = [1, 1, 1, 1, 2];
+    let db = TestDb::new().await;
+    let file = async |id: &str| {
+        post(
+            build_router(&db),
+            "/api/ledger/tax-filings",
+            income_filing_body(id),
+        )
+        .await
+    };
+    let sql = async |statement: &str| {
+        sqlx::raw_sql(statement).execute(&db.pool).await.unwrap();
+    };
+
+    sql(
+        "INSERT INTO gl_periods (id, kind, starts_on, ends_on, status) \
+         VALUES (gen_random_uuid(), 'month', '2026-04-01', '2026-04-30', 'locked')",
+    )
+    .await;
+    let (status, body) = file("tf-income").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "locked period: {body}");
+    assert_eq!(on_the_books(&db).await, NOTHING, "locked period");
+    sql("UPDATE gl_periods SET status = 'open' WHERE starts_on = '2026-04-01'").await;
+
+    sql(
+        "CREATE FUNCTION refuse_the_accrual() RETURNS trigger LANGUAGE plpgsql AS \
+           $$ BEGIN RAISE EXCEPTION 'the accrual event is refused'; END $$; \
+         CREATE TRIGGER refuse_the_accrual BEFORE INSERT ON event_outbox FOR EACH ROW \
+           WHEN (NEW.kind = 'ledger.tax.accrued') EXECUTE FUNCTION refuse_the_accrual()",
+    )
+    .await;
+    let (status, body) = file("tf-income").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(body.contains("the accrual event is refused"), "{body}");
+    assert_eq!(on_the_books(&db).await, NOTHING, "the last write refused");
+    sql("DROP TRIGGER refuse_the_accrual ON event_outbox").await;
+
+    let (status, body) = file("tf-income").await;
+    assert_eq!(status, StatusCode::OK, "retry: {body}");
+    assert_eq!(on_the_books(&db).await, BOOKED, "the retry books it");
+
+    // A repeat of the id, and the same filing under another id, which the
+    // period's unique key resolves to the row already there.
+    for id in ["tf-income", "tf-income-again"] {
+        let (status, body) = file(id).await;
+        assert_eq!(status, StatusCode::OK, "{id}: {body}");
+        assert_eq!(on_the_books(&db).await, BOOKED, "a repeat as {id}");
+    }
+
+    let live = accrual_lines(&db).await;
+    let april = chrono::NaiveDate::from_ymd_opt(2026, 4, 1).unwrap();
+    let fact = live[0].0;
+    assert_eq!(
+        live,
+        [
+            (fact, "2310".to_string(), 0, 210_000, april),
+            (fact, "6500".to_string(), 210_000, 0, april),
+        ]
+    );
+    drain(&db).await;
+    assert_eq!(
+        rebuild_tax_filings(&db.pool).await.unwrap().filings_written,
+        1
+    );
+    boss_ledger::rebuild_facts(&db.pool).await.unwrap();
+    assert_eq!(accrual_lines(&db).await, [], "the journal is wiped first");
+    boss_ledger::rebuild(&db.pool).await.unwrap();
+    assert_eq!(on_the_books(&db).await, BOOKED, "replayed");
+    assert_eq!(accrual_lines(&db).await, live, "replayed");
+}
+
 /// A remittance whose filing never made it into the log is skipped, not
 /// fatal — the same skip-don't-fail leniency `rebuild_facts` applies to
 /// a malformed payload. A trimmed log can legitimately hold a remit

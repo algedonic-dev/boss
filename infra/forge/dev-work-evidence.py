@@ -21,6 +21,13 @@ MAX_ENVELOPE = 8 * PART_BYTES
 MAX_ORIGINAL = 32 * PART_BYTES
 MAX_PACKET = PART_BYTES
 MAX_STREAM = 131072  # decoder safety bound, not the runner's capture policy
+# The fixed purpose's bounds in whole GiB, the one copy: 128 stood in six
+# places, so the 300 GB David granted on 2026-12-01 could not be asked for
+# (b4594ba1). They live here because dev-work-volume.py loads this module:
+# its plan, its argument check and the converge's renderer read these. The two
+# verb rows' patterns cannot, so dev-work-volume-test.py holds them equal.
+SMALLEST_GIB = 65
+CEILING_GIB = 300
 
 
 def need(condition, why):
@@ -152,7 +159,9 @@ def from_packet(packet, request):
     need(type(metadata) is dict and metadata.get('host')=='forge' and metadata.get('verb')=='plan-dev-work-volume-expansion'
          and type(metadata.get('args')) is list and len(metadata['args'])==1
          and type(metadata['args'][0]) is str
-         and re.fullmatch(r'(4[1-9]|[5-9][0-9]|1[01][0-9]|12[0-8])Gi',metadata['args'][0]),
+         and re.fullmatch(r'[1-9][0-9]{0,2}Gi',metadata['args'][0])
+         # 41: what the purpose's first range admitted; its packets stay readable.
+         and 41<=int(metadata['args'][0][:-2])<=CEILING_GIB,
          'ops-request is not the fixed forge volume planner')
     steps=packet.get('steps')
     need(type(steps) is list,'ops execution record missing')

@@ -105,8 +105,10 @@ the app":
 
 ## Primitives through this lens
 
-Four primitives — Subjects, Jobs, Steps, Events — take on sharper
-roles:
+The model's primitives are the eight of
+[factory-taxonomy-v2.md](factory-taxonomy-v2.md). This lens looks at
+the four names the code stores them under first — Subjects, Jobs,
+Steps, Events — which take on sharper roles here:
 
 ### Subjects
 The nouns the machine tracks across time. Each Subject (`Account`,
@@ -252,7 +254,7 @@ payoff is in **how we talk about new work and review new designs**:
    commit.
 
 4. **When onboarding a new person (or an LLM)**, lead with the
-   state-machine framing instead of the "four primitives" slide.
+   state-machine framing instead of a list of primitives.
    The primitives make sense much faster when the reader already
    knows what kind of machine they're building.
 

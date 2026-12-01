@@ -22,9 +22,8 @@
 # tenant-rows.py's, the normaliser publish-tenant's plan uses (decision
 # 4), so an export and a publish plan never disagree about whether a row
 # differs, and a file whose rows agree keeps every byte a person wrote —
-# comments, order, quoting. A file the export has no read of
-# (seeds/departments.toml today) is never touched. A file the judge
-# cannot place is HELD BACK and named rather than rewritten, with every
+# comments, order, quoting. The export touches only files it can read.
+# A file the judge cannot place is HELD BACK and named, with every
 # reason: a row the instance does not hold (a publish would insert it,
 # so the export's rewrite would delete a row a person wrote), a declared
 # row that differs with no publish base to say who moved it, a live row

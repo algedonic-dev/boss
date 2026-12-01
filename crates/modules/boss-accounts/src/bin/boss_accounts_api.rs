@@ -98,6 +98,18 @@ async fn main() -> Result<()> {
         }
     };
 
+    // The one policy client every account data read and write asks
+    // (backlogs cda177ef, 2026-11-30, and 00c4d687; `gate`). Same
+    // wrapping as commerce, people and ledger: on a sim instance a sim
+    // caller is authorized at the boundary; everything else is enforced
+    // per-role (backlog 85e7f10f).
+    let policy = boss_policy_client::SimBypassPolicyClient::from_env(Arc::new(
+        boss_policy_client::ReqwestPolicyClient::new(
+            "accounts",
+            std::env::var("BOSS_POLICY_URL").unwrap_or_else(|_| boss_ports::url("policy")),
+        ),
+    ));
+
     let roles = Arc::new(boss_policy_client::role_reader::SnapshotRoleReader::new(
         boss_policy_client::role_service::SNAPSHOT_MAX_AGE,
         Arc::new(boss_policy_client::role_reader::MonotonicRoleSnapshotClock),
@@ -129,18 +141,21 @@ async fn main() -> Result<()> {
             assets_client.clone(),
             clock.clone(),
             Some(classes_client.clone()),
+            policy.clone(),
         ))
         .merge(account_team_router(
             pool.clone(),
             publisher.clone(),
             clock.clone(),
             Some(classes_client.clone()),
+            policy.clone(),
         ))
         .merge(account_notes_router(
             pool.clone(),
             publisher.clone(),
             clock.clone(),
             Some(classes_client.clone()),
+            policy.clone(),
         ))
         .merge(next_actions_router_with_reports(
             pool.clone(),
@@ -155,6 +170,7 @@ async fn main() -> Result<()> {
             pool.clone(),
             publisher.clone(),
             clock.clone(),
+            policy,
         ))
         // Deploy + assets probes hit /api/accounts/health; mount
         // a simple liveness route so they don't 404. The six sub-routers

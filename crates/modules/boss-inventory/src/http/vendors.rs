@@ -10,10 +10,11 @@ use serde::Deserialize;
 
 use boss_classes_client::ClassesClient;
 use boss_core::primitives::ClassRef;
-use boss_policy_client::CurrentUser;
+use boss_policy_client::{CurrentUser, controls};
 
 use super::InventoryApiState;
 use crate::port::{InventoryError, InventoryRepository};
+use crate::procurement::signer::{Claimed, Claims, signed_write};
 use crate::types::{Vendor, VendorBehavior};
 
 /// Validate a vendor taxonomy value against the Class registry under
@@ -96,8 +97,19 @@ fn default_vendor_lead_time_days() -> u16 {
 pub(super) async fn create_vendor<R: InventoryRepository + 'static>(
     State(state): State<Arc<InventoryApiState<R>>>,
     CurrentUser(user): CurrentUser,
-    Json(body): Json<CreateVendorRequest>,
+    Claimed(body, claims): Claimed<CreateVendorRequest>,
 ) -> Response {
+    let signer = match signed_write(
+        state.policy.as_ref(),
+        &user,
+        controls::CREATE_PURCHASE_ORDER,
+        &claims,
+    )
+    .await
+    {
+        Ok(signer) => signer,
+        Err(refused) => return refused,
+    };
     // Optional-skip: only *present* taxonomy fields are validated; an
     // absent one (nullable, enriched later) passes straight through.
     if let Some(terms) = body.payment_terms.as_deref()
@@ -134,7 +146,7 @@ pub(super) async fn create_vendor<R: InventoryRepository + 'static>(
 
     // Outbox phase 2: `inventory.vendor.created` records inside the
     // repository transaction via the stamp; no post-commit emit.
-    let stamp = super::event_stamp(&state, &user).await;
+    let stamp = super::event_stamp(&state, signer).await;
     match state
         .inventory
         .create_vendor_at(&vendor, stamp.timestamp, &stamp)
@@ -154,8 +166,19 @@ pub(super) async fn update_vendor<R: InventoryRepository + 'static>(
     State(state): State<Arc<InventoryApiState<R>>>,
     Path(id): Path<String>,
     CurrentUser(user): CurrentUser,
-    Json(body): Json<CreateVendorRequest>,
+    Claimed(body, claims): Claimed<CreateVendorRequest>,
 ) -> Response {
+    let signer = match signed_write(
+        state.policy.as_ref(),
+        &user,
+        controls::UPDATE_PURCHASE_ORDER,
+        &claims,
+    )
+    .await
+    {
+        Ok(signer) => signer,
+        Err(refused) => return refused,
+    };
     // Optional-skip: only *present* taxonomy fields are validated; an
     // absent one (nullable, enriched later) passes straight through.
     if let Some(terms) = body.payment_terms.as_deref()
@@ -183,7 +206,7 @@ pub(super) async fn update_vendor<R: InventoryRepository + 'static>(
         behavior: body.behavior,
     };
 
-    let stamp = super::event_stamp(&state, &user).await;
+    let stamp = super::event_stamp(&state, signer).await;
     match state.inventory.update_vendor(&id, &vendor, &stamp).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(InventoryError::NotFound(msg)) => (StatusCode::NOT_FOUND, msg).into_response(),
@@ -195,8 +218,20 @@ pub(super) async fn delete_vendor<R: InventoryRepository + 'static>(
     State(state): State<Arc<InventoryApiState<R>>>,
     Path(id): Path<String>,
     CurrentUser(user): CurrentUser,
+    claims: Claims,
 ) -> Response {
-    let stamp = super::event_stamp(&state, &user).await;
+    let signer = match signed_write(
+        state.policy.as_ref(),
+        &user,
+        controls::DELETE_PURCHASE_ORDER,
+        &claims,
+    )
+    .await
+    {
+        Ok(signer) => signer,
+        Err(refused) => return refused,
+    };
+    let stamp = super::event_stamp(&state, signer).await;
     match state.inventory.delete_vendor(&id, &stamp).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(InventoryError::NotFound(msg)) => (StatusCode::NOT_FOUND, msg).into_response(),

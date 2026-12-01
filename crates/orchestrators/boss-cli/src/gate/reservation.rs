@@ -145,7 +145,8 @@ async fn launch_legacy_on(
 
 /// A durable place in the gate line for a gate the conductor files itself
 /// (backlog 09530543): the steps `boss gate` takes, with no source run to
-/// bind — the request is the dock's. A policy naming any owner but the
+/// bind — the request is the conductor's: the dock's re-gate or delta, or
+/// a lost gate's relaunch (fc994023). A policy naming any owner but the
 /// resident refuses, because nothing would launch the place.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn queue_for_conductor(
@@ -163,10 +164,19 @@ pub(super) async fn queue_for_conductor(
     capability_on(&doors).await?;
     renew_on(&doors, packet, now).await?;
     let (intent, _) = prepare_on(&doors, packet, namespace, head, mode, manifest).await?;
+    let row = read_on(&doors, packet).await?;
+    let relaunch = row
+        .get("metadata")
+        .is_some_and(|md| boss_jobs::lost_gate::relaunched(md).is_some());
+    let selection = if relaunch {
+        "lost-relaunch"
+    } else {
+        "dock-regate"
+    };
     let mut patch = json!({
         "mode": intent.mode,
         "gate_queue_policy": policy,
-        "gate_queue_selection": "dock-regate",
+        "gate_queue_selection": selection,
     });
     // A lint delta gates the head its car is green at, on purpose: without
     // the reason the supervisor's twin guard (`gated_car_guard`) would

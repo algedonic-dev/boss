@@ -79,8 +79,10 @@ pub(super) async fn create_bank_settlement(
     // Check for existing row first so idempotency skips the fact insert too.
     // Without this a repeated POST would duplicate the finance.payment.received
     // fact (the bank_settlements INSERT itself is already idempotent on id).
-    if let Ok(Some(existing)) = crate::bank_settlements::get(&state.pool, &body.id).await {
-        return Json(BankSettlementView::from(existing)).into_response();
+    match crate::bank_settlements::get(&state.pool, &body.id).await {
+        Ok(Some(existing)) => return Json(BankSettlementView::from(existing)).into_response(),
+        Ok(None) => {}
+        Err(e) => return unread(&format!("bank settlement `{}`", body.id), e),
     }
 
     // The row and its receive event commit together: `bank_settlements`

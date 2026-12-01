@@ -1,21 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { AccountSchema, AssetSchema, RiskScoreListSchema } from './schemas';
-
-describe('AssetSchema native custody contract', () => {
-  const native = {
-    asset_id: 'asset-native', sku: null, phase: 'registered',
-    holder_kind: null, holder_id: null, warranty_through: null,
-    open_ticket_count: 0, first_seen: '2026-01-01', last_event_at: '2026-09-01', oem_serial: null,
-  };
-  test('accepts the actual nullable-SKU native holder shape', () => {
-    expect(AssetSchema.safeParse(native).success).toBe(true);
-    expect(AssetSchema.safeParse({ ...native, sku: 'MODEL-1', phase: 'installed', holder_kind: 'account', holder_id: 'acct-1' }).success).toBe(true);
-  });
-  test('does not fall back to the obsolete account_id property', () => {
-    const { holder_kind: _kind, holder_id: _id, ...legacy } = native;
-    expect(AssetSchema.safeParse({ ...legacy, sku: 'MODEL-1', account_id: 'acct-1' }).success).toBe(false);
-  });
-});
+import { RiskScoreListSchema } from './schemas';
 
 // The crash this schema exists to stop: WatchlistPage cast the payload
 // and read `.length` off the result, so a response without `accounts`
@@ -151,31 +135,5 @@ describe('RiskScoreListSchema', () => {
   test('REFUSES a payload without a numeric total_scored', () => {
     expect(RiskScoreListSchema.safeParse({ accounts: [row] }).success).toBe(false);
     expect(RiskScoreListSchema.safeParse({ ...ok, total_scored: '1' }).success).toBe(false);
-  });
-});
-
-// Backlog d2c9e79f: the schema pinned `tier` to platinum/gold/silver,
-// citing a DB CHECK that 22-accounts.sql does not have — `tier` is
-// plain TEXT, and a tier is an (account, tier) Class row a tenant adds
-// without a deploy. The account detail validates with this schema, so
-// an account on a tenant-added tier refused to load.
-describe('AccountSchema tier', () => {
-  const account = (tier: unknown) => ({
-    id: 'acct-1', name: 'One', director: null, city: null, state: null,
-    tier, customer_since: null, territory_rep_id: null,
-  });
-
-  test('accepts a tier the seeded trio does not name — the registry decides, not the schema', () => {
-    expect(AccountSchema.safeParse(account('bronze')).success).toBe(true);
-  });
-
-  test('accepts an untiered account and the seeded tiers', () => {
-    for (const t of [null, 'platinum', 'gold', 'silver']) {
-      expect(AccountSchema.safeParse(account(t)).success).toBe(true);
-    }
-  });
-
-  test('still refuses a tier that is not a string', () => {
-    expect(AccountSchema.safeParse(account(3)).success).toBe(false);
   });
 });

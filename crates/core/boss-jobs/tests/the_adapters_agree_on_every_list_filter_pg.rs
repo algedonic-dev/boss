@@ -70,6 +70,7 @@ boss_testing::adapters_agree! {
         metadata_contains,
         a_non_object_metadata_filter_is_refused,
         metadata_has,
+        company_outcome,
         scope,
         partition,
         a_page_is_a_window_and_the_total_is_the_world,
@@ -99,6 +100,7 @@ const _: fn(JobFilter) = |filter| {
         waiting_on: _,            // case `waiting_on`
         metadata_contains: _,     // case `metadata_contains`
         metadata_has: _,          // case `metadata_has`
+        company_outcome: _,       // case `company_outcome`
         scope: _,                 // case `scope`
         partition: _,             // case `partition`
     } = filter;
@@ -727,6 +729,56 @@ async fn metadata_has<R: JobsRepository>(repo: &R, adapter: &str) {
         ..Default::default()
     };
     narrows(repo, adapter, filter, &["finding", "finding-null"]).await;
+}
+
+async fn company_outcome<R: JobsRepository>(repo: &R, adapter: &str) {
+    let bare = packet("untagged");
+    let explicit = with("explicit upkeep", |j| {
+        j.metadata = serde_json::json!({"company_outcome": "upkeep"});
+    });
+    let old_null = with("null metadata", |j| j.metadata = serde_json::Value::Null);
+    let tagged = with("front door", |j| {
+        j.metadata = serde_json::json!({"company_outcome": "public-front-door"});
+    });
+    let other_kind = with("other kind", |j| {
+        j.kind = "field-service".into();
+        j.metadata = serde_json::json!({"company_outcome": "upkeep"});
+    });
+    let outside_scope = with("outside scope", |j| j.owner_id = "emp-b".into());
+    for (i, job) in [bare, explicit, old_null, tagged, other_kind, outside_scope]
+        .iter()
+        .enumerate()
+    {
+        repo.create_job_at(job, instant(i as i64), &[])
+            .await
+            .expect("seed company outcomes");
+    }
+    let upkeep = JobFilter {
+        company_outcome: Some("upkeep".into()),
+        scope: JobScope::OwnerIs("emp-a".into()),
+        ..Default::default()
+    };
+    let (rows, total) = repo.list_jobs(&upkeep, 100, 0).await.expect("upkeep list");
+    let mut titles: Vec<_> = rows.iter().map(|job| job.title.as_str()).collect();
+    titles.sort_unstable();
+    assert_eq!(total, 3, "{adapter}");
+    assert_eq!(
+        titles,
+        ["explicit upkeep", "null metadata", "untagged"],
+        "{adapter}"
+    );
+    let (page, total) = repo.list_jobs(&upkeep, 1, 1).await.expect("upkeep page");
+    assert_eq!(total, 3, "{adapter}");
+    assert_eq!(page.len(), 1, "{adapter}");
+    assert_eq!(page[0].title, "explicit upkeep", "{adapter}");
+    let tagged = JobFilter {
+        company_outcome: Some("public-front-door".into()),
+        ..upkeep
+    };
+    let (rows, total) = repo.list_jobs(&tagged, 100, 0).await.expect("tagged list");
+    assert_eq!(total, 1, "{adapter}");
+    assert_eq!(rows.len(), 1, "{adapter}");
+    assert_eq!(rows[0].title, "front door", "{adapter}");
 }
 
 async fn scope<R: JobsRepository>(repo: &R, adapter: &str) {

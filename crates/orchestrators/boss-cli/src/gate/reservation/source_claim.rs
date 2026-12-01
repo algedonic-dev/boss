@@ -577,12 +577,32 @@ async fn sibling_run(
     Ok(other.to_owned())
 }
 
+/// THE CONDUCTOR'S RELAUNCH OF A LOST GATE HOLDS NO SOURCE CLAIM (backlog
+/// fc994023). Its `agent_run` names the builder whose LOST gate it
+/// replaces, carried so its green lands that run — 16 of the 18 relaunches
+/// on the record carry one. The claim was that builder's to make and was
+/// spent on the lost gate: the conductor may not borrow it, `bind_request`
+/// admits one gate per run, and a run the loss left waiting may since have
+/// closed. Judged on it, every such relaunch would be refused and handed
+/// back instead of gated. What authorizes the relaunch is the accepted
+/// gate it replaces and `lost_gate`'s once per (branch, sha), as it was
+/// while the conductor launched it past the line, where no claim was read.
+/// The conductor's alone: `originator` is the actor on the original
+/// receipt, and the key is read off the immutable source, so any other
+/// requester of the same source is still judged on its claim.
+pub(super) fn machine_relaunch(source: &Value, originator: &str) -> bool {
+    originator == identity::CONDUCTOR && boss_jobs::lost_gate::relaunched(source).is_some()
+}
+
 pub(super) async fn verify(
     http: &Doors<'_>,
     source: &Value,
     originator: &str,
     reads: &mut Vec<Value>,
 ) -> Result<()> {
+    if machine_relaunch(source, originator) {
+        return Ok(());
+    }
     let current = read_claim(http, source, reads).await?;
     let original = source.get("gate_source_claim");
     match (original, current) {

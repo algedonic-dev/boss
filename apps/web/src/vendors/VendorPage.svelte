@@ -20,14 +20,17 @@
     loadVendorContacts,
     loadVendorContracts,
     loadVendorInteractions,
+    loadVendorInvoices,
+    loadVendors,
   } from './api';
+  import { loadPurchaseOrders } from '../po/api';
+  import type { PurchaseOrder } from '../po/types';
   import {
     ACCOUNT_TEAM_ROLE_LABEL,
     CONTACT_ROLE_LABEL,
     CONTRACT_KIND_LABEL,
     INTERACTION_KIND_LABEL,
     type Vendor,
-    type PurchaseOrder,
     type VendorInvoice,
     type VendorContact,
     type VendorInteraction,
@@ -36,18 +39,18 @@
   } from './types';
   import { href } from '../router';
   import { purchaseOrderIsOpen, vendorInvoiceIsPaid } from './vendor-status';
-  import { loadingRead, okRead, readStateOfResponse, type ReadState } from '../data/readState';
+  import { loadingRead, okRead, readStateOf, type ReadState } from '../data/readState';
   import { loadOwnerNames, personIdsOf } from '../data/ownerNames';
 
   let { vendorLookup } = $props<{ vendorLookup: string }>();
 
-  let vendors = $state<Vendor[]>([]);
+  let vendors = $state<ReadonlyArray<Vendor>>([]);
   /// Non-null when the vendor list fetch FAILED — rendered instead of
   /// "Vendor not found", which is a claim only a successful lookup
   /// gets to make (packet 3fba9c35).
   let loadFailed = $state<string | null>(null);
-  let pos = $state<PurchaseOrder[]>([]);
-  let vendorInvoices = $state<VendorInvoice[]>([]);
+  let pos = $state<ReadonlyArray<PurchaseOrder>>([]);
+  let vendorInvoices = $state<ReadonlyArray<VendorInvoice>>([]);
   let empNames = $state<ReadonlyMap<string, string>>(new Map());
   let contacts = $state<VendorContact[]>([]);
   let interactions = $state<VendorInteraction[]>([]);
@@ -82,33 +85,15 @@
     let cancelled = false;
     loading = true;
     (async () => {
-      try {
-        const [vResp, pResp, iResp] = await Promise.all([
-          fetch('/api/inventory/vendors'),
-          fetch('/api/inventory/orders'),
-          fetch('/api/inventory/vendor-invoices'),
-        ]);
-        const vRead = readStateOfResponse('/api/inventory/vendors', vResp);
-        const pRead = readStateOfResponse('/api/inventory/orders', pResp);
-        const iRead = readStateOfResponse('/api/inventory/vendor-invoices', iResp);
-        const vBody = vRead.kind === 'ok' ? await vResp.json() : [];
-        const pBody = pRead.kind === 'ok' ? await pResp.json() : [];
-        const iBody = iRead.kind === 'ok' ? await iResp.json() : [];
-        if (!cancelled) {
-          loadFailed = vRead.kind === 'failed' ? vRead.error : null;
-          posRead = pRead;
-          billsRead = iRead;
-          vendors = Array.isArray(vBody) ? vBody : (vBody.data ?? []);
-          pos = Array.isArray(pBody) ? pBody : (pBody.data ?? []);
-          vendorInvoices = Array.isArray(iBody) ? iBody : (iBody.data ?? []);
-          loading = false;
-        }
-      } catch (e) {
-        if (!cancelled) {
-          loadFailed = e instanceof Error ? e.message : String(e);
-          loading = false;
-        }
-      }
+      const [v, p, i] = await Promise.all([loadVendors(), loadPurchaseOrders(), loadVendorInvoices()]);
+      if (cancelled) return;
+      loadFailed = v.kind === 'failed' ? v.error : null;
+      posRead = readStateOf(p);
+      billsRead = readStateOf(i);
+      vendors = v.kind === 'ready' ? v.data : [];
+      pos = p.kind === 'ready' ? p.data : [];
+      vendorInvoices = i.kind === 'ready' ? i.data : [];
+      loading = false;
     })();
     return () => {
       cancelled = true;
@@ -555,8 +540,8 @@
                 <tr>
                   <td class="mono"><EntityLink kind="po" id={po.id} /></td>
                   <td>{po.status.replace(/-/g, ' ')}</td>
-                  <td>{po.placed_on}</td>
-                  <td>{po.expected_on}</td>
+                  <td>{po.placed_on ?? '—'}</td>
+                  <td>{po.expected_on ?? '—'}</td>
                   <td>{po.received_on ?? '—'}</td>
                   <td class="num">{po.lines.length}</td>
                 </tr>

@@ -317,6 +317,14 @@ fn the_head_passes_over_a_step_holding_its_place_until_it_is_reoffered() {
         .map(|(_, step)| step.id)
     };
     assert_eq!(head(&older), Some(older.id), "FIFO: the older packet heads");
+    // Held is a state, not a ticket (design 44e1e770 C3, 3425caf6): unlike
+    // a place in a pool's line, it hides a step from no pull.
+    older.metadata["held_for_resources"] = json!({"pool":"vcpu","needs":"1","since":now});
+    assert_eq!(
+        head(&older),
+        Some(older.id),
+        "a step held for resources is offered where it always stood"
+    );
     older.metadata["waiting_on"] =
         json!({"resource":"vcpu","reason":"capacity-exhausted","since":now});
     assert_eq!(

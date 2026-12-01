@@ -211,6 +211,8 @@ async fn a_list_answers_503_not_an_empty_page() {
         // Scoped to the caller since 19f08bd6: a count it could not
         // ask about is an outage, not a table of zeroes.
         "/api/jobs/summary?status=closed",
+        // The public window too (9274e151).
+        "/api/jobs/live",
     ] {
         let a = send(&app, "GET", uri, None).await;
         assert_outage(uri, &a);

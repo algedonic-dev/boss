@@ -96,6 +96,34 @@ screen is a projection of the record at a sequence.
 
 ---
 
+## Where today's nouns sit
+
+The code and its registries were built on the first model, which named
+four primitives: Subjects, Jobs, Steps and Events. Those names, and the
+registries beside them, are how the eight primitives are stored. None of
+them is a ninth primitive.
+
+- A **Job** is a job packet, a **Step** is a job step, and an **Event**
+  is one entry in the audit record (`audit_log`).
+- A **Subject** is what a packet is about: an identity-bearing thing
+  outside the line (an account, an asset, an employee). A packet names
+  one, and the protocol says which kinds it accepts. A Subject does no
+  work, holds no capacity and gates no step. Where a person or a box is
+  both a Subject and something work draws on, the drawing is a pool's
+  (`people:<role>`, `host:<id>`), never the Subject's.
+- A **Workflow** is how a protocol is stored: one append-only, versioned
+  registry row.
+- A **StepType** is a kind of step a protocol may use: the schema of what
+  the step records, and how it is shown by default. A **StepPlugin** is a
+  row that shows one kind differently.
+- A **Class** is one value of a Subject kind's reference data (a role, an
+  account type, an asset model). Protocols and pools name Classes, as
+  `people:<role>` does; a Class holds nothing itself.
+- **Policy** rows say which executor may do what. They are part of what a
+  protocol means ([the-three-layers.md](the-three-layers.md), Q2).
+
+---
+
 ## The rules
 
 Each rule follows from the primitives, and each one is meant to become
@@ -405,7 +433,8 @@ facts the cars build on:
   about 25 once generated rows are counted. The proposal's count of 7 was
   out of date.
 - The gate capacity is **2**, the `bays` of the `gates` row, and David
-  keeps it at 2 until the new drive is measured. `gate_max_concurrent` is
+  keeps it at 2 until the new drive is measured. (It is 3 since
+  2026-11-08, backlog a082371d; the row decides.) `gate_max_concurrent` is
   gone from the delivery policy; only `ci_host_floor_gb` (40) remains
   there.
 - `infra/platform/pools/` already holds 9 rows under v1 names

@@ -79,6 +79,11 @@ const SETS_A_PROXY_ON_PURPOSE: &[(&str, &str)] = &[
          on; it sets nothing",
     ),
     (
+        "crates/core/boss-testing/tests/probe_front_door_sh.rs",
+        "sets an https proxy to prove the front door's probe hands curl none of \
+         the runner's environment",
+    ),
+    (
         "crates/core/boss-testing/tests/secret_header_sh.rs",
         "its table sets each proxy variable in turn to read the host rule's \
          verdict on it",

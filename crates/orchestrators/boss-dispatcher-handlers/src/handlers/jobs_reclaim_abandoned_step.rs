@@ -144,8 +144,8 @@ pub(crate) fn release_evidence(
     evidence
 }
 
-/// The longest text a release copies off the RUN PACKET onto the freed
-/// step — the same bound a block's why takes (`boss_jobs::block`), and
+/// The longest text a release copies through a bounded carry onto the
+/// freed step — the same bound a block's why takes (`boss_jobs::block`), and
 /// for the same reason: a report is prose of any length, and the step
 /// is a record every later reader loads (builder rule 21.1).
 pub(crate) const CARRY_RUN_MAX_CHARS: usize = 2000;
@@ -162,7 +162,26 @@ pub(crate) const CARRY_RUN_MAX_CHARS: usize = 2000;
 /// record rather than silent; the run packet keeps the only full copy,
 /// and it is closed, so it does not move. Absent, `null`: it looked.
 pub(crate) fn carried_from_run(run: &serde_json::Value, key: &str) -> serde_json::Value {
-    let Some(value) = run.pointer(&format!("/metadata/{key}")) else {
+    bounded_run_evidence(run, run.pointer(&format!("/metadata/{key}")))
+}
+
+/// The opt-in bound for ending-step evidence. The source step and key
+/// remain the rule's to name, just as for `carry`.
+fn carried_from_step_bounded(
+    run: &serde_json::Value,
+    run_step: &str,
+    key: &str,
+) -> serde_json::Value {
+    let value =
+        step_by_slug(run, run_step).and_then(|step| step.pointer(&format!("/metadata/{key}")));
+    bounded_run_evidence(run, value)
+}
+
+fn bounded_run_evidence(
+    run: &serde_json::Value,
+    value: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let Some(value) = value else {
         return serde_json::Value::Null;
     };
     let text = match value.as_str() {
@@ -483,6 +502,10 @@ impl Handler for JobsReclaimAbandonedStep {
             Some(Value::String(s)) if !s.is_empty() => Some(s.as_str()),
             _ => None,
         };
+        let carry_step_bounded = match arg(args, "carry_step_bounded") {
+            Some(Value::String(s)) if !s.is_empty() => Some(s.as_str()),
+            _ => None,
+        };
 
         let now = ctx
             .event_payload
@@ -646,6 +669,9 @@ impl Handler for JobsReclaimAbandonedStep {
                 });
                 if let Some(key) = carry_run {
                     fields[key] = carried_from_run(run, key);
+                }
+                if let Some(key) = carry_step_bounded {
+                    fields[key] = carried_from_step_bounded(run, run_step, key);
                 }
                 let step_url = format!("{}/api/jobs/{job_id}/steps/{step_id}", self.base());
                 // THE EDGE COMES OFF FIRST, while the step is still
@@ -1332,6 +1358,69 @@ mod tests {
             .await
             .expect("the next tick runs");
         assert_eq!(writes.lock().unwrap().len(), before, "written once");
+    }
+
+    #[tokio::test]
+    async fn a_refused_return_carries_bounded_worker_start_evidence_separately() {
+        // Run c6a2a42a carried both a report and a worker-door refusal
+        // under this key. The rule returned only the report.
+        let receipt = json!({
+            "why": "published worker controller exited exit status: 75:\ndev-build: REFUSED — [Errno 28] No space left on device\n",
+            "by": "agent-codex",
+        });
+        let oversized = json!({ "why": "é".repeat(CARRY_RUN_MAX_CHARS), "by": "agent-codex" });
+        for (observed, has_report) in [
+            (Some(receipt), true),
+            (Some(oversized.clone()), false),
+            (Some(json!("legacy note of unknown shape")), false),
+            (None, false),
+        ] {
+            let mut run = refused_run(DEAD_RUN);
+            if !has_report {
+                run["metadata"].as_object_mut().unwrap().remove("report");
+            }
+            if let Some(observed) = &observed {
+                run["steps"][1]["metadata"]["returned_to_waiting"] = observed.clone();
+            }
+            let (base, _) = mock_jobs(vec![claimed_build(PACKET, DEAD_RUN), run]).await;
+            let handler =
+                JobsReclaimAbandonedStep::with_client(crate::handlers::common::api_client(), &base);
+            handler
+                .invoke(
+                    &shipped_args(REFUSED_RULE),
+                    &ctx(tick("2026-11-27T00:00:00Z")),
+                )
+                .await
+                .expect("the tick runs");
+
+            let step = stored_step(&base, PACKET, &format!("{PACKET}-build")).await;
+            let note = &step["metadata"]["returned_refused"];
+            assert_eq!(step["status"], "ready", "{step}");
+            assert_eq!(note["from_run"], DEAD_RUN, "{note}");
+            assert_eq!(
+                note["report"].as_str(),
+                has_report.then_some(REFUSAL),
+                "{note}"
+            );
+            let carried = &note["returned_to_waiting"];
+            if observed.as_ref() == Some(&oversized) {
+                let words = oversized.to_string();
+                assert_eq!(carried["chars"], words.chars().count(), "{carried}");
+                assert_eq!(
+                    carried["text"],
+                    words.chars().take(CARRY_RUN_MAX_CHARS).collect::<String>(),
+                    "{carried}"
+                );
+                assert_eq!(carried["truncated"], true, "{carried}");
+                assert_eq!(carried["whole_on"], DEAD_RUN, "{carried}");
+            } else {
+                assert_eq!(
+                    *carried,
+                    observed.unwrap_or(serde_json::Value::Null),
+                    "{note}"
+                );
+            }
+        }
     }
 
     /// A NEWER OPEN RUN HOLDS THE STEP (ac42dad9's window). A re-dispatch

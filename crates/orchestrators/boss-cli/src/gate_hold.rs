@@ -20,9 +20,11 @@
 //! - the board (`Conductor::board`): assembles nothing, departs nothing,
 //!   and says `NoDeparture::GatesHeld` on its firing;
 //! - every conductor launch (`Conductor::launch_gate`): main's full gate,
-//!   a train's gate, a red's relaunch — refused as a place in the gate
-//!   line (`AtGateBound`), so a train already on the track waits for the
-//!   release instead of counting a fault;
+//!   a train's gate — and every place it takes in the line
+//!   (`Conductor::queue_gate`): the dock's re-gate, a lost gate's
+//!   relaunch — refused as a place in the gate line (`AtGateBound`), so
+//!   a train already on the track waits for the release instead of
+//!   counting a fault;
 //! - the dock's base re-gates (`Conductor::launch_base_regate`): held
 //!   BEFORE the branch is replayed, so nothing moves on the forge;
 //! - the resident gate line (`reservation::supervisor`): every accepted

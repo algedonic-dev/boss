@@ -5,6 +5,8 @@ mod a_loop_packet_names_its_host;
 mod a_maintenance_recovery_preserves_each_invocation;
 #[path = "../a_verb_declares_the_hosts_it_serves_sh.rs"]
 mod a_verb_declares_the_hosts_it_serves_sh;
+#[path = "../check_kanidm_exposure_sh.rs"]
+mod check_kanidm_exposure_sh;
 #[path = "../check_suspended_chores_sh.rs"]
 mod check_suspended_chores_sh;
 #[path = "../chore_suspend_sh.rs"]
@@ -33,6 +35,8 @@ mod ops_runner_sh;
 mod ops_runner_unit_keeps_the_host_mount_namespace;
 #[path = "../ops_runner_wake_sh.rs"]
 mod ops_runner_wake_sh;
+#[path = "../probe_front_door_sh.rs"]
+mod probe_front_door_sh;
 #[path = "../prove_gate_volume_sh.rs"]
 mod prove_gate_volume_sh;
 #[path = "../read_service_address_sh.rs"]

@@ -208,7 +208,9 @@ pub const PLATFORM_ROLES: [&str; 3] = [PLATFORM_ADMIN_ROLE, AUDIT_READONLY_ROLE,
 ///   rollback) are what the key in the room proves someone may pull; a
 ///   row is text anyone with SQL can write, and a password or OIDC login
 ///   proves nothing about a key (backlog 8f45e0b4, 2026-09-27).
-pub const ROLES_NO_ROW_CARRIES: [&str; 2] = [GUEST_ROLE, BREAK_GLASS_ROLE];
+/// - [`PUBLIC_WINDOW_ROLE`] — the gateway's stamp on a stranger's
+///   declared public read, never an employee's role.
+pub const ROLES_NO_ROW_CARRIES: [&str; 3] = [GUEST_ROLE, BREAK_GLASS_ROLE, PUBLIC_WINDOW_ROLE];
 
 /// The session role for an employee row's `role` when it can be
 /// answered WITHOUT the Class registry, else `None`.
@@ -275,12 +277,27 @@ pub const ANONYMOUS_USER_ID: &str = "anonymous";
 /// rule denies it except the unauth landing surface's workflow read.
 pub const GUEST_ROLE: &str = "guest";
 
+/// The one named principal the gateway signs a stranger's read as, on a
+/// path the tenant declared in `[gateway] public_reads` and nowhere else
+/// (design d9dd9123 Q1, David 2026-11-28; backlog 9274e151). An identity
+/// and not a marker header: the services already answer one question,
+/// what may this caller read, and a second thing to trust beside
+/// `x-boss-user` would be as forgeable and answer it twice.
+pub const PUBLIC_VISITOR_ID: &str = "public:visitor";
+
+/// The role that principal carries. Core's default rules grant it
+/// NOTHING: what a stranger reads is the tenant's to say, as
+/// `public-window` rows in its own `policy_rules.toml`.
+pub const PUBLIC_WINDOW_ROLE: &str = "public-window";
+
 /// Every id an anonymous visitor can carry downstream: the guest
-/// session's, and the identity-less request's.
-pub const ANONYMOUS_VISITOR_IDS: [&str; 2] = [GUEST_EMAIL, ANONYMOUS_USER_ID];
+/// session's, the identity-less request's, and the stranger's on a
+/// declared public read.
+pub const ANONYMOUS_VISITOR_IDS: [&str; 3] = [GUEST_EMAIL, ANONYMOUS_USER_ID, PUBLIC_VISITOR_ID];
 
 /// True when `role` is one an anonymous visitor can carry downstream:
-/// the identity-less request's `guest`, or any role in the read-only
+/// the identity-less request's `guest`, the declared public read's
+/// `public-window`, or any role in the read-only
 /// set — `audit-readonly` today, the role `POST /api/auth/guest` mints
 /// and the gateway falls back to for a session that names none. Built
 /// ON [`is_read_only_floor`] rather than beside it, so a role design
@@ -288,7 +305,7 @@ pub const ANONYMOUS_VISITOR_IDS: [&str; 2] = [GUEST_EMAIL, ANONYMOUS_USER_ID];
 /// seeded `emp-audit` login shares `audit-readonly`, and its contract
 /// says it never writes either.
 pub fn is_anonymous_visitor_role(role: &str) -> bool {
-    role == GUEST_ROLE || is_read_only_floor(role)
+    role == GUEST_ROLE || role == PUBLIC_WINDOW_ROLE || is_read_only_floor(role)
 }
 
 /// True when `id` or `role` is one an anonymous visitor can carry.
@@ -447,6 +464,9 @@ mod tests {
         assert!(is_anonymous_visitor(ANONYMOUS_USER_ID, GUEST_ROLE));
         assert!(is_anonymous_visitor("emp-audit", AUDIT_READONLY_ROLE));
         assert!(is_anonymous_visitor(GUEST_EMAIL, PLATFORM_ADMIN_ROLE));
+        assert!(is_anonymous_visitor(PUBLIC_VISITOR_ID, PUBLIC_WINDOW_ROLE));
+        assert!(is_anonymous_visitor(PUBLIC_VISITOR_ID, PLATFORM_ADMIN_ROLE));
+        assert!(is_anonymous_visitor("emp-founder", PUBLIC_WINDOW_ROLE));
         assert!(!is_anonymous_visitor("emp-founder", PLATFORM_ADMIN_ROLE));
         assert!(!is_anonymous_visitor("emp-oncall", BREAK_GLASS_ROLE));
     }
@@ -551,8 +571,11 @@ mod tests {
             PLATFORM_ROLES,
             [PLATFORM_ADMIN_ROLE, AUDIT_READONLY_ROLE, VISITOR_ROLE]
         );
-        assert_eq!(ROLES_NO_ROW_CARRIES, [GUEST_ROLE, BREAK_GLASS_ROLE]);
-        for sentinel in ["", "  ", GUEST_ROLE, BREAK_GLASS_ROLE] {
+        assert_eq!(
+            ROLES_NO_ROW_CARRIES,
+            [GUEST_ROLE, BREAK_GLASS_ROLE, PUBLIC_WINDOW_ROLE]
+        );
+        for sentinel in ["", "  ", GUEST_ROLE, BREAK_GLASS_ROLE, PUBLIC_WINDOW_ROLE] {
             assert_eq!(settled_session_role(sentinel), Some(VISITOR_ROLE));
         }
         for tenant in [
@@ -563,6 +586,20 @@ mod tests {
         ] {
             assert_eq!(settled_session_role(tenant), None, "{tenant:?}");
         }
+    }
+
+    /// `public-window` is what policy grants a stranger and nothing that
+    /// reads a role by name knows it: no global read, no account access,
+    /// no auth administration, and not the read-only floor, which is the
+    /// set of roles a SESSION carries.
+    #[test]
+    fn the_public_window_role_holds_nothing_by_name() {
+        seed_executive_set();
+        assert_eq!(PUBLIC_WINDOW_ROLE, "public-window");
+        assert!(!has_global_read(PUBLIC_WINDOW_ROLE));
+        assert!(!has_broad_account_access(PUBLIC_WINDOW_ROLE));
+        assert!(!can_administer_auth(PUBLIC_WINDOW_ROLE));
+        assert!(!is_read_only_floor(PUBLIC_WINDOW_ROLE));
     }
 
     /// A session minted from an employee row carries that row's role

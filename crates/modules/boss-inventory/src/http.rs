@@ -72,22 +72,22 @@ pub struct InventoryApiState<R: InventoryRepository> {
     /// Authoritative clock. See `boss-clock-client` for the
     /// shape; every handler reads `now` via `state.clock.now()`.
     pub clock: Arc<dyn boss_clock_client::ClockClient>,
+    /// What every write here but `PUT orders/{id}/status` asks before
+    /// anything else (`crate::procurement::signer`, backlog 134b88e6).
+    pub policy: Arc<dyn boss_policy_client::PolicyClient>,
 }
 
-/// Build the enrichment stamp for in-tx event recording: the caller's
-/// actor + the authoritative timestamp, with `_simulated` resolved by
-/// the publisher's clock probe when one is wired (task-local sim
-/// chain only otherwise — the test paths). Write handlers record
+/// Build the enrichment stamp for in-tx event recording: the actor the
+/// write is recorded as + the authoritative timestamp, with `_simulated`
+/// resolved by the publisher's clock probe when one is wired (task-local
+/// sim chain only otherwise — the test paths). Write handlers record
 /// their events in the DOMAIN TRANSACTION via this stamp (outbox
 /// phase 2); the publisher no longer publishes those kinds
 /// post-commit.
 pub(crate) async fn event_stamp<R: InventoryRepository>(
     state: &InventoryApiState<R>,
-    user: &boss_policy_client::User,
+    actor: boss_core::actor::ActorId,
 ) -> boss_core::publisher::EventStamp {
-    let actor = user
-        .ambient_actor()
-        .unwrap_or_else(|| boss_core::actor::ActorId::Automation("platform".into()));
     match &state.publisher {
         Some(p) => p.stamp_with_actor(actor).await,
         None => boss_core::publisher::EventStamp::new("inventory", actor),
@@ -214,18 +214,33 @@ mod tests {
         }
     }
 
+    /// Every request signed: a write no one signed is refused
+    /// (`every_procurement_write_asks_policy`), and what these judge is
+    /// what a signed one does.
+    fn signed(router: Router) -> Router {
+        async fn sign(mut req: Request<Body>) -> Request<Body> {
+            let user = boss_policy_client::User::service("inventory-test");
+            let user = serde_json::to_string(&user).unwrap();
+            req.headers_mut()
+                .insert("x-boss-user", user.parse().unwrap());
+            req
+        }
+        router.layer(axum::middleware::map_request(sign))
+    }
+
     fn test_app() -> Router {
         let inventory = Arc::new(InMemoryInventory::new(
             vec![test_item("PART-001"), test_item("PART-002")],
             vec![test_po("PO-001"), test_po("PO-002")],
         ));
-        router(InventoryApiState {
+        signed(router(InventoryApiState {
             inventory,
             publisher: None,
             clients: None,
             classes_client: None,
             clock: std::sync::Arc::new(boss_clock_client::WallClockClient),
-        })
+            policy: std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
+        }))
     }
 
     #[tokio::test]
@@ -489,13 +504,14 @@ mod tests {
             vec![test_item("PART-001")],
             vec![test_po("PO-001")],
         ));
-        router(InventoryApiState {
+        signed(router(InventoryApiState {
             inventory,
             publisher: None,
             clients: None,
             classes_client: Some(classes),
             clock: std::sync::Arc::new(boss_clock_client::WallClockClient),
-        })
+            policy: std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
+        }))
     }
 
     fn post_invoice_request(invoice: &VendorInvoice) -> Request<Body> {
@@ -721,6 +737,7 @@ mod tests {
             clients,
             classes_client: None,
             clock: std::sync::Arc::new(boss_clock_client::WallClockClient),
+            policy: std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
         })
         .oneshot({
             let mut req = Request::builder().uri("/api/inventory/warehouse-status");

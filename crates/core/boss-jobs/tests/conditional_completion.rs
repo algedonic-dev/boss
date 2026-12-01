@@ -868,3 +868,43 @@ async fn conditional_execution_and_replay_require_the_actual_declared_executor()
     assert_eq!(completed["receipt"], replay["receipt"]);
     assert_eq!(jobs.recorded_events().len(), count);
 }
+
+/// Backlog 13fd9670: the step PUT's own human-only record check is gone,
+/// because a PUT carries no metadata. Conditional evidence is the one
+/// road by which this handler still writes it, so the rule is pinned
+/// here: the merge door's judgement refuses a non-person's evidence, and
+/// a credentialed context writer, which that judgement admits, still
+/// cannot complete the step a person's passkey completes.
+#[tokio::test]
+async fn conditional_evidence_never_writes_a_human_only_steps_record_for_a_machine() {
+    use boss_jobs::field_writer::CredentialedCaller;
+    let (app, jobs, job, mut step) = fixture().await;
+    step.id = boss_core::job::StepId::new();
+    step.metadata = json!({"human_only": true});
+    step.fields = vec![serde_json::from_value(json!({"name":"finding", "field_type":"string", "required":false, "filled_by":"executor", "writer":"runner:ops"})).unwrap()];
+    jobs.add_step(&step).await.unwrap();
+    let before = jobs.recorded_events().len();
+
+    let (status, answer) = post(&app, &job, &step, request()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    assert_eq!(
+        answer["refused_keys"],
+        json!(["disposition", "evidence"]),
+        "{answer}"
+    );
+
+    let mut runner = operator();
+    runner.id = "automation:ops-runner".into();
+    let trusted = app.layer(axum::Extension(CredentialedCaller {
+        principal: "runner:ops".into(),
+        actor_id: runner.id.clone(),
+        host: None,
+    }));
+    let mut own_key = request();
+    own_key["evidence"] = json!({"finding": "Rendered by the runner"});
+    let (status, answer) = post_as(&trusted, &job, &step, own_key, runner).await;
+    assert!(status.is_client_error(), "{status}: {answer}");
+
+    assert_eq!(jobs.get_step(&step.id).await.unwrap(), Some(step));
+    assert_eq!(jobs.recorded_events().len(), before);
+}

@@ -121,6 +121,64 @@ pub trait Upstream: Send + Sync {
     async fn open_packet(&self, body: &Value) -> Result<String, Refused>;
 }
 
+/// An accepted inquiry that was not filed: the line the log carries, and
+/// what the side that refused it answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unfiled {
+    pub said: &'static str,
+    pub why: String,
+}
+
+/// The port the door files a valid inquiry through. The gateway's own is
+/// [`Direct`]; the site pod, which holds nothing to sign with, hands the
+/// same inquiry to the gateway's intake listener (site_intake.rs, backlog
+/// 53486ae9).
+#[async_trait::async_trait]
+pub trait Filing: Send + Sync {
+    /// Ok(the packet id).
+    async fn file(&self, inq: &Inquiry, referrer: &str) -> Result<String, Unfiled>;
+}
+
+/// The two doors of an accept, in order, signed as the gateway: the one
+/// place an inquiry becomes an account and a packet, whichever listener
+/// it came in by.
+pub struct Direct {
+    host: String,
+    upstream: Arc<dyn Upstream>,
+    actor: String,
+}
+
+impl Direct {
+    pub fn new(host: &str, upstream: Arc<dyn Upstream>) -> Self {
+        Self {
+            host: host.trim().to_ascii_lowercase(),
+            upstream,
+            actor: boss_gateway::passkey::GATEWAY_ACTOR.to_string(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Filing for Direct {
+    async fn file(&self, inq: &Inquiry, referrer: &str) -> Result<String, Unfiled> {
+        self.upstream
+            .ensure_account(&account_body(inq))
+            .await
+            .map_err(|Refused(why)| Unfiled {
+                said: "site inquiry: the accounts service refused the prospect account",
+                why,
+            })?;
+        let body = packet_body(inq, &self.host, referrer, &self.actor);
+        self.upstream
+            .open_packet(&body)
+            .await
+            .map_err(|Refused(why)| Unfiled {
+                said: "site inquiry: the jobs API refused the open",
+                why,
+            })
+    }
+}
+
 /// Pure: the problems with what was typed, or the inquiry.
 pub fn validate(f: &Fields) -> Result<Inquiry, Vec<String>> {
     let name = f.name.trim();
@@ -272,12 +330,11 @@ pub fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-/// The door: the host it answers on, the services behind it, and the
-/// recent posts per address.
+/// The door: the host it answers on, where a valid inquiry is filed,
+/// and the recent posts per address.
 pub struct Door {
     host: String,
-    upstream: Arc<dyn Upstream>,
-    actor: String,
+    filing: Arc<dyn Filing>,
     recent: Mutex<HashMap<String, Vec<Instant>>>,
 }
 
@@ -290,10 +347,14 @@ impl std::fmt::Debug for Door {
 impl Door {
     /// For the site `host` (compared the way site.rs compares it).
     pub fn new(host: &str, upstream: Arc<dyn Upstream>) -> Self {
+        Self::filing_through(host, Arc::new(Direct::new(host, upstream)))
+    }
+
+    /// The same door, filing through `filing`: the site pod's.
+    pub fn filing_through(host: &str, filing: Arc<dyn Filing>) -> Self {
         Self {
             host: host.trim().to_ascii_lowercase(),
-            upstream,
-            actor: boss_gateway::passkey::GATEWAY_ACTOR.to_string(),
+            filing,
             recent: Mutex::new(HashMap::new()),
         }
     }
@@ -412,28 +473,13 @@ impl Door {
                 return plain(StatusCode::BAD_REQUEST, &problems.join("; "));
             }
         };
-        if let Err(Refused(why)) = self.upstream.ensure_account(&account_body(&inq)).await {
-            tracing::warn!(
-                ip,
-                email = %inq.email,
-                why,
-                "site inquiry: the accounts service refused the prospect account"
-            );
-            return unavailable();
-        }
-        let body = packet_body(&inq, &self.host, &referrer, &self.actor);
-        match self.upstream.open_packet(&body).await {
+        match self.filing.file(&inq, &referrer).await {
             Ok(id) => {
                 tracing::info!(ip, packet = %id, need = %inq.need, "site inquiry: packet opened");
                 thanks(shape, Some(&id))
             }
-            Err(Refused(why)) => {
-                tracing::warn!(
-                    ip,
-                    email = %inq.email,
-                    why,
-                    "site inquiry: the jobs API refused the open"
-                );
+            Err(Unfiled { said, why }) => {
+                tracing::warn!(ip, email = %inq.email, why, "{said}");
                 unavailable()
             }
         }
@@ -579,7 +625,7 @@ impl Upstream for Services {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! Through the gateway's own router with the site mounted and the
     //! two services stubbed in memory: every answer below is one the
     //! mounted router gave, and every write is one the stub saw.
@@ -596,7 +642,7 @@ mod tests {
     /// The in-memory services: what they were asked to write, and
     /// whether each door answers or refuses.
     #[derive(Default)]
-    struct Stub {
+    pub(crate) struct Stub {
         accounts: Mutex<Vec<Value>>,
         packets: Mutex<Vec<Value>>,
         account_exists: Mutex<bool>,
@@ -604,13 +650,13 @@ mod tests {
     }
 
     impl Stub {
-        fn new() -> Arc<Self> {
+        pub(crate) fn new() -> Arc<Self> {
             Arc::new(Self::default())
         }
-        fn accounts(&self) -> Vec<Value> {
+        pub(crate) fn accounts(&self) -> Vec<Value> {
             self.accounts.lock().unwrap().clone()
         }
-        fn packets(&self) -> Vec<Value> {
+        pub(crate) fn packets(&self) -> Vec<Value> {
             self.packets.lock().unwrap().clone()
         }
     }

@@ -43,11 +43,14 @@ use std::time::{Duration, Instant};
 
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The path on the site host. Named once, here; site.rs routes it.
 pub const PATH: &str = "/site/sponsors.json";
+
+/// The header a stale copy is marked with: its age in seconds.
+pub const STALE: &str = "x-roll-stale";
 
 /// How long a computed document is current.
 pub const TTL: Duration = Duration::from_secs(60);
@@ -85,14 +88,14 @@ pub trait ClosedSponsorships: Send + Sync {
 
 /// One listed sponsor. Exactly these two fields — the shape is the
 /// privacy boundary.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Entry {
     pub month: String,
     pub name: String,
 }
 
 /// The document.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Roll {
     pub sponsors: Vec<Entry>,
     pub anonymous_count: usize,
@@ -245,9 +248,28 @@ impl ClosedSponsorships for JobsApi {
     }
 }
 
-/// The cached document and the reader behind it.
+/// The port: the roll as it stands now. The gateway's is [`Projected`],
+/// off the packets; the site pod, which may read no packet, takes the
+/// finished roll from the gateway's intake listener (site_intake.rs,
+/// backlog 53486ae9).
+#[async_trait::async_trait]
+pub trait RollSource: Send + Sync {
+    async fn roll(&self) -> Result<Roll, String>;
+}
+
+/// The roll projected from the closed sponsorship packets.
+pub struct Projected(pub Arc<dyn ClosedSponsorships>);
+
+#[async_trait::async_trait]
+impl RollSource for Projected {
+    async fn roll(&self) -> Result<Roll, String> {
+        Ok(project(&fetch_all(self.0.as_ref()).await?))
+    }
+}
+
+/// The cached document and the source behind it.
 pub struct SponsorRoll {
-    reader: Arc<dyn ClosedSponsorships>,
+    source: Arc<dyn RollSource>,
     cache: tokio::sync::Mutex<Option<(Instant, String)>>,
 }
 
@@ -259,8 +281,13 @@ impl std::fmt::Debug for SponsorRoll {
 
 impl SponsorRoll {
     pub fn new(reader: Arc<dyn ClosedSponsorships>) -> Self {
+        Self::of(Arc::new(Projected(reader)))
+    }
+
+    /// The same roll, from `source`: the site pod's.
+    pub fn of(source: Arc<dyn RollSource>) -> Self {
         Self {
-            reader,
+            source,
             cache: tokio::sync::Mutex::new(None),
         }
     }
@@ -277,9 +304,9 @@ impl SponsorRoll {
         {
             return fresh(doc);
         }
-        match fetch_all(self.reader.as_ref()).await {
-            Ok(jobs) => {
-                let doc = match serde_json::to_string(&project(&jobs)) {
+        match self.source.roll().await {
+            Ok(roll) => {
+                let doc = match serde_json::to_string(&roll) {
                     Ok(d) => d,
                     Err(e) => {
                         tracing::warn!(error = %e, "sponsor roll: document did not serialize");
@@ -325,7 +352,7 @@ fn stale(doc: &str, age: Duration) -> Response {
     let mut headers = json_headers();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if let Ok(v) = HeaderValue::from_str(&age.as_secs().to_string()) {
-        headers.insert("x-roll-stale", v);
+        headers.insert(STALE, v);
     }
     (StatusCode::OK, headers, doc.to_string()).into_response()
 }

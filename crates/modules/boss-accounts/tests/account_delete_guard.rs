@@ -61,6 +61,7 @@ fn build_router(pool: PgPool, client: Arc<dyn AssetsClient>) -> Router {
         client,
         std::sync::Arc::new(boss_clock_client::WallClockClient),
         None,
+        std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     )
 }
 
@@ -70,7 +71,7 @@ async fn read_backed_delete_forwards_its_caller_and_never_deletes_on_refusal() {
         AccessTier, Action, Decision, FakePolicyClient, PolicyClient, Resource, Scope, User,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    for mode in ["allowed", "denied", "missing", "unreachable"] {
+    for mode in ["allowed", "denied", "unreachable"] {
         let db = TestDb::new().await;
         seed_account(&db.pool, "caller-guard").await;
         let caller = User {
@@ -81,11 +82,7 @@ async fn read_backed_delete_forwards_its_caller_and_never_deletes_on_refusal() {
             direct_report_ids: vec![],
             department: Some("fixture-department".into()),
         };
-        let expected = if mode == "missing" {
-            User::anonymous()
-        } else {
-            caller.clone()
-        };
+        let expected = caller.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = boss_assets_client::ReqwestAssetsClient::new(format!(
             "http://{}",
@@ -141,13 +138,12 @@ async fn read_backed_delete_forwards_its_caller_and_never_deletes_on_refusal() {
             socket.write_all(format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
         });
         let app = build_router(db.pool.clone(), Arc::new(client));
-        let request = TestRequest::delete("/api/people/accounts/caller-guard");
-        let request = if mode == "missing" {
-            request
-        } else {
-            request.header("x-boss-user", serde_json::to_string(&caller).unwrap())
-        };
-        let response = request.send(&app).await;
+        // A delete no one signed never reaches the assets service (backlog
+        // af409641): `every_accounts_write_asks_policy` refuses it.
+        let response = TestRequest::delete("/api/people/accounts/caller-guard")
+            .header("x-boss-user", serde_json::to_string(&caller).unwrap())
+            .send(&app)
+            .await;
         served.await.unwrap();
         if mode == "allowed" {
             response.assert_status(StatusCode::NO_CONTENT);
@@ -173,6 +169,7 @@ async fn delete_account_with_no_open_tickets_returns_204_and_removes_row() {
     let router = build_router(db.pool.clone(), assets);
 
     let resp = TestRequest::delete("/api/people/accounts/account-happy")
+        .as_user("emp-001", "platform-admin")
         .send(&router)
         .await;
 
@@ -192,6 +189,7 @@ async fn delete_account_with_open_tickets_returns_409_and_preserves_row() {
     let router = build_router(db.pool.clone(), fake.clone());
 
     let resp = TestRequest::delete("/api/people/accounts/account-busy")
+        .as_user("emp-001", "platform-admin")
         .send(&router)
         .await;
 
@@ -224,6 +222,7 @@ async fn delete_account_when_assets_unreachable_returns_503_and_preserves_row() 
     let router = build_router(db.pool.clone(), assets);
 
     let resp = TestRequest::delete("/api/people/accounts/account-isolated")
+        .as_user("emp-001", "platform-admin")
         .send(&router)
         .await;
 
@@ -248,6 +247,7 @@ async fn delete_account_that_does_not_exist_returns_404() {
     let router = build_router(db.pool.clone(), assets);
 
     let resp = TestRequest::delete("/api/people/accounts/account-nope")
+        .as_user("emp-001", "platform-admin")
         .send(&router)
         .await;
 
@@ -267,6 +267,7 @@ async fn guard_queries_assets_before_touching_database() {
     let router = build_router(db.pool.clone(), fake.clone());
 
     TestRequest::delete("/api/people/accounts/account-order-check")
+        .as_user("emp-001", "platform-admin")
         .send(&router)
         .await
         .assert_status(StatusCode::CONFLICT);

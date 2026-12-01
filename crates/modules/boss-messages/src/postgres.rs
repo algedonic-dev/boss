@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
-use crate::port::{InboxPage, InboxQuery, KindCount, MessageError, MessageRepository};
+use crate::port::{InboxPage, InboxQuery, KindCount, MessageError, MessageRepository, SendOutcome};
 use crate::types::{EntityRef, Message, MessageKind};
 
 pub struct PgMessages {
@@ -199,7 +199,7 @@ impl MessageRepository for PgMessages {
         &self,
         msg: &Message,
         stamp: &boss_core::publisher::EventStamp,
-    ) -> Result<(), MessageError> {
+    ) -> Result<SendOutcome, MessageError> {
         crate::port::refuse_nul(msg)?;
         // Transparent newtype — the bare kebab code the column stores.
         let kind_str = msg.kind.as_str();
@@ -262,7 +262,8 @@ impl MessageRepository for PgMessages {
         // as the event gate: a redelivered notification collapses
         // and records nothing (before, it published a duplicate
         // sent event per redelivery).
-        if result.rows_affected() > 0 {
+        let inserted = result.rows_affected() > 0;
+        if inserted {
             let event = stamp.event(
                 crate::events::MESSAGE_SENT,
                 serde_json::to_value(msg).unwrap_or_else(|_| serde_json::json!({ "id": msg.id })),
@@ -275,7 +276,11 @@ impl MessageRepository for PgMessages {
             .await
             .map_err(|e| MessageError::Storage(e.to_string()))?;
 
-        Ok(())
+        Ok(if inserted {
+            SendOutcome::Inserted
+        } else {
+            SendOutcome::AlreadyHeld
+        })
     }
 
     async fn delete_message(
@@ -316,20 +321,26 @@ impl MessageRepository for PgMessages {
         Ok(())
     }
 
-    async fn thread(&self, message_id: &str) -> Result<Vec<Message>, MessageError> {
+    async fn thread(
+        &self,
+        message_id: &str,
+        party: Option<&str>,
+    ) -> Result<Vec<Message>, MessageError> {
         // Find the root of the thread, then fetch all messages with that root.
         // A thread is: the root message + all messages whose reply_to chain leads to it.
         // For simplicity, we fetch the root (reply_to IS NULL or equals itself) and
         // all direct replies. Deep threading can be added later. A tie
         // on the instant breaks by BYTE order of id (backlog be459ab9).
-        if message_id.contains('\0') {
+        if message_id.contains('\0') || party.is_some_and(|p| p.contains('\0')) {
             return Ok(vec![]);
         }
         let rows: Vec<MessageRow> = sqlx::query_as(
-            "SELECT * FROM messages WHERE id = $1 OR reply_to = $1 \
+            "SELECT * FROM messages WHERE (id = $1 OR reply_to = $1) \
+             AND ($2::text IS NULL OR sender_id = $2 OR recipient_id = $2) \
              ORDER BY sent_at ASC, id COLLATE \"C\"",
         )
         .bind(message_id)
+        .bind(party)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| MessageError::Storage(e.to_string()))?;

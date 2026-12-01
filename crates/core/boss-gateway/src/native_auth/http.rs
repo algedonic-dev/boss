@@ -204,7 +204,7 @@ async fn info(State(state): State<Arc<NativeAuthState>>, headers: HeaderMap) -> 
         {
             response(
                 StatusCode::OK,
-                json!({"client":r.client,"display_name":r.display_name,"employee_id":s.employee_id,"username":s.username,"access_tier":s.access_tier(),"operator_transfer_ready":s.native_client().is_none() && (s.access_tier()!=session::OPERATOR_TIER || super::ceremony::permits(&headers,&state.key,&p.nonce,at))}),
+                json!({"client":r.client,"display_name":r.display_name,"employee_id":s.employee_id,"username":s.username,"access_tier":s.access_tier(at),"operator_transfer_ready":s.native_client().is_none() && (s.access_tier(at)!=session::OPERATOR_TIER || super::ceremony::permits(&headers,&state.key,&p.nonce,at))}),
             )
         }
         Ok(_) => refused(),
@@ -223,7 +223,7 @@ async fn complete(State(state): State<Arc<NativeAuthState>>, headers: HeaderMap)
         return refused();
     };
     if s.native_client().is_some()
-        || (s.access_tier() == session::OPERATOR_TIER
+        || (s.access_tier(at) == session::OPERATOR_TIER
             && !super::ceremony::permits(&headers, &state.key, &p.nonce, at))
     {
         return response(
@@ -256,7 +256,7 @@ async fn complete(State(state): State<Arc<NativeAuthState>>, headers: HeaderMap)
     let issued = boss_core::event::Event::new(
         "gateway",
         "auth.native.code_issued",
-        json!({"employee_id":s.employee_id,"client":p.client,"client_version":p.version,"access_tier":s.access_tier(),"expires_at":expiry}),
+        json!({"employee_id":s.employee_id,"client":p.client,"client_version":p.version,"access_tier":s.access_tier(at),"expires_at":expiry}),
         boss_clock_client::wall_now(),
     );
     let row = super::store::CodeRow {
@@ -338,7 +338,7 @@ async fn redeem(State(state): State<Arc<NativeAuthState>>, bytes: Bytes) -> Resp
     let native = grant.browser.for_native(&grant.pending.client, at);
     if state
         .audit
-        .native_session_redeemed(&native, &grant.pending.client, grant.pending.version)
+        .native_session_redeemed(&native, &grant.pending.client, grant.pending.version, at)
         .await
         .is_err()
     {
@@ -346,7 +346,7 @@ async fn redeem(State(state): State<Arc<NativeAuthState>>, bytes: Bytes) -> Resp
     }
     response(
         StatusCode::OK,
-        json!({"session":native.encode(&state.key),"expires_at":native.expiry,"access_tier":native.access_tier(),"employee_id":native.employee_id}),
+        json!({"session":native.encode(&state.key),"expires_at":native.expiry,"access_tier":native.access_tier(at),"employee_id":native.employee_id}),
     )
 }
 
@@ -491,7 +491,7 @@ display_name="Fixture app"
         let body = json_body(r).await;
         let native = Session::decode(body["session"].as_str().unwrap(), KEY).unwrap();
         assert_eq!(native.native_client(), Some("fixture"));
-        assert_eq!(native.user_json(), browser.user_json());
+        assert_eq!(native.user_json(1), browser.user_json(1));
         assert_eq!(native.expiry, browser.expiry);
         assert_eq!(body["employee_id"], "employee-fixture");
         assert_eq!(body["access_tier"], "user");
@@ -635,6 +635,80 @@ display_name="Fixture app"
             .status(),
             StatusCode::FORBIDDEN
         );
+    }
+
+    /// The hour bounds the handoff at the handoff's own clock (design
+    /// 2cb6256f Q3). At 3,600 seconds the browser is operator, so it hands
+    /// off only with this handoff's own elevation; at 3,601 it is a user
+    /// session, hands off as one, and the app receives user tier.
+    #[tokio::test]
+    async fn native_http_an_elevation_past_its_hour_hands_off_user_tier_only() {
+        let (state, time, captured) = fixture();
+        let since = (state.now)();
+        let mut elevated = serde_json::to_value(browser()).unwrap();
+        elevated["t"] = json!("operator");
+        elevated["ea"] = json!(since);
+        elevated["e"] = json!(since + 24 * 3600);
+        let elevated: Session = serde_json::from_value(elevated).unwrap();
+        time.store(since + 3600, Ordering::SeqCst);
+        let pending = begin(state.clone()).await;
+        let cookies = format!("{pending}; boss_session={}", elevated.encode(KEY));
+        for (at, tier, status) in [
+            (since + 3600, "operator", StatusCode::FORBIDDEN),
+            (since + 3601, "user", StatusCode::FOUND),
+        ] {
+            time.store(at, Ordering::SeqCst);
+            let info = request(
+                state.clone(),
+                "GET",
+                "/api/auth/native/info",
+                &cookies,
+                Value::Null,
+            )
+            .await;
+            assert_eq!(info.status(), StatusCode::OK);
+            let info = json_body(info).await;
+            assert_eq!(info["access_tier"], tier, "read at {at}");
+            assert_eq!(info["operator_transfer_ready"], json!(tier == "user"));
+            let done = request(
+                state.clone(),
+                "POST",
+                "/api/auth/native/complete",
+                &cookies,
+                json!({}),
+            )
+            .await;
+            assert_eq!(done.status(), status, "read at {at}");
+            if status != StatusCode::FOUND {
+                continue;
+            }
+            let url = reqwest::Url::parse(done.headers()[header::LOCATION].to_str().unwrap());
+            let code = url
+                .unwrap()
+                .query_pairs()
+                .find(|(k, _)| k == "code")
+                .unwrap()
+                .1
+                .into_owned();
+            let redeemed = request(
+                state.clone(),
+                "POST",
+                "/api/auth/native/redeem",
+                "",
+                json!({"code":code,"verifier":VERIFIER}),
+            )
+            .await;
+            assert_eq!(redeemed.status(), StatusCode::OK);
+            let redeemed = json_body(redeemed).await;
+            assert_eq!(redeemed["access_tier"], "user");
+            let native =
+                Session::decode_at(redeemed["session"].as_str().unwrap(), KEY, at).unwrap();
+            assert_eq!(native.access_tier(at), "user");
+            assert_eq!(native.elevated_at(), Some(since), "no new hour");
+        }
+        let events = captured.0.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].payload["access_tier"], "user");
     }
 
     #[tokio::test]

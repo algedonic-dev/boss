@@ -85,8 +85,11 @@ about 12.5 h and then about 1.7 h with claimed work and nothing fired.
 It routes nothing and refuses nothing: one firing files ONE urgent alarm
 per silent actor, naming the actor, the silence, its last note and what
 it holds, owned by the platform owner and assigned to nobody — never to
-the actor that stopped. The open alarm holds the next tick, and the
-actor's next write on the session withdraws it.
+the actor that stopped. The actor's next session write records recovery.
+An alarm still waiting on the watch is marked RECOVERED and held open
+for the recorded window. A new silence inside it is appended as a relapse.
+When the window expires without a relapse, the watch withdraws the alarm
+and can file again. Work an executor has taken stays with that executor.
 """
 version = 2
 schedule = { cadence = "every-5-minutes", anchor_date = "2026-10-29" }

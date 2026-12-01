@@ -122,12 +122,7 @@ export async function fetchNeedsYou(
   return { kind: 'ready', data: { rows, total: total ?? 0, limit: NEEDS_YOU_LIMIT, offset: 0, cut: `${rows.length} of at least ${total} jobs read — the four-page poll bound was reached` } };
 }
 
-/** Where the yard's one Release control lives: the HELD CARS lane of
- *  YardStatusPanel.svelte, which the alarms board draws only inside the
- *  dock's panel (panel.ts STATION_BOARDS, opened by `?at=dock`, router.ts).
- *  A bare `/it#held-cars` opened no panel and showed no held car —
- *  measured by David on 2026-11-20, correcting design 58c72d95 D5. The
- *  board's own address since backlog 92bfcb04 (it was /it, IT's). */
+/** The dock's held-cars lane, without selecting an individual car. */
 export const HELD_CARS_HREF = `${regionHref('dock')}#held-cars`;
 
 /** Where a needs-you line opens, for both boards that read the view
@@ -137,7 +132,7 @@ export const HELD_CARS_HREF = `${regionHref('dock')}#held-cars`;
  *  the rule's UI (design 58c72d95 D5); every other line opens its step
  *  page, with the board's own back-link `query`. */
 export function needHref(job: Readonly<{ id: string }>, step: Readonly<{ id: string; act?: string }>, query = ''): string {
-  if (step.act === 'release') return HELD_CARS_HREF;
+  if (step.act === 'release') return `${regionHref('dock')}&car=${encodeURIComponent(job.id)}`;
   return `/ux/jobs/${encodeURIComponent(job.id)}/steps/${encodeURIComponent(step.id)}${query}`;
 }
 

@@ -383,3 +383,42 @@ async fn a_reserved_release_shows_on_the_human_required_view() {
     );
     assert_eq!(as_agent["total"], 6, "every open car stays in the window");
 }
+
+#[tokio::test]
+async fn a_reserved_agent_release_stays_out_of_the_human_required_view() {
+    let (app, jobs) = app();
+    for (n, releaser) in [(7, "agent-codex"), (8, "codex@algedonic.dev")] {
+        let (car, review_run, _) = held_car(
+            &jobs,
+            n,
+            Car {
+                mark: json!({boss_jobs::car::RELEASER: releaser}),
+                ..Car::reserved()
+            },
+        )
+        .await;
+        let view = call(
+            &app,
+            "emp-david",
+            "GET",
+            "/api/jobs?status=open&human_required_view=true&limit=50",
+            None,
+        )
+        .await;
+        // Check that the release is actually available to the named actor.
+        // A fixture the release judge already refuses would hide this defect.
+        call(
+            &app,
+            releaser,
+            "POST",
+            &format!("/api/jobs/{car}/release"),
+            Some(json!({"review": review_run.to_string(), "hold": {"reason": HOLD, "sha": H1}})),
+        )
+        .await;
+        assert_eq!(
+            row(&view, car)["steps"],
+            json!([]),
+            "a release reserved for {releaser} is absent from human work"
+        );
+    }
+}

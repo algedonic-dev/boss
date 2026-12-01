@@ -390,6 +390,67 @@ async fn publish_refuses_an_edge_to_no_active_station_naming_both_and_writes_not
     assert_eq!(published["edges"], serde_json::json!(["nowhere"]));
 }
 
+/// Backlog 277df300: the live door asks the seed's question of a feed. One
+/// that names a station with no limit is refused 422 naming both and writes
+/// nothing, the dry run says the same, and once the limit is live the same
+/// draft publishes and is served with its feed.
+#[tokio::test]
+async fn publish_refuses_a_feed_into_a_station_with_no_limit_and_writes_nothing() {
+    let (app, stations) = app();
+    let placed = |name: &str| StationSpec {
+        id: Some(format!("id-{name}")),
+        mode: Some(boss_jobs::stations::StationMode::Standing),
+        ..viable_draft(name)
+    };
+    let mut constraint = placed("constraint");
+    constraint.status = boss_jobs::registry::WorkflowStatus::Active;
+    stations.seed(constraint.clone()).unwrap();
+    let desk = StationSpec {
+        feeds: vec!["constraint".into()],
+        ..placed("desk")
+    };
+
+    let (status, dry) = send(&app, post("/api/stations/_validate", "ceo", Some(&desk))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send(&app, post("/api/stations", "ceo", Some(&desk))).await;
+    assert_eq!(status, StatusCode::CREATED, "a draft may name any feed");
+    let (status, refused) = send(&app, post("/api/stations/desk/publish", "ceo", None)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(dry, refused, "the dry run and the refusal are one body");
+    let problems = refused["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 1, "{refused}");
+    assert_eq!(problems[0]["field"], "feeds");
+    let message = problems[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("[desk]") && message.contains("`constraint`"),
+        "{message}"
+    );
+    let versions = stations.list_versions("desk").await.unwrap();
+    assert_eq!(
+        versions.iter().map(|r| r.status).collect::<Vec<_>>(),
+        vec![boss_jobs::registry::WorkflowStatus::Draft]
+    );
+
+    // The limit live, as the seed declares one.
+    stations
+        .publish_declared(
+            StationSpec {
+                version: 2,
+                feed_limit: Some(6),
+                ..constraint
+            },
+            &boss_core::actor::ActorId::Automation("platform-workflow-seed".into()),
+            now(),
+        )
+        .await
+        .unwrap();
+    let (status, published) = send(&app, post("/api/stations/desk/publish", "ceo", None)).await;
+    assert_eq!(status, StatusCode::OK, "{published}");
+    assert_eq!(published["feeds"], serde_json::json!(["constraint"]));
+    let (_, listed) = send(&app, get("/api/stations/constraint/versions", "ceo")).await;
+    assert_eq!(listed[1]["feed_limit"], 6, "{listed}");
+}
+
 /// An equipment station named for `automaton`, with one bay.
 fn equipment_draft(name: &str, automaton: &str) -> StationSpec {
     StationSpec {

@@ -19,7 +19,7 @@
 //     IT tab's own landing page — rendered under Home chrome.
 //     `sections.test.ts` pins every value now (CLAUDE.md §9a).
 
-import { notFoundBack, parseRoute, routable, type Route } from '../router';
+import { routable, type Route } from '../router';
 import { ADDRESSES_LOADING, stationAtPath, type StationAddresses } from './page-address';
 import type { Department } from '@boss/web-kit/nav';
 import { moduleOn, type ManifestState } from '@boss/web-kit/session/manifest-inline';
@@ -156,15 +156,6 @@ export function withManifest(route: Route, pathname: string, manifest: ManifestS
 /// own lost them to the one Department Map row, so every region lights
 /// that row and the region map that answered for them is gone.
 export function sectionForRoute(route: Route): string {
-  // An unmatched path lights the row of the page its one back link
-  // opens, so it renders where that door leads (design ee3a3a2f Q4):
-  // Home, since backlog 92bfcb04 retired the /it prefix whose typos
-  // rendered in the IT chrome.
-  // A path owned by a department this instance does not have lights
-  // Home, where its one door leads (`withRoster`).
-  if (route.kind === 'notFound' && route.path) {
-    return sectionForRoute(parseRoute(notFoundBack(route.path, route.department).href));
-  }
   return SECTION_FOR_KIND[route.kind];
 }
 
@@ -184,8 +175,9 @@ const SECTION_FOR_KIND: Readonly<Record<Route['kind'], string>> = {
   nativeHandoff: 'me',
   stepFocus: 'me',
   home: 'me',
-  // The kind half only: `sectionForRoute` answers by the path's
-  // department, the way it answers a yard floor by its region.
+  // No page is open, so no page's row lights and no page's module gates
+  // it. WHERE it renders, the station its one back link leads to, is the
+  // station trail's (`viewedBy`; design ee3a3a2f Q4, backlog 3998026a).
   notFound: 'me',
   // A path the station tree has not placed yet (backlog 0bc2eb68): no
   // page is open, so no row lights, until the read lands and it re-parses.

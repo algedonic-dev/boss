@@ -16,6 +16,7 @@
     type ShownStep,
   } from './presence';
   import { describeWriteFailure, saveStep } from './stepWrite';
+  import type { StepRefusals } from './refusals.svelte';
 
   type StepData = {
     id: string;
@@ -32,8 +33,11 @@
     step: StepData;
     jobId: string;
     onUpdate: () => void;
+    /// Where each step's refusal is kept and read from; the host holds it,
+    /// so it outlives a rail switch to another step or another surface.
+    refusals: StepRefusals;
   };
-  let { step, jobId, onUpdate }: Props = $props();
+  let { step, jobId, onUpdate, refusals }: Props = $props();
 
   let comment = $state(String(step.metadata.comment ?? ''));
   let saving = $state(false);
@@ -45,7 +49,11 @@
   let userRole = $derived(
     session.value.kind === 'ready' ? session.value.user.role : '',
   );
-  let signError = $state<{ stepId: string; message: string } | null>(null);
+  // Read by the step on screen, so a refusal is drawn under its own step
+  // and no other — and is there when the rail comes back to it: the effect
+  // below used to clear it on the way, so a refusal that arrived after a
+  // switch showed on no step (backlog b80ea815).
+  let signError = $derived(refusals.of(step.id));
   // The id as a VALUE: a derived notifies only when it changes, where
   // reading `step.id` in the effect re-ran it on every refresh of the
   // same step — so the onUpdate() after a refused completion wiped the
@@ -121,17 +129,15 @@
 
   $effect(() => {
     // The surface instance is reused when the rail switches steps —
-    // an error from step A must not render under step B, nor A's
-    // in-flight decision be drawn into B's signed content. A gesture
-    // still running for A then finds A's content off screen, and its
-    // ceremony refuses rather than sign what is no longer shown, and a
+    // A's in-flight decision must not be drawn into B's signed content. A
+    // gesture still running for A then finds A's content off screen, and
+    // its ceremony refuses rather than sign what is no longer shown, and a
     // passkey prompt it already has up is taken down (7c53b1bf).
     void stepId;
     // Reset on a rail switch, not on a refresh of this step's metadata.
     comment = untrack(() => String(step.metadata.comment ?? ''));
     gesture?.abort();
     gesture = null;
-    signError = null;
     pending = null;
     scrolling = {};
   });
@@ -154,8 +160,9 @@
     const role = userRole;
     const controller = new AbortController();
     gesture = controller;
+    const told = refusals;
     saving = true;
-    signError = null;
+    told.set(target.id, null);
     try {
       // v2: both approve and reject COMPLETE the step. The reject
       // decision lives in metadata.decision; downstream routing is
@@ -182,7 +189,7 @@
       // rejected is how phantom approvals happen (packet cc9d7fc6).
       const decided = await saveStep(job, target.id, body);
       if (decided.kind === 'failed') {
-        signError = { stepId: target.id, message: decided.error };
+        told.set(target.id, decided.error);
         return;
       }
       const required = target.signOffsRequired;
@@ -221,7 +228,7 @@
               body: JSON.stringify({ role }),
             });
           } catch (e) {
-            signError = { stepId: target.id, message: e instanceof Error ? e.message : String(e) };
+            told.set(target.id, e instanceof Error ? e.message : String(e));
             // The decision DID land — refresh so the surface renders
             // the recorded state, with the refusal beside it.
             onUpdate();
@@ -229,10 +236,10 @@
           }
         }
         if (!stamp.ok) {
-          signError = {
-            stepId: target.id,
-            message: describeWriteFailure(stamp.status, await stamp.text().catch(() => '')),
-          };
+          told.set(
+            target.id,
+            describeWriteFailure(stamp.status, await stamp.text().catch(() => '')),
+          );
           onUpdate();
           return;
         }
@@ -253,7 +260,7 @@
         // presence step whose stamps do not carry it) render as the same
         // "sign-offs outstanding: …" line — describeWriteFailure names
         // the roles from the refusal body, with the server's reason.
-        if (done.kind === 'failed') signError = { stepId: target.id, message: done.error };
+        if (done.kind === 'failed') told.set(target.id, done.error);
       }
       onUpdate();
     } finally {
@@ -270,8 +277,8 @@
     <span class="step-status step-status-{step.status}">{step.status}</span>
   </div>
 
-  {#if signError?.stepId === step.id}
-    <p class="step-write-error" role="alert">{signError.message}</p>
+  {#if signError}
+    <p class="step-write-error" role="alert">{signError}</p>
   {/if}
   {#if signedVisible}
     <section class="step-signed-keys" aria-label="What your passkey signs">

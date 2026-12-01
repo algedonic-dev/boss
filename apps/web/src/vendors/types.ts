@@ -39,18 +39,6 @@ export type Vendor = {
   behavior?: VendorBehavior | null;
 };
 
-export type PurchaseOrder = {
-  id: string;
-  // Identity-first: a Draft PO can exist as a bare identity; vendor and
-  // placement dates are set when it's placed (required-at-place).
-  vendor: string | null;
-  status: string;
-  placed_on: string | null;
-  expected_on: string | null;
-  received_on: string | null;
-  lines: ReadonlyArray<unknown>;
-};
-
 export type VendorInvoice = {
   id: string;
   po_id: string;

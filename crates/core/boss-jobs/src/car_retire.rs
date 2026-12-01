@@ -120,6 +120,15 @@ pub struct RetireWrites {
     /// FIRST: the evidence onto the outcome step through the merge
     /// door, THEN its status — the status PUT is the LAST write.
     pub outcome: StepWrite,
+    /// BEFORE THE HOLD: the review step's id and the merge that undoes a
+    /// fold on it, when the car is folded into the carrier whose landing
+    /// retires it ([`crate::car_fold`], backlog 6e6ab9ac). The release
+    /// door refuses to lift a folded car's hold, so the retirement says it
+    /// is ending the fold first, on the record. `None` for a car carrying
+    /// no fold. JUDGED on the fold as read
+    /// ([`crate::car_fold::retire_unfold`], review 8d84d014 F2): a newer
+    /// fold committed since the read refuses it rather than being erased.
+    pub unfold: Option<crate::car_fold::FoldWrites>,
     /// SECOND: the review step whose hold comes off, when it carries
     /// one. `None` when the car is not held.
     pub held_review: Option<String>,
@@ -191,7 +200,8 @@ pub fn retire_writes(car: &Value, r: &Retirement) -> Result<RetireWrites, String
             "car {id} is pinned to ship-a-change v{}, which has no `{slug}` terminal. An \
              in-flight packet keeps the version it was admitted under; `boss job convert \
              {id}` moves it to the active version, and if that version has no `{slug}` \
-             either, `boss workflow publish ship-a-change` is owed first.",
+             either, `boss workflow publish ship-a-change \
+             infra/platform/workflows/ship-a-change.toml` is owed first.",
             car.get("workflow_version")
                 .map(Value::to_string)
                 .unwrap_or_else(|| "?".into())
@@ -233,6 +243,7 @@ pub fn retire_writes(car: &Value, r: &Retirement) -> Result<RetireWrites, String
             metadata: json!({ (by_key): by, (EVIDENCE): evidence }),
             status_body: json!({"status": "completed"}),
         },
+        unfold: crate::car_fold::retire_unfold(car, slug),
         held_review,
         marker: json!({
             (marker_key): "true",

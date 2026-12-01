@@ -2363,6 +2363,183 @@ async fn balance_sheet_holds_across_periods() {
     }
 }
 
+/// The sheet's net-income line shares its code with no chart account
+/// (backlog b3b70d59). It was coded `3100`, which a tenant's chart may
+/// declare — docs/tenant-contract.md's example declares it as Retained
+/// earnings — and then two equity lines carried one code. Here the
+/// chart holds EVERY equity code 3000-3999, each with a balance, and
+/// each case is judged against the journal itself: every line but that
+/// one is the account's own balance to the cent, and total equity is
+/// those balances plus the unclosed net income.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_net_income_line_shares_its_code_with_no_chart_account() {
+    use boss_ledger::chart::{AccountInput, declare_accounts};
+    use boss_ledger::error::LedgerError;
+
+    let db = TestDb::new().await;
+    db.declare_revenue_categories_of("brewery").await;
+    let stamp = boss_core::publisher::EventStamp::new(
+        "ledger",
+        boss_core::actor::ActorId::Automation("tenant-seed".into()),
+    );
+    let equity = |code: String| AccountInput {
+        name: format!("Equity {code}"),
+        code,
+        description: None,
+        kind: "equity".into(),
+        normal_balance: "credit".into(),
+        parent: None,
+    };
+    let chart: Vec<AccountInput> = (3001..=3999).map(|n| equity(n.to_string())).collect();
+    declare_accounts(&db.pool, &chart, &stamp).await.unwrap();
+
+    let day = |n: u32| NaiveDate::from_ymd_opt(2026, 1, n).unwrap();
+    // Each account opens at its own code in cents, so no two are alike.
+    let mut opening: Vec<Value> = (3000..=3999)
+        .map(|n| json!({"account_code": n.to_string(), "credit_cents": n}))
+        .collect();
+    let cash: i64 = (3000..=3999).sum();
+    opening.push(json!({"account_code": "1000", "debit_cents": cash}));
+    seed_entry(
+        &db,
+        "finance.manual.entry",
+        day(1),
+        &json!({ "lines": opening }),
+        "opening",
+    )
+    .await;
+
+    let router = || {
+        router(LedgerApiState {
+            pool: db.pool.clone(),
+            publisher: None,
+            clock: std::sync::Arc::new(boss_clock_client::WallClockClient),
+            // The read gate is not this test's subject (tests/the_ledger_read_gate.rs).
+            policy: std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
+        })
+    };
+
+    // (debit, credit, cents, the unclosed net income after it). The 3100
+    // account goes up, to zero, and overdrawn; net income is none, a
+    // profit, exactly nothing, a loss, and a one-cent profit.
+    let cases = [
+        ("1000", "3100", 900, 0),
+        ("1000", "4120", 700, 700),
+        ("6200", "1000", 700, 0),
+        ("3100", "1000", 4_000, 0),
+        ("6200", "1000", 250, -250),
+        ("3100", "1000", 50, -250),
+        ("1000", "4120", 251, 1),
+        ("1000", "3100", 50, 1),
+    ];
+    let mut net_line_codes: Vec<String> = Vec::new();
+    for (i, (debit, credit, cents, net)) in cases.into_iter().enumerate() {
+        let on = day(i as u32 + 2);
+        seed_entry(
+            &db,
+            "finance.manual.entry",
+            on,
+            &json!({"lines": [
+                {"account_code": debit, "debit_cents": cents},
+                {"account_code": credit, "credit_cents": cents},
+            ]}),
+            &format!("case-{i}"),
+        )
+        .await;
+
+        // The oracle: the journal's own lines, not the rollup the sheet reads.
+        let journal: Vec<(String, String, String, i64)> = sqlx::query_as(
+            "SELECT a.kind, a.code, a.name, SUM(l.debit_cents - l.credit_cents)::bigint \
+             FROM gl_journal_lines l JOIN gl_accounts a ON a.id = l.account_id \
+             GROUP BY a.kind, a.code, a.name ORDER BY a.code",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        let of = |kind: &str, sign: i64, zeros: bool| -> Vec<(String, String, i64)> {
+            journal
+                .iter()
+                .filter(|(k, _, _, cents)| k == kind && (zeros || *cents != 0))
+                .map(|(_, code, name, cents)| (code.clone(), name.clone(), sign * cents))
+                .collect()
+        };
+
+        let (status, body) = get(router(), &format!("/api/ledger/balance-sheet?as_of={on}")).await;
+        assert_eq!(status, StatusCode::OK, "case {i}: {body}");
+        let lines = |section: &str| -> Vec<(String, String, i64)> {
+            body[section]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|l| {
+                    (
+                        l["account_code"].as_str().unwrap().to_string(),
+                        l["account_name"].as_str().unwrap().to_string(),
+                        l["amount_cents"].as_i64().unwrap(),
+                    )
+                })
+                .collect()
+        };
+        let mut equity_lines = lines("equity");
+        let chart_equity = of("equity", -1, true);
+        assert_eq!(
+            chart_equity.len(),
+            1_000,
+            "case {i}: the whole range is held"
+        );
+        let equity_total: i64 = chart_equity.iter().map(|l| l.2).sum();
+
+        assert_eq!(lines("assets"), of("asset", 1, false), "case {i}");
+        assert_eq!(lines("liabilities"), of("liability", -1, false), "case {i}");
+        if net != 0 {
+            let (code, name, amount) = equity_lines.pop().unwrap();
+            assert_eq!(name, "Current-period net income", "case {i}");
+            assert_eq!(amount, net, "case {i}");
+            assert!(
+                !journal.iter().any(|(_, c, _, _)| *c == code),
+                "case {i}: the net-income line shares code {code:?} with a chart account"
+            );
+            net_line_codes.push(code);
+        }
+        assert_eq!(equity_lines, chart_equity, "case {i}");
+        assert_eq!(
+            body["total_equity_cents"].as_i64().unwrap(),
+            equity_total + net,
+            "case {i}"
+        );
+        assert_eq!(body["imbalance_cents"], 0, "case {i}");
+        assert_eq!(body["balanced"], true, "case {i}");
+    }
+
+    // And no chart can come to hold it: the one door that writes an
+    // account refuses the code, whatever the account's kind.
+    assert_eq!(net_line_codes.len(), 5);
+    net_line_codes.dedup();
+    assert_eq!(net_line_codes, [""], "the code the page reads as none");
+    for (kind, side) in [
+        ("asset", "debit"),
+        ("liability", "credit"),
+        ("equity", "credit"),
+        ("revenue", "credit"),
+        ("expense", "debit"),
+    ] {
+        let mut row = equity(net_line_codes[0].clone());
+        row.kind = kind.into();
+        row.normal_balance = side.into();
+        let refused = declare_accounts(&db.pool, &[row], &stamp).await;
+        assert!(
+            matches!(refused, Err(LedgerError::InvalidChart(_))),
+            "{kind}: {refused:?}"
+        );
+    }
+    let held: i64 = sqlx::query_scalar("SELECT count(*) FROM gl_accounts WHERE code = $1")
+        .bind(&net_line_codes[0])
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(held, 0);
+}
+
 // --- ledger bills (general AP / OpEx) -------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3359,4 +3536,783 @@ async fn the_tenant_seed_passes_both_doors_on_the_core_defaults() {
         let (status, out) = post_as(router(policy_state(&db, defaults)), path, body, &seed).await;
         assert_eq!(status, StatusCode::OK, "{path}: {out}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// A read that failed is an error, never a number (backlog 10595eba)
+// ---------------------------------------------------------------------------
+
+/// Net income is the one read here that adds accounts together, so two
+/// revenue accounts at the column's own maximum fail it alone: every
+/// read before it sums one account, or none of these. The statement
+/// answered that failure `200` with a net income of zero.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cash_flow_statement_whose_net_income_read_fails_is_an_error() {
+    let db = TestDb::new().await;
+    db.declare_revenue_categories_of("brewery").await;
+    let path = "/api/ledger/cash-flow?from=2026-03-01&to=2026-03-31";
+    let march = NaiveDate::from_ymd_opt(2026, 3, 15).unwrap();
+    seed_opening_cash(&db, 100_000).await;
+    for (source_id, debit, credit, cents) in [
+        ("sale", "1000", "4120", 10_000),
+        ("cogs", "5100", "1000", 2_500),
+        ("loss", "6200", "1000", 20_000),
+        ("again", "1000", "4100", 12_500),
+    ] {
+        seed_entry(
+            &db,
+            "finance.manual.entry",
+            march,
+            &json!({"lines": [
+                {"account_code": debit, "debit_cents": cents},
+                {"account_code": credit, "credit_cents": cents},
+            ]}),
+            source_id,
+        )
+        .await;
+    }
+
+    // The control: the books net to exactly zero, so a zero the read
+    // really returned is still drawn as one.
+    let (status, body) = get(router(chart_state(&db)), path).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["net_income_cents"], 0);
+    assert_eq!(body["cash_start_cents"], 100_000);
+    assert_eq!(body["reconciled"], true);
+
+    // `credit_cents` alone: no cash moves, and no balance-sheet account.
+    let poisoned = sqlx::query(
+        "UPDATE gl_account_daily d SET credit_cents = 9223372036854775807 \
+         FROM gl_accounts a WHERE a.id = d.account_id AND a.code IN ('4100', '4120')",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(poisoned.rows_affected(), 2);
+
+    let (status, body) = get(router(chart_state(&db)), path).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(
+        body.as_str().is_some_and(|b| b.contains("out of range")),
+        "the error names what failed, and no statement is drawn: {body}"
+    );
+
+    // The income statement draws the same figure from the same rollup.
+    let (status, body) = get(
+        router(chart_state(&db)),
+        "/api/ledger/income-statement?from=2026-03-01&to=2026-03-31",
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+}
+
+/// A tax filing takes its amount off the books. Each of the four
+/// derivations read a failed query as zero, which is the "nothing on the
+/// books yet" answer, so the filing was recorded for whatever amount the
+/// caller had sent — and a filing is never recomputed. Nothing may land,
+/// and the same POST afterwards books what the ledger holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tax_filing_whose_books_cannot_be_read_is_refused_and_records_nothing() {
+    let db = TestDb::new().await;
+    db.declare_revenue_categories_of("brewery").await;
+    let on = |m: u32| NaiveDate::from_ymd_opt(2026, m, 15).unwrap();
+    // (kind, the entry its derivation reads, the amount it derives).
+    let cases = [
+        ("sales", on(5), "1100", "2300", 7_250, 7_250),
+        ("payroll_941", on(5), "6400", "2150", 8_125, 8_125),
+        ("excise", on(5), "6550", "2320", 9_375, 9_375),
+        // 21% of the quarter before: 1,000,000 of revenue, nothing spent.
+        ("income", on(2), "1100", "4120", 1_000_000, 210_000),
+    ];
+    for (kind, posted_on, debit, credit, cents, _) in cases {
+        seed_entry(
+            &db,
+            "finance.manual.entry",
+            posted_on,
+            &json!({"lines": [
+                {"account_code": debit, "debit_cents": cents},
+                {"account_code": credit, "credit_cents": cents},
+            ]}),
+            kind,
+        )
+        .await;
+    }
+    let filing = |kind: &str| {
+        json!({
+            "id": format!("tf-{kind}"),
+            "kind": kind,
+            "jurisdiction": "US-FEDERAL",
+            "period_start": "2026-04-01",
+            "period_end": "2026-06-30",
+            "due_on": "2026-07-20",
+            "amount_cents": 1,
+        })
+    };
+    let rename = async |from: &str, to: &str| {
+        sqlx::query(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    };
+
+    for (kind, .., derived) in cases {
+        rename("gl_journal_lines", "unreadable").await;
+        let (status, body) = post_signed(
+            router(chart_state(&db)),
+            "/api/ledger/tax-filings",
+            filing(kind),
+        )
+        .await;
+        rename("unreadable", "gl_journal_lines").await;
+
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM tax_filings WHERE amount_cents = 1"
+            )
+            .await,
+            0,
+            "{kind}: the caller's amount was recorded: {status} {body}"
+        );
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{kind}: {body}");
+        assert!(
+            body.as_str()
+                .is_some_and(|b| b.contains("gl_journal_lines")),
+            "{kind}: the error names the read that failed: {body}"
+        );
+        assert_eq!(
+            count(
+                &db,
+                &format!(
+                    "SELECT count(*) FROM event_outbox \
+                     WHERE kind = 'ledger.tax.filing.created' \
+                       AND payload::text LIKE '%tf-{kind}%'"
+                )
+            )
+            .await,
+            0,
+            "{kind}"
+        );
+
+        let (status, body) = post_signed(
+            router(chart_state(&db)),
+            "/api/ledger/tax-filings",
+            filing(kind),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {body}");
+        assert_eq!(body["amount_cents"], derived, "{kind}");
+        assert_eq!(
+            count(
+                &db,
+                &format!(
+                    "SELECT count(*) FROM event_outbox \
+                     WHERE kind = 'ledger.tax.filing.created' \
+                       AND payload::text LIKE '%tf-{kind}%'"
+                )
+            )
+            .await,
+            1,
+            "{kind}: the control the zero above is read against"
+        );
+    }
+}
+
+/// Which equity accounts the sheet draws: the ones anything has posted
+/// to by its date, at zero too, and no others. The comment in
+/// `balance_sheet` said every equity account is drawn; the query has
+/// never done that, the page draws `(none)` for an empty section, and
+/// no total turns on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_balance_sheet_draws_the_equity_accounts_posted_to_by_its_date() {
+    use boss_ledger::chart::{AccountInput, declare_accounts};
+
+    let db = TestDb::new().await;
+    db.declare_revenue_categories_of("brewery").await;
+    let stamp = boss_core::publisher::EventStamp::new(
+        "ledger",
+        boss_core::actor::ActorId::Automation("tenant-seed".into()),
+    );
+    let chart: Vec<AccountInput> = ["3500", "3600", "3700"]
+        .map(|code| AccountInput {
+            code: code.into(),
+            name: format!("Equity {code}"),
+            description: None,
+            kind: "equity".into(),
+            normal_balance: "credit".into(),
+            parent: None,
+        })
+        .to_vec();
+    declare_accounts(&db.pool, &chart, &stamp).await.unwrap();
+
+    // 3500 is first posted to in March, 3600 never, and 3700 in and out
+    // again within January, so it stands at zero.
+    let post = async |month: u32, debit: &str, credit: &str, cents: i64| {
+        seed_entry(
+            &db,
+            "finance.manual.entry",
+            NaiveDate::from_ymd_opt(2026, month, 10).unwrap(),
+            &json!({"lines": [
+                {"account_code": debit, "debit_cents": cents},
+                {"account_code": credit, "credit_cents": cents},
+            ]}),
+            &format!("{month}-{debit}-{credit}"),
+        )
+        .await;
+    };
+    post(1, "1000", "3000", 900).await;
+    post(1, "1000", "3700", 400).await;
+    post(1, "3700", "1000", 400).await;
+    post(3, "1000", "3500", 50).await;
+
+    let cases: [(&str, &[(&str, i64)]); 4] = [
+        ("2025-12-31", &[]),
+        ("2026-01-31", &[("3000", 900), ("3700", 0)]),
+        ("2026-02-28", &[("3000", 900), ("3700", 0)]),
+        ("2026-03-31", &[("3000", 900), ("3500", 50), ("3700", 0)]),
+    ];
+    for (as_of, equity) in cases {
+        let path = format!("/api/ledger/balance-sheet?as_of={as_of}");
+        let (status, body) = get(router(chart_state(&db)), &path).await;
+        assert_eq!(status, StatusCode::OK, "{as_of}: {body}");
+        let drawn: Vec<(&str, i64)> = body["equity"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| {
+                (
+                    l["account_code"].as_str().unwrap(),
+                    l["amount_cents"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(drawn, equity, "{as_of}");
+        let total: i64 = equity.iter().map(|l| l.1).sum();
+        assert_eq!(body["total_equity_cents"], total, "{as_of}");
+        assert_eq!(body["balanced"], true, "{as_of}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A lookup that failed is not a "no" (backlog ef745735)
+// ---------------------------------------------------------------------------
+
+/// Every door that asks the books a question before it writes: while the
+/// table it asks cannot be read, the answer is an error naming that
+/// read, and nothing is written. Each read its own failure as "no" — the
+/// kind is not registered, the row does not exist yet, the remittance is
+/// not too large — and went on. Each request here is one the next step
+/// answers in its own words when the lookup is skipped, and the control
+/// after each is that answer, from a lookup that really read "no"; the
+/// last one's is the row it writes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lookup_that_fails_is_an_error_naming_the_read() {
+    let db = TestDb::new().await;
+    db.declare_revenue_categories_of("brewery").await;
+    seed_sales_tax_accrual(&db, "inv-1", 10_000).await;
+    sqlx::query(
+        "INSERT INTO tax_filings (id, kind, jurisdiction, period_start, period_end, due_on, \
+                                  amount_cents, liability_account, status) \
+         VALUES ('tf-over', 'sales', 'US-CA', '2026-03-01', '2026-03-31', '2026-04-20', \
+                 15000, '2300', 'accrued')",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let filing = |kind: &str| {
+        json!({"id": "tf-1", "kind": kind, "jurisdiction": "US-OR",
+               "period_start": "2026-03-01", "period_end": "2026-03-31",
+               "due_on": "2026-04-20", "amount_cents": 1})
+    };
+    let payroll = json!({
+        "id": "pr-1", "run_date": "2026-04-15",
+        "period_start": "2026-04-01", "period_end": "2026-04-14",
+        "employer_tax_cents": 0, "provider": "adp",
+        "lines": [{"employee_id": "emp-1", "gross_cents": 100, "withheld_cents": 30,
+                   "net_cents": 99, "department": "finance", "role": "controller"}],
+    });
+    let synthesize = json!({
+        "run_date": "2026-04-15", "period_start": "2026-04-01", "period_end": "2026-04-14",
+        "periods_per_year": 26, "withholding_bps": 2200, "employer_cost_bps": 1500,
+    });
+    let settlement = json!({
+        "id": "set-1", "invoice_id": "inv-1", "account_id": "prac-1",
+        "amount_cents": 2_000, "currency": "USD", "received_on": "2026-03-20",
+        "bank_provider": "chase", "payment_method": "ach",
+    });
+    // (table, path, body, the read the error names, the control's answer)
+    let cases = [
+        (
+            "tax_filings",
+            "/api/ledger/tax-filings",
+            filing("no-such-kind"),
+            "tax filing `tf-1`",
+            (StatusCode::BAD_REQUEST, "unknown tax kind `no-such-kind`"),
+        ),
+        (
+            "tax_kinds",
+            "/api/ledger/tax-filings",
+            filing("no-such-kind"),
+            "tax kind `no-such-kind`",
+            (StatusCode::BAD_REQUEST, "unknown tax kind `no-such-kind`"),
+        ),
+        (
+            "gl_journal_lines",
+            "/api/ledger/tax-filings/tf-over/remit",
+            json!({"filed_on": "2026-04-20"}),
+            "the accrued balance of 2300",
+            (StatusCode::CONFLICT, "exceeds accrued liability $100"),
+        ),
+        (
+            "payroll_runs",
+            "/api/ledger/payroll-runs",
+            payroll,
+            "payroll run `pr-1`",
+            (StatusCode::BAD_REQUEST, "net (99) != gross (100)"),
+        ),
+        (
+            "payroll_runs",
+            "/api/ledger/payroll-runs/synthesize",
+            synthesize,
+            "payroll run `payroll-20260415`",
+            (StatusCode::BAD_REQUEST, "no eligible employees"),
+        ),
+        (
+            "bank_settlements",
+            "/api/ledger/bank-settlements",
+            settlement,
+            "bank settlement `set-1`",
+            (StatusCode::OK, "pending"),
+        ),
+    ];
+    let rename = async |from: &str, to: &str| {
+        sqlx::query(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    };
+    let written = "SELECT (SELECT count(*) FROM tax_filings) + (SELECT count(*) FROM event_outbox) \
+                   + (SELECT count(*) FROM bank_settlements) + (SELECT count(*) FROM payroll_runs) \
+                   + (SELECT count(*) FROM financial_facts)";
+    let before = count(&db, written).await;
+
+    let mut wrong = Vec::new();
+    for (table, path, body, named, (answer, says)) in cases {
+        rename(table, "unreadable").await;
+        let (status, out) = post_signed(router(chart_state(&db)), path, body.clone()).await;
+        rename("unreadable", table).await;
+        let text = out.as_str().unwrap_or_default();
+        if status != StatusCode::INTERNAL_SERVER_ERROR
+            || !text.contains(&format!("could not read {named}"))
+            || !text.contains(table)
+        {
+            wrong.push(format!("{path} without {table}: {status} {out}"));
+        }
+
+        assert_eq!(count(&db, written).await, before, "{path}: nothing landed");
+
+        let (status, out) = post_signed(router(chart_state(&db)), path, body).await;
+        assert_eq!(status, answer, "{path}, the control: {out}");
+        assert!(out.to_string().contains(says), "{path}: {out}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // A kind that exists is the caller the old answer misled, and the
+    // same POST books once the registry reads.
+    rename("tax_kinds", "unreadable").await;
+    let (status, out) = post_signed(
+        router(chart_state(&db)),
+        "/api/ledger/tax-filings",
+        filing("sales"),
+    )
+    .await;
+    rename("unreadable", "tax_kinds").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{out}");
+    let (status, out) = post_signed(
+        router(chart_state(&db)),
+        "/api/ledger/tax-filings",
+        filing("sales"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+}
+
+// ---------------------------------------------------------------------------
+// One income definition (backlog 164f6f4c, f09d5a12)
+// ---------------------------------------------------------------------------
+
+async fn post_manual(db: &TestDb, on: (i32, u32, u32), debit: &str, credit: &str, cents: i64) {
+    seed_entry(
+        db,
+        "finance.manual.entry",
+        NaiveDate::from_ymd_opt(on.0, on.1, on.2).unwrap(),
+        &json!({"lines": [
+            {"account_code": debit, "debit_cents": cents},
+            {"account_code": credit, "credit_cents": cents},
+        ]}),
+        &format!("{on:?}-{debit}-{credit}-{cents}"),
+    )
+    .await;
+}
+
+async fn income(db: &TestDb, from: &str, to: &str) -> Value {
+    let path = format!("/api/ledger/income-statement?from={from}&to={to}");
+    let (status, body) = get(router(chart_state(db)), &path).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+/// The cash flow statement's net income, the figure beside it.
+async fn cash_flow_net(db: &TestDb, from: &str, to: &str) -> i64 {
+    let path = format!("/api/ledger/cash-flow?from={from}&to={to}");
+    let (status, body) = get(router(chart_state(db)), &path).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["net_income_cents"].as_i64().unwrap()
+}
+
+/// The amount an income-tax filing for the quarter starting `start` (its
+/// first day, and last) derives from the quarter before it.
+async fn income_tax(db: &TestDb, start: &str, end: &str) -> i64 {
+    let (status, body) = post_signed(
+        router(chart_state(db)),
+        "/api/ledger/tax-filings",
+        json!({"id": format!("tf-income-{start}"), "kind": "income",
+               "jurisdiction": "US-FEDERAL", "period_start": start, "period_end": end,
+               "due_on": end, "amount_cents": 1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["amount_cents"].as_i64().unwrap()
+}
+
+/// A chart whose codes do not follow its kinds. The cash flow statement
+/// and the income tax went by code, so each read a different company
+/// than the income statement beside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_income_figure_goes_by_kind_on_a_chart_whose_codes_do_not() {
+    use boss_ledger::chart::{AccountInput, declare_accounts};
+
+    let db = TestDb::new().await;
+    db.declare_revenue_categories_of("brewery").await;
+    let stamp = boss_core::publisher::EventStamp::new(
+        "ledger",
+        boss_core::actor::ActorId::Automation("tenant-seed".into()),
+    );
+    let chart: Vec<AccountInput> = [
+        ("8100", "revenue", "credit"),
+        ("5900", "revenue", "credit"),
+        ("4900", "expense", "debit"),
+        ("7100", "expense", "debit"),
+        ("5800", "asset", "debit"),
+        ("6800", "liability", "credit"),
+        ("4800", "equity", "credit"),
+    ]
+    .map(|(code, kind, side)| AccountInput {
+        code: code.into(),
+        name: format!("{kind} {code}"),
+        description: None,
+        kind: kind.into(),
+        normal_balance: side.into(),
+        parent: None,
+    })
+    .to_vec();
+    declare_accounts(&db.pool, &chart, &stamp).await.unwrap();
+
+    // Powers of ten apart, so a figure names the accounts it counted.
+    let on = (2026, 2, 10);
+    for (debit, credit, cents) in [
+        ("1100", "4120", 10_000_000),
+        ("1100", "8100", 1_000_000),
+        ("1100", "5900", 2_000_000),
+        ("4900", "2100", 300_000),
+        ("7100", "2100", 40_000),
+        ("5100", "2100", 5_000),
+        ("6200", "2100", 600),
+        // In and out again: a line at zero is not drawn.
+        ("6300", "2100", 50_000_000),
+        ("2100", "6300", 50_000_000),
+        // Not income, whatever their codes say.
+        ("5800", "2100", 70),
+        ("1100", "6800", 8),
+        ("1100", "4800", 9),
+    ] {
+        post_manual(&db, on, debit, credit, cents).await;
+    }
+
+    let net = 13_000_000 - 345_600;
+    let body = income(&db, "2026-01-01", "2026-03-31").await;
+    assert_eq!(body["total_revenue_cents"], 13_000_000);
+    assert_eq!(body["total_cogs_cents"], 5_000);
+    assert_eq!(body["gross_profit_cents"], 12_995_000);
+    assert_eq!(body["total_operating_expenses_cents"], 340_600);
+    assert_eq!(body["net_income_cents"], net);
+    let drawn: Vec<(&str, &str, i64)> = ["revenue", "cogs", "operating_expenses"]
+        .into_iter()
+        .flat_map(|s| body[s].as_array().unwrap().iter().map(move |l| (s, l)))
+        .map(|(s, l)| {
+            (
+                s,
+                l["account_code"].as_str().unwrap(),
+                l["amount_cents"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        drawn,
+        [
+            ("revenue", "4120", 10_000_000),
+            ("revenue", "5900", 2_000_000),
+            ("revenue", "8100", 1_000_000),
+            ("cogs", "5100", 5_000),
+            ("operating_expenses", "4900", 300_000),
+            ("operating_expenses", "6200", 600),
+            ("operating_expenses", "7100", 40_000),
+        ]
+    );
+
+    let cash_flow = cash_flow_net(&db, "2026-01-01", "2026-03-31").await;
+    let tax = income_tax(&db, "2026-04-01", "2026-06-30").await;
+    let twenty_one_percent = (net as f64 * 0.21).round() as i64;
+    assert_eq!((cash_flow, tax), (net, twenty_one_percent));
+}
+
+/// The trial balance draws the same accounts with a date as without one:
+/// every account in the chart, an account with no activity by the date
+/// at zero. The monthly close package tells its reader so ("present in
+/// the trial balance for completeness", monthlyClose.ts), and it always
+/// asks with a date.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_trial_balance_draws_every_account_on_every_date() {
+    let db = TestDb::new().await;
+    db.declare_revenue_categories_of("brewery").await;
+    post_manual(&db, (2026, 1, 31), "1000", "3000", 900).await;
+    post_manual(&db, (2026, 2, 1), "1100", "4120", 70).await;
+
+    let rows = async |query: &str| {
+        let path = format!("/api/ledger/trial-balance{query}");
+        let (status, body) = get(router(chart_state(&db)), &path).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["balanced"], true, "{query}");
+        let rows: Vec<(String, i64)> = body["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["account_code"].as_str().unwrap().to_string(),
+                    r["balance_cents"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        (rows, body["total_debits_cents"].as_i64().unwrap())
+    };
+    let (undated, total) = rows("").await;
+    assert_eq!(total, 970);
+    assert_eq!(
+        undated.len() as i64,
+        count(&db, "SELECT count(*) FROM gl_accounts").await
+    );
+
+    let cases: [(&str, &[(&str, i64)], i64); 4] = [
+        ("2025-12-31", &[], 0),
+        ("2026-01-31", &[("1000", 900), ("3000", 900)], 900),
+        (
+            "2026-02-01",
+            &[("1000", 900), ("1100", 70), ("3000", 900), ("4120", 70)],
+            970,
+        ),
+        (
+            "2027-01-01",
+            &[("1000", 900), ("1100", 70), ("3000", 900), ("4120", 70)],
+            970,
+        ),
+    ];
+    for (as_of, moved, total) in cases {
+        let (dated, debits) = rows(&format!("?as_of={as_of}")).await;
+        assert_eq!(debits, total, "{as_of}");
+        let codes =
+            |rows: &[(String, i64)]| -> Vec<String> { rows.iter().map(|r| r.0.clone()).collect() };
+        assert_eq!(codes(&dated), codes(&undated), "{as_of}");
+        let standing: Vec<(&str, i64)> = dated
+            .iter()
+            .filter(|r| r.1 != 0)
+            .map(|r| (r.0.as_str(), r.1))
+            .collect();
+        assert_eq!(standing, moved, "{as_of}");
+    }
+}
+
+/// Closing a year moves its balances to retained earnings on its last
+/// day. That is not activity: no income figure moves when a year closes,
+/// over the year, over a window spanning its end, or after a rebuild.
+/// The statement over the closed year read zero, and one spanning its
+/// end lost the whole year. The balances the close exists to move do
+/// move.
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_a_year_moves_no_income_figure() {
+    let db = TestDb::new().await;
+    db.declare_revenue_categories_of("brewery").await;
+    for (on, debit, credit, cents) in [
+        ((2026, 2, 10), "1100", "4120", 1_000_000),
+        ((2026, 2, 10), "5100", "2100", 200_000),
+        ((2026, 11, 10), "1100", "4100", 500_000),
+        ((2026, 11, 10), "6200", "2100", 100_000),
+        // Real activity on the closing date itself is still activity.
+        ((2026, 12, 31), "1100", "4100", 30_000),
+        ((2027, 1, 20), "1100", "4120", 40_000),
+        ((2027, 1, 20), "5100", "2100", 5_000),
+    ] {
+        post_manual(&db, on, debit, credit, cents).await;
+    }
+
+    // (window, revenue, cogs, operating expenses)
+    let windows = [
+        ("2026-01-01", "2026-12-31", 1_530_000, 200_000, 100_000),
+        ("2026-03-01", "2027-03-01", 570_000, 5_000, 100_000),
+        ("2026-12-31", "2026-12-31", 30_000, 0, 0),
+        ("2026-01-01", "2026-06-30", 1_000_000, 200_000, 0),
+        ("2027-01-01", "2027-12-31", 40_000, 5_000, 0),
+    ];
+    let as_the_books_stand = async |when: &str| {
+        for (from, to, revenue, cogs, opex) in windows {
+            let body = income(&db, from, to).await;
+            assert_eq!(
+                (
+                    body["total_revenue_cents"].as_i64(),
+                    body["total_cogs_cents"].as_i64(),
+                    body["total_operating_expenses_cents"].as_i64(),
+                    body["net_income_cents"].as_i64(),
+                    cash_flow_net(&db, from, to).await,
+                ),
+                (
+                    Some(revenue),
+                    Some(cogs),
+                    Some(opex),
+                    Some(revenue - cogs - opex),
+                    revenue - cogs - opex,
+                ),
+                "{when}, {from} to {to}: {body}"
+            );
+        }
+    };
+    as_the_books_stand("before the close").await;
+
+    let (status, year) = post_signed(
+        router(chart_state(&db)),
+        "/api/ledger/periods",
+        json!({"year": 2026}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{year}");
+    let path = format!("/api/ledger/periods/{}/close", year["id"].as_str().unwrap());
+    let (status, body) = post_as_operator(router(chart_state(&db)), &path, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["net_income_cents"], 1_230_000);
+
+    as_the_books_stand("after the close").await;
+
+    // The close did what it is for, and the balance statements show it.
+    let balances = async |when: &str| {
+        let (_, tb) = get(
+            router(chart_state(&db)),
+            "/api/ledger/trial-balance?as_of=2026-12-31",
+        )
+        .await;
+        let standing: Vec<(&str, i64)> = tb["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["account_code"].as_str().unwrap(),
+                    r["balance_cents"].as_i64().unwrap(),
+                )
+            })
+            .filter(|r| r.1 != 0)
+            .collect();
+        assert_eq!(
+            standing,
+            [("1100", 1_530_000), ("2100", 300_000), ("3000", 1_230_000)],
+            "{when}"
+        );
+        let (_, bs) = get(
+            router(chart_state(&db)),
+            "/api/ledger/balance-sheet?as_of=2026-12-31",
+        )
+        .await;
+        assert_eq!(bs["total_equity_cents"], 1_230_000, "{when}");
+        assert_eq!(bs["balanced"], true, "{when}");
+    };
+    balances("after the close").await;
+
+    // A rebuild with the year still locked leaves the closing entry where
+    // it is, and one with the year reopened posts it again.
+    boss_ledger::rebuild(&db.pool).await.unwrap();
+    as_the_books_stand("rebuilt").await;
+    balances("rebuilt").await;
+    let reopened = sqlx::query("UPDATE gl_periods SET status = 'open' WHERE kind = 'year'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(reopened.rows_affected(), 1);
+    boss_ledger::rebuild(&db.pool).await.unwrap();
+    as_the_books_stand("rebuilt with the year reopened").await;
+    balances("rebuilt with the year reopened").await;
+
+    // 21% of the quarter before: 35,000 of 2027, and the 430,000 of the
+    // quarter whose last day the close posts on. In that order, because
+    // a filing accrues an expense of the quarter it is for.
+    assert_eq!(
+        income_tax(&db, "2027-04-01", "2027-06-30").await,
+        7_350,
+        "the quarter after the close"
+    );
+    assert_eq!(
+        income_tax(&db, "2027-01-01", "2027-03-31").await,
+        90_300,
+        "the quarter the close ends"
+    );
+}
+
+/// A superseded fact drops its entries at once and leaves the daily
+/// rollup as it was until the next rebuild. A filing's amount is never
+/// recomputed, so it goes by the entries.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_income_tax_filing_leaves_a_superseded_fact_out_at_once() {
+    let db = TestDb::new().await;
+    db.declare_revenue_categories_of("brewery").await;
+    post_manual(&db, (2026, 2, 10), "1100", "4120", 1_000_000).await;
+    post_manual(&db, (2026, 2, 11), "1100", "4120", 500_000).await;
+    // The quarter's first day is in it; the days either side are not.
+    post_manual(&db, (2026, 1, 1), "1100", "4120", 100_000).await;
+    post_manual(&db, (2025, 12, 31), "1100", "4120", 9_000_000).await;
+    post_manual(&db, (2026, 4, 1), "1100", "4120", 7_000_000).await;
+
+    let mut tx = db.pool.begin().await.unwrap();
+    let outcome = boss_ledger::apply_supersede_in_tx(
+        &mut tx,
+        &boss_ledger::SupersedeRequest {
+            kind: "finance.manual.entry".into(),
+            source_table: Some("invoices".into()),
+            source_id: Some("(2026, 2, 11)-1100-4120-500000".into()),
+            reason: "entered twice".into(),
+            superseded_by: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            boss_ledger::SupersedeOutcome::Applied {
+                entries_dropped: 1,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    tx.commit().await.unwrap();
+
+    assert_eq!(income_tax(&db, "2026-04-01", "2026-06-30").await, 231_000);
 }

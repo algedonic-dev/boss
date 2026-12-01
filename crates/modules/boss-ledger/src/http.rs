@@ -33,6 +33,7 @@ mod bank_settlements;
 mod bills;
 mod entries;
 mod facts;
+mod income;
 mod keg_deposits;
 mod payroll;
 mod periods;
@@ -538,6 +539,17 @@ fn ledger_err(e: crate::error::LedgerError) -> Response {
 
 fn storage_err(e: sqlx::Error) -> Response {
     (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+}
+
+/// A lookup a write turns on that failed. It is never the "no" it would
+/// have answered (not there yet, not registered, not too large), so the
+/// door stops here and names what it could not read (backlog ef745735).
+fn unread(what: &str, e: impl std::fmt::Display) -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!("could not read {what}: {e}"),
+    )
+        .into_response()
 }
 
 #[cfg(test)]

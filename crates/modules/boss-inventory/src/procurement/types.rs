@@ -82,13 +82,13 @@ pub struct VendorInteraction {
     pub created_at: DateTime<Utc>,
 }
 
+/// The author is not in it: an interaction is its signer's (`signer`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewVendorInteraction {
     pub id: String,
     pub vendor_id: String,
     #[serde(default)]
     pub vendor_contact_id: Option<String>,
-    pub actor_id: String,
     pub kind: String,
     pub body: String,
     #[serde(default)]

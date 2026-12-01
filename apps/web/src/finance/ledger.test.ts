@@ -2,8 +2,10 @@ import { afterEach, describe, it, expect } from 'bun:test';
 import {
   ENTRIES_PER_ACCOUNT_CAP,
   headlineText,
+  loadAccounts,
   loadEntriesForAccount,
   loadHeadline,
+  loadIncomeStatement,
   loadPeriods,
 } from './ledger';
 import { trailingYear } from './window';
@@ -65,6 +67,16 @@ describe('loadPeriods', () => {
     stubFetch(async () => new Response('[]', { status: 200 }));
     const res = await loadPeriods();
     expect(res.read).toEqual({ kind: 'ok' });
+    expect(res.periods).toEqual([]);
+  });
+
+  it('a 200 that is not the list is a failed read naming the field, not rows', async () => {
+    stubFetch(async () => new Response(JSON.stringify([{ ...PERIOD, total_debits: null }]), { status: 200 }));
+    const res = await loadPeriods();
+    expect(res.read).toEqual({
+      kind: 'failed',
+      error: expect.stringContaining('/api/ledger/periods: the answer is not a list of periods (0.total_debits: '),
+    });
     expect(res.periods).toEqual([]);
   });
 
@@ -173,5 +185,35 @@ describe('loadEntriesForAccount', () => {
     expect(res.read).toEqual({ kind: 'ok' });
     expect(res.data.length).toBe(ENTRIES_PER_ACCOUNT_CAP);
     expect(res.capped).toBe(true);
+  });
+});
+
+// Until backlog 5dbf54fa a statement read handed any 2xx body back as the
+// type it was asked for, and the accounts read folded a failure into [] —
+// an account picker with nothing in it.
+describe('the statement reads', () => {
+  it('answer null for a refusal, as every tab draws', async () => {
+    stubFetch(async () => new Response('ledger down', { status: 503 }));
+    expect(await loadIncomeStatement(null, null)).toBeNull();
+  });
+
+  it('keep why a read never answered', async () => {
+    stubFetch(async () => {
+      throw new Error('connection refused');
+    });
+    expect(await loadIncomeStatement(null, null)).toEqual({ kind: 'failed', error: 'connection refused' });
+  });
+
+  it('are failed by a 200 that is not the statement, naming the read and the field', async () => {
+    stubFetch(async () => new Response('{"from":"2026-01-01","to":null}', { status: 200 }));
+    expect(await loadIncomeStatement('2026-01-01', null)).toEqual({
+      kind: 'failed',
+      error: expect.stringContaining('/api/ledger/income-statement?from=2026-01-01: the answer is not an income statement (to: '),
+    });
+  });
+
+  it('the accounts read is failed, never an empty chart', async () => {
+    stubFetch(async () => new Response('ledger down', { status: 503 }));
+    expect(await loadAccounts()).toEqual({ read: { kind: 'failed', error: 'HTTP 503: ledger down' }, accounts: [] });
   });
 });

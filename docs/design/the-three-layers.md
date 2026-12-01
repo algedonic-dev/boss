@@ -30,10 +30,12 @@ It knows:
   protocol set at creation, and a payload. Packets do not mutate into
   other packets; crossing fabrics is **translation**, a new packet
   admitted with a `translated_from` edge.
-- **Stations** — data-defined priority queues that route or hold
-  packets until there is bandwidth or capability to handle them. The
-  network's nodes. Actor, group, constraint, and batch stations are
-  all the same row shape.
+- **Stations** — the network's nodes: where an executor works a step.
+  A station is defined by its allocation, the pools it holds drawn from
+  the station above it
+  ([factory-taxonomy-v2.md](factory-taxonomy-v2.md) §4). Every one has
+  an admission priority queue, which holds packets until there is
+  bandwidth or capability to handle them. All are the same row shape.
 - **Routes** — motion between stations. Edges in the map.
 - **The log** — every state change, immutably. Projections are pure
   functions of it; the substrate's memory *is* the log.
@@ -68,7 +70,7 @@ leaked into the substrate, and that leak is the defect to hunt.
 Humans and registered agents are the CPUs. Nothing moves without an
 actor claiming a step and doing it. Actors have:
 
-- **Stations** — a personal queue, the same row shape as every other.
+- **Stations** — a personal station, the same row shape as every other.
 - **Capability** — skills and authority, enforced at the claim.
 - **Bandwidth** — finite, which is why queues hold rather than drop.
 - **Identity that includes what they are** — `[agent-mode]:[model]`

@@ -295,6 +295,47 @@ fn a_declared_skip_whose_objects_are_present_counts_them_present() {
     );
 }
 
+/// Backlog 5674bad2: a policy the converge held back is absent because the
+/// converge left it out, and the run fails naming it at its own last stage.
+#[test]
+fn an_object_the_converge_held_back_is_counted_apart_from_a_miss() {
+    let held = "Service/boss/boss-gateway";
+    let without = |gone: &[&str]| -> Vec<String> {
+        Case::all_objects()
+            .into_iter()
+            .filter(|o| !gone.contains(&o.as_str()))
+            .collect()
+    };
+    let c = Case::new("held-back");
+    c.present(&without(&["Service/boss-gateway/boss"]));
+    let (rc, out, err) = c.run_check(&[("BOSS_POLICIES_HELD", held)]);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert_eq!(
+        summary_line(&out),
+        "check-manifests-applied: 8 present, 0 missing, 0 skipped, 1 held back, 0 drifted, 0 unreadable (of 9)"
+    );
+    assert!(
+        out.contains("skip    Service/boss-gateway (ns boss) — held back by the converge"),
+        "{out}"
+    );
+    // The same kind and name in another namespace was not held back.
+    c.present(&without(&[
+        "Service/boss-gateway/boss",
+        "Service/boss-gateway/boss-playground",
+    ]));
+    let (rc, out, err) = c.run_check(&[("BOSS_POLICIES_HELD", held)]);
+    assert_eq!(rc, 1, "{out}\n{err}");
+    assert!(
+        err.contains("MISSING Service/boss-gateway (ns boss-playground)"),
+        "{err}"
+    );
+    // What is there is verified, and a name held back excuses no failed read.
+    c.present(&Case::all_objects());
+    c.existence_read_fails("Service/boss-gateway/boss", "timeout");
+    let (rc, out, err) = c.run_check(&[("BOSS_POLICIES_HELD", held)]);
+    assert_eq!(rc, 2, "{out}\n{err}");
+}
+
 // --- backlog 7c023eaf: a failed EXISTENCE read is unreadable ------------
 //
 // Review 6b7032f5, N1. Until this car an existence read that failed for

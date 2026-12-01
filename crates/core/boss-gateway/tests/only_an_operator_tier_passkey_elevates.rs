@@ -303,7 +303,10 @@ async fn the_owners_operator_tier_key_elevates_his_session() {
         .map(|(_, v)| v)
         .unwrap();
     let back = Session::decode(value, KEY).unwrap();
-    assert_eq!(back.access_tier(), "operator");
+    assert_eq!(
+        back.access_tier(boss_core::presence::now_epoch()),
+        "operator"
+    );
     assert!(back.elevated_at().is_some());
     let recorded = elevated_events(&events);
     assert_eq!(recorded.len(), 1, "{recorded:?}");
@@ -550,7 +553,8 @@ display_name="Fixture app"
             .find_map(|p| p.strip_prefix("boss_session="))
             .unwrap();
         let elevated = Session::decode(elevated_value, KEY).unwrap();
-        assert_eq!(elevated.access_tier(), "operator");
+        let now = boss_core::presence::now_epoch();
+        assert_eq!(elevated.access_tier(now), "operator");
         let handoff = if scenario == "other-handoff" {
             native_pending(&r).await
         } else {
@@ -594,7 +598,7 @@ display_name="Fixture app"
         let result = native_body(redeemed).await;
         let native = Session::decode(result["session"].as_str().unwrap(), KEY).unwrap();
         assert_eq!(native.native_client(), Some("fixture"));
-        assert_eq!(native.user_json(), elevated.user_json());
+        assert_eq!(native.user_json(now), elevated.user_json(now));
         assert_eq!(native.expiry, elevated.expiry);
         assert_eq!(native.elevated_at(), elevated.elevated_at());
         // The returned session uses the existing current session key.

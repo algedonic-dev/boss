@@ -42,6 +42,13 @@ pub const ACCOUNT_KINDS: [&str; 5] = ["asset", "liability", "equity", "revenue",
 /// `gl_accounts.normal_side`'s CHECK constraint.
 pub const NORMAL_BALANCES: [&str; 2] = ["debit", "credit"];
 
+/// The code of a statement line no account backs — the balance sheet's
+/// unclosed net income. It is empty because [`validate`] refuses an empty
+/// code to every account, and that door is the only writer of a code a
+/// tenant chooses: a code that reads like one is a code some chart may
+/// declare, as `3100` was (backlog b3b70d59).
+pub const NO_ACCOUNT_CODE: &str = "";
+
 /// One row in a `POST /api/ledger/accounts/batch` body and one
 /// `[[account]]` row in `seeds/chart_of_accounts.toml`. The table's
 /// authorable columns and nothing else — `is_active` / `created_at` /
@@ -520,6 +527,17 @@ normal_balance = "credit"
             ]),
             Ok(())
         );
+    }
+
+    #[test]
+    fn no_chart_may_declare_the_code_of_a_line_no_account_backs() {
+        for kind in ACCOUNT_KINDS {
+            for side in NORMAL_BALANCES {
+                let err =
+                    validate(&[row(NO_ACCOUNT_CODE, "Net income", kind, side, None)]).unwrap_err();
+                assert!(err.contains("code is empty"), "{kind}/{side}: {err}");
+            }
+        }
     }
 
     #[test]

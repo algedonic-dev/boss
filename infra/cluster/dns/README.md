@@ -13,8 +13,9 @@ token, the only credential that can read the zone or the account. It
 records one verdict per record and per application on the packet's
 `observe` step, raises or refreshes the estate alarm `dns_drift:algedonic.dev`
 on any DRIFT or ABSENT, and writes exactly two kinds of thing: an
-ABSENT declared Access application (created with its declared policies,
-read back before it is judged) and a zone record declaring
+ABSENT declared Access application whose `posture` is closed (created
+with its declared policies, never a bypass, and read back before it is
+judged) and a zone record declaring
 `interlock = "access"`, once the application for that name reads
 present with an allow policy — or `interlock = "tunnel"`, once the
 latest cluster converge packet's `tunnel_ingress` line routes the name
@@ -90,7 +91,10 @@ the flip, and it will do this, in this order, on one packet:
    re-enrol them at the new origin. Local break-glass auth is
    unaffected.
 
-What the observer never does: correct a DRIFT application (it is
-corrected from the read), write a record without an interlock (the
+What the observer never does: open or close an application (design
+8b43be21 A6, backlog bf4aad3a — no bypass policy is created for any
+application, and nothing at all for one declared `posture = "open"`;
+both acts are David's, in the dashboard), correct a DRIFT application
+(it is corrected from the read), write a record without an interlock (the
 tunnel rotation owns `playground.`'s CNAME), or judge the zone before
 the account has been read.

@@ -82,7 +82,7 @@ pub(super) async fn record_step_write_refusals<
         .and_then(|v| v.to_str().ok())
         .and_then(|s| serde_json::from_str::<User>(s).ok())
         .map(|u| u.id)
-        .unwrap_or_else(|| "anonymous".to_string());
+        .unwrap_or_else(|| User::ANONYMOUS_ID.to_string());
 
     let res = next.run(req).await;
     if res.extensions().get::<NoPersistedRefusal>().is_some() {

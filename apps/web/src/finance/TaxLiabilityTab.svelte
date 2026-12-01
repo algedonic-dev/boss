@@ -12,19 +12,22 @@
   import {
     formatUsd,
     loadTaxLiability,
+    whyFailed,
     type TaxFiling,
     type TaxLiabilityRow,
     type TaxLiabilitySummary,
   } from './ledger';
 
-  const FILING_KIND_LABEL: Record<TaxFiling['kind'], string> = {
+  const FILING_KIND_LABEL: Readonly<Record<string, string>> = {
     sales: 'Sales tax',
     income: 'Income tax (estimated)',
     payroll_941: 'Payroll (Form 941)',
     payroll_940: 'Payroll (Form 940)',
   };
+  const filingKind = (f: TaxFiling): string => FILING_KIND_LABEL[f.kind] ?? f.kind;
 
   let data = $state<TaxLiabilitySummary | null>(null);
+  let failure = $state('');
   let loading = $state(true);
 
   $effect(() => {
@@ -33,7 +36,8 @@
     (async () => {
       const d = await loadTaxLiability();
       if (!cancelled) {
-        data = d;
+        data = d?.kind === 'ready' ? d.data : null;
+        failure = whyFailed(d);
         loading = false;
       }
     })();
@@ -56,7 +60,7 @@
 {#if loading && !data}
   <p class="empty">Loading tax liability…</p>
 {:else if !data}
-  <p class="empty load-failed" role="alert">Tax liability unavailable.</p>
+  <p class="empty load-failed" role="alert">Tax liability unavailable. {failure}</p>
 {:else}
   {@const d = data}
   {@const totalLiabilityCents = d.liabilities.reduce((s, r) => s + r.balance_cents, 0)}
@@ -110,7 +114,7 @@
         </table>
         {#if d.next_due}
           <p class="empty" style="font-size:12px; margin-top:8px">
-            <strong>Next due:</strong> {FILING_KIND_LABEL[d.next_due.kind]}
+            <strong>Next due:</strong> {filingKind(d.next_due)}
             · {d.next_due.jurisdiction}
             · {formatUsd(d.next_due.amount_cents)}
             by {d.next_due.due_on}
@@ -139,7 +143,7 @@
               {#each sortedFilings as f (f.id)}
                 <tr>
                   <td class="mono">{f.id}</td>
-                  <td>{FILING_KIND_LABEL[f.kind]}</td>
+                  <td>{filingKind(f)}</td>
                   <td>{f.jurisdiction}</td>
                   <td>{f.period_start} → {f.period_end}</td>
                   <td>{f.due_on}</td>

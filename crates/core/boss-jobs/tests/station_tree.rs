@@ -108,6 +108,10 @@ const DECIDED_OWNERS: [(&str, &[&str]); 4] = [
             "page-audit",
             "doc-flatten",
             "browser-renderer-observation",
+            // Not placed by c0ae096f, which predates it: the packet a
+            // nonauthor's qualification of a landed car runs on (design
+            // 4943a537) belongs to the line the car came off.
+            "car-qualification",
             // Not placed by c0ae096f, which predates it: the owner's
             // passkey approval of an automation row's read tier (backlog
             // fdc9901d, design 308ccde1 Q1) guards the automation
@@ -678,7 +682,7 @@ const ENGINEERING_PLACED: [(&str, &str, Placed); 26] = [
 /// leaves this list in the car that places it: the pin refuses an entry
 /// whose step has since been placed, so the list cannot outlive its
 /// reason.
-const ENGINEERING_UNPLACED: [(&str, &str, &str); 58] = [
+const ENGINEERING_UNPLACED: [(&str, &str, &str); 59] = [
     ("pr-train", "deployed", PR_TRAIN_PAST_THE_IMAGE),
     ("pr-train", "converged", PR_TRAIN_PAST_THE_IMAGE),
     (
@@ -690,6 +694,11 @@ const ENGINEERING_UNPLACED: [(&str, &str, &str); 58] = [
         "browser-renderer-observation",
         "qualify",
         "an independent qualification of attended evidence; the review stage queues car reviews, not this",
+    ),
+    (
+        "car-qualification",
+        "qualify",
+        "a nonauthor's qualification of a landed car, opened and taken by `boss dispatch --qualify`; the review stages queue car reviews and the probe shed's bay is the shed's own, so it waits at neither",
     ),
     ("correct-the-record", "evidence", CORRECTS_ANY_RECORD),
     ("correct-the-record", "review", CORRECTS_ANY_RECORD),
@@ -2024,6 +2033,12 @@ fn user_header() -> String {
 /// The tree read's app, with the automation rows the bundle declares —
 /// or, given `None`, with no agents registry at all.
 async fn tree_app_with(agents: Option<Arc<dyn boss_jobs::agents::AgentsRegistry>>) -> axum::Router {
+    tree_app_and_jobs(agents).await.0
+}
+
+async fn tree_app_and_jobs(
+    agents: Option<Arc<dyn boss_jobs::agents::AgentsRegistry>>,
+) -> (axum::Router, Arc<InMemoryJobs>) {
     let registry = Arc::new(InMemoryStations::new());
     for row in stations() {
         registry.seed(row).expect("seed a station");
@@ -2055,14 +2070,14 @@ async fn tree_app_with(agents: Option<Arc<dyn boss_jobs::agents::AgentsRegistry>
         stations: Some(registry as Arc<dyn StationRegistry>),
         agents,
         ..JobsApiState::minimal(
-            jobs,
+            jobs.clone(),
             bus,
             DomainPublisher::new(bus_dyn, "jobs"),
             policy,
             Arc::new(boss_clock_client::WallClockClient),
         )
     };
-    router(state)
+    (router(state), jobs)
 }
 
 async fn tree_app() -> axum::Router {
@@ -2352,6 +2367,101 @@ async fn the_station_reads_carry_each_placement_and_omit_a_missing_one() {
         .find(|r| r["station"]["name"] == "gates")
         .expect("gates under engineering");
     assert_eq!(placed["station"]["placement"], gates);
+}
+
+/// Backlog 277df300: the feed limit and the feeds are served on the flat
+/// list and on the tree read alike, as the rows declare them, and a row that
+/// declares neither carries neither key.
+#[tokio::test]
+async fn the_station_reads_carry_the_feed_limit_and_the_feeds() {
+    let app = tree_app().await;
+    let (status, list) = get(&app, "/api/stations").await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let (status, tree) = get(&app, "/api/stations?under=engineering").await;
+    assert_eq!(status, StatusCode::OK, "{tree}");
+    let listed = |name: &str| {
+        let rows = list["data"].as_array().unwrap();
+        rows.iter().find(|r| r["name"] == name).unwrap().clone()
+    };
+    let placed = |name: &str| {
+        let rows = tree["data"].as_array().unwrap();
+        let row = rows.iter().find(|r| r["station"]["name"] == name).unwrap();
+        row["station"].clone()
+    };
+    for (gates, build, dock) in [
+        (listed("gates"), listed("build"), listed("loading-dock")),
+        (placed("gates"), placed("build"), placed("loading-dock")),
+    ] {
+        assert_eq!(gates["feed_limit"], serde_json::json!(6));
+        assert_eq!(build["feeds"], serde_json::json!(["gates"]));
+        for (row, key) in [
+            (&gates, "feeds"),
+            (&build, "feed_limit"),
+            (&dock, "feed_limit"),
+            (&dock, "feeds"),
+        ] {
+            assert!(row.get(key).is_none(), "{key}: {row}");
+        }
+    }
+}
+
+/// Backlog f8ae2894: on the platform's own rows the load serves the gates'
+/// feed, one under the limit OPEN and at it FULL, its depth the row's own.
+#[tokio::test]
+async fn the_load_serves_the_gates_feed_and_no_other_rows() {
+    let (app, jobs) = tree_app_and_jobs(None).await;
+    for n in 0..=7_u64 {
+        if n > 0 {
+            jobs.create_job(&open_job("gate-run"))
+                .await
+                .expect("a gate-run");
+        }
+        let (status, body) = get(&app, "/api/stations/load").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for row in body["data"].as_array().unwrap() {
+            let feed = &row["feed"];
+            if row["station"] != "gates" {
+                assert!(feed.is_null(), "{row}");
+                continue;
+            }
+            assert_eq!((&row["depth"], &feed["depth"]), (&n.into(), &n.into()));
+            assert_eq!(
+                (&feed["limit"], &feed["count"], &feed["fed_by"]),
+                (&6.into(), &n.into(), &serde_json::json!(["build"])),
+                "{feed}"
+            );
+            assert_eq!(feed["room"], 6_u64.saturating_sub(n), "{feed}");
+            assert_eq!(feed["may_start"], n < 6, "{feed}");
+        }
+    }
+}
+
+/// The runs are read BEFORE the packets, so a run handed to its gate
+/// between the two reads is counted at both and never at neither. Here the
+/// run's steps answer once: were the packets read first, this would be a
+/// 200 whose feed was read last.
+#[tokio::test]
+async fn the_feeds_runs_are_read_before_the_packets() {
+    let (app, jobs) = tree_app_and_jobs(None).await;
+    let run = open_job("agent-run");
+    jobs.create_job(&run).await.expect("a run");
+    jobs.fail_steps_read_after(&run.id, 1);
+    let (status, _) = get(&app, "/api/stations/load").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(jobs.steps_reads(&run.id), 2);
+}
+
+fn open_job(kind: &str) -> boss_core::job::Job {
+    let mut job = boss_core::job::Job::new(
+        kind,
+        boss_core::job::Subject::new("custom", "bosspipeline"),
+        kind,
+        "emp-david",
+        boss_core::job::Priority::Standard,
+        at(0).date_naive(),
+    );
+    job.status = boss_core::job::JobStatus::Open;
+    job
 }
 
 #[test]

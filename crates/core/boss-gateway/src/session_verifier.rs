@@ -57,7 +57,7 @@ async fn verify(
             Json(GatewaySessionClaims {
                 policy_id: session.policy_id().into(),
                 role: session.effective_role().into(),
-                access_tier: session.access_tier().into(),
+                access_tier: session.access_tier(at).into(),
                 department: session.department.clone(),
                 territory_account_ids: session.territory_account_ids.clone(),
                 direct_report_ids: session.direct_report_ids.clone(),

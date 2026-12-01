@@ -5,9 +5,10 @@ The legacy summaries use the pod and owning Job names that node-pods renders.
 Their sample mean is unweighted, p95 uses nearest rank, and the working-set
 maximum is the largest sampled value. Typed points keep the Pod UID and each
 metric's original source time and units. Optional retained agent-run packets
-correlate typed points to their recorded worker identity. An offline match
+correlate typed points to their recorded worker identity and report the
+observed CPU and memory intervals separately per worker. An offline match
 does not authenticate the artifacts or establish workload phase, worker
-lifetime, cadence or a cgroup peak.
+lifetime, sampling cadence or a cgroup peak.
 """
 
 import argparse
@@ -38,6 +39,7 @@ POD_UID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 WORKER_JOB = re.compile(r"dev-build-[a-f0-9]{16}")
 SOURCE_HEAD = re.compile(r"[a-f0-9]{40}")
 SOURCE_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z", re.ASCII)
+POINT_METRICS = {"cpu": "usageNanoCores", "memory": "workingSetBytes"}
 
 
 def read_bounded_json(path, kind, **options):
@@ -157,6 +159,7 @@ def read_worker_run(path):
         raise ValueError("expected a retained native agent-run packet")
     run = retained_uuid(packet["id"])
     session = packet["metadata"]["worker_session"]
+    profile = packet["metadata"].get("profile")
     native = session["native"]
     job = session["session"]
     if (
@@ -175,6 +178,29 @@ def read_worker_run(path):
         "run": run, "session": job, "job_uid": retained_uuid(native["job_uid"]),
         "pod_uid": retained_uuid(native["pod_uid"]),
         "node": session["node"], "pod": native["pod"],
+        "profile": profile if profile in ("builder", "reviewer") else "unknown",
+    }
+
+
+def source_nanoseconds(stamp):
+    whole = datetime.fromisoformat(stamp[:19])
+    seconds = whole.toordinal() * 86_400 + whole.hour * 3_600 + whole.minute * 60 + whole.second
+    fraction = stamp[19:-1].removeprefix(".").ljust(9, "0")
+    return seconds * 1_000_000_000 + int(fraction)
+
+
+def typed_metric_coverage(observations):
+    # Repeated snapshots can carry the same native point. Disagreement
+    # at one source time leaves that time unqualified for this metric.
+    times = sorted(stamp for stamp, values in observations.items() if len(values) == 1)
+    return {
+        "source_times": len(times),
+        "conflicting_times": len(observations) - len(times),
+        "observed_span_seconds": (times[-1] - times[0]) / 1_000_000_000 if times else None,
+        "largest_interval_seconds": max(
+            ((after - before) / 1_000_000_000 for before, after in zip(times, times[1:])),
+            default=None,
+        ),
     }
 
 
@@ -195,6 +221,7 @@ def correlate_worker_runs(pod_records, paths):
     # An unread packet can hide a second claim to a Pod UID. Leave all
     # matches unqualified until the complete supplied set can be read.
     points = []
+    observations = {}
     for record in pod_records:
         for sample in record["samples"]:
             uid = sample["uid"]
@@ -212,8 +239,23 @@ def correlate_worker_runs(pod_records, paths):
             else:
                 point["status"] = "matched"
                 point.update((field, binding[field]) for field in fields)
+                if uid not in observations:
+                    observations[uid] = {metric: defaultdict(set) for metric in POINT_METRICS}
+                for metric, field in POINT_METRICS.items():
+                    sample_metric = sample[metric]
+                    stamp = source_nanoseconds(sample_metric["time"])
+                    observations[uid][metric][stamp].add(sample_metric[field])
             points.append(point)
-    return {"points": points, "unread_inputs": unread}
+    coverage = [
+        {
+            "pod_uid": uid,
+            "run": by_uid[uid][0]["run"],
+            "profile": by_uid[uid][0]["profile"],
+            **{metric: typed_metric_coverage(series) for metric, series in metrics.items()},
+        }
+        for uid, metrics in sorted(observations.items())
+    ]
+    return {"points": points, "unread_inputs": unread, "coverage": coverage}
 
 
 def read_snapshot(lines, node):

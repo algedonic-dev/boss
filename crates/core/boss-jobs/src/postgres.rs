@@ -558,6 +558,7 @@ struct AssignmentRowSql {
     /// through the same reader the yard uses rather than failing the
     /// row on a cast.
     red_trains: Option<serde_json::Value>,
+    company_outcome: Option<serde_json::Value>,
     recovery_metadata: serde_json::Value,
     block_metadata: serde_json::Value,
 }
@@ -1218,7 +1219,10 @@ async fn all_steps_locked(
     rows.into_iter().map(|row| row_to_step(row.step)).collect()
 }
 
-/// Judge the alarm, car and original review inside the retirement writer's
+const CHANGES_WATCH_FILER: &str =
+    "automation:rule:a-changes-held-car-is-returned-and-alarmed-until-repaired";
+
+/// Judge the repair watch's alarm, car and original review inside the retirement writer's
 /// transaction. `None` leaves an ineligible or unreadable alarm open.
 /// Eligibility supplies evidence only. The writer must still validate its
 /// authority and the alarm's permitted transition in the same transaction.
@@ -1255,7 +1259,11 @@ pub async fn lock_stale_changes_alarm_in_tx(
     ) else {
         return Ok(None);
     };
+    // The create door stamps the filer once. The human owner receives the
+    // alarm, and the remaining alarm metadata alone does not identify its
+    // raiser. Read that admission stamp while still holding the alarm row.
     if alarm.kind != "backlog-item"
+        || alarm.metadata[crate::opened_by::OPENED_BY_KEY].as_str() != Some(CHANGES_WATCH_FILER)
         || car.kind != "ship-a-change"
         || review.kind != "agent-run"
         || alarm.partition != car.partition
@@ -1475,6 +1483,51 @@ fn flow_cells(
 
 #[async_trait]
 impl JobsRepository for PgJobs {
+    async fn operating_rule_lineage(
+        &self,
+        name: &str,
+        before: Option<i32>,
+    ) -> Result<crate::rule_lineage::OperatingRuleLineage, JobsError> {
+        use crate::rule_lineage::{OperatingRule, OperatingRuleLineage, OperatingRuleVersion};
+        use sqlx::types::Json;
+
+        const PAGE_SIZE: usize = 50;
+        // The two reads share one statement snapshot, so a publication
+        // cannot make the active value disagree with the lineage page.
+        let (active, Json(mut versions)) =
+            sqlx::query_as::<_, (Option<Json<OperatingRule>>, Json<Vec<OperatingRuleVersion>>)>(
+                "SELECT
+                (SELECT to_jsonb(rule)
+                   FROM (SELECT name, version, reader, kind, owner_station, value, why
+                           FROM operating_rules WHERE name = $1 AND status = 'active') AS rule),
+                COALESCE(
+                    (SELECT jsonb_agg(to_jsonb(page) ORDER BY page.version DESC)
+                       FROM (SELECT version, status
+                               FROM operating_rules
+                              WHERE name = $1 AND ($2::int IS NULL OR version < $2)
+                              ORDER BY version DESC LIMIT $3) AS page),
+                    '[]'::jsonb
+                )",
+            )
+            .bind(name)
+            .bind(before)
+            .bind((PAGE_SIZE + 1) as i64)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|error| JobsError::Storage(error.to_string()))?;
+        let next_before = if versions.len() > PAGE_SIZE {
+            versions.truncate(PAGE_SIZE);
+            versions.last().map(|row| row.version)
+        } else {
+            None
+        };
+        Ok(OperatingRuleLineage {
+            active: active.map(|Json(rule)| rule),
+            versions,
+            next_before,
+        })
+    }
+
     async fn resource_occupancy(
         &self,
         station: Option<&str>,
@@ -2251,6 +2304,86 @@ impl JobsRepository for PgJobs {
             .await
             .map_err(|e| JobsError::Storage(e.to_string()))?;
         Ok(job)
+    }
+
+    async fn externalise_job_evidence_at(
+        &self,
+        id: &JobId,
+        prepared: &std::collections::BTreeMap<String, serde_json::Value>,
+        stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<crate::externalise::Externalised, JobsError> {
+        let storage = |e: sqlx::Error| JobsError::Storage(e.to_string());
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        // The row is read under its lock and the lock holds to the
+        // UPDATE, so the values the references are judged against are the
+        // values this write replaces.
+        let row = sqlx::query_as::<_, JobRow>(
+            "SELECT id, kind, workflow_version, subject_kind, subject_id, title, owner_id, status, priority, opened_on, opened_at, due_on, closed_on, metadata, tags, partition FROM jobs WHERE id = $1 FOR UPDATE",
+        )
+        .bind(*id.inner().as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage)?;
+        let Some(row) = row else {
+            return Err(JobsError::NotFound(*id));
+        };
+        let current = row_to_job(row);
+        let protocol: Option<(serde_json::Value, serde_json::Value)> = sqlx::query_as(
+            "SELECT metadata_schema, steps FROM workflows WHERE kind=$1 AND version=$2 AND status IN ('active','retired')",
+        )
+        .bind(&current.kind)
+        .bind(current.workflow_version)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage)?;
+        let protocol = protocol.map(|(schema, steps)| crate::externalise::PinnedProtocol {
+            schema,
+            steps: steps.to_string(),
+        });
+        let Some(write) =
+            crate::externalise::prepare_for_door(protocol.as_ref(), &current, prepared, stamp)
+                .map_err(|refusal| JobsError::Externalisation(Box::new(refusal)))?
+        else {
+            return Ok(crate::externalise::Externalised {
+                job: current,
+                moved: Vec::new(),
+            });
+        };
+        let moved = crate::externalise::moved_keys(&write.event.payload)
+            .map_err(|e| JobsError::Storage(e.to_string()))?;
+        // Only the moved keys are written: the merge lands on the row as
+        // it stands, so no other key can be put back to a copy of it.
+        let swapped: serde_json::Map<String, serde_json::Value> = moved
+            .iter()
+            .filter_map(|key| prepared.get_key_value(key))
+            .map(|(key, reference)| (key.clone(), reference.clone()))
+            .collect();
+        let row = sqlx::query_as::<_, JobRow>(
+            r#"
+            UPDATE jobs SET metadata = metadata || $2::jsonb, updated_at = $3
+            WHERE id = $1
+            RETURNING id, kind, workflow_version, subject_kind, subject_id, title, owner_id,
+                      status, priority, opened_on, opened_at, due_on, closed_on, metadata, tags, partition
+            "#,
+        )
+        .bind(*id.inner().as_uuid())
+        .bind(serde_json::Value::Object(swapped))
+        .bind(stamp.timestamp)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(storage)?;
+        // The event carries the PREPARED row, and the replay rebuilds the
+        // packet from it: a row that came back any other way must not
+        // commit beside it.
+        let job = row_to_job(row);
+        if job != write.job {
+            return Err(JobsError::JobChanged { id: *id });
+        }
+        boss_events::outbox::record_event_in_tx(&mut tx, &write.event)
+            .await
+            .map_err(JobsError::Storage)?;
+        tx.commit().await.map_err(storage)?;
+        Ok(crate::externalise::Externalised { job, moved })
     }
 
     async fn set_priority_at(
@@ -3331,6 +3464,11 @@ impl JobsRepository for PgJobs {
                 WHERE s.job_id = jobs.id AND s.spec_slug = $24
                   AND s.status = 'ready' AND s.assignee_id IS NULL
               ))
+              AND ($25::text IS NULL OR (
+                kind = 'backlog-item'
+                AND COALESCE(NULLIF(CASE WHEN jsonb_typeof(metadata->'company_outcome') = 'string'
+                                        THEN metadata->>'company_outcome' END, ''), 'upkeep') = $25
+              ))
               -- opened_on is a DATE: a busy day is one big tie, and a
               -- LIMIT over an arbitrary order returns an arbitrary
               -- subset (2026-09-07 held 398 closed pr-trains; the
@@ -3369,7 +3507,8 @@ impl JobsRepository for PgJobs {
             .bind(filter.excluded_kinds.as_deref())
             .bind(filter.oldest_first)
             .bind(filter.step_completed_since)
-            .bind(filter.unassigned_ready_step.as_deref());
+            .bind(filter.unassigned_ready_step.as_deref())
+            .bind(filter.company_outcome.as_deref());
         let rows = match snapshot.as_mut() {
             Some(transaction) => page.fetch_all(&mut **transaction).await,
             None => page.fetch_all(&self.pool).await,
@@ -3440,6 +3579,11 @@ impl JobsRepository for PgJobs {
                 WHERE s.job_id = jobs.id AND s.spec_slug = $21
                   AND s.status = 'ready' AND s.assignee_id IS NULL
               ))
+              AND ($22::text IS NULL OR (
+                kind = 'backlog-item'
+                AND COALESCE(NULLIF(CASE WHEN jsonb_typeof(metadata->'company_outcome') = 'string'
+                                        THEN metadata->>'company_outcome' END, ''), 'upkeep') = $22
+              ))
             "#,
         )
         .bind(filter.kind.as_deref())
@@ -3462,7 +3606,8 @@ impl JobsRepository for PgJobs {
         .bind(filter.terminal)
         .bind(filter.excluded_kinds.as_deref())
         .bind(filter.step_completed_since)
-        .bind(filter.unassigned_ready_step.as_deref());
+        .bind(filter.unassigned_ready_step.as_deref())
+        .bind(filter.company_outcome.as_deref());
         let total: i64 = match snapshot.as_mut() {
             Some(transaction) => count.fetch_one(&mut **transaction).await,
             None => count.fetch_one(&self.pool).await,
@@ -4348,6 +4493,15 @@ impl JobsRepository for PgJobs {
         crate::plugin_version_repair::pg::repair(&self.pool, write, stamp).await
     }
 
+    async fn write_operating_rule(
+        &self,
+        name: &str,
+        mutation: crate::operating_rules::Mutation,
+        stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<serde_json::Value, crate::operating_rules::WriteError> {
+        crate::operating_rules::postgres::write(&self.pool, name, mutation, stamp).await
+    }
+
     async fn record_events(&self, events: &[boss_core::event::Event]) -> Result<(), JobsError> {
         if events.is_empty() {
             return Ok(());
@@ -4441,6 +4595,7 @@ impl JobsRepository for PgJobs {
                     j.title AS job_title, j.due_on, j.opened_on, j.kind AS workflow, j.workflow_version, \
                     j.subject_kind, j.subject_id, j.priority, \
                     j.partition, j.tags, j.metadata -> 'red_trains' AS red_trains, \
+                    j.metadata -> 'company_outcome' AS company_outcome, \
                     CASE WHEN jsonb_typeof(j.metadata) NOT IN ('object', 'null') THEN '[]'::jsonb \
                     ELSE jsonb_build_object('recovered_at', j.metadata -> 'recovered_at', \
                     'held_days', j.metadata -> 'held_days', 'hold_ended', j.metadata -> 'hold_ended') END AS recovery_metadata, \
@@ -4471,6 +4626,10 @@ impl JobsRepository for PgJobs {
                     job_title: r.job_title,
                     due_on: r.due_on,
                     opened_on: r.opened_on,
+                    company_outcome: crate::company_outcome::assignment_tag(
+                        &r.workflow,
+                        r.company_outcome.as_ref(),
+                    ),
                     workflow: r.workflow,
                     workflow_version: r.workflow_version,
                     subject_kind: r.subject_kind,
@@ -4500,6 +4659,7 @@ impl JobsRepository for PgJobs {
                     j.title AS job_title, j.due_on, j.opened_on, j.kind AS workflow, j.workflow_version, \
                     j.subject_kind, j.subject_id, j.priority, \
                     j.partition, j.tags, j.metadata -> 'red_trains' AS red_trains, \
+                    j.metadata -> 'company_outcome' AS company_outcome, \
                     CASE WHEN jsonb_typeof(j.metadata) NOT IN ('object', 'null') THEN '[]'::jsonb \
                     ELSE jsonb_build_object('recovered_at', j.metadata -> 'recovered_at', \
                     'held_days', j.metadata -> 'held_days', 'hold_ended', j.metadata -> 'hold_ended') END AS recovery_metadata, \
@@ -4524,6 +4684,10 @@ impl JobsRepository for PgJobs {
                     job_title: r.job_title,
                     due_on: r.due_on,
                     opened_on: r.opened_on,
+                    company_outcome: crate::company_outcome::assignment_tag(
+                        &r.workflow,
+                        r.company_outcome.as_ref(),
+                    ),
                     workflow: r.workflow,
                     workflow_version: r.workflow_version,
                     subject_kind: r.subject_kind,
@@ -5872,6 +6036,10 @@ async fn claim_step_in_transaction(
     // for someone else — compared by exact spelling, as in the
     // in-memory adapter. Such a holder is not `me`, so the CASE
     // above drops its run edge. Never an active step.
+    //
+    // AND A CLAIMED STEP IS NO LONGER HELD FOR RESOURCES (design 44e1e770
+    // C3): $9 is dropped whoever the holder was, as the route's event and
+    // the in-memory adapter drop it (`held_for_resources::without`).
     boss_events::statement_budget::refresh(tx, budget)
         .await
         .map_err(JobsError::Storage)?;
@@ -5888,13 +6056,15 @@ async fn claim_step_in_transaction(
                 updated_at = $3,
                 metadata = CASE
                     WHEN jsonb_typeof(metadata) = 'object'
-                         AND metadata ? $6::text
-                         AND NOT metadata ? $7::text
-                    THEN (CASE
+                    THEN (metadata - $9::text - (CASE
                         WHEN assignee_id IS NULL OR assignee_id NOT IN (SELECT id FROM me)
-                        THEN metadata - $4::text
-                        ELSE metadata
-                    END) || jsonb_build_object($7::text, $8::jsonb)
+                        THEN ARRAY[$4::text]
+                        ELSE ARRAY[]::text[]
+                    END)) || (CASE
+                        WHEN metadata ? $6::text AND NOT metadata ? $7::text
+                        THEN jsonb_build_object($7::text, $8::jsonb)
+                        ELSE '{}'::jsonb
+                    END)
                     WHEN assignee_id IS NULL OR assignee_id NOT IN (SELECT id FROM me)
                     THEN metadata - $4::text
                     ELSE metadata
@@ -5920,6 +6090,7 @@ async fn claim_step_in_transaction(
     .bind(crate::records_before_claim::KEY)
     .bind(crate::records_before_claim::CLAIMED_KEY)
     .bind(serde_json::to_value(stamp.timestamp).unwrap_or_default())
+    .bind(crate::held_for_resources::KEY)
     .fetch_optional(&mut **tx)
     .await
     .map_err(|e| JobsError::Storage(e.to_string()))?;

@@ -62,7 +62,9 @@
 //!
 //! WHOSE ROWS. A registry that marks ownership is exported for the
 //! tenant only: Workflows by `owning_team`, dispatcher rules and
-//! posting rules by `source = tenant:<id>`, sensors by `tenant_id`.
+//! posting rules by `source = tenant:<id>`, sensors by `tenant_id`. A
+//! station row marks none, so the tenant's are the rows of the tree this
+//! build's platform bundle does not ship (backlog 15d97715).
 //! People and agents are the tenant's roster whole. The registries
 //! with NO ownership column — classes, locations, the chart, the tax
 //! regime, calendars, policy, credentials, projections — are exported
@@ -83,6 +85,7 @@ use std::path::Path;
 use crate::machine_http::BlockingMachineClient;
 use anyhow::{Context, Result, bail};
 use boss_core::tenant_manifest::TenantToml;
+use boss_jobs::department::declare::DepartmentRow;
 use serde_json::{Value, json};
 
 use crate::tenant_publish::{Bases, SEED_USER};
@@ -99,6 +102,11 @@ pub struct Snapshot {
     /// `GET /api/classes?subject_kind=<k>` over every registered kind;
     /// retired rows dropped.
     pub classes: Vec<Value>,
+    /// The declaration roster, including retirements and sort order.
+    pub departments: Vec<DepartmentRow>,
+    /// `GET /api/stations`, whole: which rows are the tenant's is the
+    /// renderer's question ([`boss_jobs::tenant_stations::exportable`]).
+    pub stations: Vec<boss_jobs::stations::StationSpec>,
     /// `GET /api/ledger/accounts` — with the parent's CODE.
     pub accounts: Vec<Value>,
     pub tax_kinds: Vec<Value>,
@@ -190,6 +198,26 @@ fn list(client: &BlockingMachineClient, base: &str, path: &str) -> Result<Vec<Va
     rows_of(get(client, base, path)?).with_context(|| format!("GET {base}{path}"))
 }
 
+#[derive(serde::Deserialize)]
+struct DepartmentExport {
+    data: Vec<DepartmentRow>,
+    total: usize,
+}
+
+fn read_departments(client: &BlockingMachineClient, base: &str) -> Result<Vec<DepartmentRow>> {
+    let path = "/api/departments/export";
+    let snapshot: DepartmentExport = serde_json::from_value(get(client, base, path)?)
+        .with_context(|| format!("GET {base}{path}: expected a complete department export"))?;
+    if snapshot.data.len() != snapshot.total {
+        bail!(
+            "GET {base}{path}: expected {} departments, received {}",
+            snapshot.total,
+            snapshot.data.len()
+        );
+    }
+    Ok(snapshot.data)
+}
+
 fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
@@ -238,6 +266,12 @@ pub fn read_instance(bases: &Bases, tenant_id: &str) -> Result<Snapshot> {
         tenant_id: tenant_id.to_string(),
         company_label,
         classes,
+        departments: read_departments(&client, &bases.jobs)?,
+        stations: list(&client, &bases.jobs, "/api/stations")?
+            .into_iter()
+            .map(serde_json::from_value)
+            .collect::<Result<_, _>>()
+            .context("GET /api/stations: a row is not a station")?,
         accounts: list(&client, &bases.ledger, "/api/ledger/accounts")?,
         tax_kinds: list(&client, &bases.ledger, "/api/ledger/tax-kinds")?,
         sales_tax_rates: list(&client, &bases.ledger, "/api/ledger/sales-tax-rates")?,
@@ -668,6 +702,40 @@ pub fn render(snap: &Snapshot, dir: &Path) -> Result<Vec<Rendered>> {
     })
     .collect();
     file(&mut out, "seeds/classes.json", classes, None)?;
+
+    let mut departments = snap.departments.iter().collect::<Vec<_>>();
+    departments.sort_by(|a, b| a.code.cmp(&b.code));
+    let departments = departments
+        .into_iter()
+        .map(|d| {
+            let mut row = serde_json::to_value(d)?;
+            drop_if(&mut row, "sort_order", &json!(0));
+            drop_if(&mut row, "retired", &json!(false));
+            Ok(row)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    file(
+        &mut out,
+        "seeds/departments.toml",
+        departments,
+        Some("department"),
+    )?;
+
+    // The rows of the tree the platform does not ship (backlog
+    // 15d97715). What the file cannot say is said in it, as a comment.
+    let platform = crate::tenant::platform_stations().map_err(anyhow::Error::msg)?;
+    let (stations, left_out) = boss_jobs::tenant_stations::exportable(&snap.stations, &platform);
+    file(
+        &mut out,
+        "seeds/stations.toml",
+        stations.into_iter().map(Value::Object).collect(),
+        Some("station"),
+    )?;
+    if let Some(written) = out.last_mut() {
+        written
+            .text
+            .extend(left_out.iter().map(|note| format!("\n# {note}\n")));
+    }
 
     let accounts = parent_first(&snap.accounts, "code", "parent")
         .iter()
@@ -1139,6 +1207,30 @@ mod tests {
                        "parent_code": null, "member_attribute": "account_type", "metadata": {"tier": 1},
                        "sort_order": 10, "retired_at": null}),
             ],
+            departments: vec![DepartmentRow {
+                code: "warehouse".into(),
+                display_name: "Warehouse".into(),
+                function: "operations".into(),
+                sort_order: 100,
+                retired: true,
+            }],
+            stations: {
+                let mut rows = tenant::platform_stations().unwrap();
+                rows.extend(
+                    boss_jobs::tenant_stations::parse_stations_toml(
+                        &format!(
+                            "[[station]]\nname = \"workshop\"\ntitle = \"Workshop\"\n\
+                             kind = \"group\"\nid = \"workshop-id\"\nparent = \"{}\"\n\
+                             mode = \"standing\"\nline = \"it\"\n\
+                             predicate = {{ tags_any = [\"station:workshop\"] }}\n",
+                            root_id()
+                        ),
+                        "the instance",
+                    )
+                    .unwrap(),
+                );
+                rows
+            },
             accounts: vec![
                 json!({"id": "x", "code": "1010", "name": "Stripe", "kind": "asset",
                        "normal_side": "debit", "is_active": true, "parent": "1000"}),
@@ -1267,7 +1359,7 @@ mod tests {
             "{second:#?}"
         );
         let out = render_changes(&dir, "acme", &second);
-        assert!(out.contains("0 added, 0 changed, 15 unchanged"), "{out}");
+        assert!(out.contains("0 added, 0 changed, 17 unchanged"), "{out}");
     }
 
     /// Each file is the LOADER's inverse: what the contract reads from
@@ -1339,6 +1431,12 @@ mod tests {
             rules.iter().find(|r| r.role == "clerk").unwrap().scope,
             boss_policy_client::Scope::Department("ops".into())
         );
+
+        // Stations: the one row the platform does not ship.
+        let stations =
+            boss_jobs::tenant_stations::load_stations_toml(&dir.join("seeds/stations.toml"))
+                .unwrap();
+        assert_eq!(stations, snap.stations[snap.stations.len() - 1..]);
 
         // Agents, sensors, credentials, the ledger's rules, the rules:
         // each through its own loader.
@@ -1489,6 +1587,20 @@ mod tests {
         assert_eq!(ids, ["a-live-token", "stripe-restricted-read"]);
     }
 
+    /// What a tenant's file cannot say about a live station is said in
+    /// it: the row without its capacity, and a comment naming it.
+    #[test]
+    fn a_station_exports_without_its_capacity_and_says_so() {
+        let dir = scratch_dir("boss-cli-tenant-export-station-capacity");
+        let mut snap = snapshot();
+        snap.stations.last_mut().unwrap().capacity = Some(3);
+        export_into(&snap, &dir).unwrap();
+        let text = std::fs::read_to_string(dir.join("seeds/stations.toml")).unwrap();
+        assert!(text.contains("# station `workshop`: capacity"), "{text}");
+        let report = tenant::check(&dir);
+        assert!(report.passed(), "{}", report.render(&dir));
+    }
+
     /// No rows and a file that declares none: left alone, named as
     /// skipped. No rows and a file that declares some: rewritten empty.
     #[test]
@@ -1557,6 +1669,22 @@ mod tests {
         // The fixture's rules file, so the why rides along.
         put(&out, "seeds/rules.toml", &rules_toml(2, "messages.notify"));
         let changes = export_into(&snap, &out).unwrap();
+        let path = std::path::Path::new("seeds/departments.toml");
+        let department_rows = boss_jobs::department::declare::load_departments_toml;
+        let declared = department_rows(&fixture.join(path)).unwrap();
+        let exported = department_rows(&out.join(path)).unwrap();
+        assert_eq!(exported, declared, "the department declarations round-trip");
+        let station_rows = |dir: &Path| {
+            boss_jobs::tenant_stations::parents_first(
+                &boss_jobs::tenant_stations::load_stations_toml(&dir.join("seeds/stations.toml"))
+                    .unwrap(),
+            )
+        };
+        assert_eq!(
+            station_rows(&out),
+            station_rows(&fixture),
+            "the station declarations round-trip, ids and all"
+        );
         let report = tenant::check(&out);
         assert!(
             report.rows.iter().all(|r| r.status == tenant::Status::Ok),

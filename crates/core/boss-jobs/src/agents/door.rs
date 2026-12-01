@@ -437,7 +437,7 @@ pub async fn resolve_login(
         // this door's question.
         return next.run(req).await;
     };
-    if user.id == "anonymous" {
+    if user.id == User::ANONYMOUS_ID {
         return next.run(req).await;
     }
     let mode = (door.rows)();

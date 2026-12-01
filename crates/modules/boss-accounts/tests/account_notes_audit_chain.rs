@@ -62,18 +62,21 @@ async fn build_app(pool: PgPool) -> Router {
         Arc::new(FakeAssetsClient::with_count(0)),
         std::sync::Arc::new(boss_clock_client::WallClockClient),
         None,
+        std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     )
     .merge(account_team_router(
         pool.clone(),
         None,
         std::sync::Arc::new(boss_clock_client::WallClockClient),
         None,
+        std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     ))
     .merge(account_notes_router(
         pool,
         None,
         std::sync::Arc::new(boss_clock_client::WallClockClient),
         None,
+        std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     ))
 }
 
@@ -113,6 +116,7 @@ async fn notes_survive_rebuild() {
             "territory_rep_id": "emp-rep-001",
             "account_type": "wholesale-distributor", "contacts": [],
         }))
+        .as_user("emp-rep-001", "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::CREATED);
@@ -124,6 +128,7 @@ async fn notes_survive_rebuild() {
             "body": "Q3 pricing call",
             "actor_id": "emp-rep-001",
         }))
+        .as_user("emp-rep-001", "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::CREATED);
@@ -135,6 +140,7 @@ async fn notes_survive_rebuild() {
             "role": "executive-sponsor",
             "actor_id": "emp-rep-001",
         }))
+        .as_user("emp-rep-001", "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::CREATED);
@@ -170,6 +176,7 @@ async fn note_soft_delete_survives_rebuild() {
             "territory_rep_id": "emp-rep-002",
             "account_type": "wholesale-distributor", "contacts": [],
         }))
+        .as_user("emp-rep-002", "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::CREATED);
@@ -180,6 +187,7 @@ async fn note_soft_delete_survives_rebuild() {
             "body": "to-be-deleted",
             "actor_id": "emp-rep-002",
         }))
+        .as_user("emp-rep-002", "platform-admin")
         .send(&app)
         .await;
     create_resp.assert_status(StatusCode::CREATED);
@@ -189,6 +197,7 @@ async fn note_soft_delete_survives_rebuild() {
     TestRequest::delete(format!(
         "/api/people/accounts/acc-002/notes/{note_id}?actor_id=emp-rep-002"
     ))
+    .as_user("emp-rep-002", "platform-admin")
     .send(&app)
     .await
     .assert_status(StatusCode::NO_CONTENT);

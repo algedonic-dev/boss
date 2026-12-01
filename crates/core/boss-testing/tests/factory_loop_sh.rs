@@ -64,6 +64,9 @@ echo "--------"
 case $what in
   cap) echo "ERROR: stream error: rate limit exceeded; flex capacity unavailable"; exit 1 ;;
   capok) echo "ERROR: You've hit your usage limit."; exit 0 ;;
+  daily) echo "ERROR: Your daily limit was reached. Try again at 2026-11-30T08:15:00Z."; exit 1 ;;
+  stale) echo 'ERROR: Session limit reached. Try again at 2026-11-30T01:00:00Z.'; exit 1 ;;
+  distant) echo 'ERROR: Weekly limit reached. Try again at 2027-01-01T00:00:00Z.'; exit 1 ;;
   load) echo "ERROR: Codex is currently experiencing high load."; exit 1 ;;
   fail) exit 3 ;;
   ok) echo "factory turn done: three builder capacity slots in use"; exit 0 ;;
@@ -79,6 +82,13 @@ const POLICY: &str = r#" -c approval_policy="never""#;
 
 const SLEEP_STUB: &str = r#"#!/usr/bin/env bash
 echo "sleep $*" >> "$STUB_LOG"
+"#;
+
+const LIMIT_DATE_STUB: &str = r#"#!/usr/bin/env bash
+if [ "$*" = '-u +%s' ]; then
+  exec /usr/bin/date -u -d '2026-11-30T02:20:00Z' +%s
+fi
+exec /usr/bin/date "$@"
 "#;
 
 /// The pod's door, its streams split as the real one splits them: the
@@ -311,6 +321,25 @@ fn a_limit_is_read_from_the_words_and_a_clean_turn_resets_the_ladder() {
         120,
         "the clean turn between reset the ladder"
     );
+}
+
+#[test]
+fn a_codex_limit_waits_for_a_future_reset_and_bounds_invalid_dates() {
+    let f = Fixture::new("limit-reset");
+    write_exec(&f.stubs.join("date"), LIMIT_DATE_STUB);
+    let (rc, out) = f.run("daily stale distant ok", 4, &[]);
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(f.sleeps(), ["sleep 21300", "sleep 300", "sleep 600"]);
+    let notes = f.notes();
+    assert_eq!(notes.len(), 3, "{notes:?}");
+    let body = |index: usize| notes[index].as_object().unwrap().values().next().unwrap();
+    assert_eq!(body(0)["reason"], "model rate or capacity limit");
+    assert_eq!(body(0)["resets_at"], "2026-11-30T08:15:00Z");
+    assert_eq!(body(0)["backoff_seconds"], 21300);
+    for index in [1, 2] {
+        assert_eq!(body(index)["reason"], "model rate or capacity limit");
+        assert!(body(index).get("resets_at").is_none());
+    }
 }
 
 /// The note is visibility, not a dependency: with the API dark the loop
@@ -1296,6 +1325,7 @@ read -r -a turns <<< "$STUB_TURNS"
 code=0
 case ${turns[$((n - 1))]:-ok} in
   cap) echo 'API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}'; code=1 ;;
+  weekly) echo "You've hit your weekly limit · resets 6am (UTC)"; code=1 ;;
   noconv) echo "No conversation found with session ID: $id"; code=1 ;;
   term) kill -TERM "$(cut -d' ' -f4 "/proc/$PPID/stat")"; echo "seat turn done"; ;;
   *) echo "seat turn done" ;;
@@ -1568,6 +1598,64 @@ fn a_claude_seat_resumes_its_own_conversation_and_beats_on_its_own_session() {
     let note = notes[0].as_object().unwrap().values().next().unwrap();
     assert_eq!(note["reason"], "model rate or capacity limit", "{note}");
     assert_eq!(note["seat"], "claude-b-factory", "{note}");
+}
+
+#[test]
+fn claudes_weekly_limit_records_and_waits_for_the_reported_reset() {
+    let f = Fixture::claude("claude-weekly-reset");
+    write_exec(&f.stubs.join("date"), LIMIT_DATE_STUB);
+    let (rc, out) = f.run_claude_seat("claude-b-factory", "claude-b@algedonic.dev", "weekly ok", 2);
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(f.sleeps(), ["sleep 13200"], "{}", f.log());
+    let notes = f.notes();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let note = notes[0].as_object().unwrap().values().next().unwrap();
+    assert_eq!(note["reason"], "model rate or capacity limit", "{note}");
+    assert_eq!(note["resets_at"], "2026-11-30T06:00:00Z", "{note}");
+    assert_eq!(note["backoff_seconds"], 13200, "{note}");
+}
+
+#[test]
+fn claudes_just_passed_clock_reset_uses_the_retry_ladder() {
+    for (now, clock, wait, reset) in [
+        ("06:00:05", "6am", 120, None),
+        ("06:00:00", "6am", 120, None),
+        ("06:30:00", "6am", 120, None),
+        ("00:00:05", "11:59pm", 120, None),
+        ("05:59:59", "6am", 1, Some("2026-11-30T06:00:00Z")),
+        ("06:30:01", "6am", 84_599, Some("2026-12-01T06:00:00Z")),
+    ] {
+        let f = Fixture::claude("claude-clock-reset-boundary");
+        write_exec(
+            &f.stubs.join("date"),
+            &LIMIT_DATE_STUB.replace("02:20:00", now),
+        );
+        if clock != "6am" {
+            write_exec(
+                &f.stubs.join("claude"),
+                &CLAUDE_STUB.replace("resets 6am", &format!("resets {clock}")),
+            );
+        }
+        let (rc, out) =
+            f.run_claude_seat("claude-b-factory", "claude-b@algedonic.dev", "weekly ok", 2);
+        assert_eq!(rc, 0, "{now} {clock}: {out}");
+        assert_eq!(
+            f.sleeps(),
+            [format!("sleep {wait}")],
+            "{now} {clock}: {}",
+            f.log()
+        );
+        let notes = f.notes();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let note = notes[0].as_object().unwrap().values().next().unwrap();
+        assert_eq!(note["reason"], "model rate or capacity limit", "{note}");
+        assert_eq!(note["backoff_seconds"], wait, "{note}");
+        assert_eq!(
+            note.get("resets_at").and_then(|value| value.as_str()),
+            reset,
+            "{note}"
+        );
+    }
 }
 
 /// A claude seat's id that the CLI says it has no conversation for is

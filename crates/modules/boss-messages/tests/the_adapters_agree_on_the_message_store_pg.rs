@@ -59,7 +59,7 @@ use boss_core::publisher::EventStamp;
 use boss_messages::events::{MESSAGE_ARCHIVED, MESSAGE_DELETED, MESSAGE_READ, MESSAGE_SENT};
 use boss_messages::{
     EntityRef, InMemoryMessages, InboxQuery, Message, MessageError, MessageKind, MessageRepository,
-    PgMessages,
+    PgMessages, SendOutcome,
 };
 use chrono::{DateTime, TimeZone, Utc};
 use serde_json::{Value, json};
@@ -146,6 +146,8 @@ boss_testing::adapters_agree! {
         expiring_signals_moves_only_unread_signals_under_a_literal_prefix,
         expiring_notices_moves_only_unread_ids_under_both_literal_prefixes,
         a_thread_is_the_root_and_its_direct_replies_oldest_first,
+        a_thread_read_for_a_party_holds_only_the_messages_that_person_sent_or_received,
+        a_send_says_whether_it_inserted_or_the_id_was_already_held,
         a_reply_to_a_message_nobody_sent_is_refused_naming_reply_to,
         a_nul_byte_is_refused_naming_its_field_and_misses_on_every_key,
     }
@@ -296,10 +298,20 @@ async fn unread<W: World>(w: &W, adapter: &str, who: &str, kind: Option<&str>) -
 }
 
 async fn thread_ids<W: World>(w: &W, adapter: &str, id: &str) -> Vec<String> {
+    thread_ids_for(w, adapter, id, None).await
+}
+
+/// The thread as `party` reads it; `None` is the whole thread.
+async fn thread_ids_for<W: World>(
+    w: &W,
+    adapter: &str,
+    id: &str,
+    party: Option<&str>,
+) -> Vec<String> {
     w.repo()
-        .thread(id)
+        .thread(id, party)
         .await
-        .unwrap_or_else(|e| panic!("{adapter}: thread {id:?}: {e:?}"))
+        .unwrap_or_else(|e| panic!("{adapter}: thread {id:?} for {party:?}: {e:?}"))
         .into_iter()
         .map(|m| m.id)
         .collect()
@@ -881,6 +893,89 @@ async fn a_thread_is_the_root_and_its_direct_replies_oldest_first<W: World>(w: &
         Vec::<String>::new(),
         "{adapter}"
     );
+}
+
+/// Read for a party, a thread holds only the messages that person sent
+/// or received (backlog 0d4851d1): a reply to the root that went between
+/// two other people is not theirs, and neither is the root when only a
+/// reply is. Names match exactly, and a NUL in one is nobody's.
+async fn a_thread_read_for_a_party_holds_only_the_messages_that_person_sent_or_received<
+    W: World,
+>(
+    w: &W,
+    adapter: &str,
+) {
+    // suite-sender -> suite-r, then three replies to it.
+    send(w, adapter, &message("suite-root", 1), 1).await;
+    for (id, from, to, secs) in [
+        ("suite-answer", "suite-r", "suite-sender", 2),
+        ("suite-aside", "suite-sender", "suite-third", 3),
+        ("suite-foreign", "suite-third", "suite-fourth", 4),
+    ] {
+        let reply = Message {
+            sender_id: from.into(),
+            recipient_id: to.into(),
+            reply_to: Some("suite-root".into()),
+            ..message(id, secs)
+        };
+        send(w, adapter, &reply, 1).await;
+    }
+    for (party, want) in [
+        (
+            None,
+            vec!["suite-root", "suite-answer", "suite-aside", "suite-foreign"],
+        ),
+        (
+            Some("suite-sender"),
+            vec!["suite-root", "suite-answer", "suite-aside"],
+        ),
+        (Some("suite-r"), vec!["suite-root", "suite-answer"]),
+        (Some("suite-third"), vec!["suite-aside", "suite-foreign"]),
+        (Some("suite-fourth"), vec!["suite-foreign"]),
+        (Some("suite-R"), vec![]),
+        (Some("suite-"), vec![]),
+        (Some(""), vec![]),
+        (Some("suite-r\0"), vec![]),
+    ] {
+        assert_eq!(
+            thread_ids_for(w, adapter, "suite-root", party).await,
+            want,
+            "{adapter}: {party:?}"
+        );
+    }
+}
+
+/// A send says which of its two successes it was (backlog 0d4851d1): it
+/// inserted the message, or the id was already held and nothing was
+/// written — whoever sent the one that is held, and whatever it says.
+async fn a_send_says_whether_it_inserted_or_the_id_was_already_held<W: World>(
+    w: &W,
+    adapter: &str,
+) {
+    let first = message("suite-a", 1);
+    let other = Message {
+        sender_id: "suite-other".into(),
+        recipient_id: "suite-elsewhere".into(),
+        ..message("suite-a", 2)
+    };
+    for (m, secs, want) in [
+        (&first, 1, SendOutcome::Inserted),
+        (&first, 2, SendOutcome::AlreadyHeld),
+        (&other, 3, SendOutcome::AlreadyHeld),
+    ] {
+        let got = w
+            .repo()
+            .send(m, &stamp(secs))
+            .await
+            .unwrap_or_else(|e| panic!("{adapter}: send {secs}: {e:?}"));
+        assert_eq!(got, want, "{adapter}: send {secs}");
+    }
+    assert_eq!(
+        get(w, adapter, "suite-a").await,
+        Some(read_back(&first)),
+        "{adapter}: the held message is the first"
+    );
+    assert_eq!(w.facts().await, vec![sent_fact(1, &first)], "{adapter}");
 }
 
 /// A reply to a message nobody sent is refused `BadRequest` naming

@@ -42,6 +42,7 @@ pub(crate) mod tests {
     use serde_json::{Value, json};
 
     use crate::dispatch::{Report, Tokens, report_at};
+    use crate::dispatch_report_race::{Stands, stands};
 
     /// The login the run signs with and the registered agent it resolves
     /// to — the pod's own pair.
@@ -367,6 +368,23 @@ pub(crate) mod tests {
         assert_eq!(reported["status"], "completed");
         assert_eq!(reported["metadata"]["summary"], HANDBACK);
         assert_eq!(reported["metadata"]["handback"], "recorded");
+
+        // What the real rule and the real doors leave is what `--report`
+        // reads when its own completion lost to them (backlog 3b7f4f1e):
+        // open until the marker rule completes `landed`, then landed.
+        let by = reported["completed_by"]
+            .as_str()
+            .expect("named")
+            .to_string();
+        let open = stands(&run, &handback());
+        assert!(matches!(open, Stands::Open(_)), "{open:?}");
+        s.finish(&id, "landed", json!({})).await;
+        let run = s.run(&id).await;
+        assert_eq!(stands(&run, &handback()), Stands::Landed { by });
+        let mut another = handback();
+        another.summary = "another report".into();
+        let other = stands(&run, &another);
+        assert!(matches!(other, Stands::Otherwise(_)), "{other:?}");
     }
 
     /// ORDER TWO — the green, then the report: the order that failed on
@@ -525,5 +543,57 @@ pub(crate) mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].usd_micros, Some(PRICE));
         assert!(rows[0].run.detail["replaced"].is_object());
+    }
+
+    /// A REPORTED REVIEW ENDS AT ITS REPORT (backlog 2f659225). On
+    /// 2026-11-29 two reviewer runs held a w-1 place and a robot slot
+    /// each with their verdict and report recorded: the car's `review`
+    /// step closes only when the car boards, so the delivery rule had
+    /// nothing to fire on. Through the real doors: the recorded verdict
+    /// and this report land the run and price it once; a reviewer with
+    /// no verdict, and a builder before its green, stay open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reviewers_report_lands_its_run_on_the_recorded_verdict() {
+        for (profile, verdict, lands) in [
+            ("reviewer", Some("release"), true),
+            ("reviewer", Some("changes"), true),
+            ("reviewer", None, false),
+            ("builder", Some("release"), false),
+        ] {
+            let case = format!("{profile} verdict={verdict:?}");
+            let s = serve().await;
+            let id = s.dispatched().await;
+            let mut fields = json!({ "profile": profile, "step": "review" });
+            if let Some(verdict) = verdict {
+                fields["review"] = json!({
+                    "car": PACKET, "branch": "fix/the-car", "reviewed_sha": "a".repeat(40),
+                    "verdict": verdict, "findings": "read", "at": "2026-11-29T08:15:18Z",
+                });
+            }
+            s.api(
+                Method::PATCH,
+                &format!("/api/jobs/{id}/metadata"),
+                Some(fields),
+            )
+            .await;
+
+            s.report(&id, &handback()).await.expect("the report lands");
+
+            let run = s.run(&id).await;
+            let building = Stack::step(&run, "building");
+            let rows = s.rows().await;
+            if lands {
+                assert_eq!(building["status"], "completed", "{case}");
+                assert_eq!(building["metadata"]["result"], "delivered", "{case}");
+                assert_eq!(Stack::step(&run, "reported")["status"], "completed");
+                assert_eq!(rows.len(), 1, "{case}: one run, one row: {rows:?}");
+                assert_eq!(rows[0].usd_micros, Some(PRICE), "{case}");
+            } else {
+                assert_ne!(building["status"], "completed", "{case}");
+                assert!(building["metadata"].get("result").is_none(), "{case}");
+                assert!(rows.is_empty(), "{case}: no terminal, no row");
+            }
+            assert_eq!(run["metadata"]["report"], HANDBACK, "{case}");
+        }
     }
 }

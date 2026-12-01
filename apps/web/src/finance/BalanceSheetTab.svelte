@@ -13,6 +13,7 @@
   import {
     formatUsd,
     loadBalanceSheet,
+    whyFailed,
     type BalanceSheet,
     type StatementLine,
   } from './ledger';
@@ -20,6 +21,7 @@
 
   let asOf = $state(appToday());
   let data = $state<BalanceSheet | null>(null);
+  let failure = $state('');
   let loading = $state(true);
 
   $effect(() => {
@@ -29,7 +31,8 @@
     (async () => {
       const d = await loadBalanceSheet(a || null);
       if (!cancelled) {
-        data = d;
+        data = d?.kind === 'ready' ? d.data : null;
+        failure = whyFailed(d);
         loading = false;
       }
     })();
@@ -107,7 +110,7 @@
       {#if loading && !data}
         <p class="empty">Loading balance sheet…</p>
       {:else if !data}
-        <p class="empty load-failed" role="alert">Ledger unavailable.</p>
+        <p class="empty load-failed" role="alert">Ledger unavailable. {failure}</p>
       {:else}
         {@const d = data}
         {#if !d.balanced}
@@ -179,10 +182,12 @@
                 <td colspan="2" style="padding-left:24px; color:var(--static); font-style:italic">(none)</td>
               </tr>
             {:else}
-              {#each d.equity as l (l.account_code)}
+              {#each d.equity as l, i (i)}
                 <tr>
                   <td style="padding-left:24px">
-                    <span class="mono" style="margin-right:8px; color:var(--static)">{l.account_code}</span>
+                    {#if l.account_code}
+                      <span class="mono" style="margin-right:8px; color:var(--static)">{l.account_code}</span>
+                    {/if}
                     {l.account_name}
                   </td>
                   <td style="text-align:right">{formatUsd(l.amount_cents)}</td>

@@ -75,7 +75,11 @@ record evidence; they grant no resize authority. The actuator rides the
 same carrier: it patches only while the carrier still holds a readback
 and spreads its readbacks across the wait inside that bound (31d76e37).
 It refuses before writing unless the patch's own record and a readback
-both still fit. Once the patch is sent, every refusal reads `request
+both still fit, and the planner refuses by that same bound, so a plan
+whose apply could not fit is never offered for signature. The pod roster
+each read records is every `boss-dev` pod the API server does not call
+Succeeded: finished Jobs were 93% of it when request 535a2717 was refused
+after its passkey, and they consume no claim (6f9d80e6). Once the patch is sent, every refusal reads `request
 stands; patch issued` and carries the receipt when one was proven, and
 over-bound originals are written under the forge directory above before
 the carrier refuses them (review b9075eb9).

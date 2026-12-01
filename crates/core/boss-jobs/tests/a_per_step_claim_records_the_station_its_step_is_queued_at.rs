@@ -206,6 +206,7 @@ fn protocol() -> WorkflowSpec {
 struct Fixture {
     app: axum::Router,
     jobs: Arc<InMemoryJobs>,
+    stations: Arc<InMemoryStations>,
     history: Arc<dyn ClaimsHistory>,
     /// The audit-index ranges of the events each claim recorded: one
     /// original transaction apiece, the grouping the outbox trigger
@@ -256,12 +257,13 @@ fn fixture_with_protocol_and_pools(
     for row in tree() {
         stations.seed(row).unwrap();
     }
+    let stations = Arc::new(stations);
     let state = JobsApiState {
         agent_budget: Some(Arc::new(boss_jobs::agent_budget::BudgetDoor {
             agents: Arc::new(boss_jobs::agents::InMemoryAgents::new()),
             runs: Arc::new(boss_jobs::agent_runs::InMemoryAgentRuns::new(vec![])),
         })),
-        stations: Some(Arc::new(stations) as Arc<dyn StationRegistry>),
+        stations: Some(stations.clone() as Arc<dyn StationRegistry>),
         kind_registry: Some(kinds as Arc<dyn WorkflowRegistry>),
         claims_history: Some(history.clone()),
         pools: pools.map(|p| p as Arc<dyn boss_jobs::pools::PoolRegistry>),
@@ -276,6 +278,7 @@ fn fixture_with_protocol_and_pools(
     Fixture {
         app: router(state),
         jobs,
+        stations,
         history,
         claims: Vec::new(),
     }
@@ -828,4 +831,109 @@ async fn an_unbilled_per_step_claim_reads_its_station_from_the_in_memory_history
 async fn an_unbilled_per_step_claim_reads_its_station_through_the_native_source() {
     an_unbilled_per_step_claim_reads_its_station(Ledger::Native(boss_testing::TestDb::new().await))
         .await;
+}
+
+/// A CLAIM NEVER RECORDS A STATION THE CLAIMS HISTORY REFUSES (backlog
+/// 6cd25f86). The fold refuses a station name past 256 bytes, and nothing
+/// bounded one where a row is published: a tree row of 257 bytes published,
+/// the per-step claim resolved to it and recorded it whole, and that one
+/// immutable fact stopped the projection for every claim after it. The
+/// bound is the publish gate's now, so the 257-byte row is refused before
+/// any claim can stand there, and the 256-byte row beside it is published,
+/// claimed, folded and read back whole.
+///
+/// The rows go through `publish_declared` and the claim through the real
+/// door. The fixture's own rows are seeded, which no gate judges.
+async fn a_claim_stands_only_at_a_station_the_claims_history_can_read(ledger: Ledger) {
+    let history: Arc<dyn ClaimsHistory> = match &ledger {
+        Ledger::Memory => Arc::new(InMemoryClaimsHistory::default()),
+        // A fold fixture, not production's 2 s budget (backlog ebbf38c6).
+        Ledger::Native(db) => {
+            Arc::new(boss_jobs::claims_console::PgClaimsHistory::for_fold_fixture(db.pool.clone()))
+        }
+    };
+    let mut f = fixture_with(history);
+    // Deeper than `build`, holding the same step, so the claim stands here.
+    let named = |name: &str| {
+        let mut row = tree_row(
+            name,
+            "0b5e0000-0000-4000-8000-000000000006",
+            Some(BUILD),
+            StationPredicate {
+                kind: Some(KIND.into()),
+                step: Some(StepMatch {
+                    slug: Some("build".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        row.mode = Some(boss_jobs::stations::StationMode::Standing);
+        row
+    };
+    let mut registries: Vec<Arc<dyn StationRegistry>> = vec![f.stations.clone()];
+    if let Ledger::Native(db) = &ledger {
+        registries.push(Arc::new(boss_jobs::PgStations::new(db.pool.clone())));
+    }
+    let actor = boss_core::actor::ActorId::automation("station-name-test");
+    let now = chrono::Utc::now();
+
+    let long = "x".repeat(257);
+    for registry in &registries {
+        // Both doors that set a row active: the bundle's and the author's.
+        let declared = registry.publish_declared(named(&long), &actor, now).await;
+        registry
+            .create_draft(named(&long), &actor, now)
+            .await
+            .expect("a draft may be saved in any state");
+        let authored = registry.publish(&long, &actor, now).await;
+        for refused in [declared, authored] {
+            let Err(boss_jobs::stations::StationError::Unviable(problems)) = refused else {
+                panic!("a 257-byte station name was published: {refused:?}");
+            };
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert_eq!(problems[0].field, "name");
+            assert!(
+                problems[0].reason.contains("256"),
+                "the refusal names the bound: {}",
+                problems[0].reason
+            );
+        }
+        assert!(registry.get_active(&long).await.is_err());
+    }
+
+    let station = "x".repeat(256);
+    for registry in &registries {
+        registry
+            .publish_declared(named(&station), &actor, now)
+            .await
+            .unwrap();
+    }
+    let (job, steps) = packet(&f, "bounded").await;
+    the_floor_agrees(&f, &station, &job).await;
+    let fact = claim(
+        &mut f,
+        &job,
+        &steps["build"],
+        &format!("?station={station}"),
+    )
+    .await;
+    assert_eq!(fact[CLAIM_STATION_KEY], station.as_str(), "{fact}");
+    let console = claims_console_as_recorded(&f, &ledger).await;
+    let read = claim_of(&console, &steps["build"]);
+    assert_eq!(read["station"], station.as_str(), "{read}");
+    assert_eq!(read["station_unavailable"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn a_claim_stands_only_at_a_station_the_in_memory_history_can_read() {
+    a_claim_stands_only_at_a_station_the_claims_history_can_read(Ledger::Memory).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_stands_only_at_a_station_the_native_history_can_read() {
+    a_claim_stands_only_at_a_station_the_claims_history_can_read(Ledger::Native(
+        boss_testing::TestDb::new().await,
+    ))
+    .await;
 }

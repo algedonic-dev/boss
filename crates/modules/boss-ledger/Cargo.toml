@@ -148,6 +148,10 @@ name = "replay_check_audit_log_e2e"
 required-features = ["postgres"]
 
 [[test]]
+name = "locked_periods_replay_pg"
+required-features = ["postgres"]
+
+[[test]]
 name = "replay_check_lock_free_pg"
 required-features = ["postgres"]
 

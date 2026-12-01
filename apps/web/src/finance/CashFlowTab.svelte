@@ -19,6 +19,7 @@
     formatUsd,
     loadCashFlow,
     loadCashFlowDirect,
+    whyFailed,
     type CashFlowStatement,
     type DirectCashFlowStatement,
     type StatementLine,
@@ -37,8 +38,10 @@
   let to = $state(appToday());
 
   let data = $state<CashFlowStatement | null>(null);
+  let failure = $state('');
   let loading = $state(true);
   let directData = $state<DirectCashFlowStatement | null>(null);
+  let directFailure = $state('');
   let directLoading = $state(false);
 
   // Indirect fetch — only runs while the Indirect tab is selected so we
@@ -53,7 +56,8 @@
     (async () => {
       const d = await loadCashFlow(f || null, t || null);
       if (!cancelled) {
-        data = d;
+        data = d?.kind === 'ready' ? d.data : null;
+        failure = whyFailed(d);
         loading = false;
       }
     })();
@@ -72,7 +76,8 @@
     (async () => {
       const d = await loadCashFlowDirect(f || null, t || null);
       if (!cancelled) {
-        directData = d;
+        directData = d?.kind === 'ready' ? d.data : null;
+        directFailure = whyFailed(d);
         directLoading = false;
       }
     })();
@@ -210,7 +215,7 @@
         {#if loading && !data}
           <p class="empty">Loading cash flow…</p>
         {:else if !data}
-          <p class="empty load-failed" role="alert">Ledger unavailable.</p>
+          <p class="empty load-failed" role="alert">Ledger unavailable. {failure}</p>
         {:else}
           {@const d = data}
           {#if !d.reconciled}
@@ -353,7 +358,7 @@
         {#if directLoading && !directData}
           <p class="empty">Loading cash flow…</p>
         {:else if !directData}
-          <p class="empty load-failed" role="alert">Ledger unavailable.</p>
+          <p class="empty load-failed" role="alert">Ledger unavailable. {directFailure}</p>
         {:else}
           {@const d = directData}
           {#if !d.reconciled}

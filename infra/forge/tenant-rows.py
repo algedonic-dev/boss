@@ -6,6 +6,7 @@ by row rather than line by line.
     tenant-rows.py status TREE LIVE READ
     tenant-rows.py read-files TREE READ
     tenant-rows.py export TREE LIVE READ
+    tenant-rows.py plan-locations SNAPSHOT
 
 TREE is the tenant directory publish-tenant.sh publishes, LIVE a copy of
 it that `boss tenant export` has rewritten from the instance. Both read
@@ -25,6 +26,13 @@ told to --take) every differing row is printed field by field, `-` the
 tree's value and `+` the instance's, because those `+` values are what
 the take overwrites. For any other file a differing row is named, not
 printed: no take, so the publish keeps the live row (insert-if-absent).
+
+`plan-locations` prints a read-only JSON plan from a frozen snapshot of
+up to 1 MiB. Supply the positively read `repo`, `live` and `seeded`
+location arrays, the example reference `example_inventory` object, and
+`base` from the last published snapshot. Use `base: null` only for a
+known first export. An empty array represents a read with zero rows.
+The result records excluded baseline identities and field-level changes.
 
 `status` prints one line per declared row that is not the same live,
 `<file>\\t<row>\\t<differs|absent>`, sorted — the read-back's comparison.
@@ -166,6 +174,14 @@ def load(path):
     # export always writes the array. Compare the registry, not its codec.
     if os.path.basename(path) == "classes.toml":
         doc = doc.get("class", [])
+    if os.path.basename(path) == "departments.toml":
+        # A department declaration supplies these values even when omitted.
+        # Compare them so retirement and order drift appear in the plan.
+        if "department" in doc:
+            doc["department"] = [
+                {"sort_order": 0, "retired": False, **row}
+                for row in doc["department"]
+            ]
     # The people door explicitly drops this unsupported declaration
     # (tenant_publish.rs::declared_changes). No take can converge it.
     if os.path.basename(path) == "employees.json" and isinstance(doc, list):
@@ -428,6 +444,20 @@ def status(tree_root, live_root, read):
 NAMED = 20
 
 
+def location_values(rows):
+    if not isinstance(rows, list):
+        raise ValueError("expected a location row list")
+    values = {}
+    for row in rows:
+        ident = row.get("id") if isinstance(row, dict) else None
+        if not isinstance(ident, str) or not ident.strip() or ident in values:
+            raise ValueError("missing or duplicate location identity")
+        # Compare the full value. The publish convergence reader may
+        # disregard extra live fields, which could be a tenant edit here.
+        values[ident] = canonical(normal(row))
+    return values
+
+
 def unchanged_platform_location_ids(declared, live, seeded, example_inventory):
     """Q1 comparison for use once the export has a trusted seeded reference.
 
@@ -442,25 +472,38 @@ def unchanged_platform_location_ids(declared, live, seeded, example_inventory):
     ):
         raise ValueError("the example reference inventory has no complete location ID set")
 
-    def locations(rows):
-        if not isinstance(rows, list):
-            raise ValueError("expected a location row list")
-        values = {}
-        for row in rows:
-            ident = row.get("id") if isinstance(row, dict) else None
-            if not isinstance(ident, str) or not ident.strip() or ident in values:
-                raise ValueError("missing or duplicate location identity")
-            # Compare the full value. The publish convergence reader may
-            # disregard extra live fields, which could be a tenant edit here.
-            values[ident] = canonical(normal(row))
-        return values
-
-    tree_rows, live_rows, seed_rows = map(locations, (declared, live, seeded))
+    tree_rows, live_rows, seed_rows = map(location_values, (declared, live, seeded))
     candidates = (live_rows.keys() & seed_rows.keys()) - tree_rows.keys() - set(example_ids)
     return sorted(
         ident for ident in candidates
         if live_rows[ident] == seed_rows[ident]
     )
+
+
+def plan_locations(path):
+    """Compose the location comparisons from explicit frozen reads (77e36e73 Q1/Q2)."""
+    limit = 1024 * 1024
+    with open(path, "rb") as source:
+        body = source.read(limit + 1)
+    if len(body) > limit:
+        raise ValueError("location snapshot exceeds 1 MiB")
+
+    snapshot = json.loads(body)
+    inputs = ("base", "repo", "live", "seeded", "example_inventory")
+    if not isinstance(snapshot, dict) or snapshot.keys() != set(inputs):
+        raise ValueError("location snapshot requires base, repo, live, seeded and example_inventory")
+    base, repo, live, seeded, example_inventory = (normal(snapshot[key]) for key in inputs)
+
+    # A published declaration remains material when the repo removes it.
+    # Compare that removal against the live row even if it is still seeded.
+    previously_declared = location_values(base) if base is not None else {}
+    candidates = unchanged_platform_location_ids(repo, live, seeded, example_inventory)
+    excluded = set(candidates) - previously_declared.keys()
+    visible = [row for row in live if row["id"] not in excluded]
+    return {
+        "changes": three_way_rows(base, repo, visible, "locations"),
+        "excluded_baseline_ids": sorted(excluded),
+    }
 
 
 def named(idents):
@@ -560,8 +603,15 @@ def main(argv):
     if len(argv) == 5 and argv[1] == "export":
         export(argv[2], argv[3], files(argv[4]))
         return 0
+    if len(argv) == 3 and argv[1] == "plan-locations":
+        try:
+            print(canonical(plan_locations(argv[2])))
+        except (OSError, ValueError, RecursionError) as error:
+            print(f"plan-locations: {error}", file=sys.stderr)
+            return 2
+        return 0
     print("usage: tenant-rows.py report TREE LIVE READ TAKEN | status TREE LIVE READ "
-          "| export TREE LIVE READ "
+          "| export TREE LIVE READ | plan-locations SNAPSHOT "
           "(READ and TAKEN: comma-joined tenant-relative files)", file=sys.stderr)
     return 2
 

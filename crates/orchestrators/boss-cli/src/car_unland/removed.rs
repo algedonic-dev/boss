@@ -162,7 +162,8 @@ impl RemovalReading {
             return Some(format!(
                 "main still carries {} of the car's {} own paths and the removal {r} deleted \
                  only {} — its code is not mostly gone, so its proof is owed against what \
-                 remains (boss prove <car> --record-probe), not superseded. Main still carries \
+                 remains (`boss prove <car> --record-probe --probe '<text>' --expect '<string>' \
+                 --verified '<meaning>'`), not superseded. Main still carries \
                  the car's change to: {}",
                 standing.len(),
                 self.paths.len(),

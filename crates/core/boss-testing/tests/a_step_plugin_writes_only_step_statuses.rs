@@ -17,7 +17,9 @@
 //! written as (`status: '…'`, `save('…')`) or compared to (`status ===
 //! '…'`) is one of `StepStatus`'s wire names, derived from the enum
 //! itself, so a status added there is admitted here without an edit
-//! (CLAUDE.md §9a). The web's own step surfaces are typed against
+//! (CLAUDE.md §9a). A status read off a packet (`job.status`,
+//! `packet.status`) is judged by `JobStatus`'s words instead (backlog
+//! 439ad3ed (4)). The web's own step surfaces are typed against
 //! `StepStatus` in TypeScript and svelte-check refuses a stray word
 //! there; plugins are plain JS, and nothing else reads them.
 //!
@@ -33,7 +35,7 @@
 //! `apps/web/src/steps/a-step-plugin-put-carries-no-metadata.test.ts`
 //! holds that, over every bundle and this directory's README.
 
-use boss_core::job::StepStatus;
+use boss_core::job::{JobStatus, StepStatus};
 use boss_testing::repo_root;
 use regex::Regex;
 use std::path::{Path, PathBuf};
@@ -58,21 +60,49 @@ fn step_statuses() -> Vec<String> {
         .collect()
 }
 
-/// A quoted word in a status position: written (`status: '…'`,
-/// `status = '…'`, `save('…')`) or compared (`status === '…'`).
-fn status_literal() -> Regex {
-    Regex::new(r#"(?:\bstatus\s*(?:===|!==|==|!=|:|=)\s*|\bsave\(\s*)['"]([a-z][a-z_-]*)['"]"#)
-        .unwrap()
+/// Every status a packet can have, read off its enum the same way.
+fn job_statuses() -> Vec<String> {
+    use JobStatus::{Cancelled, Closed, Draft, Open};
+    [Draft, Open, Closed, Cancelled]
+        .into_iter()
+        .map(|s| {
+            match s {
+                Draft | Open | Closed | Cancelled => {}
+            }
+            serde_json::to_value(s)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| panic!("{s:?} does not serialise to a string"))
+        })
+        .collect()
 }
 
-/// The lines of `text` whose status literals name no step status.
+/// A quoted word in a status position: written (`status: '…'`,
+/// `status = '…'`, `save('…')`) or compared (`status === '…'`). Group 1
+/// is the name the status is read off, when that name is a packet's.
+fn status_literal() -> Regex {
+    Regex::new(
+        r#"(?:(?:\b(job|packet)\??\.)?\bstatus\s*(?:===|!==|==|!=|:|=)\s*|\bsave\(\s*)['"]([a-z][a-z_-]*)['"]"#,
+    )
+    .unwrap()
+}
+
+/// The lines of `text` whose status literals name no step status — nor,
+/// read off a packet, no packet status.
 fn stray_statuses(text: &str, statuses: &[String]) -> Vec<(usize, String)> {
     let re = status_literal();
+    let packet = job_statuses();
     text.lines()
         .enumerate()
         .filter(|(_, line)| {
-            re.captures_iter(line)
-                .any(|c| !statuses.iter().any(|s| s == &c[1]))
+            re.captures_iter(line).any(|c| {
+                let known = if c.get(1).is_some() {
+                    packet.as_slice()
+                } else {
+                    statuses
+                };
+                !known.iter().any(|s| s == &c[2])
+            })
         })
         .map(|(i, line)| (i + 1, line.trim().to_string()))
         .collect()
@@ -148,6 +178,30 @@ fn the_scan_catches_every_shape_a_stray_status_took() {
         "ended_at: status === 'done'",
         "yourself (set `status: \"done\"` to complete the step), then call",
         "// ask the host to refetch. Set status='done' to complete.",
+    ] {
+        assert_eq!(
+            stray_statuses(stray, &statuses).len(),
+            1,
+            "not caught: {stray}"
+        );
+    }
+    // A packet's status is not a step's (backlog 439ad3ed (4)), and it is
+    // judged by its own words rather than let through.
+    for packet in [
+        "if (job.status === 'open') return;",
+        "const ended = job?.status !== 'open' && packet.status === 'cancelled';",
+    ] {
+        assert!(
+            stray_statuses(packet, &statuses).is_empty(),
+            "flagged a packet status: {packet}"
+        );
+    }
+    for stray in [
+        "if (job.status === 'done') return;",
+        "if (job.status === 'ready') return;",
+        "if (step.status === 'open') return;",
+        "if (job.status === 'open' && step.status === 'done') return;",
+        "const body = { job, status: 'open' };",
     ] {
         assert_eq!(
             stray_statuses(stray, &statuses).len(),

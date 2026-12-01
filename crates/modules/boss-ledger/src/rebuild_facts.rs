@@ -19,14 +19,15 @@
 //! deep replay-check can compare journal entries keyed on
 //! `(fact_id, rule_version_id)` across live and replay.
 //!
-//! v1 ships UPSERT-only semantics. Operators who want a clean
-//! rebuild truncate `financial_facts` (cascading through
-//! `gl_journal_entries`) externally first. The replay-check
-//! (separate function) is the read-only verifier.
+//! A rebuild wipes the facts and their entries and replays the log,
+//! except in a locked period: its entries, and the facts they rest on,
+//! stay as they were locked (backlog e2fe746d). The replay-check
+//! (separate function) is the read-only verifier, and compares the kept
+//! facts with the log too.
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde_json::Value;
 use sqlx::{PgPool, Row};
 
@@ -49,6 +50,17 @@ pub struct RebuildFactsReport {
     pub events_scanned: u64,
     pub facts_written: u64,
     pub events_skipped_missing_field: u64,
+    /// Events whose field is there and cannot be read as what the rule
+    /// needs: a mistyped date. Counted apart from a missing field, and
+    /// the deep replay check is not OK while there is one, because the
+    /// log owes a fact it cannot give (backlog e46bd3e4).
+    pub events_skipped_bad_value: u64,
+    /// Every event counted by the two above, by name, in log order. The
+    /// event itself stays in `audit_log`; nothing is dropped unnamed.
+    pub unprojectable: Vec<UnprojectableEvent>,
+    /// Entries of locked periods the wipe left in place, with the facts
+    /// they rest on.
+    pub locked_entries_kept: u64,
     /// `ledger.fact.superseded` events applied after the projection
     /// pass. Non-zero values mean the operator retired one or more
     /// historically-bad facts via the supersede endpoint; the
@@ -57,7 +69,43 @@ pub struct RebuildFactsReport {
     pub supersedes_applied: u64,
 }
 
-#[derive(Debug, thiserror::Error)]
+/// One audit event a rule matched and could not project. `Display` is
+/// the line an operator reads: the event's id, its kind, and the error,
+/// which names the path, the value and the fact kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnprojectableEvent {
+    pub event_id: uuid::Uuid,
+    pub event_kind: String,
+    pub error: ProjectionError,
+}
+
+impl std::fmt::Display for UnprojectableEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "event {} ({}): {}",
+            self.event_id, self.event_kind, self.error
+        )
+    }
+}
+
+impl RebuildFactsReport {
+    /// Count and name one event no fact came from. The log line is here,
+    /// not in each caller: a rebuild that commits without the fact says
+    /// so whoever ran it.
+    fn record_unprojectable(&mut self, event: UnprojectableEvent) {
+        if event.error.is_missing_field() {
+            self.events_skipped_missing_field += 1;
+            tracing::warn!("no fact from this event: {event}");
+        } else {
+            self.events_skipped_bad_value += 1;
+            tracing::error!("no fact from this event: {event}");
+        }
+        self.unprojectable.push(event);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProjectionError {
     #[error(
         "event payload missing required field at {path} (rule {rule_event_kind} → {rule_fact_kind})"
@@ -86,6 +134,12 @@ pub enum ProjectionError {
     },
 }
 
+impl ProjectionError {
+    pub fn is_missing_field(&self) -> bool {
+        matches!(self, Self::MissingField { .. })
+    }
+}
+
 /// Project one audit_log event into a `FactWrite` per the rule.
 /// Returns `None` if the rule doesn't apply (kind mismatch — this is
 /// caller-side filtered already, but the check is cheap).
@@ -112,13 +166,11 @@ pub fn project_event(
                     rule_fact_kind: rule.fact_kind.clone(),
                 }
             })?;
-            NaiveDate::parse_from_str(&raw, "%Y-%m-%d").map_err(|_| {
-                ProjectionError::InvalidDate {
-                    path: path.clone(),
-                    value: raw,
-                    rule_event_kind: rule.event_kind.clone(),
-                    rule_fact_kind: rule.fact_kind.clone(),
-                }
+            fact_date(&raw).ok_or_else(|| ProjectionError::InvalidDate {
+                path: path.clone(),
+                value: raw,
+                rule_event_kind: rule.event_kind.clone(),
+                rule_fact_kind: rule.fact_kind.clone(),
             })?
         }
         None => event_timestamp.date_naive(),
@@ -203,10 +255,17 @@ pub async fn rebuild_facts(pool: &PgPool) -> Result<RebuildFactsReport, LedgerEr
     // The truncate below may run only against a log that holds every
     // committed write (design b046f510). Taken here, not in
     // `rebuild_facts_in_tx`: its other caller, the deep replay check,
-    // truncates session-private shadows no writer can reach.
+    // truncates session-private shadows no writer can reach. The
+    // periods and the entries are locked with them, so no period is
+    // locked between the read of what is locked and the wipe.
     boss_events::outbox::lock_and_assert_log_complete(
         &mut tx,
-        &["financial_facts", "gl_account_daily"],
+        &[
+            "financial_facts",
+            "gl_periods",
+            "gl_journal_entries",
+            "gl_account_daily",
+        ],
     )
     .await
     .map_err(LedgerError::Storage)?;
@@ -229,31 +288,60 @@ pub async fn rebuild_facts_in_tx(
     let rules = ProjectionRules::load_in_tx(tx).await?;
     let event_kinds = rules.event_kinds();
 
-    // TRUNCATE-then-replay model. financial_facts is a pure
+    // Wipe-then-replay model. financial_facts is a pure
     // projection of audit_log; no row may live here that doesn't
     // trace back to an event. The gl_journal_entries FK references
-    // financial_facts.id so the CASCADE drops the JE rows in the
+    // financial_facts.id so the wipe drops the JE rows in the
     // same step (the ledger-journal rebuild step in rebuild-all
     // re-projects them right after). Opening balances survive the
-    // truncate the same way everything else does: the endpoint or
+    // wipe the same way everything else does: the endpoint or
     // in-process writer that records the fact emits the matching
     // `ledger.inventory.transferred` event, and this replay
     // re-projects it — never via source_table-scoped exclusion.
-    sqlx::query("TRUNCATE financial_facts CASCADE")
-        .execute(&mut **tx)
-        .await
-        .map_err(|e| LedgerError::Storage(e.to_string()))?;
+    //
+    // A locked period's entries and the facts under them are not wiped.
+    // Until 2026-12-01 this was one `TRUNCATE financial_facts CASCADE`:
+    // it reached every entry, and the re-post skips locked periods
+    // (`OPEN_PERIOD_FACTS_SQL`), so a rebuild left a closed month with
+    // its checksum and no entries (backlog e2fe746d).
+    let locked_entries_kept: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM gl_journal_entries e \
+         JOIN gl_periods p ON p.id = e.period_id \
+         WHERE p.status = 'locked'",
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| LedgerError::Storage(e.to_string()))?;
+    // With nothing to keep, the truncate is the same wipe without a
+    // row-by-row delete. Always so in the replay check, whose journal
+    // clone starts empty.
+    let wipe: &[&str] = if locked_entries_kept == 0 {
+        &["TRUNCATE financial_facts CASCADE"]
+    } else {
+        tracing::info!(
+            locked_entries_kept,
+            "locked-period-entries-kept: a rebuild does not write them or their facts"
+        );
+        &[
+            "DELETE FROM gl_journal_entries e USING gl_periods p \
+             WHERE p.id = e.period_id AND p.status <> 'locked'",
+            "DELETE FROM financial_facts f \
+             WHERE NOT EXISTS (SELECT 1 FROM gl_journal_entries e WHERE e.fact_id = f.id)",
+        ]
+    };
+    for statement in wipe {
+        sqlx::query(statement)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| LedgerError::Storage(e.to_string()))?;
+    }
 
-    // The gl_account_daily rollup is NOT reachable by the CASCADE above
+    // The gl_account_daily rollup is NOT reachable by the wipe above
     // (it FKs gl_accounts, not the journal), but the journal it summarizes
-    // was just wiped. Clear it too so the full journal re-post below
-    // (post_fact_in_tx increments it per entry) rebuilds it from a clean
-    // slate — keeping rebuild_facts self-consistent even when run without
-    // a following `rebuild()` (which would also re-aggregate it).
-    sqlx::query("TRUNCATE gl_account_daily")
-        .execute(&mut **tx)
-        .await
-        .map_err(|e| LedgerError::Storage(e.to_string()))?;
+    // just changed. Re-derive it from the entries that are left, so
+    // rebuild_facts is self-consistent even when run without a following
+    // `rebuild()` (which re-aggregates it again).
+    crate::rebuild::rebuild_account_daily(tx).await?;
 
     // `ORDER BY id` — audit_log id order IS commit order (the chain
     // trigger allocates ids under the advisory lock), which is the
@@ -274,12 +362,19 @@ pub async fn rebuild_facts_in_tx(
     .await
     .map_err(|e| LedgerError::Storage(e.to_string()))?;
 
-    let mut events_scanned: u64 = 0;
-    let mut facts_written: u64 = 0;
-    let mut events_skipped_missing_field: u64 = 0;
+    let mut report = RebuildFactsReport {
+        rules_loaded: rules.len() as u64,
+        events_scanned: 0,
+        facts_written: 0,
+        events_skipped_missing_field: 0,
+        events_skipped_bad_value: 0,
+        unprojectable: Vec::new(),
+        locked_entries_kept: locked_entries_kept as u64,
+        supersedes_applied: 0,
+    };
 
     for row in &event_rows {
-        events_scanned += 1;
+        report.events_scanned += 1;
         let timestamp: DateTime<Utc> = row.get("timestamp");
         let source: String = row.get("source");
         let kind: String = row.get("kind");
@@ -290,15 +385,22 @@ pub async fn rebuild_facts_in_tx(
         for rule in rules.matching(&kind, &payload) {
             let projected = match project_event(rule, timestamp, &source, &payload) {
                 Ok(p) => p,
-                Err(ProjectionError::MissingField { .. }) => {
-                    events_skipped_missing_field += 1;
+                // The event is immutable, so it fails the same way on
+                // every rebuild: aborting here left the books without a
+                // rebuild at all (backlog e46bd3e4). The live path has
+                // always classed it permanent and carried on.
+                Err(error) => {
+                    report.record_unprojectable(UnprojectableEvent {
+                        event_id: row.get("event_id"),
+                        event_kind: kind.clone(),
+                        error,
+                    });
                     continue;
                 }
-                Err(e) => return Err(LedgerError::Storage(e.to_string())),
             };
 
             record_fact_in_tx(tx, projected.as_write()).await?;
-            facts_written += 1;
+            report.facts_written += 1;
         }
     }
 
@@ -316,7 +418,7 @@ pub async fn rebuild_facts_in_tx(
     // `finance.inventory.consumed` marker is the second such fact
     // (backlog 55f69172).
     for inert in INERT_REPROJECTIONS {
-        facts_written += rebuild_inert_facts_in_tx(tx, inert).await?;
+        rebuild_inert_facts_in_tx(tx, inert, &mut report).await?;
     }
 
     // After projection, re-apply every recorded supersede so the
@@ -324,15 +426,9 @@ pub async fn rebuild_facts_in_tx(
     // rebuild from audit_log would resurrect rows that the operator
     // had explicitly retired via the supersede endpoint, and the
     // replay-check would flag false-positive divergences.
-    let supersedes_applied = replay_supersede_events_in_tx(tx).await?;
+    report.supersedes_applied = replay_supersede_events_in_tx(tx).await?;
 
-    Ok(RebuildFactsReport {
-        rules_loaded: rules.len() as u64,
-        events_scanned,
-        facts_written,
-        events_skipped_missing_field,
-        supersedes_applied,
-    })
+    Ok(report)
 }
 
 /// One GL-inert dedup-fact the rebuild reprojects from the audit log:
@@ -379,11 +475,12 @@ const INERT_REPROJECTIONS: &[InertReprojection] = &[
 /// reproduced byte-for-byte from what boss-inventory wrote in-tx (the
 /// table / `/source_id` / the date field / payload verbatim /
 /// `inventory`), so a live write and a rebuilt one land the identical
-/// row. Returns the number of facts written.
+/// row. Counts what it wrote, and names what it could not, on `report`.
 async fn rebuild_inert_facts_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     inert: &InertReprojection,
-) -> Result<u64, LedgerError> {
+    report: &mut RebuildFactsReport,
+) -> Result<(), LedgerError> {
     // `ORDER BY id` = commit order — same reasoning as the registry
     // pass above; timestamp order is incoherent across the sim-to-
     // wall stamp transition.
@@ -398,7 +495,6 @@ async fn rebuild_inert_facts_in_tx(
     .await
     .map_err(|e| LedgerError::Storage(e.to_string()))?;
 
-    let mut written: u64 = 0;
     for row in &rows {
         let timestamp: DateTime<Utc> = row.get("timestamp");
         let payload: Value = row.get("payload");
@@ -407,13 +503,22 @@ async fn rebuild_inert_facts_in_tx(
         // — skip rather than fail the whole rebuild (same leniency the
         // registry pass gives a missing source_id field).
         let Some(source_id) = pointer_string(&payload, "/source_id") else {
+            report.record_unprojectable(UnprojectableEvent {
+                event_id: row.get("event_id"),
+                event_kind: inert.event_kind.to_string(),
+                error: ProjectionError::MissingField {
+                    path: "/source_id".into(),
+                    rule_event_kind: inert.event_kind.into(),
+                    rule_fact_kind: inert.fact_kind.into(),
+                },
+            });
             continue;
         };
         // The date field carries the dedup-fact's happened_on. Fall back
         // to the event date if (impossibly) absent, mirroring the
         // registry's NULL-happened_on_path behavior.
         let happened_on = pointer_string(&payload, inert.happened_on_pointer)
-            .and_then(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok())
+            .and_then(|s| fact_date(&s))
             .unwrap_or_else(|| timestamp.date_naive());
 
         // Match the in-tx live fact, which never carries the publisher's
@@ -434,9 +539,9 @@ async fn rebuild_inert_facts_in_tx(
             },
         )
         .await?;
-        written += 1;
+        report.facts_written += 1;
     }
-    Ok(written)
+    Ok(())
 }
 
 /// The registry grouped by event kind, each group in registry order —
@@ -528,6 +633,24 @@ fn strip_envelope(payload: &Value) -> Value {
         }
         other => other.clone(),
     }
+}
+
+/// The first year whose every day Postgres' DATE holds: 4713 BC, which
+/// chrono counts as -4712. The whole year, because a fact's period
+/// starts before it does.
+const FIRST_STORABLE_YEAR: i32 = -4712;
+
+/// The date a fact happened on, if Postgres can store it and its period.
+/// An earlier one fails the INSERT, which would abort the whole rebuild's
+/// transaction and redeliver forever on the live path, which reads this
+/// same bound ([`project_event`]). There is no later one to refuse:
+/// chrono's last year is 262142 and Postgres' is 5874897. Until
+/// 2026-12-01 the bound was the years 0 to 9999, so a rebuild dropped a
+/// fact a typed live write had stored (backlog 37e93185).
+fn fact_date(s: &str) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .ok()
+        .filter(|d| d.year() >= FIRST_STORABLE_YEAR)
 }
 
 fn pointer_string(value: &Value, path: &str) -> Option<String> {

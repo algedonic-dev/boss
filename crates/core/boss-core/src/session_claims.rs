@@ -3,7 +3,7 @@
 //! claims; issuance and operator elevation remain private to the gateway.
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
@@ -22,7 +22,12 @@ pub struct SessionWire {
     pub employee_id: Option<String>,
     #[serde(rename = "t", default = "user_tier")]
     pub access_tier: String,
-    #[serde(rename = "ea", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "ea",
+        default,
+        deserialize_with = "readable_instant",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub elevated_at: Option<u64>,
     #[serde(rename = "d", default, skip_serializing_if = "Option::is_none")]
     pub department: Option<String>,
@@ -36,6 +41,38 @@ pub struct SessionWire {
 }
 fn user_tier() -> String {
     "user".into()
+}
+/// An instant that is not a whole number of seconds is no instant: the
+/// session still decodes, at the user tier, and stays signed in.
+fn readable_instant<'de, D: Deserializer<'de>>(value: D) -> Result<Option<u64>, D::Error> {
+    Ok(serde_json::Value::deserialize(value)?.as_u64())
+}
+
+/// How long an elevation lasts, from its assertion (design 2cb6256f Q3,
+/// David 2026-09-28). There is no revocation list: this bound is the
+/// revocation, so it holds for every copy of the cookie.
+pub const ELEVATION_SECONDS: u64 = 60 * 60;
+
+/// THE TIER A SESSION ACTS AT, at `at`: "operator" through the hour after
+/// its elevation and "user" at every other instant. A missing instant and
+/// one ahead of the clock are no elevation, so a clock that cannot be read
+/// (epoch 0) answers "user" as well. The one rule; the gateway's `Session`
+/// and [`VerifiedSession`] both ask it (2a228d0c).
+pub fn tier_at(stored: &str, elevated_at: Option<u64>, at: u64) -> &'static str {
+    let elevated = elevated_at
+        .and_then(|since| at.checked_sub(since))
+        .is_some_and(|age| age <= ELEVATION_SECONDS);
+    if stored == "operator" && elevated {
+        "operator"
+    } else {
+        "user"
+    }
+}
+
+/// When an elevation made at `elevated_at` ends: the hour, or the
+/// session's own expiry where that comes first.
+pub fn elevation_ends_at(elevated_at: u64, expiry: u64) -> u64 {
+    elevated_at.saturating_add(ELEVATION_SECONDS).min(expiry)
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -61,12 +98,9 @@ impl VerifiedSession {
     pub fn effective_role(&self) -> &str {
         crate::roles::effective_role(self.0.role.as_deref())
     }
-    pub fn access_tier(&self) -> &'static str {
-        if self.0.access_tier == "operator" && self.0.elevated_at.is_some() {
-            "operator"
-        } else {
-            "user"
-        }
+    /// The tier at `at` ([`tier_at`]), which a reader must name.
+    pub fn access_tier(&self, at: u64) -> &'static str {
+        tier_at(&self.0.access_tier, self.0.elevated_at, at)
     }
 }
 
@@ -118,6 +152,57 @@ pub fn unique_cookie<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The bound itself (design 2cb6256f Q3): operator through second
+    /// 3,600, user from second 3,601, and user for every elevation that
+    /// is missing, ahead of the clock, or beyond counting.
+    #[test]
+    fn operator_tier_ends_one_hour_after_its_elevation() {
+        const T: u64 = 1_700_000_000;
+        assert_eq!(ELEVATION_SECONDS, 3600);
+        for (stored, elevated_at, at, tier) in [
+            ("operator", Some(T), T, "operator"),
+            ("operator", Some(T), T + 3600, "operator"),
+            ("operator", Some(T), T + 3601, "user"),
+            ("operator", Some(T), u64::MAX, "user"),
+            ("operator", Some(T), T - 1, "user"),
+            ("operator", Some(u64::MAX), T, "user"),
+            ("operator", Some(T), 0, "user"),
+            ("operator", None, T, "user"),
+            ("user", Some(T), T, "user"),
+            ("Operator", Some(T), T, "user"),
+            ("", Some(T), T, "user"),
+        ] {
+            assert_eq!(
+                tier_at(stored, elevated_at, at),
+                tier,
+                "{stored:?} elevated {elevated_at:?} read at {at}"
+            );
+        }
+        assert_eq!(elevation_ends_at(T, T + 86_400), T + 3600);
+        assert_eq!(elevation_ends_at(T, T + 600), T + 600);
+        assert_eq!(elevation_ends_at(u64::MAX, 7), 7);
+    }
+    /// A signed session whose instant cannot be read is a user-tier
+    /// session, not a refused one: nobody is signed out by it.
+    #[test]
+    fn an_unreadable_elevation_is_a_user_tier_session() {
+        for ea in [
+            serde_json::json!("1700000000"),
+            serde_json::json!(-1),
+            serde_json::json!(1_700_000_000.5),
+            serde_json::json!(true),
+            serde_json::json!([1]),
+            serde_json::json!({}),
+            serde_json::Value::Null,
+        ] {
+            let wire: SessionWire = serde_json::from_value(
+                serde_json::json!({"u":"fixture","e":900,"t":"operator","ea":ea}),
+            )
+            .unwrap();
+            assert_eq!(wire.elevated_at, None, "{ea}");
+            assert_eq!(VerifiedSession(wire).access_tier(1), "user", "{ea}");
+        }
+    }
     #[test]
     fn a_native_client_marker_round_trips_without_changing_legacy_sessions() {
         let native = serde_json::json!({"u":"fixture","e":900,"t":"user","c":"fixture-client"});

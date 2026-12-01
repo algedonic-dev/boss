@@ -33,6 +33,13 @@
 # an-earlier-retro-is-superseded-by-the-next-daily writes the newer
 # packet's id as `superseded_by`, with `supersession_translation`. A
 # completed review wins: that retro is recorded.
+#
+# THE TIMINGS ARE QUOTED, NOT SCRIPTED (backlog dd4d5f51, 2026-12-01; v14
+# is the version before it). Analyze runs `boss channels --stages` and
+# pastes it into `stage_timings`: W39 to W42 wrote 24 scripts for these
+# figures. Publish it once the verb is in the converged CLI. The old
+# `department` key stays: department views filter on the row's own
+# (crates/core/boss-jobs port.rs DepartmentFilter).
 # ---------------------------------------------------------------------------
 
 [[workflow]]
@@ -79,7 +86,7 @@ kind = "task"
 ready_when = "steps.collect.done"
 title_template = "Assess bottlenecks"
 agent = { profile = "analyst", model = "opus-5-5", budget_usd = 2, effort = "medium" }
-metadata_defaults = { human_only = false, procedure = "Find where time and correctness actually went. Two questions:\n\nWHERE IS THE BOTTLENECK? Stage timings across the window, not the worst single memory. On 2026-08-28 the bottleneck was cars sitting at `proven` - merged, deployed, and unverified - which is invisible on the Train Yard because it partitions into open trains, arrived trains and the dock, and a merged-but-unproven car is none of those.\n\nCLASSIFY THE ERRORS, because the distribution is the finding and it is never what recall says. The classification that worked on 2026-08-28, over fourteen errors in one session:\n  A. an ad-hoc check answered confidently and WRONGLY (7 - half of everything)\n  B. a value typed instead of read (2)\n  C. acted on state that was never declared (2)\n  D. asserted about another environment without checking (2)\n  E. a test whose assertion was wrong (1)\nNote the DIRECTION of each failure: five of the seven Class A errors answered 'no' for reasons unrelated to the question. A check that fails closed reads as a finding; one that fails open reads as success. Both are worse than an error.\n\nAND NOTE WHERE THEY HAPPENED. Every Class A and B failure that day occurred in the SHELL; not one occurred inside a tested verb. If that holds across windows it is the single most useful fact this retro produces." }
+metadata_defaults = { human_only = false, procedure = "Find where time and correctness actually went. Two questions:\n\nWHERE IS THE BOTTLENECK? Stage timings across the window, not the worst single memory. On 2026-08-28 the bottleneck was cars sitting at `proven` - merged, deployed, and unverified - which is invisible on the Train Yard because it partitions into open trains, arrived trains and the dock, and a merged-but-unproven car is none of those.\n\nCLASSIFY THE ERRORS, because the distribution is the finding and it is never what recall says. The classification that worked on 2026-08-28, over fourteen errors in one session:\n  A. an ad-hoc check answered confidently and WRONGLY (7 - half of everything)\n  B. a value typed instead of read (2)\n  C. acted on state that was never declared (2)\n  D. asserted about another environment without checking (2)\n  E. a test whose assertion was wrong (1)\nNote the DIRECTION of each failure: five of the seven Class A errors answered 'no' for reasons unrelated to the question. A check that fails closed reads as a finding; one that fails open reads as success. Both are worse than an error.\n\nAND NOTE WHERE THEY HAPPENED. Every Class A and B failure that day occurred in the SHELL; not one occurred inside a tested verb. If that holds across windows it is the single most useful fact this retro produces.\n\nTHE TIMINGS COME FROM ONE VERB (backlog dd4d5f51). Run `boss channels --stages --since <the window's first day> --until <its last day>` and paste its output into `stage_timings` verbatim. It prints the control counts first (the packets read, held equal to the terminal report's; when they DISAGREE it exits nonzero and nothing it printed is quoted), then gate wait and run minutes, check seconds by check and day, dock wait split held and never held, ride, proof wait, train hops, and which tests failed across gates by distinct branch (1a75675a). Four retros wrote 24 scripts between them for these figures. A test on several branches is a candidate to read, never a flake verdict. A figure it does not print is worth filing here before it is scripted." }
 fields = [
   { name = "bottleneck", field_type = "string", required = true },
   { name = "stage_timings", field_type = "string", required = true },

@@ -46,36 +46,36 @@ impl InventoryReceive {
     /// buy at the vendor's price, so the receipt (and therefore the
     /// emergent `avg_cost_cents`) chains from the same numbers the
     /// vendor bill will. Returns (part_sku → (qty, unit_cost_cents)).
-    /// Best-effort: a fetch failure returns an empty map and the
-    /// caller skips unmatched lines (loudly zero, not silently
-    /// mispriced).
+    /// A refused read returns an empty map and the caller skips
+    /// unmatched lines (loudly zero, not silently mispriced). A read
+    /// that never answered is no answer about the lines, so the firing
+    /// is retried (2fee79e8).
     async fn po_lines(
         &self,
         po_id: &str,
         header: &str,
-    ) -> std::collections::HashMap<String, (i64, i64)> {
+    ) -> Result<std::collections::HashMap<String, (i64, i64)>, HandlerError> {
         let url = format!(
             "{}/api/inventory/orders/{}",
             self.inventory_base.trim_end_matches('/'),
             po_id
         );
-        let Ok(resp) = self
+        let resp = self
             .client
             .get(&url)
             .header("x-boss-user", header)
             .header("x-sim-origin", sim_origin_value())
             .send()
             .await
-        else {
-            return Default::default();
-        };
+            .map_err(|e| HandlerError::Downstream(format!("GET {url}: {e}")))?;
         if !resp.status().is_success() {
-            return Default::default();
+            return Ok(Default::default());
         }
-        let Ok(v) = resp.json::<serde_json::Value>().await else {
-            return Default::default();
-        };
-        v.get("lines")
+        let v: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| HandlerError::Downstream(format!("GET {url} not JSON: {e}")))?;
+        Ok(v.get("lines")
             .and_then(|l| l.as_array())
             .map(|arr| {
                 arr.iter()
@@ -87,7 +87,7 @@ impl InventoryReceive {
                     })
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 }
 
@@ -109,7 +109,7 @@ impl Handler for InventoryReceive {
         if let Some(raw) = step.metadata.get("expected_items") {
             let items: Vec<ReceivedItem> = serde_json::from_value(raw.clone())
                 .map_err(|e| HandlerError::Downstream(format!("decode expected_items: {e}")))?;
-            let contract = self.po_lines(&po_id, &header).await;
+            let contract = self.po_lines(&po_id, &header).await?;
             // Accumulate the capitalized value of this receipt (Σ qty ×
             // unit_cost) so it posts as one goods-receipt JE below.
             let mut total_cap_cents: i64 = 0;
@@ -205,5 +205,36 @@ impl Handler for InventoryReceive {
             )));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Backlog 2fee79e8: the shared client now gives up on a silent
+    /// service, and a PO read given up on is not a PO with no lines. Read
+    /// as one, this handler would receive nothing and flip the PO to `received`.
+    #[tokio::test]
+    async fn a_purchase_order_that_could_not_be_read_receives_nothing() {
+        let service = crate::handlers::listing_stub::silent().await;
+        let handler = InventoryReceive::new(service.base.clone(), service.base.clone());
+        let ctx = InvocationContext {
+            rule_name: "r".into(),
+            triggering_event_id: "e-1".into(),
+            triggering_topic: "step.done.task".into(),
+            event_payload: json!({
+                "job_id": "j-1", "step_id": "s-1", "kind": "task",
+                "subject_kind": "vendor", "subject_id": "v-1",
+                "metadata": { "po_id": "PO-1", "expected_items": [{"part_sku": "P-1"}] },
+            }),
+            event_timestamp: None,
+        };
+        let (out, _) = service.waited_out(handler.invoke(&[], &ctx)).await;
+        assert!(
+            matches!(out, Some(Err(HandlerError::Downstream(_)))),
+            "{out:?}"
+        );
+        assert_eq!(service.asked(), ["GET /api/inventory/orders/PO-1"]);
     }
 }

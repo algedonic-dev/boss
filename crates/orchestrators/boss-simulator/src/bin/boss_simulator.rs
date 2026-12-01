@@ -76,20 +76,17 @@ fn operator_guard_with_reports(
     user: &CurrentUser,
     reporter: Option<&boss_policy_client::role_guard::RoleGuardReporter>,
 ) -> Option<Response> {
-    let role = user.0.role.as_str();
-    let original = !(boss_core::roles::is_read_only_floor(role) || role == "guest");
+    let signed_in = |caller: &boss_policy_client::User| {
+        !(boss_core::roles::is_read_only_floor(&caller.role) || caller.is_anonymous())
+    };
+    let original = signed_in(&user.0);
     let allowed = reporter.map_or(original, |reporter| {
         reporter.observe_captured(
             "simulator-control",
             "admission",
             &user.0,
             original,
-            |candidate| {
-                Some(
-                    !(boss_core::roles::is_read_only_floor(&candidate.role)
-                        || candidate.role == "guest"),
-                )
-            },
+            |candidate| Some(signed_in(candidate)),
         )
     });
     if !allowed {

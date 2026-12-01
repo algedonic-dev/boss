@@ -189,7 +189,7 @@ pub(crate) fn retire_refusal(
     if let Some(c) = cars.iter().find(|c| md(c, "branch") == Some(branch)) {
         return Some(format!(
             "car {} carries {branch} ({}) — a car's work is retired through its own door, \
-             `boss car retire {}`, where its commits are proven; a settled car already takes \
+             `boss car retire {} --carried-by <landed car or merge sha>`, where its commits are proven; a settled car already takes \
              the branch out of the garage",
             short(c),
             c.get("status").and_then(Value::as_str).unwrap_or("?"),

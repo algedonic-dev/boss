@@ -173,3 +173,19 @@ async fn a_reclaim_by_the_holder_records_the_edge_kept() {
         "an idempotent re-claim changes nothing"
     );
 }
+
+/// The claim's event says the step is no longer held for resources, as
+/// the row does (design 44e1e770 C3) — so a rebuild brings no hold back.
+#[tokio::test]
+async fn a_claim_records_that_the_step_is_no_longer_held_for_resources() {
+    let jobs = Arc::new(InMemoryJobs::new());
+    let (job, step) = seeded(&jobs, StepStatus::Ready, Some("emp-person")).await;
+    let mut held = jobs.get_step(&step).await.unwrap().unwrap();
+    held.metadata["held_for_resources"] = serde_json::json!({"pool": "host:w-1"});
+    jobs.update_step(&held).await.unwrap();
+    let md = claim_and_read_event(jobs.clone(), job, step, "emp-person").await;
+    assert!(md.get("held_for_resources").is_none(), "{md}");
+    assert_eq!(md[EDGE_KEY], OLD_RUN, "only the hold goes: {md}");
+    let row = jobs.get_step(&step).await.unwrap().unwrap();
+    assert_eq!(row.metadata, md, "the event is the row");
+}

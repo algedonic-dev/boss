@@ -30,35 +30,36 @@ impl InventoryBillApprove {
     /// contract, so a bill line that omits qty/cost takes them from
     /// the PO rather than re-deriving from live inventory state
     /// (which drifts between steps and is circular on cost). Returns
-    /// (part_sku → (qty, unit_cost_cents)); empty map on fetch
-    /// failure so unmatched lines stay loudly zero.
+    /// (part_sku → (qty, unit_cost_cents)); empty map on a refused
+    /// read so unmatched lines stay loudly zero. A read that never
+    /// answered is no answer about the lines, so the firing is retried
+    /// (2fee79e8).
     async fn po_lines(
         &self,
         po_id: &str,
         header: &str,
-    ) -> std::collections::HashMap<String, (i64, i64)> {
+    ) -> Result<std::collections::HashMap<String, (i64, i64)>, HandlerError> {
         let url = format!(
             "{}/api/inventory/orders/{}",
             self.inventory_base.trim_end_matches('/'),
             po_id
         );
-        let Ok(resp) = self
+        let resp = self
             .client
             .get(&url)
             .header("x-boss-user", header)
             .header("x-sim-origin", sim_origin_value())
             .send()
             .await
-        else {
-            return Default::default();
-        };
+            .map_err(|e| HandlerError::Downstream(format!("GET {url}: {e}")))?;
         if !resp.status().is_success() {
-            return Default::default();
+            return Ok(Default::default());
         }
-        let Ok(v) = resp.json::<serde_json::Value>().await else {
-            return Default::default();
-        };
-        v.get("lines")
+        let v: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| HandlerError::Downstream(format!("GET {url} not JSON: {e}")))?;
+        Ok(v.get("lines")
             .and_then(|l| l.as_array())
             .map(|arr| {
                 arr.iter()
@@ -70,7 +71,7 @@ impl InventoryBillApprove {
                     })
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 }
 
@@ -117,7 +118,7 @@ impl Handler for InventoryBillApprove {
         let header = dispatcher_actor_header(&ctx.rule_name);
         // Resolve each line against the PO — the purchasing contract
         // priced at placement. Restock lines carry only part_sku.
-        let contract = self.po_lines(&po_id, &header).await;
+        let contract = self.po_lines(&po_id, &header).await?;
         let mut lines: Vec<serde_json::Value> = Vec::with_capacity(raw_lines.len());
         let mut derived_any = false;
         for (part_sku, mut qty, mut cost) in raw_lines {
@@ -232,5 +233,37 @@ impl Handler for InventoryBillApprove {
             self.inventory_base.trim_end_matches('/')
         );
         common::post_json(&self.client, &url, &body, &ctx.rule_name).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Backlog 2fee79e8: the shared client now gives up on a silent
+    /// service, and a PO read given up on is not a PO with no lines. Read
+    /// as one, this handler would bill the priced lines and zero the rest.
+    #[tokio::test]
+    async fn a_purchase_order_that_could_not_be_read_bills_nothing() {
+        let service = crate::handlers::listing_stub::silent().await;
+        let handler = InventoryBillApprove::new(service.base.clone());
+        let ctx = InvocationContext {
+            rule_name: "r".into(),
+            triggering_event_id: "e-1".into(),
+            triggering_topic: "step.done.task".into(),
+            event_payload: json!({
+                "job_id": "j-1", "step_id": "s-1", "kind": "task",
+                "subject_kind": "vendor", "subject_id": "v-1",
+                "completed_on": "2026-11-30",
+                "metadata": { "po_id": "PO-1", "lines": [{"part_sku": "P-1"}, {"part_sku": "P-2", "qty": 2, "unit_cost_cents": 500}] },
+            }),
+            event_timestamp: None,
+        };
+        let (out, _) = service.waited_out(handler.invoke(&[], &ctx)).await;
+        assert!(
+            matches!(out, Some(Err(HandlerError::Downstream(_)))),
+            "{out:?}"
+        );
+        assert_eq!(service.asked(), ["GET /api/inventory/orders/PO-1"]);
     }
 }

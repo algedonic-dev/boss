@@ -60,11 +60,13 @@ async fn build_app(pool: PgPool) -> Router {
         Arc::new(FakeAssetsClient::with_count(0)),
         std::sync::Arc::new(boss_clock_client::WallClockClient),
         None,
+        std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     )
     .merge(support_cases_router(
         pool,
         None,
         std::sync::Arc::new(boss_clock_client::WallClockClient),
+        std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     ))
 }
 
@@ -104,6 +106,7 @@ async fn support_cases_survive_rebuild() {
             "territory_rep_id": "emp-rep-001",
             "account_type": "wholesale-distributor", "contacts": [],
         }))
+        .as_user("emp-rep-001", "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::CREATED);
@@ -124,6 +127,7 @@ async fn support_cases_survive_rebuild() {
             "resolution_notes": null,
             "csat": null,
         }))
+        .as_user("emp-rep-001", "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::CREATED);
@@ -137,6 +141,7 @@ async fn support_cases_survive_rebuild() {
             "resolution_notes": "Adjustment posted, customer satisfied",
             "csat": 5,
         }))
+        .as_user("emp-rep-001", "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::OK);

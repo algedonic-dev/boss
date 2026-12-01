@@ -107,10 +107,11 @@ fn platform_workflow_kinds() {
 /// `PLATFORM_STATION_FILES: &[(&str, &str)]` — every
 /// `infra/platform/stations/*.toml`, as (file name, text). What `boss tenant
 /// check` judges a tenant workflow's station audience and owner against
-/// (backlog e9bb77b3): a tenant declares no stations file, and the check
-/// runs offline from the image, so the platform's stations are known at
-/// build time or not at all — the same reasoning, and the same
-/// directory-is-the-roster collapse, as `platform_workflow_kinds` above.
+/// (backlog e9bb77b3), with the tenant's own `seeds/stations.toml` beside
+/// them (15d97715), and judges that file against. The check runs offline
+/// from the image, so the platform's stations are known at build time or
+/// not at all — the same reasoning, and the same directory-is-the-roster
+/// collapse, as `platform_workflow_kinds` above.
 fn platform_station_files() {
     platform_toml_files(
         "../../../infra/platform/stations",

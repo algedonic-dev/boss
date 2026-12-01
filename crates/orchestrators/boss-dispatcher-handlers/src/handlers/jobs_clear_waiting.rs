@@ -71,17 +71,25 @@ impl Handler for JobsClearWaiting {
         _args: &[(String, Value)],
         ctx: &InvocationContext,
     ) -> Result<(), HandlerError> {
-        // Two firings share one wake (backlog e6416efa): the close
-        // (`jobs.job.closed`, flat `id`) ends every block on the packet;
-        // a step completion (`step.done.*`: `job_id`, `step_id`,
-        // `spec_slug`) ends only the blocks that named that step.
+        // The close ends every block on the packet. A step completion
+        // ends only blocks on that step. Use the topic so a malformed
+        // completion cannot acquire the broader effect of a close.
         let payload = &ctx.event_payload;
-        let completed_step = payload.get("step_id").and_then(|v| v.as_str());
-        let blocker = match completed_step {
-            Some(_) => payload.get("job_id"),
-            None => payload.get("id"),
+        let (blocker, completed_step) = match ctx.triggering_topic.as_str() {
+            boss_jobs::events::JOB_CLOSED => (payload.get("id"), None),
+            topic if topic.starts_with("step.done.") => {
+                let Some(step_id) = payload
+                    .get("step_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|id| !id.is_empty())
+                else {
+                    return Ok(());
+                };
+                (payload.get("job_id"), Some(step_id))
+            }
+            _ => return Ok(()),
         };
-        let Some(blocker_id) = blocker.and_then(|v| v.as_str()) else {
+        let Some(blocker_id) = blocker.and_then(|v| v.as_str()).filter(|id| !id.is_empty()) else {
             // Malformed payload: nothing to retry into existence.
             return Ok(());
         };
@@ -428,6 +436,38 @@ mod tests {
     fn waiter(id: &str, step: Option<&str>) -> serde_json::Value {
         json!({ "id": id, "status": "open",
                 "metadata": block::block_patch(BLOCKER, step, "sequenced after it", "agent-a", "t0") })
+    }
+
+    #[tokio::test]
+    async fn the_wake_uses_the_event_topic_even_when_payload_fields_overlap() {
+        use crate::handlers::listing_stub::serve;
+        let whole = waiter("w-close", None);
+        let named = waiter("w-merged", Some("merged"));
+        let read = "/api/jobs?waiting_on=35f828cf-0000-4000-8000-000000000001";
+        let stub = serve(vec![(
+            read,
+            json!({"data": [whole.clone(), named.clone()], "total": 2}),
+        )])
+        .await;
+        let handler = JobsClearWaiting::new(stub.base.clone());
+
+        let mut malformed = step_ctx(BLOCKER, "s-merged");
+        malformed.event_payload = json!({"id": BLOCKER, "job_id": BLOCKER, "spec_slug": "merged"});
+        handler.invoke(&[], &malformed).await.unwrap();
+        assert!(stub.writes().is_empty(), "{:?}", stub.writes());
+
+        let closed = ctx(json!({"id": BLOCKER, "step_id": "s-merged"}));
+        handler.invoke(&[], &closed).await.unwrap();
+        assert_eq!(
+            clears(&stub),
+            [whole, named].map(|w| (
+                format!(
+                    "POST /api/jobs/{}/metadata/conditional",
+                    w["id"].as_str().unwrap()
+                ),
+                cleared(w["metadata"].clone(), "35f828cf closed"),
+            )),
+        );
     }
 
     /// THE STEP-LEVEL WAKE (backlog e6416efa). David, 2026-11-25: the

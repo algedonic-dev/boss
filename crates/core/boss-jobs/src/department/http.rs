@@ -17,11 +17,14 @@
 //! a registry that is wired and cannot answer leaves that ONE part
 //! `has: null` with the error as its reason, because the other five
 //! are still worth reading. The READINESS read admits
-//! `crate::trust::can_read` — the operator tier, a trusted sibling,
-//! and the auditor tier the recorded probe reader carries. The bare
+//! `crate::trust::can_read` — the operator tier, and the auditor
+//! tier the recorded probe reader carries. The bare
 //! LIST asks no tier: it is the org chart the chrome bar renders for
 //! every signed-in user (backlog dc5788ba), the posture `/api/classes`
 //! it took those tabs over from already had.
+//!
+//! `GET /api/departments/export` uses `crate::trust::is_trusted` and
+//! returns the declaration roster, including retired rows, for tenant export.
 //!
 //! `POST /api/departments/batch[?mode=insert-if-absent|take]` is the
 //! registry's one write (backlog 7edf0e97): a bare JSON array of
@@ -65,7 +68,7 @@ pub const RETRO_KIND: &str = "department-retro";
 
 pub struct DepartmentsApiState {
     /// What a department IS: the `departments` table (backlog
-    /// 80a77466). `None` → 503 on both routes. It was the classes
+    /// 80a77466). `None` → 503. It was the classes
     /// registry's employee drawer until that packet, which is a
     /// different question — the values an employee's `department`
     /// column may take, not the departments the company has.
@@ -88,6 +91,7 @@ pub fn router(state: DepartmentsApiState) -> Router {
     let shared = Arc::new(state);
     Router::new()
         .route("/api/departments", get(list))
+        .route("/api/departments/export", get(export))
         .route("/api/departments/batch", post(publish))
         .route("/api/departments/{code}/readiness", get(readiness))
         .with_state(shared)
@@ -145,8 +149,8 @@ async fn publish(
     }
     // The agents door's stamp: the actor the request signed with rides
     // as `_actor` and again as `declared_by` / `updated_by`; the source
-    // is `jobs`, the service recording. A trusted sibling with no
-    // identity is the platform.
+    // is `jobs`, the service recording. An operator-tier caller whose
+    // id names nobody is the platform.
     let actor = user
         .ambient_actor()
         .unwrap_or_else(|| boss_core::actor::ActorId::Automation("platform".into()));
@@ -213,6 +217,28 @@ async fn list(
     match departments_or_response(&state).await {
         Ok(rows) => Json(json!({ "data": rows, "total": rows.len() })).into_response(),
         Err(r) => r,
+    }
+}
+
+/// Tenant export uses the publisher's operator boundary. The org chart
+/// stays an active roster for signed-in callers.
+async fn export(
+    State(state): State<Arc<DepartmentsApiState>>,
+    CurrentUser(user): CurrentUser,
+) -> Response {
+    if !is_trusted(&user) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(registry) = state.departments.as_ref() else {
+        return unavailable("departments registry");
+    };
+    match registry.declarations_for_export().await {
+        Ok(rows) => Json(json!({ "data": rows, "total": rows.len() })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            format!("departments registry export failed: {e}"),
+        )
+            .into_response(),
     }
 }
 
@@ -585,6 +611,25 @@ mod tests {
             .iter()
             .map(|d| d["code"].as_str().unwrap_or_default().to_string())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn department_export_reads_retirements_and_keeps_the_roster_active_only() {
+        let active = row("product", "operations", 5);
+        let mut retired = row("warehouse", "operations", 100);
+        retired.retired = true;
+        let registry = Arc::new(InMemoryDepartments::new().with(&retired).with(&active));
+        let path = "/api/departments/export";
+        let (status, body) = send(app(&registry), "GET", path, None, seed()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).expect("json"),
+            json!({ "data": [active, retired], "total": 2 })
+        );
+        assert_eq!(codes(&registry).await, ["product"]);
+        let caller = header("emp-tech-001", "service-tech", AccessTier::User);
+        let (status, _) = send(app(&registry), "GET", path, None, Some(caller)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     /// THE ORG CHART IS READ BY SOMEBODY (backlog e5f7b51e). A request

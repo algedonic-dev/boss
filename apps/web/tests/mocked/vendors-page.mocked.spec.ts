@@ -457,7 +457,7 @@ test.describe('/finance/vendors — empty and failed reads', () => {
     await install(page, { ...FIXTURES, vendors: (r: Route) => json(r, 'forbidden', 403) });
     await mountPage(page, PATH);
 
-    await expect(empty(page)).toHaveText("Couldn't load vendors — /api/inventory/vendors: HTTP 403");
+    await expect(empty(page)).toHaveText("Couldn't load vendors — the server refused this session: /api/inventory/vendors: HTTP 403: \"forbidden\"");
     await expectHeader(page, 'Vendors', UNKNOWN_SUBTITLE);
     await expect(page.locator(FAILURE_MARKER)).toHaveCount(1);
   });
@@ -469,7 +469,7 @@ test.describe('/finance/vendors — empty and failed reads', () => {
     await mountPage(page, PATH);
 
     await expect(empty(page)).toHaveText(
-      "Couldn't load vendors — /api/inventory/vendors: HTTP 200, but the body is an object with no data list, not a list or a {data: [...]} envelope",
+      "Couldn't load vendors — /api/inventory/vendors: the answer is not a list of vendors (Invalid input: expected array, received object)",
     );
     await expect(page.getByText('No vendors yet.')).toHaveCount(0);
   });

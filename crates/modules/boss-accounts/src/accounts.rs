@@ -14,7 +14,10 @@ use sqlx::PgPool;
 use std::sync::Arc;
 
 use boss_assets_client::{AssetsClient, AssetsClientError};
-use boss_policy_client::CurrentUser;
+use boss_policy_client::{CurrentUser, PolicyClient, controls};
+
+use crate::gate::read_accounts;
+use crate::signer::{Claimed, Claims, signed_write};
 
 /// Page bounds for `GET /api/people/accounts` — the same pair
 /// boss-assets and boss-commerce use. `MAX_LIST_LIMIT` is public so a
@@ -40,6 +43,10 @@ pub struct AccountsState {
     /// The binary always wires `Some`, so production fails loud on an
     /// unregistered code.
     pub classes: Option<Arc<dyn ClassesClient>>,
+    /// What every door asks (the reads, backlog cda177ef; the writes,
+    /// 00c4d687). Not optional: a door that runs without a policy client
+    /// answers its caller unasked, which is the defect this field closes.
+    pub policy: Arc<dyn PolicyClient>,
 }
 
 pub fn accounts_router(
@@ -48,6 +55,7 @@ pub fn accounts_router(
     assets_client: Arc<dyn AssetsClient>,
     clock: Arc<dyn boss_clock_client::ClockClient>,
     classes: Option<Arc<dyn ClassesClient>>,
+    policy: Arc<dyn PolicyClient>,
 ) -> Router {
     let state = AccountsState {
         pool: Arc::new(pool),
@@ -55,6 +63,7 @@ pub fn accounts_router(
         assets_client,
         clock,
         classes,
+        policy,
     };
     Router::new()
         .route(
@@ -78,7 +87,14 @@ pub fn accounts_router(
 /// (boss-commerce's account_id validation, etc). Returns just
 /// `{"exists": bool}` so the caller doesn't pay for joining the
 /// contacts table.
-async fn account_exists(State(state): State<AccountsState>, Path(id): Path<String>) -> Response {
+async fn account_exists(
+    State(state): State<AccountsState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(refused) = read_accounts(state.policy.as_ref(), &user).await {
+        return refused;
+    }
     let row: Result<Option<(String,)>, _> = sqlx::query_as("SELECT id FROM accounts WHERE id = $1")
         .bind(&id)
         .fetch_optional(state.pool.as_ref())
@@ -308,8 +324,12 @@ struct AccountsPage {
 /// beside two enveloped reads had two honesty levels in one render.
 async fn list_accounts(
     State(state): State<AccountsState>,
+    CurrentUser(user): CurrentUser,
     Query(params): Query<ListParams>,
 ) -> Response {
+    if let Err(refused) = read_accounts(state.policy.as_ref(), &user).await {
+        return refused;
+    }
     let limit = params
         .limit
         .unwrap_or(DEFAULT_LIST_LIMIT)
@@ -342,7 +362,14 @@ async fn list_accounts(
     }
 }
 
-async fn get_account(State(state): State<AccountsState>, Path(id): Path<String>) -> Response {
+async fn get_account(
+    State(state): State<AccountsState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(refused) = read_accounts(state.policy.as_ref(), &user).await {
+        return refused;
+    }
     let account: Result<Option<Account>, _> = sqlx::query_as(
         "SELECT id, name, director, city, state, tier, customer_since, territory_rep_id, account_type FROM accounts WHERE id = $1",
     )
@@ -371,9 +398,20 @@ async fn get_account(State(state): State<AccountsState>, Path(id): Path<String>)
 
 async fn create_account(
     State(state): State<AccountsState>,
-    _headers: axum::http::HeaderMap,
-    Json(body): Json<AccountWithContacts>,
+    CurrentUser(user): CurrentUser,
+    Claimed(body, claims): Claimed<AccountWithContacts>,
 ) -> Response {
+    let signer = match signed_write(
+        state.policy.as_ref(),
+        &user,
+        controls::CREATE_ACCOUNT,
+        &claims,
+    )
+    .await
+    {
+        Ok(signer) => signer,
+        Err(refused) => return refused,
+    };
     // Registry gates before any write: account_type is always present
     // (NOT NULL DEFAULT), tier only when Some, the mirrored team role
     // only when a rep will be mirrored.
@@ -442,7 +480,7 @@ async fn create_account(
     // Stamp minted before the child-row writes: their created_at and
     // the events' timestamps must be ONE instant or replay diverges
     // (packet d7b8158e).
-    let stamp = crate::events::event_stamp(&state.publisher).await;
+    let stamp = crate::events::event_stamp(&state.publisher, &signer).await;
 
     // Identity-first: mirror the territory rep into account_team_members
     // only when one is actually assigned (and we have a date to stamp
@@ -515,10 +553,21 @@ async fn create_account(
 
 async fn update_account(
     State(state): State<AccountsState>,
+    CurrentUser(user): CurrentUser,
     Path(id): Path<String>,
-    _headers: axum::http::HeaderMap,
-    Json(body): Json<AccountWithContacts>,
+    Claimed(body, claims): Claimed<AccountWithContacts>,
 ) -> Response {
+    let signer = match signed_write(
+        state.policy.as_ref(),
+        &user,
+        controls::UPDATE_ACCOUNT,
+        &claims,
+    )
+    .await
+    {
+        Ok(signer) => signer,
+        Err(refused) => return refused,
+    };
     // Registry gates before any write (same as create): account_type
     // is always present, tier only when Some, the mirrored team role
     // only when a rep will be mirrored.
@@ -605,7 +654,7 @@ async fn update_account(
     // Stamp minted before the child-row writes: their created_at and
     // the events' timestamps must be ONE instant or replay diverges
     // (packet d7b8158e).
-    let stamp = crate::events::event_stamp(&state.publisher).await;
+    let stamp = crate::events::event_stamp(&state.publisher, &signer).await;
 
     let territory_evt = if let (Some(rep), Some(since)) = (
         body.account.territory_rep_id.as_deref(),
@@ -673,10 +722,21 @@ async fn update_account(
 /// doesn't have to re-send the account metadata on every rotation.
 async fn replace_contacts(
     State(state): State<AccountsState>,
+    CurrentUser(user): CurrentUser,
     Path(id): Path<String>,
-    _headers: axum::http::HeaderMap,
-    Json(contacts): Json<Vec<AccountContact>>,
+    Claimed(contacts, claims): Claimed<Vec<AccountContact>>,
 ) -> Response {
+    let signer = match signed_write(
+        state.policy.as_ref(),
+        &user,
+        controls::UPDATE_ACCOUNT,
+        &claims,
+    )
+    .await
+    {
+        Ok(signer) => signer,
+        Err(refused) => return refused,
+    };
     let mut tx = match state.pool.begin().await {
         Ok(tx) => tx,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -705,7 +765,7 @@ async fn replace_contacts(
     // Stamp minted before the contact inserts: created_at and the
     // event's timestamp must be ONE instant or replay diverges
     // (packet d7b8158e).
-    let stamp = crate::events::event_stamp(&state.publisher).await;
+    let stamp = crate::events::event_stamp(&state.publisher, &signer).await;
 
     for contact in &contacts {
         let res = sqlx::query(
@@ -764,8 +824,20 @@ async fn replace_contacts(
 async fn delete_account(
     State(state): State<AccountsState>,
     Path(id): Path<String>,
-    CurrentUser(caller): CurrentUser,
+    CurrentUser(user): CurrentUser,
+    claims: Claims,
 ) -> Response {
+    let signer = match signed_write(
+        state.policy.as_ref(),
+        &user,
+        controls::DELETE_ACCOUNT,
+        &claims,
+    )
+    .await
+    {
+        Ok(signer) => signer,
+        Err(refused) => return refused,
+    };
     // Cross-service guard: refuse to delete a account that still has
     // unresolved service work on any of its installed devices. If
     // assets is unreachable, fail closed — a account delete is a rare
@@ -773,7 +845,7 @@ async fn delete_account(
     // loud 503 telling the operator to try again once assets is back.
     match state
         .assets_client
-        .open_ticket_count_for_account(&caller, &id)
+        .open_ticket_count_for_account(&user, &id)
         .await
     {
         Ok(0) => {}
@@ -824,7 +896,7 @@ async fn delete_account(
     // actually deleted (the rows_affected NotFound above returns
     // pre-recording).
     let now = boss_clock_client::now_from(&state.clock).await;
-    let stamp = crate::events::event_stamp(&state.publisher).await;
+    let stamp = crate::events::event_stamp(&state.publisher, &signer).await;
     let event = stamp.event(
         crate::events::ACCOUNT_DELETED,
         serde_json::json!({ "id": id, "deleted_at": now }),
@@ -858,8 +930,12 @@ struct AccountFactRow {
 
 async fn list_account_facts(
     State(state): State<AccountsState>,
+    CurrentUser(user): CurrentUser,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(refused) = read_accounts(state.policy.as_ref(), &user).await {
+        return refused;
+    }
     let rows = sqlx::query_as::<_, AccountFactRow>(
         "SELECT id, account_id, fact_kind, occurred_at, actor_id, job_id, step_id, payload \
          FROM account_facts WHERE account_id = $1 ORDER BY occurred_at DESC LIMIT 200",

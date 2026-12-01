@@ -124,7 +124,7 @@ pub(crate) fn finished(
     let Ok(original) = Session::decode_at(original, key, at) else {
         return;
     };
-    if elevated.access_tier() != session::OPERATOR_TIER
+    if elevated.access_tier(at) != session::OPERATOR_TIER
         || elevated.native_client().is_some()
         || elevated.employee_id != original.employee_id
         || elevated.expiry != original.expiry

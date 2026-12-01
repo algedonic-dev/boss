@@ -1,0 +1,60 @@
+# Urgent-first's exits, and the alarm on what they pass (backlog
+# 3eb1d84d; design 232036e3 order 2, design 43dae74a's config_form).
+#
+# THE CASE. From about 19:40Z on 2026-11-29 to 02:56Z on 11-30 the
+# builder's one urgent item, 8132a435, stood ready with its gate red and
+# nobody repairing it. `boss dispatch` refused every other build URGENT
+# FIRST and four builder slots stood free. At 03:14Z urgent 702eb491 did
+# the same: what it still owed was David's own sign-in.
+#
+# ONE ROW, TWO READERS. `boss dispatch` reads `yields` off this rule's
+# ACTIVE row in the registry (boss-cli `urgent_first`), and the handler
+# reads the rest, so the conditions and the bound are one publish of one
+# row (`POST /api/dispatcher/rules`), with no deploy. The operating-rules
+# registry of design e41d96c6 is not built yet (269ef05b); when it is,
+# this row is its `urgent-first-exit`.
+#
+# THE ARGS ARE THE DECLARATION:
+#   - yields: the conditions urgent-first yields past, from a closed
+#     vocabulary (`jobs_urgent_pin_watch::Exit`); a word outside it opens
+#     nothing and refuses this rule.
+#       red-gate:   the step was returned for a red gate, that gate-run is
+#                   closed failed, and no newer gate stands on its branch.
+#       human-only: the step is human_only, or its declared STEP wait
+#                   (`waiting_on = {on: "person", id, since, why}`, backlog
+#                   8bc040f6) names an employee the registry holds.
+#     What another door refuses anyway (an open run, a car carrying the
+#     item, a landed answer, a packet wait) was never startable and is not
+#     a word here. An empty list opens no exit.
+#   - kinds, priorities: the packets whose ready steps are watched.
+#   - pinned_hours, 6: the stall above was seven hours, and six is when an
+#     unrun urgent claim is already released (9788e22d). Counted from the
+#     later of the step's ready flip and its holder's nomination.
+#   - station: the seat the one alarm is filed for.
+#
+# AN UNREADABLE CONDITION NEVER YIELDS. A row the CLI cannot read, a gate
+# verdict it cannot read or a wait it cannot parse leaves the item holding
+# urgent-first as before, and the refusal says which read failed.
+[[rule]]
+name = "an-urgent-item-nobody-starts-is-alarmed"
+why = """
+A TIMER over an ABSENCE, the standing exemption: the condition is a run
+that did NOT open, and no event says "six hours passed and nobody started
+the urgent build". A Workflow can say who a step is for; it cannot notice
+that its holder never took it. Measured 2026-11-29/30 (backlog 3eb1d84d):
+one urgent item with a red gate held every other build on host:w-1 for
+about seven hours and nothing fired. The idle-actor alarm beside it reads
+an actor with NO run, so a holder busy with anything else is outside it,
+and a step urgent-first now yields past would otherwise become a silent
+skip. It routes nothing and refuses nothing: one firing files ONE urgent
+telemetry item for its station, naming each pin, its holder and the
+reason the record gives, appends a newer pin to it, and holds it open
+RECOVERED for the default window when none is left. The same row carries
+`yields`, the exits boss dispatch reads, so the skip and its alarm are
+one declaration.
+"""
+version = 1
+schedule = { cadence = "hourly", anchor_date = "2026-11-30" }
+[[rule.do]]
+handler = "jobs.urgent_pin_watch"
+args = { station = "\"algedonic\"", kinds = "\"backlog-item,user-feedback\"", priorities = "\"urgent,emergency\"", pinned_hours = "6", yields = "\"red-gate,human-only\"" }

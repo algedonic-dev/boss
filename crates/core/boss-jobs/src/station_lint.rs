@@ -14,6 +14,10 @@
 //! happen to exist. A station holding nothing today is not a defect; a
 //! station that could not hold anything on any day is.
 //!
+//! - **A name no claim could record** (backlog 6cd25f86). Blank, or past
+//!   [`crate::stations::STATION_NAME_MAX_BYTES`]: a claim standing there
+//!   records the name whole, and the claims history refuses that fact, so
+//!   one claim stops the projection for every claim after it.
 //! - **Contradictory metadata.** A key in both `metadata_present` and
 //!   `metadata_absent`. No packet can satisfy both. The step clause has
 //!   the same shape: a key demanded both `metadata_unmarked` and
@@ -60,6 +64,19 @@
 //!   parent floor to stand on. Whether it overlaps a sibling needs the
 //!   other rows and is
 //!   [`crate::stations::validate_station_placements`]'s question.
+//! - **A feed nothing can count** (backlog 277df300). A feed limit below
+//!   one, or on an `actor` row, whose queue is each caller's own; a feed
+//!   named twice; either field on a row outside the tree. Whether a feed
+//!   names an active station with a limit, and leads back to its own,
+//!   needs the other rows and is
+//!   [`crate::stations::validate_station_feeds`]'s question.
+//! - **A crossing mark that counts nothing** (backlog 11fb5155). A mark
+//!   with a blank kind, step, list or outcome, or on a per-actor row,
+//!   whose queue is each caller's own while a mark counts one figure for
+//!   every caller. Whether stations stand in the row, and whether the
+//!   named steps exist, needs other rows and is
+//!   [`crate::stations::validate_station_flow_marks`]'s and
+//!   [`crate::stations::validate_flow_mark_steps`]'s question.
 //!
 //! Runs at author time (`POST /api/stations/_validate`) and at publish
 //! time (inside `StationRegistry::publish`, in BOTH adapters, against
@@ -118,6 +135,7 @@ fn is_terminal(status: JobStatus) -> bool {
 /// empty Vec means the station is viable.
 pub fn validate_station(spec: &StationSpec) -> Vec<StationLintError> {
     let mut errs = Vec::new();
+    check_name(spec, &mut errs);
     check_predicate(spec, &spec.predicate, &mut errs);
     check_retention(spec, &mut errs);
     check_self_binding(spec, &mut errs);
@@ -128,6 +146,8 @@ pub fn validate_station(spec: &StationSpec) -> Vec<StationLintError> {
     check_edges(spec, &mut errs);
     check_tree_fields(spec, &mut errs);
     check_placement(spec, &mut errs);
+    check_feed(spec, &mut errs);
+    check_flow(spec, &mut errs);
     errs
 }
 
@@ -169,6 +189,24 @@ pub fn problems_json(errs: &[StationLintError]) -> Vec<Value> {
 // ---------------------------------------------------------------------------
 // Rules
 // ---------------------------------------------------------------------------
+
+/// The name is one the claims history's fold can record — the fold's own
+/// predicate, so the two cannot disagree.
+fn check_name(spec: &StationSpec, errs: &mut Vec<StationLintError>) {
+    if crate::stations::claimable_station_name(&spec.name) {
+        return;
+    }
+    errs.push(err(
+        spec,
+        "name",
+        format!(
+            "is {} bytes; a station name is not blank and is at most {} bytes, or the \
+             claims history refuses every claim recorded at it",
+            spec.name.len(),
+            crate::stations::STATION_NAME_MAX_BYTES
+        ),
+    ));
+}
 
 /// A key demanded present and absent at once. Reported once per key,
 /// in a deterministic order, so two runs of the lint agree.
@@ -589,6 +627,104 @@ fn check_edges(spec: &StationSpec, errs: &mut Vec<StationLintError>) {
     }));
 }
 
+/// A feed limit or a feed the row alone proves cannot be counted (backlog
+/// 277df300). Whether a feed names an active station with a limit, and leads
+/// back to its own, needs the other rows and is
+/// [`crate::stations::validate_station_feeds`]'s question, which the publish
+/// door and the seed ask beside this lint.
+fn check_feed(spec: &StationSpec, errs: &mut Vec<StationLintError>) {
+    let declared = [
+        ("feed_limit", spec.feed_limit.is_some()),
+        ("feeds", !spec.feeds.is_empty()),
+    ];
+    if spec.id.is_none() {
+        for (field, _) in declared.into_iter().filter(|(_, set)| *set) {
+            errs.push(err(
+                spec,
+                field,
+                format!(
+                    "declares `{field}` but no `id`; a row with no id stands outside the station \
+                     tree, where no run's claim stands, so its feed cannot be counted"
+                ),
+            ));
+        }
+    }
+    if let Some(limit) = spec.feed_limit {
+        if limit < 1 {
+            errs.push(err(
+                spec,
+                "feed_limit",
+                format!(
+                    "declares a feed limit of {limit}; a feed holds at least one, and anything \
+                     less would stop every station that feeds this one for good. To limit \
+                     nothing, declare none."
+                ),
+            ));
+        }
+        if spec.kind == StationKind::Actor {
+            errs.push(err(
+                spec,
+                "feed_limit",
+                "an `actor` station is a different queue for each executor, so its feed has no \
+                 one count to limit"
+                    .to_string(),
+            ));
+        }
+    }
+    let repeated: std::collections::BTreeSet<&str> = spec
+        .feeds
+        .iter()
+        .enumerate()
+        .filter(|(at, to)| spec.feeds[..*at].contains(to))
+        .map(|(_, to)| to.as_str())
+        .collect();
+    errs.extend(repeated.into_iter().map(|to| {
+        err(
+            spec,
+            "feeds",
+            format!("declares that it feeds `{to}` more than once; a feed is declared once"),
+        )
+    }));
+}
+
+/// A crossing mark the row alone proves counts nothing (backlog 11fb5155).
+/// That both marks are there is the row type's: one without the other does
+/// not read.
+fn check_flow(spec: &StationSpec, errs: &mut Vec<StationLintError>) {
+    let Some(marks) = &spec.flow else {
+        return;
+    };
+    if spec.predicate.binds_self() {
+        errs.push(err(
+            spec,
+            "flow",
+            "declares crossing marks on a per-actor station; its queue is a different one for \
+             each caller, and a mark counts one figure for all of them"
+                .to_string(),
+        ));
+    }
+    for (side, mark) in [("arrived", &marks.arrived), ("departed", &marks.departed)] {
+        let named = [
+            ("kind", Some(&mark.kind)),
+            ("step", Some(&mark.step)),
+            ("each", mark.each.as_ref()),
+        ]
+        .into_iter()
+        .chain(
+            mark.closed_outcome_in
+                .iter()
+                .map(|o| ("closed_outcome_in", Some(o))),
+        );
+        for (key, _) in named.filter(|(_, value)| value.is_some_and(|v| v.trim().is_empty())) {
+            errs.push(err(
+                spec,
+                "flow",
+                format!("the {side} mark's `{key}` is blank, so it would count nothing"),
+            ));
+        }
+    }
+}
+
 /// A station that rolls up into itself.
 fn check_rollup(spec: &StationSpec, errs: &mut Vec<StationLintError>) {
     if spec.rollup_parent.as_deref() == Some(spec.name.as_str()) {
@@ -905,6 +1041,108 @@ mod tests {
         let mut ok = viable();
         ok.edges = vec!["loading-dock".into(), "repair".into()];
         assert_eq!(validate_station(&ok), Vec::new());
+    }
+
+    // -- the feed (backlog 277df300) --------------------------------------
+
+    /// A limit of one is the least: none or a negative one would stop the
+    /// stations that feed it for good. A limit and a feed are a tree
+    /// station's, a feed is declared once, and an `actor` queue, which is a
+    /// different queue for every caller, has no one depth to limit.
+    #[test]
+    fn a_feed_the_row_alone_proves_cannot_be_counted_is_refused() {
+        let mut ok = tree_row();
+        ok.feed_limit = Some(1);
+        ok.feeds = vec!["gates".into(), "deploy".into()];
+        assert_eq!(validate_station(&ok), Vec::new());
+
+        type Edit = fn(&mut StationSpec);
+        let cases: [(&str, &str, Edit); 6] = [
+            ("feed_limit", "at least one", |s| s.feed_limit = Some(0)),
+            ("feed_limit", "at least one", |s| s.feed_limit = Some(-1)),
+            ("feed_limit", "no `id`", |s| {
+                *s = StationSpec {
+                    feed_limit: Some(6),
+                    ..equipment()
+                }
+            }),
+            ("feeds", "no `id`", |s| {
+                *s = StationSpec {
+                    feeds: vec!["gates".into()],
+                    ..equipment()
+                }
+            }),
+            ("feeds", "`gates` more than once", |s| {
+                s.feeds = vec!["gates".into(), "deploy".into(), "gates".into()]
+            }),
+            ("feed_limit", "`actor`", |s| {
+                s.kind = StationKind::Actor;
+                s.automaton = None;
+                s.bays = None;
+                s.predicate.metadata_equals = [("assignee".to_string(), SELF.to_string())].into();
+                s.feed_limit = Some(6);
+            }),
+        ];
+        for (field, says, edit) in cases {
+            let mut spec = tree_row();
+            edit(&mut spec);
+            let errs = validate_station(&spec);
+            assert_eq!(reasons(&errs), vec![field], "{errs:?}");
+            assert!(errs[0].reason.contains(says), "{says}: {errs:?}");
+        }
+    }
+
+    // -- the crossing marks (backlog 11fb5155) ----------------------------
+
+    #[test]
+    fn a_crossing_mark_the_row_alone_proves_counts_nothing_is_refused() {
+        let marks = serde_json::json!({
+            "arrived": {"kind": "car", "step": "gate"},
+            "departed": {"kind": "train", "step": "collect", "each": "aboard",
+                         "closed_outcome_in": ["arrived"]},
+        });
+        let with = |marks: &serde_json::Value| -> StationSpec {
+            let mut spec = tree_row();
+            spec.flow = Some(serde_json::from_value(marks.clone()).expect("marks read"));
+            spec
+        };
+        assert_eq!(validate_station(&with(&marks)), Vec::new());
+        for (path, says) in [
+            ("/arrived/kind", "arrived mark's `kind`"),
+            ("/arrived/step", "arrived mark's `step`"),
+            ("/departed/kind", "departed mark's `kind`"),
+            ("/departed/step", "departed mark's `step`"),
+            ("/departed/each", "departed mark's `each`"),
+            (
+                "/departed/closed_outcome_in/0",
+                "departed mark's `closed_outcome_in`",
+            ),
+        ] {
+            let mut blank = marks.clone();
+            *blank.pointer_mut(path).expect("the mark") = " ".into();
+            let errs = validate_station(&with(&blank));
+            assert_eq!(reasons(&errs), vec!["flow"], "{path}: {errs:?}");
+            assert!(errs[0].reason.contains(says), "{path}: {errs:?}");
+        }
+        let mut per_actor = with(&marks);
+        per_actor.kind = StationKind::Actor;
+        per_actor.automaton = None;
+        per_actor.bays = None;
+        per_actor.predicate.metadata_equals = [("assignee".to_string(), SELF.to_string())].into();
+        let errs = validate_station(&per_actor);
+        assert_eq!(reasons(&errs), vec!["flow"], "{errs:?}");
+        assert!(errs[0].reason.contains("per-actor"), "{errs:?}");
+        // One mark without the other is no row at all, and neither is a
+        // key the mark does not have.
+        for broken in [
+            serde_json::json!({"arrived": marks["arrived"]}),
+            serde_json::json!({"departed": marks["departed"]}),
+            serde_json::json!({"arrived": marks["arrived"], "departed": {"kind": "t", "step": "s", "every": "x"}}),
+        ] {
+            let mut wire = serde_json::to_value(tree_row()).expect("a row serializes");
+            wire["flow"] = broken;
+            assert!(serde_json::from_value::<StationSpec>(wire).is_err());
+        }
     }
 
     // -- the station tree's row rules (T2 of design 4b27a65a) -----------

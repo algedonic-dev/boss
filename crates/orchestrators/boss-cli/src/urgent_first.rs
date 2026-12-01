@@ -50,12 +50,27 @@
 //! item an open car already carries — held at the dock awaiting review,
 //! in flight, or landed awaiting proof (`orient::carried_items`, MY
 //! WORK's own words), which the landed and in-flight doors would refuse
-//! anyway; a step an open agent-run already names; and a step declaring
+//! anyway; an item whose whole-answer car has already landed and closed
+//! (backlog 3eb1d84d), except its delivery read-back; a step an open
+//! agent-run already names; and a step declaring
 //! no agent block, which nothing can dispatch. And for a car (backlog
 //! 402288c2): an item that waits on another packet, and a review its
 //! reviewer of record already decided at the head its hold stands at,
 //! which dispatch refuses (80d1c8f5) — work that is ready on the record
 //! and not startable by anyone ([`item_waits`], [`review_decided`]).
+//!
+//! THE EXITS (backlog 3eb1d84d; David's designs 232036e3 and 43dae74a).
+//! Everything above is work some other door refuses. Two conditions are
+//! not, and each pinned every build on host:w-1 overnight on 2026-11-29:
+//! a build whose gate is red (8132a435) and a step only a person can move
+//! (702eb491). Whether urgent-first yields past them is DATA, the `yields`
+//! of one live dispatcher rule row ([`urgent_pin::RULE`]), read only when
+//! a candidate carries the mark of one; the same row alarms on an urgent
+//! nomination that stands unstarted past its bound, so a yield is never a
+//! silent skip. What was passed is said on the admission AND recorded on
+//! the run ([`PASSED_KEY`]). A condition that cannot be read never
+//! yields: the item holds as before, and the refusal names the read
+//! ([`exit`]).
 //!
 //! WHAT REMAINS UNREAD: a queue it cannot read whole, or a walk with no
 //! confirmed candidate and a failed candidate read. Dispatch refuses
@@ -69,6 +84,7 @@
 //! launch the agent with no run behind it.
 
 use boss_core::job::Priority;
+use boss_dispatcher_handlers::handlers::jobs_urgent_pin_watch::{self as urgent_pin, Exit};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -79,6 +95,15 @@ pub(crate) const NOTE_KEY: &str = "dispatch_note";
 
 /// The same record on the run the override filed.
 pub(crate) const RUN_KEY: &str = "urgent_first_override";
+
+/// The urgent rows an admission passed over, on the run it filed: how
+/// many, and the first few with why (backlog 3eb1d84d).
+pub(crate) const PASSED_KEY: &str = "urgent_first_passed";
+
+/// The most rows [`PASSED_KEY`] names, and the most of each it keeps; the
+/// count beside them is whole.
+const PASSED_LISTED: usize = 10;
+const PASSED_CHARS: usize = 300;
 
 /// The `kind` an override's note carries, so a reader of `dispatch_note`
 /// knows which door wrote it.
@@ -98,6 +123,10 @@ pub(crate) struct Urgent {
     /// step is ready no LATER than that, so `now - ready_since` is a
     /// floor on how long it has waited, and the refusal says "at least".
     pub(crate) ready_since: Option<DateTime<Utc>>,
+    /// Why the step does not yield although the record marks it as one
+    /// that might ([`exit`]): an unread condition, or one read to the
+    /// contrary. `None` for a step that carries no such mark.
+    pub(crate) holds: Option<String>,
 }
 
 /// What the door found.
@@ -173,6 +202,7 @@ pub(crate) fn excluded(
     cars: &[Value],
     runs: &[Value],
     me: &[String],
+    gates: &crate::orient::car_gate::GateReads,
 ) -> Option<String> {
     let packet = text(row, "/job_id");
     let slug = text(row, "/step/spec_slug");
@@ -203,8 +233,16 @@ pub(crate) fn excluded(
     if crate::dispatch::unheld_review_refusal(text(job, "/kind"), slug, step).is_some() {
         return Some("its car carries no hold — its review is owed after it lands".to_string());
     }
-    if let Some(state) = crate::orient::carried_items(cars).whole.get(packet) {
+    if let Some(state) = crate::orient::carried_items(cars, gates).whole.get(packet) {
         return Some(state.clone());
+    }
+    if !crate::dispatch::is_delivery_read_back(job, step)
+        && let Some(car) = crate::dispatch::landed_answer_car(packet, cars)
+    {
+        return Some(format!(
+            "its whole-answer car {} has already landed — ordinary dispatch refuses landed work",
+            id8(text(car, "/id"))
+        ));
     }
     if let Some(run) = runs.iter().find(|r| {
         text(r, "/status") == "open"
@@ -275,6 +313,9 @@ pub(crate) fn refusal(
             u.opened_on
                 .map_or_else(|| "?".to_string(), |d| d.to_string())
         ));
+        if let Some(why) = &u.holds {
+            out.push(format!("      it is not passed over: {why}"));
+        }
     }
     if !skipped.is_empty() {
         out.push(format!(
@@ -349,6 +390,32 @@ pub(crate) fn admitted(skipped: &[String]) -> Option<String> {
     )];
     out.extend(skipped.iter().map(|s| format!("    {s}")));
     Some(out.join("\n"))
+}
+
+/// PURE: what an admission that passed over urgent rows records on its
+/// run, bounded. `None` when it passed none.
+pub(crate) fn passed(skipped: &[String]) -> Option<Value> {
+    (!skipped.is_empty()).then(|| {
+        let named: Vec<String> = skipped
+            .iter()
+            .take(PASSED_LISTED)
+            .map(|s| s.chars().take(PASSED_CHARS).collect())
+            .collect();
+        json!({ "count": skipped.len(), "passed": named })
+    })
+}
+
+/// Which service of the machine door answers `path`, when it is not the
+/// jobs API: the exits' row is the dispatcher's, and whether an id is an
+/// employee is the people registry's. Everything else the door reads is
+/// the jobs API's.
+pub(crate) fn service_of(path: &str) -> Option<&'static str> {
+    [
+        ("/api/dispatcher/", "dispatcher"),
+        ("/api/people/", "people"),
+    ]
+    .into_iter()
+    .find_map(|(prefix, service)| path.starts_with(prefix).then_some(service))
 }
 
 /// The word for a dispatch priority rank.
@@ -463,6 +530,282 @@ fn review_decided(car: &Value, slug: &str, reviewer: &Value) -> Option<String> {
     ))
 }
 
+/// The exits the live row opens, and the row that opened them.
+#[derive(Debug, Clone, PartialEq)]
+struct Exits {
+    open: std::collections::BTreeSet<Exit>,
+    row: String,
+}
+
+/// What one walk reads at most once: each kind's active row, and the
+/// exits' row.
+#[derive(Default)]
+struct Once {
+    kind_rows: std::collections::BTreeMap<String, Option<Value>>,
+    exits: Option<Result<Exits, String>>,
+}
+
+/// PURE: the exits of the rule's one active row, out of its versions as
+/// the dispatcher serves them.
+fn exits_of(versions: Value) -> Result<Exits, String> {
+    let row =
+        crate::file_early::active_row(urgent_pin::RULE, versions).map_err(|e| format!("{e:#}"))?;
+    let named = format!("{} v{}", row.name, row.version);
+    let declared: Vec<&String> = row
+        .do_steps
+        .iter()
+        .filter_map(|s| s.args.get(urgent_pin::YIELDS))
+        .collect();
+    let [declared] = declared.as_slice() else {
+        return Err(format!(
+            "{named} declares `{}` {} time(s), not once",
+            urgent_pin::YIELDS,
+            declared.len()
+        ));
+    };
+    let words = boss_dispatcher_handlers::handlers::cadence_roster::string_literal(declared)
+        .ok_or_else(|| format!("{named}'s `{}` is not a literal string", urgent_pin::YIELDS))?;
+    Ok(Exits {
+        open: urgent_pin::exits(&words).map_err(|e| format!("{named}: {e}"))?,
+        row: named,
+    })
+}
+
+/// How a candidate every other door would admit stands to the exits.
+#[derive(Debug, PartialEq)]
+enum Stands {
+    /// It carries no mark of one.
+    Unmarked,
+    /// It yields, and why.
+    Yields(String),
+    /// It carries a mark and holds, and why.
+    Holds(String),
+}
+
+/// Does urgent-first yield past this step (backlog 3eb1d84d)? Asked last,
+/// of a step every other door admits, and only off what the record says:
+///
+/// - `human-only`: the step is `human_only`, or its declared wait
+///   ([`boss_jobs::step_wait`], the STEP `waiting_on`) names a person the
+///   employee registry holds. An agent cannot end either.
+/// - `red-gate`: the step was returned to ready for a red
+///   ([`urgent_pin::RETURNED_FOR_RED`]), the run it names was this very
+///   step's and is closed, the gate-run is that run's and closed `failed`,
+///   and no newer gate stands on its branch. A repair in hand is an open
+///   run, which [`excluded`] already counts. The mark is step metadata any
+///   writer can merge, so it is only where to look: one naming another
+///   item's red gate does not pass this one.
+///
+/// EVERY UNREAD FACT HOLDS: the row, the gate-run, the branch's gates or
+/// the person that cannot be read leaves the item pinning as it did, with
+/// the read named in the refusal. A read here never makes the candidate
+/// `Unread`: nothing about the step's own startability was in doubt.
+async fn exit<F, Fut>(get: &F, packet: &str, step: &Value, me: &[String], once: &mut Once) -> Stands
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Option<Value>>>,
+{
+    let metadata = step.get("metadata").unwrap_or(&Value::Null);
+    let marked = |key: &str| {
+        metadata
+            .get(key)
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+    };
+    let human = boss_jobs::human_only::declared(metadata);
+    let (waits, red) = (
+        marked(boss_jobs::block::WAITING_ON),
+        marked(urgent_pin::RETURNED_FOR_RED),
+    );
+    if !human && !waits && !red {
+        return Stands::Unmarked;
+    }
+    if once.exits.is_none() {
+        let path = format!("/api/dispatcher/rules/{}/versions", urgent_pin::RULE);
+        once.exits = Some(match get(path.clone()).await {
+            Ok(Some(versions)) => exits_of(versions),
+            Ok(None) => Err(format!("{path} answered nothing")),
+            Err(e) => Err(format!("{path}: {e:#}")),
+        });
+    }
+    let exits = match &once.exits {
+        Some(Ok(exits)) => exits,
+        Some(Err(why)) => {
+            return Stands::Holds(format!("the exits' row could not be read: {why}"));
+        }
+        None => return Stands::Unmarked,
+    };
+    let mut holds = Vec::new();
+    if human || waits {
+        match exits.open.contains(&Exit::HumanOnly) {
+            false => holds.push("a person's move is not an exit".to_string()),
+            true if human => {
+                return Stands::Yields(format!(
+                    "its step is human_only, so no agent may take it (exit human-only, {})",
+                    exits.row
+                ));
+            }
+            true => match persons_move(get, metadata, me).await {
+                Ok(why) => {
+                    return Stands::Yields(format!("{why} (exit human-only, {})", exits.row));
+                }
+                Err(why) => holds.push(why),
+            },
+        }
+    }
+    if red {
+        match exits.open.contains(&Exit::RedGate) {
+            false => holds.push("a red gate is not an exit".to_string()),
+            true => match standing_red(get, packet, step).await {
+                Ok(why) => {
+                    return Stands::Yields(format!("{why} (exit red-gate, {})", exits.row));
+                }
+                Err(why) => holds.push(why),
+            },
+        }
+    }
+    Stands::Holds(format!("{} ({})", holds.join("; "), exits.row))
+}
+
+/// The step's declared wait, when it is a person's to end; else why it is
+/// not one this door can pass.
+async fn persons_move<F, Fut>(get: &F, metadata: &Value, me: &[String]) -> Result<String, String>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Option<Value>>>,
+{
+    use boss_jobs::step_wait::{Declaration, Target};
+    let wait = metadata
+        .get(boss_jobs::block::WAITING_ON)
+        .and_then(Declaration::parse)
+        .ok_or("its step's waiting_on does not parse as {on, id, since, why}")?;
+    if wait.on != Target::Person {
+        return Err(
+            "its step waits on a packet; record that with boss block, on the item".to_string(),
+        );
+    }
+    if wait.since > boss_clock_client::wall_now() {
+        return Err(format!(
+            "its step's wait is dated {}, ahead of now",
+            wait.since
+        ));
+    }
+    // One path segment of a registry id, never a caller-supplied URL; and
+    // never the caller, whose own move is what this door is asking for.
+    let plain = wait
+        .id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    if !plain
+        || me.contains(&wait.id)
+        || boss_jobs::owner_resolution::is_automation_shaped(&wait.id)
+    {
+        return Err(format!(
+            "its step waits on {:?}, which is not a person's id",
+            wait.id
+        ));
+    }
+    let path = format!("/api/people/{}/exists", wait.id);
+    match get(path.clone()).await {
+        Ok(Some(body)) => match body.get("exists").and_then(Value::as_bool) {
+            Some(true) => Ok(format!(
+                "its step waits on {} since {}: {}",
+                wait.id,
+                wait.since.format("%Y-%m-%d %H:%MZ"),
+                wait.why.chars().take(120).collect::<String>()
+            )),
+            Some(false) => Err(format!(
+                "its step waits on {}, whom the employee registry does not hold",
+                wait.id
+            )),
+            None => Err(format!("{path} did not say whether {} exists", wait.id)),
+        },
+        Ok(None) => Err(format!("{path} answered nothing")),
+        Err(e) => Err(format!("{path}: {e:#}")),
+    }
+}
+
+/// The red the step was returned for, when it still stands on its branch;
+/// else why it is not one this door can pass.
+async fn standing_red<F, Fut>(get: &F, packet: &str, step: &Value) -> Result<String, String>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Option<Value>>>,
+{
+    let red = |at: &str| {
+        text(
+            step,
+            &format!("/metadata/{}{at}", urgent_pin::RETURNED_FOR_RED),
+        )
+    };
+    let (gate, run) = (red("/gate_run/id"), red("/from_run"));
+    if [gate, run]
+        .iter()
+        .any(|id| uuid::Uuid::parse_str(id).is_err())
+    {
+        return Err("the red its step was returned for names no gate-run and run".to_string());
+    }
+    let read = |path: String| {
+        let fut = get(path.clone());
+        async move {
+            fut.await
+                .map_err(|e| format!("{path}: {e:#}"))
+                .and_then(|b| b.ok_or_else(|| format!("{path} answered nothing")))
+        }
+    };
+    let ended = read(format!("/api/jobs/{run}")).await?;
+    if text(&ended, "/id") != run
+        || text(&ended, "/kind") != crate::dispatch::RUN_KIND
+        || text(&ended, "/status") != "closed"
+        || text(&ended, "/metadata/packet") != packet
+        || text(&ended, "/metadata/step") != text(step, "/spec_slug")
+    {
+        return Err(format!("run {} is not a closed run of this step", id8(run)));
+    }
+    let judged = read(format!("/api/jobs/{gate}")).await?;
+    let branch = text(&judged, "/metadata/branch");
+    if text(&judged, "/id") != gate
+        || text(&judged, "/kind") != "gate-run"
+        || text(&judged, "/metadata/agent_run") != run
+        || branch.is_empty()
+    {
+        return Err(format!(
+            "gate-run {} is not run {}'s gate",
+            id8(gate),
+            id8(run)
+        ));
+    }
+    if text(&judged, "/status") != "closed" || text(&judged, "/metadata/outcome") != "failed" {
+        return Err(format!(
+            "gate-run {} reads {} {:?}, not closed failed",
+            id8(gate),
+            text(&judged, "/status"),
+            text(&judged, "/metadata/outcome")
+        ));
+    }
+    let doc = json!({ "branch": branch }).to_string();
+    let path = format!(
+        "/api/jobs?kind=gate-run&metadata={}&order=newest&limit=1",
+        percent_encoding::utf8_percent_encode(&doc, crate::job::QUERY_VALUE)
+    );
+    let newest = crate::train::rows(Some(read(path).await?)).map_err(|e| format!("{e:#}"))?;
+    // Re-read off the row: a server that ignored `metadata=` or a denied
+    // read answers a page that is not this branch's gates.
+    match newest.first() {
+        Some(row) if text(row, "/metadata/branch") == branch && text(row, "/id") == gate => {
+            Ok(format!(
+                "its gate {} on {branch} is red and nobody is repairing it",
+                id8(gate)
+            ))
+        }
+        Some(row) if text(row, "/metadata/branch") == branch => Err(format!(
+            "gate-run {} is newer than the red {} on {branch}",
+            id8(text(row, "/id")),
+            id8(gate)
+        )),
+        _ => Err(format!("the gates of {branch} could not be read")),
+    }
+}
+
 /// One candidate, read.
 enum Read {
     Counts(Urgent),
@@ -477,12 +820,7 @@ enum Read {
 /// a car — no car names a car), the open runs that name it, and its
 /// kind's row when the step carries no projected block, once per kind.
 /// Any read that fails makes THIS candidate unread, and nothing else.
-async fn confirm<F, Fut>(
-    get: &F,
-    row: &Value,
-    me: &[String],
-    kind_rows: &mut std::collections::BTreeMap<String, Option<Value>>,
-) -> Read
+async fn confirm<F, Fut>(get: &F, row: &Value, me: &[String], once: &mut Once) -> Read
 where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<Option<Value>>>,
@@ -550,16 +888,20 @@ where
     let kind = text(&job, "/kind").to_string();
     // F2: a row that cannot be read is not a row declaring no block —
     // the error is this candidate's, as `next_at` propagates it.
-    if crate::dispatch::block_on_step(&step).is_none() && !kind_rows.contains_key(&kind) {
+    if crate::dispatch::block_on_step(&step).is_none() && !once.kind_rows.contains_key(&kind) {
         match get(format!("/api/workflows/{kind}")).await {
             Ok(r) => {
-                kind_rows.insert(kind.clone(), r);
+                once.kind_rows.insert(kind.clone(), r);
             }
             Err(e) => return Read::Unread(format!("/api/workflows/{kind}: {e:#}")),
         }
     }
-    let kind_row = kind_rows.get(&kind).and_then(Option::as_ref);
-    if let Some(why) = excluded(row, &job, kind_row, &cars, &runs, me) {
+    let kind_row = once.kind_rows.get(&kind).and_then(Option::as_ref);
+    // What a carrying car at its gate says is its newest gate-run's
+    // verdict (801aa00a): only such a car costs the read, and a failed one
+    // is said in the text, never this candidate's standing.
+    let gates = crate::orient::car_gate::read(&cars, get).await;
+    if let Some(why) = excluded(row, &job, kind_row, &cars, &runs, me, &gates) {
         return Read::NotCounted(why);
     }
     // 402288c2: a car's item, then its reviewer of record, read as a
@@ -596,6 +938,11 @@ where
             }
         }
     }
+    let holds = match exit(get, packet, &step, me, once).await {
+        Stands::Unmarked => None,
+        Stands::Yields(why) => return Read::NotCounted(why),
+        Stands::Holds(why) => Some(why),
+    };
     Read::Counts(Urgent {
         packet: packet.to_string(),
         title: text(row, "/job_title").to_string(),
@@ -604,6 +951,7 @@ where
         priority: word(level).to_string(),
         opened_on: text(row, "/opened_on").parse().ok(),
         ready_since: ready_since(&job, &step),
+        holds,
     })
 }
 
@@ -632,7 +980,7 @@ where
     }
     let me = crate::top_board::for_ids(&for_me);
     let candidates = queued(&for_me, target);
-    let mut kind_rows: std::collections::BTreeMap<String, Option<Value>> = Default::default();
+    let mut once = Once::default();
     let mut skipped = Vec::new();
     let mut unread = Vec::new();
     for row in &candidates {
@@ -641,7 +989,7 @@ where
             id8(text(row, "/job_id")),
             text(row, "/step/spec_slug")
         );
-        match confirm(&get, row, &me, &mut kind_rows).await {
+        match confirm(&get, row, &me, &mut once).await {
             Read::Counts(u) => {
                 return Verdict::Holding {
                     who: crate::top_board::for_whom(&for_me),
@@ -686,6 +1034,19 @@ mod tests {
 
     fn me() -> Vec<String> {
         ME.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// [`super::excluded`] with no gate-run read: no fixture here stands a
+    /// car at its gate but the one that reads it through [`judge`].
+    fn excluded(
+        row: &Value,
+        job: &Value,
+        kind_row: Option<&Value>,
+        cars: &[Value],
+        runs: &[Value],
+        me: &[String],
+    ) -> Option<String> {
+        super::excluded(row, job, kind_row, cars, runs, me, &Default::default())
     }
 
     fn row(job: &str, priority: &str, status: &str, assignee: Option<&str>) -> Value {
@@ -854,6 +1215,60 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_closed_whole_answer_car_cannot_pin_urgent_first() {
+        let row = row(URGENT, "urgent", "ready", Some("claude-b@algedonic.dev"));
+        let job = packet(URGENT, json!({}));
+        let landed = json!({
+            "id": "f47861a5-0000-4000-8000-0000000000ca",
+            "kind": "ship-a-change",
+            "status": "closed",
+            "metadata": {
+                "backlog_item": URGENT,
+                "branch": "fix/the-urgent-thing",
+                "outcome": "merged"
+            }
+        });
+        let why = excluded(&row, &job, None, std::slice::from_ref(&landed), &[], &me())
+            .expect("the ordinary dispatch would refuse a closed whole answer");
+        assert!(why.contains("f47861a5"), "{why}");
+
+        // A partial answer, a superseded answer, and an unrelated whole
+        // answer do not prove that the ordinary dispatch would refuse.
+        let mut partial = landed.clone();
+        partial["metadata"] = json!({ "partial_item": URGENT, "outcome": "merged" });
+        let mut superseded = landed.clone();
+        superseded["metadata"][boss_jobs::car_supersede::SUPERSEDED_MARKER] = json!(true);
+        let mut unrelated = landed.clone();
+        unrelated["metadata"]["backlog_item"] = json!(OTHER);
+        assert_eq!(
+            excluded(
+                &row,
+                &job,
+                None,
+                &[partial, superseded, unrelated],
+                &[],
+                &me()
+            ),
+            None
+        );
+
+        // The delivered item's read-back is exempt from the same door.
+        let mut read_back = job;
+        read_back["steps"][1]["spec_slug"] = json!("prove-delivery");
+        read_back["steps"].as_array_mut().unwrap().push(json!({
+            "spec_slug": "build",
+            "status": "completed",
+            "metadata": { "disposition": "delivered" }
+        }));
+        let mut read_back_row = row;
+        read_back_row["step"]["spec_slug"] = json!("prove-delivery");
+        assert_eq!(
+            excluded(&read_back_row, &read_back, None, &[landed], &[], &me()),
+            None
+        );
+    }
+
     /// THE REFUSAL NAMES THE WORK, ITS WAIT, THE COMMAND AND THE ESCAPE.
     #[test]
     fn the_refusal_names_each_item_the_first_command_and_the_escape() {
@@ -867,6 +1282,7 @@ mod tests {
                 priority: "urgent".into(),
                 opened_on: "2026-10-18".parse().ok(),
                 ready_since: "2026-10-20T10:00:00Z".parse().ok(),
+                holds: Some("the gates of fix/x could not be read".into()),
             },
             Urgent {
                 packet: OTHER.into(),
@@ -876,6 +1292,7 @@ mod tests {
                 priority: "urgent".into(),
                 opened_on: "2026-10-19".parse().ok(),
                 ready_since: None,
+                holds: None,
             },
         ];
         let skipped = vec!["d846e0c8 build — waits on 9f1d0c2a".to_string()];
@@ -896,6 +1313,10 @@ mod tests {
         assert!(
             text.contains("waits on 9f1d0c2a"),
             "what was not counted: {text}"
+        );
+        assert!(
+            text.contains("it is not passed over: the gates of fix/x could not be read"),
+            "the unread condition is named: {text}"
         );
         assert!(text.contains("Nothing was claimed"), "{text}");
     }
@@ -934,6 +1355,56 @@ mod tests {
 
         let old = |_path: String| async { Ok(Some(json!({ "data": [], "total": 0 }))) };
         assert!(matches!(judge(old, TARGET).await, Verdict::Unread(_)));
+    }
+
+    /// A CARRYING CAR'S GATE IS SAID AS ITS VERDICT (801aa00a). The cars
+    /// this door reads are slim, so a gate step has no metadata here: the
+    /// verdict is the gate-run's, read for that car, and a read that fails
+    /// is said in the same text and leaves the item not counted as before.
+    #[tokio::test]
+    async fn a_carrying_car_at_its_gate_says_its_newest_gate_runs_verdict() {
+        let run = json!({ "id": "d9802187-4992-4f34-b6f1-0fde21b283fe", "kind": "gate-run",
+            "status": "closed", "metadata": { "branch": "fix/red" },
+            "steps": [{ "spec_slug": "record-verdict", "metadata": { "verdict": "failed" } }] });
+        for (gates, said) in [
+            (
+                Ok(json!({ "data": [run], "total": 1 })),
+                "GATE FAILED (car fix/red, gate-run d9802187)",
+            ),
+            (
+                Err("502 the proxy"),
+                "IN FLIGHT (car fix/red, gate UNREAD: 502 the proxy)",
+            ),
+        ] {
+            let get = |path: String| {
+                let gates = gates.clone();
+                async move {
+                    Ok(Some(match path.as_str() {
+                        p if p.starts_with("/api/jobs/assignments?for=me") => {
+                            for_me(vec![row(URGENT, "urgent", "ready", Some(ME[1]))])
+                        }
+                        p if p == format!("/api/jobs/{URGENT}") => packet(URGENT, json!({})),
+                        p if p.starts_with("/api/jobs?kind=ship-a-change") => json!({ "data": [{
+                            "id": CAR, "kind": "ship-a-change", "status": "open",
+                            "metadata": { "branch": "fix/red", "backlog_item": URGENT },
+                            "steps": [{ "spec_slug": "gate", "title": boss_jobs::car::GATE,
+                                        "status": "ready", "slim": true }],
+                        }], "total": 1 }),
+                        p if p.starts_with("/api/jobs?kind=gate-run") => {
+                            gates.map_err(anyhow::Error::msg)?
+                        }
+                        p if p.starts_with("/api/jobs?") => json!({ "data": [], "total": 0 }),
+                        other => panic!("unexpected read {other}"),
+                    }))
+                }
+            };
+            match judge(get, TARGET).await {
+                Verdict::Clear { skipped } => {
+                    assert!(skipped.join("\n").contains(said), "{skipped:?}");
+                }
+                other => panic!("expected clear, got {other:?}"),
+            }
+        }
     }
 
     // ---- review e22dd1c6 (CHANGES at 914c899f): F1-F4 ----------------
@@ -1009,6 +1480,312 @@ mod tests {
 
     fn at(id: &str) -> String {
         format!("/api/jobs/{id}")
+    }
+
+    // ---- the exits (backlog 3eb1d84d) --------------------------------
+
+    const GATE: &str = "f7ddb3e3-df16-4cba-9e3f-9c97b3f78529";
+    const RED_RUN: &str = "03dbe8bd-5d10-4199-9ea1-8d7149cd8127";
+    const RED_BRANCH: &str = "fix/route-agent-operated-role-steps";
+
+    /// One version as `GET /api/dispatcher/rules/{name}/versions` serves
+    /// it, its args as it serves them: DSL source.
+    fn version(n: u32, status: &str, steps: Value) -> Value {
+        json!({ "name": urgent_pin::RULE, "version": n, "status": status, "do": steps,
+                "schedule": { "cadence": "hourly", "anchor_date": "2026-11-30" },
+                "created_at": "2026-11-30T18:00:00Z" })
+    }
+
+    fn exits_row(yields: &str) -> Value {
+        let step = json!([{ "handler": urgent_pin::HANDLER,
+                            "args": { "yields": format!("\"{yields}\"") } }]);
+        json!([version(2, "active", step), version(1, "retired", json!([]))])
+    }
+
+    /// 8132a435's build as it stood on 2026-11-30: ready, nominated, and
+    /// returned for red gate f7ddb3e3.
+    fn red_mark() -> Value {
+        json!({ "returned_for_red": {
+            "from_run": RED_RUN,
+            "gate_run": { "id": GATE, "branch": RED_BRANCH, "outcome": "failed" } } })
+    }
+
+    fn red_gate() -> Value {
+        json!({ "id": GATE, "kind": "gate-run", "status": "closed",
+                "metadata": { "branch": RED_BRANCH, "outcome": "failed", "agent_run": RED_RUN } })
+    }
+
+    fn red_run() -> Value {
+        json!({ "id": RED_RUN, "kind": "agent-run", "status": "closed",
+                "metadata": { "packet": URGENT, "step": "build" } })
+    }
+
+    fn person_wait() -> Value {
+        json!({ "waiting_on": { "on": "person", "id": "emp-david",
+                                "since": "2026-11-30T03:14:39Z", "why": "his browser sign-in" } })
+    }
+
+    type Routes = Vec<(String, Result<Value, &'static str>)>;
+
+    /// Every read the door makes of an urgent step carrying `mark`, all
+    /// answered; `over` replaces a route by its prefix.
+    fn marked(mark: Value, over: Routes) -> Routes {
+        let mut job = packet(URGENT, json!({}));
+        for (k, v) in mark.as_object().unwrap() {
+            job["steps"][1]["metadata"][k] = v.clone();
+        }
+        let gates = json!({ "data": [red_gate()], "total": 1 });
+        let mut routes = over;
+        routes.extend([
+            (
+                "/api/jobs/assignments?".to_string(),
+                Ok(for_me(vec![row(
+                    URGENT,
+                    "urgent",
+                    "ready",
+                    Some("agent-claude-b"),
+                )])),
+            ),
+            (at(URGENT), Ok(job)),
+            (at(GATE), Ok(red_gate())),
+            (at(RED_RUN), Ok(red_run())),
+            ("/api/jobs?kind=gate-run".into(), Ok(gates)),
+            ("/api/jobs?".into(), empty()),
+            (
+                format!("/api/dispatcher/rules/{}/versions", urgent_pin::RULE),
+                Ok(exits_row("red-gate,human-only")),
+            ),
+            (
+                "/api/people/emp-david/exists".into(),
+                Ok(json!({ "exists": true })),
+            ),
+        ]);
+        routes
+    }
+
+    async fn yielded(mark: Value, over: Routes) -> String {
+        let (get, _) = served(marked(mark, over));
+        match judge(get, TARGET).await {
+            Verdict::Clear { skipped } => skipped.join("\n"),
+            other => panic!("expected the door to yield, got {other:?}"),
+        }
+    }
+
+    async fn held(mark: Value, over: Routes) -> String {
+        let (get, _) = served(marked(mark, over));
+        match judge(get, TARGET).await {
+            Verdict::Holding { urgent, .. } => urgent[0].holds.clone().unwrap_or_default(),
+            other => panic!("expected the door to hold, got {other:?}"),
+        }
+    }
+
+    /// THE DEFECT. An urgent build whose gate is red and nobody is
+    /// repairing held every other build on host:w-1 for seven hours. The
+    /// door yields past it, naming the item, the gate, the exit and the
+    /// version of the row that opened it.
+    #[tokio::test]
+    async fn the_door_yields_past_a_standing_red_and_names_it() {
+        let said = yielded(red_mark(), vec![]).await;
+        for part in [
+            "c1d16aa6 build",
+            "f7ddb3e3",
+            RED_BRANCH,
+            "exit red-gate",
+            "v2",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+    }
+
+    /// 702eb491: what was left was David's. A step the protocol declares
+    /// human_only, and a step whose declared wait names an employee, are
+    /// no agent's to start.
+    #[tokio::test]
+    async fn the_door_yields_past_a_step_only_a_person_can_move() {
+        let said = yielded(json!({ "human_only": "true" }), vec![]).await;
+        assert!(said.contains("exit human-only"), "{said}");
+        let said = yielded(person_wait(), vec![]).await;
+        assert!(
+            said.contains("waits on emp-david") && said.contains("his browser sign-in"),
+            "{said}"
+        );
+    }
+
+    /// The exits are the row's: shut one, and the step it was for holds.
+    #[tokio::test]
+    async fn a_row_that_does_not_open_an_exit_shuts_it() {
+        let row =
+            |yields: &str| -> Routes { vec![("/api/dispatcher/".into(), Ok(exits_row(yields)))] };
+        assert!(
+            held(red_mark(), row("human-only"))
+                .await
+                .contains("a red gate is not an exit")
+        );
+        assert!(
+            held(person_wait(), row("red-gate"))
+                .await
+                .contains("a person's move is not an exit")
+        );
+        assert!(
+            held(json!({ "human_only": true }), row(""))
+                .await
+                .contains("a person's move is not an exit")
+        );
+    }
+
+    /// FAIL CLOSED, AND NAMED. The row, the gate, the branch's gates or
+    /// the person that cannot be read, or reads otherwise, leaves the item
+    /// holding, and the refusal says which.
+    #[tokio::test]
+    async fn an_unread_condition_holds_and_says_which_read_failed() {
+        let two = json!([
+            version(1, "active", json!([])),
+            version(2, "active", json!([])),
+        ]);
+        for (answer, said) in [
+            (Err("503"), "could not be read"),
+            (Ok(json!([])), "no active version"),
+            (Ok(two), "2 active versions"),
+            (Ok(exits_row("red-gate,redgate")), "`redgate`"),
+            (Ok(json!([version(1, "active", json!([]))])), "0 time(s)"),
+        ] {
+            let why = held(red_mark(), vec![("/api/dispatcher/".into(), answer)]).await;
+            assert!(why.contains(said), "{said}: {why}");
+        }
+
+        let gate = |edit: &dyn Fn(&mut Value)| -> Routes {
+            let mut g = red_gate();
+            edit(&mut g);
+            vec![(at(GATE), Ok(g))]
+        };
+        let newest = |rows: Vec<Value>| -> Routes {
+            let total = rows.len();
+            vec![(
+                "/api/jobs?kind=gate-run".into(),
+                Ok(json!({ "data": rows, "total": total })),
+            )]
+        };
+        let mut regated = red_gate();
+        regated["id"] = json!("99999999-df16-4cba-9e3f-9c97b3f78529");
+        let mut other = red_gate();
+        other["metadata"]["branch"] = json!("fix/another");
+        for (over, said) in [
+            (vec![(at(GATE), Err("502"))], "502"),
+            (gate(&|g| g["status"] = json!("open")), "not closed failed"),
+            (
+                gate(&|g| g["metadata"]["outcome"] = json!("lost")),
+                "not closed failed",
+            ),
+            (
+                gate(&|g| g["metadata"]["agent_run"] = json!("else")),
+                "is not run",
+            ),
+            (gate(&|g| g["kind"] = json!("ship-a-change")), "is not run"),
+            (newest(vec![regated]), "is newer than the red"),
+            (newest(vec![other]), "could not be read"),
+            (newest(vec![]), "could not be read"),
+            (vec![("/api/jobs?kind=gate-run".into(), Err("504"))], "504"),
+        ] {
+            let why = held(red_mark(), over).await;
+            assert!(why.contains(said), "{said}: {why}");
+        }
+        for (at_field, value) in [
+            ("/metadata/packet", json!(OTHER)),
+            ("/metadata/step", json!("triage")),
+            ("/status", json!("open")),
+            ("/kind", json!("work-session")),
+        ] {
+            let mut run = red_run();
+            *run.pointer_mut(at_field).unwrap() = value;
+            let why = held(red_mark(), vec![(at(RED_RUN), Ok(run))]).await;
+            assert!(
+                why.contains("is not a closed run of this step"),
+                "{at_field}: {why}"
+            );
+        }
+        let bare = json!({ "returned_for_red": { "gate_run": { "id": "f7ddb3e3" } } });
+        assert!(held(bare, vec![]).await.contains("names no gate-run"));
+
+        let exists = |answer| -> Routes { vec![("/api/people/".into(), answer)] };
+        for (over, said) in [
+            (exists(Err("500")), "500"),
+            (exists(Ok(json!({ "exists": false }))), "does not hold"),
+            (exists(Ok(json!({}))), "did not say"),
+        ] {
+            let why = held(person_wait(), over).await;
+            assert!(why.contains(said), "{said}: {why}");
+        }
+        for (key, value, said) in [
+            ("on", json!("packet"), "boss block"),
+            ("id", json!("agent-claude-b"), "not a person's id"),
+            ("id", json!("emp-david/exists?x"), "not a person's id"),
+            ("since", json!("2999-01-01T00:00:00Z"), "ahead of now"),
+            ("why", json!(" "), "does not parse"),
+        ] {
+            let mut wait = person_wait();
+            wait["waiting_on"][key] = value;
+            let why = held(wait, vec![]).await;
+            assert!(why.contains(said), "{said}: {why}");
+        }
+    }
+
+    /// One condition unread and the other standing: it yields on the one
+    /// that was read. An unmarked step reads no row at all.
+    #[tokio::test]
+    async fn a_readable_exit_yields_and_an_unmarked_step_reads_no_row() {
+        let mut both = red_mark();
+        both["waiting_on"] = person_wait()["waiting_on"].clone();
+        let dark: Routes = vec![("/api/people/".into(), Err("500"))];
+        assert!(yielded(both, dark).await.contains("exit red-gate"));
+
+        let (get, log) = served(marked(json!({}), vec![]));
+        match judge(get, TARGET).await {
+            Verdict::Holding { urgent, .. } => assert_eq!(urgent[0].holds, None),
+            other => panic!("a startable urgent step holds: {other:?}"),
+        }
+        let log = log.lock().unwrap();
+        assert!(
+            !log.iter().any(|p| service_of(p).is_some()),
+            "no exit read for an unmarked step: {log:?}"
+        );
+    }
+
+    /// An open run on the red item is its repair in hand: that is what
+    /// the skip says, and the exits are not asked.
+    #[tokio::test]
+    async fn a_red_under_repair_is_skipped_for_its_run() {
+        let runs = json!({ "total": 1, "data": [{ "id": "5a25868e", "kind": "agent-run",
+            "status": "open", "metadata": { "packet": URGENT, "step": "build" } }] });
+        let said = yielded(
+            red_mark(),
+            vec![("/api/jobs?kind=agent-run".into(), Ok(runs))],
+        )
+        .await;
+        assert!(said.contains("open run 5a25868e names it"), "{said}");
+    }
+
+    /// The run's record of what was passed is bounded, and the count whole.
+    #[test]
+    fn what_was_passed_is_recorded_bounded() {
+        assert_eq!(passed(&[]), None);
+        let many: Vec<String> = (0..40)
+            .map(|n| format!("{n} {}", "x".repeat(900)))
+            .collect();
+        let record = passed(&many).expect("recorded");
+        assert_eq!(record["count"], 40);
+        assert_eq!(record["passed"].as_array().unwrap().len(), PASSED_LISTED);
+        assert!(record.to_string().len() < 4096, "bounded");
+    }
+
+    /// The door's two reads that are not the jobs API's.
+    #[test]
+    fn each_read_goes_to_the_service_that_holds_it() {
+        assert_eq!(
+            service_of("/api/dispatcher/rules/x/versions"),
+            Some("dispatcher")
+        );
+        assert_eq!(service_of("/api/people/emp-david/exists"), Some("people"));
+        assert_eq!(service_of("/api/jobs/assignments?for=me"), None);
     }
 
     fn empty() -> Result<Value, &'static str> {
@@ -1186,17 +1963,17 @@ mod tests {
 
     /// THE 2026-11-25 FIXTURE: car b13b8de9 as the jobs API answered it at
     /// 00:30Z on 11-26 — held for review at 80e0a67f, its release reserved
-    /// to agent-codex, the reviewer's idle claim freed (`released.
-    /// from_run`, so the step names no `agent_run`) after run 5a25868e
-    /// recorded RELEASE at exactly that head. `reviewed_sha` varies so a
-    /// control can move the head.
+    /// to agent-codex, run 5a25868e having recorded RELEASE at exactly that
+    /// head. One fact differs: there the reviewer's idle claim had been
+    /// freed, and a freed RELEASE is no longer decided (backlog 1f3f000d,
+    /// [`freed`]), so here the step still names its run. `reviewed_sha`
+    /// varies so a control can move the head.
     fn reviewed_car(reviewed_sha: &str) -> (Value, Value) {
         let mut held = car("partial_item", ITEM, true);
         let md = &mut held["steps"][0]["metadata"];
         md["hold_sha"] = json!(HELD_AT);
         md["releaser"] = json!("agent-codex");
-        md["released"] = json!({ "from": "agent-codex", "from_run": REVIEWER,
-                                 "by": "codex@algedonic.dev" });
+        md["agent_run"] = json!(REVIEWER);
         let run = json!({
             "id": REVIEWER, "kind": "agent-run", "status": "closed",
             "metadata": { "packet": CAR, "step": "review", "agent": "codex@algedonic.dev",
@@ -1204,6 +1981,16 @@ mod tests {
                                       "reviewed_sha": reviewed_sha } },
         });
         (held, run)
+    }
+
+    /// `held` after `boss step release` on its review: the patch the verb
+    /// itself sends, so the step names its run only as `released.from_run`.
+    fn freed(mut held: Value) -> Value {
+        let patch = crate::steps::release_patch(&held["steps"][0], "freed", None, "t1");
+        for (k, v) in patch.as_object().unwrap() {
+            held["steps"][0]["metadata"][k] = v.clone();
+        }
+        held
     }
 
     fn reviewed_routes(
@@ -1262,6 +2049,36 @@ mod tests {
             Verdict::Unread(why) => assert!(why.contains("502 reviewer"), "{why}"),
             other => panic!("expected unread, got {other:?}"),
         }
+    }
+
+    /// A FREED RELEASE IS OWED A FRESH REVIEW HERE AS AT THE DISPATCH DOOR
+    /// (backlog 1f3f000d): `boss dispatch` admits it, so this door counts
+    /// it. A freed CHANGES stays decided (091ed832): a repair is owed, and
+    /// dispatch refuses the review.
+    #[tokio::test]
+    async fn a_freed_release_is_startable_and_a_freed_changes_is_not() {
+        let (held, run) = reviewed_car(HELD_AT);
+        let held = freed(held);
+        assert_eq!(review_decided(&held, "review", &run), None);
+        let (get, _) = served(reviewed_routes(
+            held.clone(),
+            Ok(run.clone()),
+            item("urgent"),
+        ));
+        assert!(
+            matches!(judge(get, TARGET).await, Verdict::Holding { .. }),
+            "a freed RELEASE is owed a review"
+        );
+
+        let mut changes = run;
+        changes["metadata"]["review"]["verdict"] = json!("changes");
+        let why = review_decided(&held, "review", &changes).expect("decided");
+        assert!(why.contains("a repair"), "{why}");
+        let (get, _) = served(reviewed_routes(held, Ok(changes), item("urgent")));
+        assert!(
+            matches!(judge(get, TARGET).await, Verdict::Clear { .. }),
+            "a freed CHANGES is owed a repair"
+        );
     }
 
     /// A CAR WHOSE ITEM WAITS IS NOT STARTABLE. David 2026-11-25: a
@@ -1755,6 +2572,7 @@ mod tests {
                 priority: "urgent".into(),
                 opened_on: None,
                 ready_since: None,
+                holds: None,
             }],
             skipped: vec![],
         };

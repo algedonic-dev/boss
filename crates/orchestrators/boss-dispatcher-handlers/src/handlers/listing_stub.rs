@@ -17,6 +17,7 @@ use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use boss_dispatcher::rules::handler::HandlerError;
 
@@ -88,9 +89,18 @@ pub(crate) struct Stub {
     writes: Arc<Mutex<Vec<String>>>,
     sent: Arc<Mutex<Vec<(String, Value)>>>,
     reads: Arc<Mutex<Vec<String>>>,
+    refused: Arc<Mutex<Vec<String>>>,
 }
 
 impl Stub {
+    /// Answer every later `"METHOD /path"` write 503, recorded in
+    /// [`Stub::writes`] with ` (503)` and never in [`Stub::sent`] — the
+    /// dark service a handler must finish its other work beside
+    /// (backlog 7805b035).
+    pub(crate) fn refuse(&self, write: &str) {
+        self.refused.lock().unwrap().push(write.to_string());
+    }
+
     pub(crate) fn read_count(&self, path: &str) -> usize {
         self.reads
             .lock()
@@ -113,6 +123,71 @@ impl Stub {
     }
 }
 
+/// A far side that takes the connection, reads the request and never
+/// answers (backlog 2fee79e8), with every request it was asked as
+/// `"METHOD /path"`.
+pub(crate) struct Silent {
+    pub base: String,
+    asked: Arc<Mutex<Vec<String>>>,
+    heard: Arc<tokio::sync::Notify>,
+}
+
+impl Silent {
+    pub(crate) fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+
+    /// Run `call` until this far side holds its request, then wait it out
+    /// on a stopped clock, which moves only to the next timer due: what it
+    /// answered and how long that clock ran, or `None` when no bound ended
+    /// it. A real minute per assertion is what a silent service costs.
+    pub(crate) async fn waited_out<T: std::fmt::Debug>(
+        &self,
+        call: impl Future<Output = T>,
+    ) -> (Option<T>, Duration) {
+        let mut call = std::pin::pin!(call);
+        tokio::select! {
+            out = &mut call => panic!("ended before its request was held: {out:?}"),
+            () = self.heard.notified() => {}
+        }
+        tokio::time::pause();
+        let began = tokio::time::Instant::now();
+        let out = tokio::time::timeout(Duration::from_secs(3600), call).await;
+        let waited = began.elapsed();
+        tokio::time::resume();
+        (out.ok(), waited)
+    }
+}
+
+/// Start one. The connections it took stay open until the test ends.
+pub(crate) async fn silent() -> Silent {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let asked: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let heard = Arc::new(tokio::sync::Notify::new());
+    let (log, bell) = (asked.clone(), heard.clone());
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut head = Vec::new();
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let mut chunk = [0u8; 4096];
+                match sock.read(&mut chunk).await {
+                    Ok(n) if n > 0 => head.extend_from_slice(&chunk[..n]),
+                    _ => break,
+                }
+            }
+            let head = String::from_utf8_lossy(&head).into_owned();
+            let line: Vec<&str> = head.split(' ').take(2).collect();
+            log.lock().unwrap().push(line.join(" "));
+            bell.notify_one();
+            open.push(sock);
+        }
+    });
+    Silent { base, asked, heard }
+}
+
 /// Serve `answers` as `(route, body)`. A route is a path plus optional
 /// `k=v` query pairs that must ALL be present on the request, so two
 /// reads of one path (open cars vs closed cars) answer differently. The
@@ -131,6 +206,8 @@ pub(crate) async fn serve_sequence(
     let writes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let sent: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
     let reads: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let refused: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let refusals = refused.clone();
     let read_log = reads.clone();
     let sequences = Arc::new(Mutex::new(sequences));
     let log = writes.clone();
@@ -141,9 +218,15 @@ pub(crate) async fn serve_sequence(
         let log = log.clone();
         let bodies = bodies.clone();
         let reads = read_log.clone();
+        let refusals = refusals.clone();
         let sequences = sequences.clone();
         async move {
             if method != Method::GET {
+                let write = format!("{method} {}", uri.path());
+                if refusals.lock().unwrap().contains(&write) {
+                    log.lock().unwrap().push(format!("{write} (503)"));
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
                 // A write to a step the fixtures hold as finished is
                 // refused, as the real step API refuses it (backlog
                 // d4698bc2) — recorded, so a test can see the attempt.
@@ -214,6 +297,7 @@ pub(crate) async fn serve_sequence(
         writes,
         sent,
         reads,
+        refused,
     }
 }
 

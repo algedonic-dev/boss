@@ -109,6 +109,7 @@ const ACCOUNTS = [
 
 const po = (id: string, status: string) => ({
   id, vendor: 'vendor-0001', status, placed_on: '2026-09-20', expected_on: '2026-09-30',
+  received_on: null,
   lines: [{ part_sku: 'HOPS-CASCADE', qty: 4, unit_cost_cents: 2_500, currency: 'USD' }],
 });
 
@@ -766,7 +767,7 @@ test.describe('/finance — PO Approvals', () => {
     await install(page, { orders: refuse(503, 'inventory down') });
     await page.reload();
     const failed = panel(page).locator(FAILURE_MARKER);
-    await expect(failed).toHaveText("Couldn't load purchase orders — HTTP 503");
+    await expect(failed).toHaveText("Couldn't load purchase orders — /api/inventory/orders: HTTP 503");
     await expect(failed).toHaveAttribute('role', 'alert');
   });
 });

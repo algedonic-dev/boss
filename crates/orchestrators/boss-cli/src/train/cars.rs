@@ -466,6 +466,21 @@ pub(crate) fn parked_ready(job: &Value) -> bool {
     if branch.starts_with("train/") || !boss_jobs::car::is_parked(job) {
         return false;
     }
+    // A CARRIER LANDS ONLY A HEAD ITS FOLDS WERE PROVED ON (review
+    // 8d84d014 F1, backlog 6e6ab9ac). A car folded into this one rides on
+    // its branch, proved at the head this car's green then vouched for.
+    // A re-gate refreshing it in place, or `boss rerail --finish`, can
+    // replace that head with one that no longer holds the folded commits;
+    // boarding it would land the carrier alone — the 10-16 slip the fold
+    // exists to stop. Asked here, the one boarding decision, because it
+    // reads the green and the claims off the one job it boards. Not a
+    // silent refusal: the doors that move the head hold such a carrier
+    // with this reason (`car_fold::carriage_hold`, review ecb0a95f B1), so
+    // the held arm below would refuse it too, and every hold reader says
+    // why. This line stays as the fence for a head moved any other way.
+    if boss_jobs::car_fold::unproven_carriage(job).is_some() {
+        return false;
+    }
     let review = find_step(job, "review", "Open for review");
     // A HELD car does not board. `metadata.hold` on the review step is
     // set by whoever parked it, and says "this is gated green and still
@@ -765,6 +780,20 @@ mod dock_pin {
     /// Closing either means widening the predicate language again, which
     /// is worth doing only once a real car lands in one of these states.
     /// If one does, this test is where the evidence goes.
+    ///
+    /// A THIRD, REACHABLE ONE (review 8d84d014 F1, backlog 6e6ab9ac): a
+    /// carrier whose green head moved past the head a fold into it was
+    /// proved on. `parked_ready` refuses it (`car_fold::unproven_carriage`);
+    /// the row, which cannot compare a receipt's head with a claim's, would
+    /// still count it. The three doors that move a carrier's green head (the
+    /// auto-park refresh, `boss rerail --finish` and `boss park`, all through
+    /// `boss_jobs::car::regate`, review 5c2f0b26 B1-residual) now HOLD such a
+    /// carrier with the reason (`car_fold::carriage_hold`, review ecb0a95f
+    /// B1), and no release lifts that hold while the carriage is unproven
+    /// (`car_fold::refuse_release`), so the row reads it held, like the
+    /// conductor. This difference stays only for a carrier whose head moved
+    /// by some other write, which no door makes: `regate_patch` is private
+    /// to core, so a re-gate is built only through `car::regate`.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_differences_that_remain_are_unreachable() {
         let db = boss_testing::TestDb::new().await;
@@ -794,6 +823,23 @@ mod dock_pin {
         assert!(
             spec.predicate.matches(&blank, &steps),
             "documented difference: `metadata_present` means non-null, not non-blank"
+        );
+
+        let (mut moved, steps) = car(
+            "feat/carrier",
+            StepStatus::Ready,
+            serde_json::json!({ boss_jobs::car_fold::CARRIES: {
+                "ade746a1-0000-4000-8000-000000000000":
+                    {"branch": "fix/a", "claims": ["t1"],
+                     "head": "1111111111111111111111111111111111111111"}}}),
+            None,
+        );
+        moved.metadata["regate_receipt"] =
+            serde_json::json!({"head": "2222222222222222222222222222222222222222"});
+        assert!(!parked_ready(&as_api_json(&moved, &steps)));
+        assert!(
+            spec.predicate.matches(&moved, &steps),
+            "documented difference: the row cannot compare a claim's head with the green's"
         );
     }
 }
@@ -1388,6 +1434,24 @@ mod tests {
         let mut active = ready_car();
         active["steps"][0]["status"] = json!("active");
         assert!(parked_ready(&active));
+    }
+
+    /// REVIEW 8d84d014 F1: a carrier whose head was replaced after a car
+    /// was folded into it does not board — the head it would land was
+    /// never proved to carry the folded commits — and boards again once
+    /// it lands the head its claim was proved at.
+    #[test]
+    fn a_carrier_does_not_board_a_head_its_folds_were_not_proved_on() {
+        const PROVED: &str = "1111111111111111111111111111111111111111";
+        let mut carrier = ready_car();
+        carrier["steps"][0]["metadata"] = json!({ boss_jobs::car_fold::CARRIES: {
+            "ade746a1-0000-4000-8000-000000000000":
+                {"branch": "fix/a", "claims": ["t1"], "head": PROVED}}});
+        carrier["metadata"]["regate_receipt"] = json!({"head": PROVED});
+        assert!(parked_ready(&carrier), "at the head proved, it boards");
+        carrier["metadata"]["regate_receipt"] =
+            json!({"head": "2222222222222222222222222222222222222222"});
+        assert!(!parked_ready(&carrier), "a replaced head does not board");
     }
 
     #[test]

@@ -20,9 +20,11 @@
 //! rows under — so a scoped caller's summary equals what `/api/jobs`
 //! totals for it, kind by kind and status by status.
 //!
-//! `/api/jobs/live` shares the counting port but is the landing page's
-//! public window by design (open counts only); it is pinned here as
-//! unchanged, so scoping the summary cannot quietly narrow it too.
+//! `/api/jobs/live` shares the counting port and, since design d9dd9123
+//! (backlog 9274e151, 2026-11-30), the question: it asks `job_read_scope`
+//! for its counts AND its recent feed, a headerless caller is refused,
+//! and the stranger on a tenant-declared public read arrives as the
+//! named principal the gateway stamps, reading what policy grants it.
 
 use std::sync::Arc;
 
@@ -97,6 +99,12 @@ fn policy() -> Arc<dyn PolicyClient> {
             .allow("guest", Action::Read, Resource::workflow(), Scope::All)
             .allow("platform-admin", Action::Read, Resource::job(), Scope::All)
             .allow("brewer", Action::Read, Resource::job(), Scope::Self_)
+            .allow(
+                boss_core::roles::PUBLIC_WINDOW_ROLE,
+                Action::Read,
+                Resource::job(),
+                Scope::All,
+            )
             .allow(
                 "brewhouse-lead",
                 Action::Read,
@@ -392,17 +400,93 @@ async fn a_scope_that_admits_nothing_counts_nothing() {
 }
 
 // ---------------------------------------------------------------------
-// Unchanged: the landing's public window.
+// The public window asks the same question (design d9dd9123).
 // ---------------------------------------------------------------------
 
+/// Who the gateway says a stranger on a declared public read is.
+fn public_visitor() -> Option<User> {
+    Some(user(
+        boss_core::roles::PUBLIC_VISITOR_ID,
+        boss_core::roles::PUBLIC_WINDOW_ROLE,
+        AccessTier::User,
+        None,
+    ))
+}
+
+const LIVE: &str = "/api/jobs/live";
+
 #[tokio::test]
-async fn the_live_window_still_counts_every_open_packet_for_anyone() {
+async fn a_caller_granted_no_packet_read_is_refused_the_live_window() {
     let app = app().await;
-    let body = json(&app, "/api/jobs/live", &headerless()).await;
-    assert_eq!(
-        body["open_total"].as_i64(),
-        Some(store_count(None, Some(JobStatus::Open), None)),
-        "{body}"
+    for who in [headerless(), guest()] {
+        let (code, body) = send(&app, LIVE, &who).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{who:?}: {body}");
+        assert!(
+            body.contains("reading packets is refused"),
+            "{who:?}: the refusal names itself as the packet-read one: {body}"
+        );
+        for leak in ["counts", "open_total", "brew-day", "packet ", "sim_clock"] {
+            assert!(!body.contains(leak), "{who:?} leaked `{leak}`: {body}");
+        }
+    }
+}
+
+/// Core grants `public-window` nothing: the principal is refused until a
+/// tenant's policy says otherwise.
+#[tokio::test]
+async fn the_public_visitor_reads_only_what_policy_grants_it() {
+    let app = app().await;
+    let body = json(&app, LIVE, &public_visitor()).await;
+    let open = store_count(None, Some(JobStatus::Open), None);
+    assert_eq!(body["open_total"].as_i64(), Some(open), "{body}");
+    let core = boss_policy_client::defaults::default_rules();
+    assert!(
+        !core
+            .iter()
+            .any(|r| r.role == boss_core::roles::PUBLIC_WINDOW_ROLE),
+        "core ships a grant for public-window: what a stranger reads is the tenant's to say"
     );
-    assert_eq!(body["counts"]["brew-day"].as_i64(), Some(3), "{body}");
+}
+
+#[tokio::test]
+async fn the_live_window_is_counted_and_listed_under_the_callers_scope() {
+    let app = app().await;
+    for (who, owner) in [(operator(), None), (brewer(), Some(BREWER))] {
+        let body = json(&app, LIVE, &who).await;
+        assert_eq!(
+            body["open_total"].as_i64(),
+            Some(store_count(None, Some(JobStatus::Open), owner)),
+            "{who:?}: {body}"
+        );
+        for kind in ["brew-day", "cellar-check", "sale"] {
+            assert_eq!(
+                body["counts"][kind].as_i64().unwrap_or(0),
+                store_count(Some(kind), Some(JobStatus::Open), owner),
+                "{who:?} {kind}: {body}"
+            );
+        }
+        // The titles too: the feed names no packet the caller may not read.
+        let mut got: Vec<&str> = body["recent"]
+            .as_array()
+            .expect("recent")
+            .iter()
+            .filter_map(|j| j["title"].as_str())
+            .collect();
+        got.sort_unstable();
+        let want: Vec<String> = PACKETS
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, o, s))| *s == JobStatus::Open && owner.is_none_or(|w| *o == w))
+            .map(|(n, _)| format!("packet {n}"))
+            .collect();
+        assert_eq!(got, want, "{who:?}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_scope_that_admits_nothing_sees_an_empty_live_window() {
+    let body = json(&app().await, LIVE, &lead_outside_department()).await;
+    assert_eq!(body["open_total"].as_i64(), Some(0), "{body}");
+    assert_eq!(body["counts"], serde_json::json!({}), "{body}");
+    assert_eq!(body["recent"], serde_json::json!([]), "{body}");
 }

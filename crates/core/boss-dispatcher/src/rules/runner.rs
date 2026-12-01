@@ -523,6 +523,20 @@ impl RulesRunner {
                  other rules on this topic were unaffected (fix the rule and republish)"
             );
         }
+        // A lane's consumer hears every event its coarse filter matches
+        // and may act on its own members alone, which this registry names:
+        // `bind_lanes` bound the lane to exactly these rows and a bound
+        // member is frozen. Asking the routes table about the rest bought
+        // one read per matched event in the stream for a foregone answer
+        // (backlog fede7e3f). Never on the default consumer, whose cached
+        // row may predate a lane the authoritative read must fence.
+        if let Some(lane) = position.and_then(|p| p.lane.as_deref()) {
+            matched.retain(|r| {
+                self.registry.rules().iter().any(|known| {
+                    known.name == r.rule_name && known.delivery_lane.as_deref() == Some(lane)
+                })
+            });
+        }
         if matched.is_empty() {
             return Settle::Ack;
         }
@@ -2172,6 +2186,101 @@ handler = "h.ok"
                 "unknown routing is not a handler failure or a spent delivery attempt"
             );
         }
+    }
+
+    /// Answers every name, and keeps what it was asked.
+    struct CountingRoutes {
+        asked: std::sync::Mutex<Vec<Vec<String>>>,
+    }
+    #[async_trait::async_trait]
+    impl super::super::delivery::DeliveryRoutes for CountingRoutes {
+        async fn permitted(
+            &self,
+            names: &[String],
+            _position: Option<&super::super::delivery::Position>,
+        ) -> Result<std::collections::BTreeSet<String>, String> {
+            self.asked.lock().unwrap().push(names.to_vec());
+            Ok(names.iter().cloned().collect())
+        }
+    }
+
+    /// Backlog fede7e3f: a lane's transport filter is the coarse `jobs.>`,
+    /// so its consumer is handed every jobs event in the stream, and it
+    /// paid one read of `dispatcher_rules` joined to the lane receipts for
+    /// each one that matched ANY rule, only to find the match was not its
+    /// member and ACK. The registry row in memory already says which rules
+    /// are members (a bound member is frozen), so a lane reads routes only
+    /// for its own. The controls: the member still reads them, and the
+    /// default consumer and a delivery with no position ask about every
+    /// match, because a stale cached route there must meet the fence.
+    #[tokio::test]
+    async fn a_lane_reads_routes_only_for_the_rules_that_are_its_members() {
+        let mut runner = runner_with(
+            vec![("h.ok", || Ok(()))],
+            r#"
+[[rule]]
+name = "default-rule"
+on_event = "jobs.one"
+[[rule.do]]
+handler = "h.ok"
+[[rule]]
+name = "another-lane"
+on_event = "jobs.one"
+delivery_lane = "other"
+[[rule.do]]
+handler = "h.ok"
+[[rule]]
+name = "default-on-the-lane-topic"
+on_event = "jobs.two"
+[[rule.do]]
+handler = "h.ok"
+[[rule]]
+name = "member"
+on_event = "jobs.two"
+delivery_lane = "watch"
+[[rule.do]]
+handler = "h.ok"
+"#,
+        );
+        let routes = Arc::new(CountingRoutes {
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        runner.delivery_routes = Some(routes.clone());
+        let at = |lane: Option<&str>| super::super::delivery::Position {
+            lane: lane.map(str::to_owned),
+            stream_created_ns: "1".into(),
+            stream_sequence: 11,
+        };
+        let watch = at(Some("watch"));
+        let default = at(None);
+        let mut asked = Vec::new();
+        for (topic, position) in [
+            ("jobs.one", Some(&watch)),
+            ("jobs.two", Some(&watch)),
+            ("jobs.two", Some(&default)),
+            ("jobs.two", None),
+        ] {
+            let outcome = runner
+                .handle_delivery(topic, "evt", &serde_json::json!({}), FIRST, None, position)
+                .await;
+            assert_eq!(settle_name(&outcome), "Ack");
+            let mut names = std::mem::take(&mut *routes.asked.lock().unwrap());
+            for batch in &mut names {
+                batch.sort();
+            }
+            asked.push(names);
+        }
+        let both = || vec!["default-on-the-lane-topic".to_string(), "member".into()];
+        assert_eq!(
+            asked,
+            vec![
+                vec![],
+                vec![vec!["member".to_string()]],
+                vec![both()],
+                vec![both()],
+            ],
+            "a lane asks about its members alone; every other delivery asks about every match"
+        );
     }
 
     /// Longer than one request on a dark bus takes to give up: the

@@ -51,6 +51,7 @@ export const QUERY_FIELDS: ReadonlySet<string> = new Set([
   // The Department Map's selection (design e765b3fc, car N1): a station
   // name, so `/alarms?at=gates` is the page /alarms, never `/alarms/:at`.
   'at',
+  'heldCar',
 ]);
 
 /// A route's id-valued fields, longest value first so a value that is a
@@ -140,9 +141,13 @@ export type SurfaceOpen = Readonly<{ route: string; at: string }>;
 export function makeSurfaceOpenRecorder(
   post: (open: SurfaceOpen) => Promise<unknown>,
   now: () => Date = () => new Date(),
+  mayRecord: () => boolean = () => true,
 ): (pattern: string) => void {
   let last: string | null = null;
   return (pattern: string): void => {
+    // A denied or unresolved session made no record. Keep the route
+    // available when its writer identity arrives (315edfab).
+    if (!mayRecord()) return;
     if (pattern === last) return;
     last = pattern;
     void post({ route: pattern, at: now().toISOString() }).catch(() => {

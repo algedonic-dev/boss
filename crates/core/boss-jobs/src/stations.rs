@@ -14,7 +14,7 @@
 //! per name, and every write recording its event atomically with the
 //! row (the workflow-registry-events posture).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -125,6 +125,21 @@ pub const GATES_STATION: &str = "gates";
 /// throughout 2.38; `3` since gates v4, backlog a082371d, design
 /// 121f44a1 D2: the Micron 7400 that replaced it left a gate CPU-bound).
 pub const COMPILED_GATE_BAYS: i32 = 3;
+
+/// The longest station name a claim may record, in bytes (backlog
+/// 6cd25f86).
+///
+/// ONE BOUND, read by the publish gate ([`crate::station_lint`]) and by
+/// the claims history's fold. The fold alone held it, as a literal, so a
+/// row past it published, a claim there recorded the name whole, and that
+/// one immutable fact stopped the projection.
+pub const STATION_NAME_MAX_BYTES: usize = 256;
+
+/// Whether the claims history can record a claim standing at a station of
+/// this name: not blank, and within [`STATION_NAME_MAX_BYTES`].
+pub fn claimable_station_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() <= STATION_NAME_MAX_BYTES
+}
 
 /// Who may claim a packet FROM this station — role slugs, and since
 /// design c87fb59b car 3 the rate-card models an agent must run.
@@ -320,6 +335,105 @@ impl StationPlacement {
     }
 }
 
+/// The steps that RECORD what crosses a station, for a station whose
+/// crossings its own predicate cannot see afterwards (backlog 11fb5155,
+/// design 5704c7dc). The loading dock is the case: a car parks when its
+/// `gate` step completes and leaves when a train's `collect` step does,
+/// and boarding writes `train` on the car, which the dock's predicate asks
+/// to be absent. So `GET /api/stations/flow` counts these two completions
+/// for such a row, and its predicate for every other.
+///
+/// Data on the row (CLAUDE.md §9): core holds no car or train rule. Both
+/// marks are declared or neither is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StationFlowMarks {
+    pub arrived: FlowMark,
+    pub departed: FlowMark,
+}
+
+/// One crossing mark: a packet of `kind` crosses when its step `step`
+/// completes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlowMark {
+    /// The packet kind whose step records the crossing.
+    pub kind: String,
+    /// That step's slug.
+    pub step: String,
+    /// The Job metadata list the crossing is counted over: one per entry,
+    /// where one packet carries several across (a train's
+    /// `boarded_jobs`). `None` = one per packet. A packet with no such key
+    /// carries none yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub each: Option<String>,
+    /// The outcomes a CLOSED packet of `kind` must have closed on for its
+    /// crossing to stand; an open one always counts. A cancelled train's
+    /// cars came back, so they did not leave. Empty = any packet counts,
+    /// open or not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closed_outcome_in: Vec<String>,
+}
+
+impl FlowMark {
+    /// Whether `job` is a packet whose crossing this mark counts.
+    pub fn counts(&self, job: &boss_core::job::Job) -> bool {
+        use boss_core::job::JobStatus;
+        job.kind == self.kind
+            && (self.closed_outcome_in.is_empty()
+                || match job.status {
+                    JobStatus::Open => true,
+                    JobStatus::Closed => job
+                        .metadata
+                        .get("outcome")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|o| self.closed_outcome_in.iter().any(|named| named == o)),
+                    JobStatus::Draft | JobStatus::Cancelled => false,
+                })
+    }
+
+    /// How many crossings `job` carries: one, or one per entry of the list
+    /// the mark names. A key that is there and is not a list is not a
+    /// count of zero, and the refusal names the packet.
+    pub fn crossings(&self, job: &boss_core::job::Job) -> Result<u64, String> {
+        let Some(key) = &self.each else {
+            return Ok(1);
+        };
+        match job.metadata.get(key) {
+            None => Ok(0),
+            Some(serde_json::Value::Array(entries)) => Ok(entries.len() as u64),
+            Some(_) => Err(format!(
+                "a crossing is counted per entry of `{key}`, and {} {}'s is not a list",
+                self.kind, job.id
+            )),
+        }
+    }
+
+    /// The mark in words, as the flow row says what it counted.
+    fn words(&self) -> String {
+        let of = match &self.each {
+            Some(key) => format!("each `{key}` entry of a {}", self.kind),
+            None => format!("each {}", self.kind),
+        };
+        let ends = match self.closed_outcome_in.as_slice() {
+            [] => String::new(),
+            named => format!(", on an open packet or one closed {}", named.join(" or ")),
+        };
+        format!("{of} whose `{}` completed{ends}", self.step)
+    }
+}
+
+impl StationFlowMarks {
+    /// What a flow row counted by these marks says it was counted from.
+    pub fn counted_from(&self) -> String {
+        format!(
+            "arrived: {}; departed: {}",
+            self.arrived.words(),
+            self.departed.words()
+        )
+    }
+}
+
 /// Whether a station stands for good or is made for one claim — the two
 /// modes of the ONE station of the station tree (T2 of design 4b27a65a,
 /// backlog 3f58c823; handoff §2). A STANDING station is a row an operator
@@ -475,6 +589,40 @@ pub struct StationSpec {
     /// nothing, so it declares none ([`crate::station_tree`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub borrow_limit: BTreeMap<String, crate::resources::Quantity>,
+    /// The most work this station's FEED may hold at once (backlog
+    /// 277df300, design 09bf454d as David amended it on 2026-12-01): the
+    /// runs in progress at every station whose [`Self::feeds`] names this
+    /// one, plus this station's own depth, waiting and being worked. A
+    /// constraint declares it; a claim at a feeding station may start
+    /// while the feed holds fewer. It bounds work in process through the
+    /// constraint (CONWIP), not the room in front of it, so it is named
+    /// for the feed and not for a bay, and it holds no number, station or
+    /// protocol of its own: moving the limit is a row edit.
+    ///
+    /// `None` = no limit: the station never stops anyone, whoever feeds
+    /// it. `crate::station_feed` counts the feed and GET /api/stations/load
+    /// serves it (f8ae2894); as of 2026-12-01 no claim is refused by it
+    /// (22d20e93). A capacity field, so it changes
+    /// by a car, as `bays` and `allocation` do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed_limit: Option<i32>,
+    /// The stations, by name, whose feed this station's work enters (backlog
+    /// 277df300): the constraints downstream of it whose [`Self::feed_limit`]
+    /// its own runs in progress count against. Not [`Self::edges`], which
+    /// says where a packet goes next and is drawn; a station may feed a
+    /// constraint its packets reach as another protocol's packet, as a
+    /// build's car reaches the gates as a gate-run. Every name is an active
+    /// station that declares a `feed_limit`, and no station feeds itself
+    /// through any chain of them ([`validate_station_feeds`]). Empty (the
+    /// default) is skipped on the wire, as `edges` is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub feeds: Vec<String>,
+    /// The steps that record what crosses this station, where its own
+    /// predicate cannot see them afterwards ([`StationFlowMarks`], backlog
+    /// 11fb5155). `None` = its flow is counted by its predicate, as every
+    /// row's was. Skipped on the wire when absent, as `edges` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<StationFlowMarks>,
     /// The line the station's card rail draws, as a Design token code
     /// (`it` draws `--map-line-it`): identity, never state. Declared on the
     /// root and the stations under it; every station below inherits the
@@ -541,6 +689,9 @@ impl StationSpec {
             capacity: None,
             allocation: BTreeMap::new(),
             borrow_limit: BTreeMap::new(),
+            feed_limit: None,
+            feeds: Vec::new(),
+            flow: None,
             line: None,
             placement: None,
             lens: None,
@@ -593,6 +744,180 @@ pub fn validate_station_edges(
             reason: format!("declares an edge to `{to}`, which no active station row declares"),
         })
         .collect()
+}
+
+/// Every feed of `rows` that nothing could count: one naming a station no
+/// ACTIVE row of `among` declares, one naming an active station that
+/// declares no [`StationSpec::feed_limit`], and a station whose feeds lead
+/// back to itself, which would wait on its own work (backlog 277df300). One
+/// refusal each, naming both stations, or the way round the cycle.
+///
+/// The ONE definition of the question, asked where a station row is
+/// published, as [`validate_station_edges`] is: the seed on the bundle
+/// against itself, and the live door on the promoted draft against the
+/// active rows ([`gate_publish`]). Only `rows` answer for their feeds, so a
+/// constraint's row that DROPS its limit publishes while another row still
+/// names it: that is how a limit is turned off, and a station with no limit
+/// stops no one. What a row proves alone (a limit below one, a feed named
+/// twice, either field on a row outside the tree) is the viability lint's
+/// (`station_lint::check_feed`).
+pub fn validate_station_feeds(
+    rows: &[StationSpec],
+    among: &[StationSpec],
+) -> Vec<crate::station_lint::StationLintError> {
+    let refuse = |station: &StationSpec, reason: String| crate::station_lint::StationLintError {
+        station: station.name.clone(),
+        field: "feeds".into(),
+        reason,
+    };
+    rows.iter()
+        .flat_map(|row| {
+            let unread = row.feeds.iter().filter_map(|to| {
+                match active_named(among, to) {
+                    None => Some(format!(
+                        "declares that it feeds `{to}`, which no active station row declares"
+                    )),
+                    Some(s) if s.feed_limit.is_none() => Some(format!(
+                        "declares that it feeds `{to}`, which declares no `feed_limit`, so the \
+                         feed would bound nothing: declare the limit on `{to}` first, or drop \
+                         the feed"
+                    )),
+                    Some(_) => None,
+                }
+                .map(|why| refuse(row, why))
+            });
+            let round = feed_cycle(row, among).map(|way| {
+                refuse(
+                    row,
+                    format!(
+                        "its feeds lead back to itself ({}): a station that feeds itself would \
+                         wait on its own work",
+                        way.iter()
+                            .map(|n| format!("`{n}`"))
+                            .collect::<Vec<_>>()
+                            .join(" -> ")
+                    ),
+                )
+            });
+            unread.chain(round).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Every row of `rows` that declares its crossing marks where nothing
+/// could count by them (backlog 11fb5155): a station with stations
+/// standing in it, whose flow is the distinct steps of its whole subtree
+/// and adds no crossings to them, and a station standing in one that
+/// declares marks, which would make that one such a station. One refusal
+/// each, naming both.
+///
+/// Asked where a station row is published, as [`validate_station_edges`]
+/// is: the seed on the bundle against itself, and the live door on the
+/// promoted draft against the active rows ([`gate_publish`]). What a row
+/// proves alone is the viability lint's (`station_lint::check_flow`), and
+/// whether the marks name steps some protocol declares is
+/// [`validate_flow_mark_steps`]'s.
+pub fn validate_station_flow_marks(
+    rows: &[StationSpec],
+    among: &[StationSpec],
+) -> Vec<crate::station_lint::StationLintError> {
+    let active = |s: &&StationSpec| s.status == WorkflowStatus::Active;
+    let refuse =
+        |row: &StationSpec, holder: &str, stands: &str| crate::station_lint::StationLintError {
+            station: row.name.clone(),
+            field: "flow".into(),
+            reason: format!(
+                "`{stands}` stands in `{holder}`, which declares `flow`: a station with stations \
+                 in it counts the distinct steps of its subtree, and a crossing is not a step"
+            ),
+        };
+    rows.iter()
+        .flat_map(|row| {
+            let holds = among
+                .iter()
+                .filter(active)
+                .filter(|s| row.flow.is_some() && row.id.is_some() && s.parent == row.id)
+                .map(|s| refuse(row, &row.name, &s.name));
+            let stands_in = among
+                .iter()
+                .filter(active)
+                .filter(|s| s.flow.is_some() && s.id.is_some() && s.id == row.parent)
+                .map(|s| refuse(row, &s.name, &row.name));
+            holds.chain(stands_in).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Every crossing mark of `rows` that names a kind, a step or a closing
+/// outcome no row of `workflows` declares (backlog 11fb5155): a renamed
+/// step would otherwise read as a station nothing crosses. Asked by the
+/// seed, which holds both bundles, before any row is published.
+pub fn validate_flow_mark_steps(
+    rows: &[StationSpec],
+    workflows: &[crate::registry::WorkflowSpec],
+) -> Vec<crate::station_lint::StationLintError> {
+    rows.iter()
+        .filter_map(|row| Some((row, row.flow.as_ref()?)))
+        .flat_map(|(row, marks)| {
+            [("arrived", &marks.arrived), ("departed", &marks.departed)]
+                .map(move |(side, mark)| (row, side, mark))
+        })
+        .flat_map(|(row, side, mark)| {
+            let unknown: Vec<String> = match workflows.iter().find(|w| w.kind == mark.kind) {
+                None => vec![format!("kind `{}`, which no workflow declares", mark.kind)],
+                Some(w) => {
+                    let step = (!w.steps.iter().any(|s| s.title == mark.step)).then(|| {
+                        format!("step `{}`, which `{}` does not declare", mark.step, w.kind)
+                    });
+                    let outcomes = mark
+                        .closed_outcome_in
+                        .iter()
+                        .filter(|o| {
+                            !w.steps
+                                .iter()
+                                .filter_map(|s| s.terminal.as_ref())
+                                .any(|t| t.outcome == **o)
+                        })
+                        .map(|o| format!("outcome `{o}`, which `{}` never closes on", w.kind));
+                    step.into_iter().chain(outcomes).collect()
+                }
+            };
+            unknown
+                .into_iter()
+                .map(move |what| crate::station_lint::StationLintError {
+                    station: row.name.clone(),
+                    field: format!("flow.{side}"),
+                    reason: format!("names {what}, so it would count nothing"),
+                })
+        })
+        .collect()
+}
+
+fn active_named<'a>(among: &'a [StationSpec], name: &str) -> Option<&'a StationSpec> {
+    among
+        .iter()
+        .find(|s| s.name == name && s.status == WorkflowStatus::Active)
+}
+
+/// The way from `from` along feeds back to itself, when there is one. Each
+/// station is entered once, so the walk ends on any rows.
+fn feed_cycle<'a>(from: &'a StationSpec, among: &'a [StationSpec]) -> Option<Vec<&'a str>> {
+    let mut entered: BTreeSet<&str> = BTreeSet::new();
+    let mut ways: Vec<(&StationSpec, Vec<&str>)> = vec![(from, vec![from.name.as_str()])];
+    while let Some((at, way)) = ways.pop() {
+        for to in &at.feeds {
+            let on: Vec<&str> = way.iter().copied().chain([to.as_str()]).collect();
+            if *to == from.name {
+                return Some(on);
+            }
+            if entered.insert(to)
+                && let Some(next) = active_named(among, to)
+            {
+                ways.push((next, on));
+            }
+        }
+    }
+    None
 }
 
 /// Every equipment row of `rows` whose automaton is no REGISTERED
@@ -728,6 +1053,11 @@ pub fn gate_publish(
         .unwrap_or_default()
         .into_iter()
         .chain(validate_station_edges(std::slice::from_ref(spec), &after))
+        .chain(validate_station_feeds(std::slice::from_ref(spec), &after))
+        .chain(validate_station_flow_marks(
+            std::slice::from_ref(spec),
+            &after,
+        ))
         .chain(validate_station_placements(
             std::slice::from_ref(spec),
             &after,
@@ -1348,6 +1678,9 @@ mod pg {
         capacity: Option<i32>,
         allocation: serde_json::Value,
         borrow_limit: serde_json::Value,
+        feed_limit: Option<i32>,
+        feeds: Vec<String>,
+        flow: Option<serde_json::Value>,
         line: Option<String>,
         placement: Option<serde_json::Value>,
         lens: Option<serde_json::Value>,
@@ -1411,6 +1744,13 @@ mod pg {
                 .map_err(|e| StationError::Storage(format!("stations.allocation: {e}")))?,
             borrow_limit: serde_json::from_value(r.borrow_limit)
                 .map_err(|e| StationError::Storage(format!("stations.borrow_limit: {e}")))?,
+            feed_limit: r.feed_limit,
+            feeds: r.feeds,
+            flow: r
+                .flow
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| StationError::Storage(format!("stations.flow: {e}")))?,
             line: r.line,
             placement: r
                 .placement
@@ -1426,7 +1766,7 @@ mod pg {
                           terminal_window_days, capability, rollup_parent, \
                           lens, created_at, floor, automaton, bays, \
                           edges, id, parent, mode, capacity, allocation, line, \
-                          placement, borrow_limit FROM stations";
+                          placement, borrow_limit, feed_limit, feeds, flow FROM stations";
 
     /// `placement` as its JSONB column holds it: `{x, y, w, h}`, or NULL
     /// for a row the view lays out on its fallback grid (backlog e3a927c3).
@@ -1434,6 +1774,14 @@ mod pg {
         spec.placement
             .as_ref()
             .and_then(|p| serde_json::to_value(p).ok())
+    }
+
+    /// `flow` as its JSONB column holds it: the two marks, or NULL for a
+    /// row whose flow its predicate counts (backlog 11fb5155).
+    fn flow_column(spec: &StationSpec) -> Option<serde_json::Value> {
+        spec.flow
+            .as_ref()
+            .and_then(|marks| serde_json::to_value(marks).ok())
     }
 
     /// `allocation` as its JSONB column holds it: an object of pool name to
@@ -1536,9 +1884,9 @@ mod pg {
                      terminal_window_days, capability, rollup_parent,
                      lens, created_at, floor, automaton, bays, edges,
                      id, parent, mode, capacity, allocation, line, placement,
-                     borrow_limit)
+                     borrow_limit, feed_limit, feeds, flow)
                  VALUES ($1, $2, 'draft', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-                         $15, $16, $17, $18, $19, $20, $21, $22, $23)",
+                         $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)",
             )
             .bind(&spec.name)
             .bind(spec.version)
@@ -1575,6 +1923,9 @@ mod pg {
             .bind(&spec.line)
             .bind(placement_column(&spec))
             .bind(serde_json::to_value(&spec.borrow_limit).unwrap_or_default())
+            .bind(spec.feed_limit)
+            .bind(&spec.feeds)
+            .bind(flow_column(&spec))
             .execute(&mut *tx)
             .await
             .map_err(|e| StationError::Storage(e.to_string()))?;
@@ -1779,9 +2130,9 @@ mod pg {
                      terminal_window_days, capability, rollup_parent,
                      lens, created_at, floor, automaton, bays, edges,
                      id, parent, mode, capacity, allocation, line, placement,
-                     borrow_limit)
+                     borrow_limit, feed_limit, feeds, flow)
                  VALUES ($1, $2, 'active', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-                         $15, $16, $17, $18, $19, $20, $21, $22, $23)",
+                         $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)",
             )
             .bind(&spec.name)
             .bind(spec.version)
@@ -1818,6 +2169,9 @@ mod pg {
             .bind(&spec.line)
             .bind(placement_column(&spec))
             .bind(serde_json::to_value(&spec.borrow_limit).unwrap_or_default())
+            .bind(spec.feed_limit)
+            .bind(&spec.feeds)
+            .bind(flow_column(&spec))
             .execute(&mut *tx)
             .await
             .map_err(|e| StationError::Storage(e.to_string()))?;
@@ -2377,6 +2731,174 @@ mod tests {
         let mut misspelt = legacy;
         misspelt["placement"] = serde_json::json!({"x": 1, "y": 1, "width": 2, "h": 2});
         assert!(serde_json::from_value::<StationSpec>(misspelt).is_err());
+    }
+
+    /// A standing station of the tree, active, declaring `feed_limit` and
+    /// feeding `feeds`.
+    fn feeding(name: &str, feed_limit: Option<i32>, feeds: &[&str]) -> StationSpec {
+        StationSpec {
+            status: WorkflowStatus::Active,
+            id: Some(format!("id-{name}")),
+            parent: Some("id-root".into()),
+            mode: Some(StationMode::Standing),
+            feed_limit,
+            feeds: feeds.iter().map(ToString::to_string).collect(),
+            ..sample(name)
+        }
+    }
+
+    /// Backlog 277df300: both fields are on the wire and in the record as
+    /// declared, and a row with neither carries neither key, so every row
+    /// before them serializes exactly as it did.
+    #[test]
+    fn a_feed_survives_the_record_and_a_row_without_one_reads_as_before() {
+        let legacy = serde_json::to_value(sample("legacy-feed")).unwrap();
+        assert!(legacy.get("feed_limit").is_none(), "{legacy}");
+        assert!(legacy.get("feeds").is_none(), "{legacy}");
+        let read: StationSpec = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!((read.feed_limit, read.feeds.len()), (None, 0));
+        let mut declared = legacy;
+        declared["feed_limit"] = serde_json::json!(6);
+        declared["feeds"] = serde_json::json!(["gates", "deploy"]);
+        let station: StationSpec = serde_json::from_value(declared).unwrap();
+        let wire = serde_json::to_value(station).unwrap();
+        assert_eq!(wire["feed_limit"], serde_json::json!(6));
+        assert_eq!(wire["feeds"], serde_json::json!(["gates", "deploy"]));
+    }
+
+    /// Backlog 11fb5155: the marks are on the wire and in the record as
+    /// declared, an absent key stays absent, and a row with no marks
+    /// carries no key, so every row before them serializes as it did.
+    #[test]
+    fn crossing_marks_survive_the_record_and_a_row_without_them_reads_as_before() {
+        let legacy = serde_json::to_value(sample("legacy-flow")).unwrap();
+        assert!(legacy.get("flow").is_none(), "{legacy}");
+        let read: StationSpec = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(read.flow, None);
+        let marks = serde_json::json!({
+            "arrived": {"kind": "car", "step": "gate"},
+            "departed": {"kind": "train", "step": "collect", "each": "aboard",
+                         "closed_outcome_in": ["arrived", "split"]},
+        });
+        let mut declared = legacy;
+        declared["flow"] = marks.clone();
+        let station: StationSpec = serde_json::from_value(declared).unwrap();
+        assert_eq!(serde_json::to_value(&station).unwrap()["flow"], marks);
+        assert_eq!(
+            station.flow.unwrap().counted_from(),
+            "arrived: each car whose `gate` completed; departed: each `aboard` entry of a train \
+             whose `collect` completed, on an open packet or one closed arrived or split"
+        );
+    }
+
+    /// Backlog 277df300: a feed names an active station that declares a
+    /// limit. An unknown name, a retired one and one with no limit are each
+    /// refused naming both stations, at the seed's question and at the live
+    /// door's, and only the row being published answers for its feeds.
+    #[test]
+    fn a_feed_names_an_active_station_that_declares_a_limit() {
+        let build = feeding("build", None, &["gates"]);
+        let gates = feeding("gates", Some(6), &[]);
+        let rows = vec![gates.clone(), build.clone()];
+        assert_eq!(validate_station_feeds(&rows, &rows), Vec::new());
+        assert_eq!(gate_publish(&build, &rows, &[]), Ok(()));
+
+        let retired = StationSpec {
+            status: WorkflowStatus::Retired,
+            ..gates.clone()
+        };
+        let unlimited = StationSpec {
+            feed_limit: None,
+            ..gates.clone()
+        };
+        for (among, says) in [
+            (vec![build.clone()], "no active station row declares"),
+            (
+                vec![retired, build.clone()],
+                "no active station row declares",
+            ),
+            (vec![unlimited.clone(), build.clone()], "no `feed_limit`"),
+        ] {
+            let problems = validate_station_feeds(&among, &among);
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert_eq!(
+                (problems[0].station.as_str(), problems[0].field.as_str()),
+                ("build", "feeds")
+            );
+            assert!(
+                problems[0].reason.contains("`gates`") && problems[0].reason.contains(says),
+                "{problems:?}"
+            );
+            assert_eq!(
+                gate_publish(&build, &among, &[]),
+                Err(problems),
+                "the live door asks the same question"
+            );
+        }
+
+        // Dropping the limit is how a limit is turned off, so the row that
+        // drops it publishes while another still names it: a station with
+        // no limit stops no one.
+        assert_eq!(gate_publish(&unlimited, &rows, &[]), Ok(()));
+    }
+
+    /// Backlog 277df300: a station that feeds itself through any chain
+    /// would wait on its own work. Each station on the cycle is named, with
+    /// the way round; a chain that ends, or two ways into one constraint,
+    /// is no cycle; and the walk ends whatever the rows say.
+    #[test]
+    fn a_feed_that_leads_back_to_its_own_station_is_refused() {
+        let chain = vec![
+            feeding("draft", None, &["build", "gates"]),
+            feeding("build", Some(4), &["gates"]),
+            feeding("gates", Some(6), &[]),
+        ];
+        assert_eq!(validate_station_feeds(&chain, &chain), Vec::new());
+
+        let itself = feeding("gates", Some(6), &["gates"]);
+        let problems =
+            validate_station_feeds(std::slice::from_ref(&itself), std::slice::from_ref(&itself));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].reason.contains("`gates` -> `gates`"),
+            "{problems:?}"
+        );
+
+        let round = vec![
+            feeding("build", Some(4), &["gates"]),
+            feeding("gates", Some(6), &["dock"]),
+            feeding("dock", Some(2), &["build"]),
+            // Leads into the cycle and is not on it.
+            feeding("draft", None, &["build"]),
+        ];
+        let problems = validate_station_feeds(&round, &round);
+        assert_eq!(
+            problems
+                .iter()
+                .map(|p| p.station.as_str())
+                .collect::<Vec<_>>(),
+            vec!["build", "gates", "dock"]
+        );
+        assert!(
+            problems[0]
+                .reason
+                .contains("`build` -> `gates` -> `dock` -> `build`"),
+            "{problems:?}"
+        );
+
+        // The live door judges the row as the promotion would leave it: the
+        // edit that closes the circle is refused though no live row has one.
+        let live = vec![
+            feeding("build", Some(4), &["gates"]),
+            feeding("gates", Some(6), &[]),
+        ];
+        let closes = feeding("gates", Some(6), &["build"]);
+        let refused = gate_publish(&closes, &live, &[]).unwrap_err();
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(
+            refused[0].reason.contains("`gates` -> `build` -> `gates`"),
+            "{refused:?}"
+        );
     }
 
     /// Backlog e3a927c3: two siblings drawn over each other is refused at

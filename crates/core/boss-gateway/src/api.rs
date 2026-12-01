@@ -6,13 +6,16 @@
 //!   Returns 401 if the cookie is missing, malformed, tampered, or expired.
 //! - `GET /api/tenant/manifest` — returns the active tenant's `[modules]`
 //!   block (plus any `[labels]` overrides) so the SPA can gate sidebar
-//!   entries and surface tenant-specific terminology.
+//!   entries and surface tenant-specific terminology. Sessionless, and
+//!   mounted from its row in public_reads.rs.
+//! - `GET /api/finance/revenue-categories` — the tenant's named revenue
+//!   categories, for a signed-in page.
 
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
@@ -126,7 +129,7 @@ pub struct TenantManifest {
 /// (`load_tenant_toml`); reaching this handler with one means the
 /// file changed under the running gateway, which is logged and
 /// answered empty rather than blanking the UI mid-flight.
-pub async fn tenant_manifest() -> Response {
+pub fn tenant_manifest() -> Response {
     Json(tenant_manifest_now()).into_response()
 }
 
@@ -302,9 +305,26 @@ pub struct RevenueCategory {
 /// between page loads. Empty list on a tenant that hasn't named any
 /// categories — the SPA falls back to free-text entry, which is the
 /// honest default for an unconfigured tenant.
-pub async fn revenue_categories() -> Response {
+///
+/// It takes a session, through the gate every proxied read passes: its
+/// one reader is the invoice form, which a person is signed in to see
+/// (front door row B2, backlog 5adaf31f). Until then it answered anyone.
+pub async fn revenue_categories(
+    State(state): State<Arc<AppState>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(refusal) = crate::proxy::writer_gate(&headers, &method, uri.path(), &state) {
+        return refusal;
+    }
+    Json(revenue_categories_now()).into_response()
+}
+
+/// The categories as a value, sorted by code (the labels are a map).
+fn revenue_categories_now() -> Vec<RevenueCategory> {
     const PREFIX: &str = "finance.revenue_category.";
-    let rows = match tenant_toml_or_empty() {
+    match tenant_toml_or_empty() {
         Some(parsed) => parsed
             .labels
             .into_iter()
@@ -314,10 +334,9 @@ pub async fn revenue_categories() -> Response {
                     label: v,
                 })
             })
-            .collect::<Vec<_>>(),
+            .collect(),
         None => Vec::new(),
-    };
-    Json(rows).into_response()
+    }
 }
 
 #[cfg(test)]
@@ -434,11 +453,7 @@ mod tests {
 "unrelated.label.key" = "should not appear"
 "#,
         );
-        let resp = revenue_categories().await;
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let rows: Vec<RevenueCategory> = serde_json::from_slice(&body).unwrap();
+        let rows = revenue_categories_now();
         let codes: Vec<&str> = rows.iter().map(|r| r.code.as_str()).collect();
         assert_eq!(
             codes,
@@ -493,11 +508,7 @@ shop = true
 "other.label" = "Something"
 "#,
         );
-        let resp = revenue_categories().await;
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let rows: Vec<RevenueCategory> = serde_json::from_slice(&body).unwrap();
+        let rows = revenue_categories_now();
         assert!(rows.is_empty());
     }
 
@@ -645,7 +656,7 @@ shop = true
         blank.role = Some("  ".into());
 
         for s in [employee, guest, break_glass, roleless, blank] {
-            let header: serde_json::Value = serde_json::from_str(&s.user_json()).unwrap();
+            let header: serde_json::Value = serde_json::from_str(&s.user_json(1)).unwrap();
             let answer = SessionResponse::from(s.clone());
             assert_eq!(
                 (

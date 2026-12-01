@@ -181,18 +181,16 @@ const DIRECTION_LINE: &str = "  direction: DOWN — the core settling shows as f
      a day; no target and no threshold, by decision (backlog bd93d2be): compare the mean with \
      last week's, name the change, and read it beside the tier mix";
 
-/// `boss channels --core-changes [--since <date>]` — the reading over
+/// `boss channels --core-changes [--since <date>] [--until <date>]` — the reading over
 /// origin/main in this checkout, the form the platform retro's
 /// `collect` step quotes into `core_changes` every week (bd93d2be).
 /// Reads git alone: no jobs API.
-pub fn run(since: Option<NaiveDate>, now: chrono::DateTime<chrono::Utc>) -> Result<()> {
-    let until = now.date_naive();
-    let since = since.unwrap_or_else(|| {
-        (now - chrono::Duration::days(crate::channels::TIER_WINDOW_DAYS)).date_naive()
-    });
-    if since > until {
-        bail!("--since {since} is after today ({until}): an empty window reads nothing");
-    }
+pub fn run(
+    since: Option<NaiveDate>,
+    until: Option<NaiveDate>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    let (since, until) = crate::channels::window(since, until, now.date_naive())?;
     let head = git(&[
         "log",
         "-1",
@@ -217,7 +215,7 @@ pub fn run(since: Option<NaiveDate>, now: chrono::DateTime<chrono::Utc>) -> Resu
     let reading = CoreChanges::of(&parse_log(&log), since, until);
     println!("boss channels --core-changes — is the core settling: core changes per day");
     println!(
-        "\n  read over {CORE_CHANGES_REF} @ {} (sha, newest commit day) since {since}",
+        "\n  read over {CORE_CHANGES_REF} @ {} (sha, newest commit day) since {since}, through {until}",
         head.trim()
     );
     for line in reading.lines() {

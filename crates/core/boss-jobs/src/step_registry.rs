@@ -690,6 +690,14 @@ pub fn field_type_problem(spec: &str) -> Option<String> {
     ))
 }
 
+/// Whether `s` is a real calendar date spelled exactly YYYY-MM-DD. The
+/// parse refuses 2026-02-30; the round trip refuses what the parse
+/// forgives (a sign, a missing zero, a year that is not four digits).
+fn is_calendar_date(s: &str) -> bool {
+    s.len() == 10
+        && chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok_and(|d| d.to_string() == s)
+}
+
 pub(crate) fn validate_field_type(
     name: &str,
     expected: &str,
@@ -703,7 +711,22 @@ pub(crate) fn validate_field_type(
         "boolean" => value.is_boolean(),
         "array" => value.is_array(),
         "object" => value.is_object(),
-        "date" => value.as_str().is_some_and(|s| s.len() == 10), // loose date check
+        // Any ten bytes until 2026-11-30 (backlog e46bd3e4): 11/10/2026
+        // completed the step, and the fact dated by it posted nothing.
+        // Quoted short, because a refusal is stored.
+        "date" => match value.as_str() {
+            Some(s) if !is_calendar_date(s) => {
+                return Err(ValidationError {
+                    field: name.to_string(),
+                    message: format!(
+                        "'{}' is not a calendar date; write a real one as YYYY-MM-DD, \
+                         for example 2026-11-10",
+                        s.chars().take(40).collect::<String>()
+                    ),
+                });
+            }
+            other => other.is_some(),
+        },
         "date-time" => value.as_str().is_some_and(|s| s.len() >= 19),
         "uri" => value.is_string(),
         // Enum types (pipe-separated values). The refusal names the
@@ -1201,6 +1224,50 @@ mod tests {
         let meta = serde_json::json!({"decision": "maybe"});
         let err = reg.validate_metadata("sign-off", &meta).unwrap_err();
         assert!(err.iter().any(|e| e.field == "decision"));
+    }
+
+    /// Backlog e46bd3e4: the check was ten bytes of anything, so each of
+    /// the ten-byte values below completed a step.
+    #[test]
+    fn a_date_is_a_real_calendar_date_written_yyyy_mm_dd() {
+        for real in ["2026-11-10", "2024-02-29", "0001-01-01", "9999-12-31"] {
+            let held = validate_field_type("received_on", "date", &serde_json::json!(real));
+            assert!(held.is_ok(), "{real}: {held:?}");
+        }
+        for not in [
+            "11/10/2026",
+            "2026-02-30",
+            "2026-02-29",
+            "2026-13-01",
+            "2026-1-010",
+            "2026-11-1 ",
+            " 2026-11-1",
+            "+2026-11-1",
+            "-999-01-01",
+            "10/11/2026",
+            "2026/11/10",
+            "\u{0662}\u{0660}\u{0662}\u{0666}-1",
+            "",
+            "2026-11",
+            "2026-11-10T00:00:00Z",
+        ] {
+            let err = validate_field_type("received_on", "date", &serde_json::json!(not))
+                .expect_err(not)
+                .to_string();
+            assert!(
+                err.starts_with("received_on: ") && err.contains(not) && err.contains("YYYY-MM-DD"),
+                "the refusal names the field, the value and the form: {err}"
+            );
+        }
+        let err = validate_field_type("received_on", "date", &serde_json::json!(20261110))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("expected type 'date', got number"), "{err}");
+        // A long value is quoted short: the refusal is stored.
+        let long = validate_field_type("received_on", "date", &serde_json::json!("x".repeat(9000)))
+            .unwrap_err()
+            .to_string();
+        assert!(long.len() < 300, "{} bytes", long.len());
     }
 
     #[test]

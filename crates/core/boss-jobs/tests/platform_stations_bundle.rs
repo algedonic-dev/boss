@@ -288,6 +288,198 @@ fn an_edge_to_a_station_no_active_row_declares_is_refused_naming_both() {
     );
 }
 
+/// Backlog 277df300 (design 09bf454d R1, as David amended it on
+/// 2026-12-01): the gates, the factory's constraint, declare the most work
+/// their feed may hold, and build declares that it feeds them. The feeds of
+/// the bundle are judged by the check the seed runs before any publish.
+#[test]
+fn the_gates_declare_a_feed_limit_and_build_feeds_them() {
+    let stations = bundle();
+    let of = |name: &str| {
+        let s = stations
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("the bundle declares `{name}`"));
+        (s.feed_limit, s.feeds.clone())
+    };
+    assert_eq!(of("gates"), (Some(6), vec![]));
+    assert_eq!(of("build"), (None, vec!["gates".to_string()]));
+    let declaring: Vec<&str> = stations
+        .iter()
+        .filter(|s| s.feed_limit.is_some() || !s.feeds.is_empty())
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(
+        declaring.len(),
+        2,
+        "no other row declares one: {declaring:?}"
+    );
+    assert_eq!(
+        boss_jobs::stations::validate_station_feeds(&stations, &stations),
+        Vec::new()
+    );
+}
+
+fn platform_workflows() -> Vec<boss_jobs::registry::WorkflowSpec> {
+    boss_jobs::seed_loader::load_workflows(
+        boss_testing::repo_root().join("infra/platform/workflows"),
+    )
+    .expect("the workflow bundle loads")
+}
+
+/// Backlog 11fb5155 (design 5704c7dc): the dock declares the two steps
+/// that record its crossings, the ones the yard's borders count, and no
+/// other row does. The seed's own two questions pass on the bundle.
+#[test]
+fn the_dock_alone_declares_its_crossing_marks() {
+    use boss_jobs::stations::{validate_flow_mark_steps, validate_station_flow_marks};
+    let stations = bundle();
+    let declaring: Vec<&str> = stations
+        .iter()
+        .filter(|s| s.flow.is_some())
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(declaring, ["loading-dock"]);
+    let dock = stations
+        .iter()
+        .find(|s| s.name == "loading-dock")
+        .expect("the dock row");
+    assert_eq!(
+        serde_json::to_value(&dock.flow).unwrap(),
+        serde_json::json!({
+            "arrived": {"kind": "ship-a-change", "step": "gate"},
+            "departed": {"kind": "pr-train", "step": "collect", "each": "boarded_jobs",
+                         "closed_outcome_in": ["arrived"]},
+        })
+    );
+    let workflows = platform_workflows();
+    assert_eq!(validate_flow_mark_steps(&stations, &workflows), Vec::new());
+    assert_eq!(
+        validate_station_flow_marks(&stations, &stations),
+        Vec::new()
+    );
+}
+
+/// A kind, a step or a closing outcome no workflow declares is refused,
+/// naming the station, the mark and the word: a renamed step would
+/// otherwise read as a station nothing crosses.
+#[test]
+fn a_mark_naming_what_no_workflow_declares_is_refused() {
+    let workflows = platform_workflows();
+    for (path, field, says) in [
+        ("/arrived/kind", "flow.arrived", "kind `renamed`"),
+        ("/arrived/step", "flow.arrived", "step `renamed`"),
+        ("/departed/kind", "flow.departed", "kind `renamed`"),
+        ("/departed/step", "flow.departed", "step `renamed`"),
+        (
+            "/departed/closed_outcome_in/0",
+            "flow.departed",
+            "outcome `renamed`",
+        ),
+    ] {
+        let mut stations = bundle();
+        let dock = stations
+            .iter_mut()
+            .find(|s| s.name == "loading-dock")
+            .expect("the dock row");
+        let mut marks = serde_json::to_value(&dock.flow).unwrap();
+        *marks.pointer_mut(path).expect("the mark") = "renamed".into();
+        dock.flow = serde_json::from_value(marks).unwrap();
+        let problems = boss_jobs::stations::validate_flow_mark_steps(&stations, &workflows);
+        assert_eq!(problems.len(), 1, "{path}: {problems:?}");
+        assert_eq!(
+            (problems[0].station.as_str(), problems[0].field.as_str()),
+            ("loading-dock", field)
+        );
+        assert!(problems[0].reason.contains(says), "{path}: {problems:?}");
+    }
+}
+
+/// Marks and a subtree do not stand on one station: a group counts the
+/// distinct steps of what stands in it, and a crossing is not a step. The
+/// seed refuses the pair, and the live door refuses whichever of the two
+/// rows would make it; a retired child stands nowhere.
+#[test]
+fn marks_on_a_station_that_holds_stations_are_refused() {
+    use boss_jobs::stations::{gate_publish, validate_station_flow_marks};
+    let mut stations = bundle();
+    let at = |stations: &[StationSpec], name: &str| {
+        stations.iter().position(|s| s.name == name).expect(name)
+    };
+    let dock = at(&stations, "loading-dock");
+    let child = at(&stations, "probe-shed");
+    let before = stations.clone();
+    stations[child].parent = stations[dock].id.clone();
+    let problems = validate_station_flow_marks(&stations, &stations);
+    let named: Vec<&str> = problems.iter().map(|p| p.station.as_str()).collect();
+    assert_eq!(
+        named.len(),
+        2,
+        "once from the dock and once from the child: {problems:?}"
+    );
+    assert!(
+        named.contains(&"loading-dock") && named.contains(&"probe-shed"),
+        "{named:?}"
+    );
+    for p in &problems {
+        assert_eq!(p.field, "flow");
+        assert!(
+            p.reason.contains("`loading-dock`") && p.reason.contains("`probe-shed`"),
+            "{p:?}"
+        );
+    }
+    // The live door, on the child moved under the dock and on the dock
+    // published over a child already there.
+    let refused = |spec: &StationSpec, active: &[StationSpec]| -> Vec<String> {
+        gate_publish(spec, active, &[])
+            .err()
+            .unwrap_or_default()
+            .iter()
+            .filter(|p| p.field == "flow")
+            .map(|p| p.station.clone())
+            .collect()
+    };
+    let mut placed = stations[child].clone();
+    placed.placement = None;
+    assert_eq!(refused(&placed, &before), ["probe-shed"]);
+    assert_eq!(refused(&stations[dock], &stations), ["loading-dock"]);
+    assert_eq!(refused(&before[dock], &before), Vec::<String>::new());
+    let mut unmarked = stations.clone();
+    unmarked[dock].flow = None;
+    assert_eq!(refused(&placed, &unmarked), Vec::<String>::new());
+    stations[child].status = boss_jobs::registry::WorkflowStatus::Retired;
+    assert_eq!(
+        refused(&stations[dock], &stations),
+        Vec::<String>::new(),
+        "a retired station stands nowhere"
+    );
+}
+
+/// The limit is data: another number is another number in the row, and the
+/// loader refuses one the lint refuses, or one that is not a whole number,
+/// naming it.
+#[test]
+fn a_feed_limit_is_a_whole_number_of_at_least_one_in_the_row() {
+    let file = std::path::Path::new(platform_stations_path()).join("gates.toml");
+    let text = std::fs::read_to_string(&file).expect("read the gates row");
+    let with = |limit: &str| {
+        let edited = text.replace("\nfeed_limit = 6\n", &format!("\nfeed_limit = {limit}\n"));
+        assert_ne!(
+            edited, text,
+            "the row spells its limit on a line of its own"
+        );
+        boss_jobs::seed_loader::parse_stations(&edited, "gates.toml")
+    };
+    assert_eq!(with("9").expect("any limit parses")[0].feed_limit, Some(9));
+    for limit in ["0", "-1", "'6'", "6.5"] {
+        let err = with(limit).expect_err("not a limit").to_string();
+        assert!(
+            err.contains("feed_limit") || err.contains("invalid type"),
+            "{limit}: {err}"
+        );
+    }
+}
+
 /// Every bundled row passes the same viability gate an API publish
 /// passes (`station_lint::gate_active`) and can be published as-is
 /// into an empty registry at its declared version.

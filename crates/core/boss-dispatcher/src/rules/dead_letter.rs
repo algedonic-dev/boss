@@ -234,10 +234,9 @@ impl JobsApiDeadLetters {
     ///
     /// The client stamps the machine token on every request, from the
     /// process's watched source (design 6805c764 car 2, review S1), and
-    /// adds [`WRITE_TIMEOUT`], which the handlers' shared client
-    /// deliberately has no opinion about — a handler's call is the work,
-    /// this one is visibility and must never outlive the settle it
-    /// describes.
+    /// adds [`WRITE_TIMEOUT`], far under the minute the handlers' shared
+    /// client allows (2fee79e8): a handler's call is the work, this one
+    /// is visibility and must never outlive the settle it describes.
     ///
     /// The one constructor: a caller-supplied `reqwest::Client` could
     /// only be wrapped by a `From` that could not turn its redirects off,

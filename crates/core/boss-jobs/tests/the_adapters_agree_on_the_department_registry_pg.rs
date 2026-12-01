@@ -41,7 +41,7 @@
 use boss_core::actor::ActorId;
 use boss_core::publish::{FieldChange, PublishMode};
 use boss_core::publisher::EventStamp;
-use boss_jobs::department::declare::{DepartmentInput, DepartmentsBatchOutcome};
+use boss_jobs::department::declare::{DepartmentInput, DepartmentRow, DepartmentsBatchOutcome};
 use boss_jobs::department::registry::{
     DEPARTMENT_DECLARED, DEPARTMENT_UPDATED, DepartmentRegistry, InMemoryDepartments, PgDepartments,
 };
@@ -369,6 +369,16 @@ async fn a_retirement_leaves_the_list_and_is_recorded_once<W: World>(w: &W, adap
     assert!(
         listed(w).await.is_empty(),
         "{adapter}: a retired row is not a department"
+    );
+    let declarations = w
+        .repo()
+        .declarations_for_export()
+        .await
+        .expect("department export answers");
+    assert_eq!(
+        declarations.iter().find(|row| row.code == retired.code),
+        Some(&DepartmentRow::from(&retired)),
+        "{adapter}: the declaration retains the retired row"
     );
     assert_eq!(
         fact_rows(w).await,

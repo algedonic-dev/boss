@@ -21,9 +21,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::gate::{AbandonedPlace, abandoned_places, queue_order};
 use crate::sor_client::api;
+use crate::train::dock_regate::ReplayStampAttribution;
 // The one rows helper: a read that is not a list refuses rather than
 // printing an empty yard (backlog 7b7e0529).
 use crate::train::rows;
+
+pub(crate) mod car_gate;
+mod feed;
+mod outcome_claims;
 
 fn md_str<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get("metadata")
@@ -150,7 +155,8 @@ fn before_the_track_line(t: &Value, now: chrono::DateTime<chrono::Utc>) -> Strin
                 .collect();
             format!(
                 "{line} — TROUBLED: stuck before its PR for {age}m (bound {bound}m); the \
-                 conductor's reconcile cancels it — if it stands, boss train cancel {id8}"
+                 conductor's reconcile cancels it — if it stands, boss train cancel {id8} \
+                 --reason '<why>'"
             )
         }
         None => line,
@@ -827,6 +833,89 @@ fn conflicts_with_main(cars: &[Value], current_main: Option<&str>) -> Vec<MainCo
     out
 }
 
+fn witnessed_dock_replay_conflicts<'a>(
+    cars: &'a [Value],
+    forge_heads: &BTreeMap<&str, &str>,
+) -> Vec<(&'a Value, String)> {
+    let mut lines: Vec<_> = cars
+        .iter()
+        .filter_map(|car| {
+            let conflict = crate::train::dock_regate::current_replay_conflict(car, forge_heads)?;
+            let branch = md_str(car, "branch");
+            Some((
+                car,
+                format!(
+                    "    {branch}  —  head {} onto main@{}",
+                    &conflict.head[..8],
+                    &conflict.main[..8],
+                ),
+            ))
+        })
+        .collect();
+    lines.sort_unstable_by(|(_, left), (_, right)| left.cmp(right));
+    lines
+}
+
+// A job event can carry a whole receipt. Bound this optional
+// diagnostic by both cars and rows, even with --all.
+const DOCK_REPLAY_AUDIT_CARS: usize = 4;
+const DOCK_REPLAY_AUDIT_ROWS: usize = 12;
+const DOCK_REPLAY_AUDIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+async fn dock_replay_stamp_event(
+    car: &Value,
+    forge_heads: &BTreeMap<&str, &str>,
+    fetch: impl AsyncFn(&str) -> Result<Option<Value>>,
+) -> Result<ReplayStampAttribution, &'static str> {
+    let id = car
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .ok_or("invalid car ID")?;
+    let path = format!("/api/jobs/{id}/events?limit={DOCK_REPLAY_AUDIT_ROWS}");
+    let response = tokio::time::timeout(DOCK_REPLAY_AUDIT_TIMEOUT, fetch(&path))
+        .await
+        .map_err(|_| "read timed out")?
+        .map_err(|_| "request failed")?
+        .ok_or("no response body")?;
+    let events = response
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or("response has no audit row list")?;
+    if events.len() > DOCK_REPLAY_AUDIT_ROWS {
+        return Err("response exceeded the row limit");
+    }
+    Ok(crate::train::dock_regate::conductor_replay_conflict_event(
+        car,
+        forge_heads,
+        events,
+    ))
+}
+
+fn dock_replay_stamp_diagnostic(
+    lookup: Option<&Result<ReplayStampAttribution, &'static str>>,
+) -> String {
+    match lookup {
+        Some(Ok(ReplayStampAttribution::Conductor(event))) => {
+            format!("conductor stamp event {event}")
+        }
+        Some(Ok(ReplayStampAttribution::OtherWriter { actor, event })) => {
+            format!("stamp written by {actor:?} in event {event}")
+        }
+        Some(Ok(ReplayStampAttribution::SameHeadsRestamp)) => {
+            "same-head restamp, original writer unverified".into()
+        }
+        Some(Ok(ReplayStampAttribution::MissingPredecessor)) => format!(
+            "audit window (up to {DOCK_REPLAY_AUDIT_ROWS} rows) has no snapshot before the stamp"
+        ),
+        Some(Ok(ReplayStampAttribution::InconclusiveHistory)) => {
+            "audit history does not establish the stamp writer".into()
+        }
+        Some(Err(reason)) => format!("stamp audit unavailable ({reason})"),
+        None => "stamp audit skipped (car lookup limit)".into(),
+    }
+}
+
 /// The two gate-run reads behind the STRANDED and HELD GREENS lanes,
 /// composed here so the test that pins their shape reads the strings
 /// the server will.
@@ -1461,7 +1550,15 @@ fn actor_wait(md: &Value) -> Option<String> {
 /// line, and telling them apart cost a git-log grep per packet (nine
 /// of them from train #567, 2026-09-23). The car already holds the
 /// answer; this is that answer read at the queue, with no new write.
-pub(crate) fn carried_items(cars: &[Value]) -> crate::top_board::Carried {
+///
+/// A car AT ITS GATE says its newest gate-run's verdict (`gates`, read by
+/// [`car_gate::read`]) and never its step's title: that title is the
+/// step's end, so a failed gate read "Green, and observed working"
+/// (801aa00a).
+pub(crate) fn carried_items(
+    cars: &[Value],
+    gates: &car_gate::GateReads,
+) -> crate::top_board::Carried {
     let mut out = crate::top_board::Carried::default();
     for c in cars
         .iter()
@@ -1499,7 +1596,10 @@ pub(crate) fn carried_items(cars: &[Value]) -> crate::top_board::Carried {
             // board (backlog e7f3ed8c).
             match dock_hold(c) {
                 Some(why) => format!("HELD at the dock (car {branch}): {}", clipped(&why)),
-                None => format!("IN FLIGHT (car {branch} at {step})"),
+                None => match car_gate::at_gate(c) {
+                    Some(gate) => car_gate::state(c, gate, gates),
+                    None => format!("IN FLIGHT (car {branch} at {step})"),
+                },
             }
         };
         if !partial.is_empty() {
@@ -1829,11 +1929,29 @@ pub(crate) fn my_work_lines(
                 .chars()
                 .take(MY_WORK_TITLE_CHARS)
                 .collect();
-            let observation = recovery_observation_text(r);
+            let outcome = match (kind, r.get("company_outcome").and_then(Value::as_str)) {
+                ("backlog-item", Some(slug)) => format!(
+                    " [{}]",
+                    slug.chars()
+                        .take(MY_WORK_TITLE_CHARS)
+                        .flat_map(char::escape_default)
+                        .collect::<String>()
+                ),
+                _ => String::new(),
+            };
+            // A ready step whose claim found no room says so on itself
+            // (design 44e1e770 C3): still yours to take, so it is said
+            // beside the row and moves it nowhere.
+            let held = r
+                .get("step")
+                .and_then(boss_jobs::held_for_resources::reading)
+                .map(|held| format!(" — {held}"))
+                .unwrap_or_default();
+            let observation = format!("{}{held}", recovery_observation_text(r));
             if let Some(blocker) = assignment_blocker(r) {
                 let car = carried_by(r).map_or(String::new(), |state| format!(" — {state}"));
                 out.push(format!(
-                    "      {id8} {kind} {slug} {} — blocked-on {blocker}{car}{}{observation}",
+                    "      {id8} {kind} {slug} {}{outcome} — blocked-on {blocker}{car}{}{observation}",
                     title.trim_end(),
                     carried.partial_note(job)
                 ));
@@ -1843,7 +1961,7 @@ pub(crate) fn my_work_lines(
             // to build" is exactly the misreading this line exists to stop.
             if let Some(state) = carried_by(r) {
                 out.push(format!(
-                    "      {id8} {kind} {slug} {} — {state}{}{observation}",
+                    "      {id8} {kind} {slug} {}{outcome} — {state}{}{observation}",
                     title.trim_end(),
                     carried.partial_note(job)
                 ));
@@ -1864,7 +1982,7 @@ pub(crate) fn my_work_lines(
             if let Some(on) = owned_on {
                 owned += 1;
                 out.push(format!(
-                    "      {id8} {kind} {slug} {} — the act this car waits on is yours: {on} ({age}){}{observation}",
+                    "      {id8} {kind} {slug} {}{outcome} — the act this car waits on is yours: {on} ({age}){}{observation}",
                     title.trim_end(),
                     carried.partial_note(job)
                 ));
@@ -1883,7 +2001,7 @@ pub(crate) fn my_work_lines(
                 ),
             };
             out.push(format!(
-                "      {id8} {kind} {slug} {priority}{} {}{observation}",
+                "      {id8} {kind} {slug} {priority}{}{outcome} {}{observation}",
                 title.trim_end(),
                 // Whether anyone is on a claim, in OUTRANKS' words (backlog
                 // e2519eca item 2) — the server's one predicate, one formatter.
@@ -1983,7 +2101,7 @@ pub(crate) fn overdue_lines(alarms: &[Value], identities: &[String]) -> Vec<Stri
 pub(crate) fn my_work_section(
     identities: Option<&[String]>,
     rows: &[Value],
-    cars: &[Value],
+    carried: &crate::top_board::Carried,
     alarms: &[Value],
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<String> {
@@ -2001,8 +2119,7 @@ pub(crate) fn my_work_section(
         [one] => one.clone(),
         [first, rest @ ..] => format!("{first} (+ {})", rest.join(", ")),
     };
-    let carried = carried_items(cars);
-    let lines = my_work_lines(rows, &carried, now);
+    let lines = my_work_lines(rows, carried, now);
     // Late real work leads, above every group (078ddcb0). An alarm with
     // no row behind it still prints: the alarm is up to an hour behind
     // the queue, and a late step is worth a line either way.
@@ -2891,9 +3008,21 @@ pub async fn run(all: bool) -> Result<()> {
             for line in claims_lines(&reading) {
                 println!("{line}");
             }
+            let share = outcome_claims::line(&reading, |path| {
+                let http = &http;
+                async move { api(http, reqwest::Method::GET, &path, None).await }
+            })
+            .await;
+            println!("{share}");
         }
         Ok(None) => println!("  CLAIMS — unavailable: the read answered nothing"),
         Err(error) => println!("  CLAIMS — unavailable: {error}"),
+    }
+
+    // What stands in front of each constraint, the number every seat reads
+    // before a builder dispatch (backlog f8ae2894).
+    for line in feed::lines(&api(&http, reqwest::Method::GET, feed::PATH, None).await) {
+        println!("{line}");
     }
 
     let through = boss_clock_client::wall_now().date_naive();
@@ -2940,7 +3069,14 @@ pub async fn run(all: bool) -> Result<()> {
     // so; the lanes below that need the cars take the error then.
     let cars_read = crate::sor_client::all_cars(&http).await;
     let carried = match &cars_read {
-        Ok(cars) => carried_items(cars),
+        Ok(cars) => {
+            let gates = car_gate::read(cars, |path| {
+                let http = &http;
+                async move { api(http, reqwest::Method::GET, &path, None).await }
+            })
+            .await;
+            carried_items(cars, &gates)
+        }
         Err(e) => {
             println!(
                 "\n  (cars unread: {e:#} — a STALLED claim on the board may be one a car carries)"
@@ -3297,8 +3433,15 @@ pub async fn run(all: bool) -> Result<()> {
         .output()
     {
         Ok(out) if out.status.success() => {
-            let (orphans, on_forge) =
-                orphans_and_published(&String::from_utf8_lossy(&out.stdout), &claimed, &published);
+            let listing = String::from_utf8_lossy(&out.stdout);
+            let (orphans, on_forge) = orphans_and_published(&listing, &claimed, &published);
+            let forge_ref_heads: BTreeMap<_, _> = listing
+                .lines()
+                .filter_map(|line| {
+                    let (head, git_ref) = line.split_once('\t')?;
+                    Some((git_ref.strip_prefix("refs/heads/")?, head))
+                })
+                .collect();
             if !on_forge.is_empty() {
                 println!(
                     "\n  PUBLISHED — {} forge head(s) backing a mirror pull request (stays until \
@@ -3335,13 +3478,10 @@ pub async fn run(all: bool) -> Result<()> {
             // forge heads no packet claims; residue is open car packets
             // whose branch is GONE — landed via a twin, abandoned, or
             // stuck — excluding the normal landed-awaiting-proof state.
-            let forge_heads: std::collections::BTreeSet<String> =
-                String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .filter_map(|l| l.split_whitespace().nth(1))
-                    .filter_map(|r| r.strip_prefix("refs/heads/"))
-                    .map(str::to_string)
-                    .collect();
+            let forge_heads = forge_ref_heads
+                .keys()
+                .map(|branch| (*branch).to_string())
+                .collect();
             let open_cars: Vec<(String, String)> = cars
                 .iter()
                 .filter(|c| c.get("status").and_then(Value::as_str) == Some("open"))
@@ -3369,6 +3509,30 @@ pub async fn run(all: bool) -> Result<()> {
                 crate::unpushed::section(&forge_heads, &claimed, boss_clock_client::wall_now(), all)
             {
                 println!("{line}");
+            }
+            let replay_conflicts = witnessed_dock_replay_conflicts(&cars, &forge_ref_heads);
+            if !replay_conflicts.is_empty() {
+                println!(
+                    "\n  DOCK REPLAY CONFLICTS — {} parked car(s) at the observed forge heads:",
+                    replay_conflicts.len()
+                );
+                let stamps = futures::future::join_all(
+                    replay_conflicts
+                        .iter()
+                        .take(DOCK_REPLAY_AUDIT_CARS)
+                        .map(|(car, _)| {
+                            dock_replay_stamp_event(car, &forge_ref_heads, async |path| {
+                                api(&http, reqwest::Method::GET, path, None).await
+                            })
+                        }),
+                )
+                .await;
+                for (index, (_, line)) in replay_conflicts.into_iter().enumerate() {
+                    println!(
+                        "{line}  —  {}",
+                        dock_replay_stamp_diagnostic(stamps.get(index))
+                    );
+                }
             }
         }
         // The forge heads are what UNPUSHED WORK is judged against too, so
@@ -3580,9 +3744,13 @@ pub async fn run(all: bool) -> Result<()> {
             {
                 println!("  (MY WORK is CUT: {why} — the list below is not your whole queue)");
             }
-            for line in
-                my_work_section(identities.as_deref(), &my_rows, &cars, &overdue_alarms, now)
-            {
+            for line in my_work_section(
+                identities.as_deref(),
+                &my_rows,
+                &carried,
+                &overdue_alarms,
+                now,
+            ) {
                 println!("{line}");
             }
         }
@@ -4475,6 +4643,23 @@ mod tests {
 
     use super::*;
     use serde_json::json;
+
+    /// [`super::carried_items`] for cars none of which stands at its gate,
+    /// so no gate-run is read. `car_gate`'s own tests cover those.
+    fn carried_items(cars: &[Value]) -> crate::top_board::Carried {
+        super::carried_items(cars, &car_gate::GateReads::new())
+    }
+
+    /// [`super::my_work_section`] over the same reading of `cars`.
+    fn my_work_section(
+        identities: Option<&[String]>,
+        rows: &[Value],
+        cars: &[Value],
+        alarms: &[Value],
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Vec<String> {
+        super::my_work_section(identities, rows, &carried_items(cars), alarms, now)
+    }
 
     /// A car packet as the jobs API serves it: a branch, a status, and a
     /// review step carrying whatever the operator wrote on it.
@@ -5863,6 +6048,244 @@ mod tests {
     /// longer merges onto main on `files`.
     const DOCK_MAIN: &str = "1d917084aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+    #[test]
+    fn dock_replay_conflicts_require_a_witness_and_both_exact_forge_refs() {
+        const BRANCH: &str = "fix/replay-conflict";
+        let mut car = previewed(BRANCH, "ready", "s1", &[]);
+        // The witness's main can differ from the dock's earlier read.
+        let stamp = json!({
+            "main": "earlier-main",
+            "head": "",
+            "gate_run": "",
+            "refused": "replay hit a conflict",
+            "conflict": { "main": DOCK_MAIN, "head": DOCK_HEAD },
+        });
+        let key = crate::train::dock_regate::BASE_REGATE;
+        car["metadata"][key] = stamp.clone();
+        let refs = BTreeMap::from([("main", DOCK_MAIN), (BRANCH, DOCK_HEAD)]);
+        let rows = |car: &Value, refs: &BTreeMap<&str, &str>| {
+            witnessed_dock_replay_conflicts(std::slice::from_ref(car), refs)
+                .into_iter()
+                .map(|(_, line)| line)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rows(&car, &refs),
+            vec!["    fix/replay-conflict  —  head ad0f99f6 onto main@1d917084"]
+        );
+        for refs in [
+            BTreeMap::from([("main", DOCK_MAIN)]),
+            BTreeMap::from([(BRANCH, DOCK_HEAD)]),
+            BTreeMap::from([("main", "1d917084"), (BRANCH, DOCK_HEAD)]),
+            BTreeMap::from([("main", DOCK_MAIN), (BRANCH, "ad0f99f6")]),
+            BTreeMap::from([("main", DOCK_MAIN), (BRANCH, REPOINTED_HEAD)]),
+            BTreeMap::from([("main", REPOINTED_HEAD), (BRANCH, DOCK_HEAD)]),
+        ] {
+            assert!(rows(&car, &refs).is_empty(), "{refs:?}");
+        }
+        assert!(rows(&repointed(car.clone()), &refs).is_empty());
+        for status in ["closed", "completed"] {
+            let mut departed = car.clone();
+            if status == "closed" {
+                departed["status"] = json!(status);
+            } else {
+                departed["steps"][0]["status"] = json!(status);
+            }
+            assert!(rows(&departed, &refs).is_empty(), "{status}");
+        }
+        // The writer puts both fields on a refused stamp. The general
+        // stamp reader's legacy defaults cannot qualify missing fields.
+        for field in ["head", "gate_run"] {
+            let mut malformed = car.clone();
+            malformed["metadata"][key][field] = json!(42);
+            assert!(rows(&malformed, &refs).is_empty(), "numeric {field}");
+            malformed["metadata"][key]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(rows(&malformed, &refs).is_empty(), "missing {field}");
+        }
+        car["metadata"][key]["gate_run"] = json!("another-gate");
+        assert!(rows(&car, &refs).is_empty());
+        car["metadata"][key] = stamp;
+        car["metadata"][key]["conflict"] = Value::Null;
+        assert!(rows(&car, &refs).is_empty());
+    }
+
+    #[test]
+    fn a_current_dock_replay_conflict_requires_the_conductors_actual_stamp_write() {
+        use crate::identity::CONDUCTOR;
+        use crate::train::dock_regate::{BASE_REGATE, conductor_replay_conflict_event};
+        use ReplayStampAttribution::{
+            Conductor, InconclusiveHistory, MissingPredecessor, OtherWriter, SameHeadsRestamp,
+        };
+
+        let branch = "fix/replay-conflict";
+        let id = "777774ad-6300-4af7-897c-11fd602b6f6d";
+        let stamp_id = "8d33c426-38d0-4255-8b37-ad04f0189ef8";
+        let mut car = previewed(branch, "ready", "s1", &[]);
+        car["id"] = json!(id);
+        car["kind"] = json!("ship-a-change");
+        let before = car["metadata"].clone();
+        car["metadata"][BASE_REGATE] = json!({
+            "main": "earlier-main",
+            "head": "",
+            "gate_run": "",
+            "refused": "replay hit a conflict",
+            "conflict": { "main": DOCK_MAIN, "head": DOCK_HEAD },
+        });
+        let event = |event_id: &str, actor: &str, metadata: &Value| {
+            json!({
+                "event_id": event_id,
+                "actor": actor,
+                "source": "jobs",
+                "kind": "jobs.job.updated",
+                "job_id": id,
+                "payload": {
+                    "_actor": actor, "id": id, "kind": "ship-a-change", "status": "open",
+                    "metadata": metadata,
+                },
+            })
+        };
+        let earlier = event("0f14faf8-27c9-4d31-b01b-d49269987dd7", CONDUCTOR, &before);
+        let stamped = event(stamp_id, CONDUCTOR, &car["metadata"]);
+        let copied = event(
+            "c67ad934-2861-40c3-8452-f54791b9ddee",
+            "agent-someone",
+            &car["metadata"],
+        );
+        let refs = BTreeMap::from([("main", DOCK_MAIN), (branch, DOCK_HEAD)]);
+        let read = |events: &[Value]| conductor_replay_conflict_event(&car, &refs, events);
+        let expected = uuid::Uuid::parse_str(stamp_id).unwrap();
+        assert_eq!(
+            read(&[earlier.clone(), stamped.clone(), copied.clone()]),
+            Conductor(expected)
+        );
+
+        // A later conductor write of something else does not authenticate
+        // an operator's conflict stamp inherited in that snapshot.
+        let other_writer = read(&[earlier.clone(), copied.clone(), stamped.clone()]);
+        let other_event = uuid::Uuid::parse_str(copied["event_id"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            other_writer,
+            OtherWriter {
+                actor: "agent-someone".into(),
+                event: other_event,
+            }
+        );
+        assert_eq!(
+            dock_replay_stamp_diagnostic(Some(&Ok(other_writer))),
+            format!("stamp written by \"agent-someone\" in event {other_event}")
+        );
+        // Writing an unrelated field on the stamp still carries the same
+        // unattributed conflict and must never launder it.
+        let mut copied_and_rewritten = stamped.clone();
+        copied_and_rewritten["payload"]["metadata"][BASE_REGATE]["at"] = json!("later");
+        let mut rewritten_car = car.clone();
+        rewritten_car["metadata"][BASE_REGATE]["at"] = json!("later");
+        assert_eq!(
+            conductor_replay_conflict_event(
+                &rewritten_car,
+                &refs,
+                &[earlier.clone(), copied.clone(), copied_and_rewritten],
+            ),
+            SameHeadsRestamp
+        );
+        // Dropping an unrecognized field on the conflict still retains
+        // the same two heads. Compare the witness those fields name.
+        let mut extra = copied;
+        extra["payload"]["metadata"][BASE_REGATE]["conflict"]["note"] = json!("copied");
+        assert_eq!(
+            read(&[earlier.clone(), extra, stamped.clone()]),
+            SameHeadsRestamp
+        );
+        assert_eq!(
+            dock_replay_stamp_diagnostic(Some(&Ok(SameHeadsRestamp))),
+            "same-head restamp, original writer unverified"
+        );
+        // A truncated tail cannot identify the writer.
+        let bounded_tail = read(std::slice::from_ref(&stamped));
+        assert_eq!(bounded_tail, MissingPredecessor);
+        assert_eq!(
+            dock_replay_stamp_diagnostic(Some(&Ok(bounded_tail))),
+            "audit window (up to 12 rows) has no snapshot before the stamp"
+        );
+        assert_eq!(
+            read(&[stamped.clone(), earlier.clone()]),
+            InconclusiveHistory
+        );
+        let mut malformed = stamped.clone();
+        malformed["payload"]["_actor"] = json!("agent-someone");
+        assert_eq!(read(&[earlier.clone(), malformed]), InconclusiveHistory);
+        let mut foreign = stamped.clone();
+        foreign["job_id"] = json!("another-car");
+        assert_eq!(read(&[earlier.clone(), foreign]), InconclusiveHistory);
+        let mut stale = car.clone();
+        stale["metadata"][BASE_REGATE]["at"] = json!("replacement");
+        assert_eq!(
+            conductor_replay_conflict_event(&stale, &refs, &[earlier.clone(), stamped.clone()],),
+            InconclusiveHistory
+        );
+        let moved_refs = BTreeMap::from([("main", REPOINTED_HEAD), (branch, DOCK_HEAD)]);
+        assert_eq!(
+            conductor_replay_conflict_event(&car, &moved_refs, &[earlier, stamped]),
+            InconclusiveHistory
+        );
+    }
+
+    #[tokio::test]
+    async fn dock_replay_audit_reads_only_the_bounded_job_history() {
+        use crate::sor_client::{api_at, machine_client, stub::one_response};
+
+        let id = "777774ad-6300-4af7-897c-11fd602b6f6d";
+        let car = json!({ "id": id });
+        let http = machine_client().unwrap();
+        let (base, request) = one_response("403 Forbidden", "{}").await;
+        let read = dock_replay_stamp_event(&car, &BTreeMap::new(), async |path| {
+            api_at(&http, &base, reqwest::Method::GET, path, None).await
+        })
+        .await;
+        assert!(
+            request
+                .await
+                .unwrap()
+                .unwrap()
+                .starts_with(&format!("GET /api/jobs/{id}/events?limit=12 HTTP/1.1"))
+        );
+        assert_eq!(
+            dock_replay_stamp_diagnostic(Some(&read)),
+            "stamp audit unavailable (request failed)"
+        );
+
+        let oversized = dock_replay_stamp_event(&car, &BTreeMap::new(), async |_| {
+            Ok(Some(json!({ "data": vec![Value::Null; 13] })))
+        })
+        .await;
+        assert_eq!(
+            dock_replay_stamp_diagnostic(Some(&oversized)),
+            "stamp audit unavailable (response exceeded the row limit)"
+        );
+        assert_eq!(
+            dock_replay_stamp_diagnostic(None),
+            "stamp audit skipped (car lookup limit)"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dock_replay_audit_names_a_timed_out_read() {
+        let car = json!({ "id": "777774ad-6300-4af7-897c-11fd602b6f6d" });
+        let start = tokio::time::Instant::now();
+        let read = dock_replay_stamp_event(&car, &BTreeMap::new(), async |_| {
+            std::future::pending::<Result<Option<Value>>>().await
+        })
+        .await;
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(8));
+        assert_eq!(
+            dock_replay_stamp_diagnostic(Some(&read)),
+            "stamp audit unavailable (read timed out)"
+        );
+    }
+
     fn off_main(branch: &str, review: &str, set: &str, at: &str, files: &[&str]) -> Value {
         let mut c = previewed(branch, review, set, &[]);
         c["metadata"]["merge_preview"]["vs_main"] = json!({ "clean": false, "files": files });
@@ -6104,6 +6527,35 @@ mod tests {
         assert!(lines[3].contains("blocked-on 33333333:merged"), "{all}");
     }
 
+    #[test]
+    fn my_work_shows_the_backlog_outcome_only_when_the_server_reports_it() {
+        let row = |kind, step| {
+            asg(
+                "11111111-0000-4000-8000-000000000000",
+                kind,
+                "build",
+                "An item",
+                "2026-11-29",
+                step,
+            )
+        };
+        let mut tagged = row("backlog-item", "tagged");
+        tagged["company_outcome"] = json!("public-front-door");
+        let mut upkeep = row("backlog-item", "upkeep");
+        upkeep["company_outcome"] = json!("upkeep");
+        let legacy = row("backlog-item", "legacy");
+        let mut generic = row("ship-a-change", "generic");
+        generic["company_outcome"] = json!("upkeep");
+        let now = "2026-11-29T23:00:00Z".parse().expect("instant");
+        let render = |row: &Value| {
+            my_work_lines(std::slice::from_ref(row), &Default::default(), now).join("\n")
+        };
+        assert!(render(&tagged).contains("[public-front-door]"));
+        assert!(render(&upkeep).contains("[upkeep]"));
+        assert!(!render(&legacy).contains("[upkeep]"));
+        assert!(!render(&generic).contains("[upkeep]"));
+    }
+
     // WHOM MY WORK READS FOR — the caller and every alias the agents
     // registry ties to it, from either end — is the server's answer now
     // (`assignments?for=me`, design ea906603 Q2), pinned where it is
@@ -6210,6 +6662,38 @@ mod tests {
                 .join("\n")
                 .contains("Recovery observation unknown")
         );
+    }
+
+    /// A ready step that could not get its resources says so on its MY
+    /// WORK line, and a claimed one does not (design 44e1e770 C3).
+    #[test]
+    fn my_work_names_what_a_ready_step_is_held_for() {
+        let mut row = asg(
+            "1aefb9c0-0000-4000-8000-000000000000",
+            "ship-a-change",
+            "landed-review",
+            "A car",
+            "2026-11-30",
+            "s",
+        );
+        row["step"]["metadata"] = json!({"held_for_resources": {"pool": "host:w-1",
+            "needs": "2.5", "asked_of": "engineering", "since": "2026-12-01T01:00:00Z"}});
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-01T02:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let said = |row: &Value| {
+            my_work_lines(std::slice::from_ref(row), &Default::default(), now).join("\n")
+        };
+        assert!(
+            said(&row).contains(
+                "— held for resources: host:w-1, needs 2.5, asked of engineering, since \
+                 2026-12-01T01:00:00Z"
+            ),
+            "{}",
+            said(&row)
+        );
+        row["step"]["status"] = json!("active");
+        assert!(!said(&row).contains("held for resources"), "{}", said(&row));
     }
 
     /// URGENT LEADS AGE. On 2026-10-18 the second session drained a

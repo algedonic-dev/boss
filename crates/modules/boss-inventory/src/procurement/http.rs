@@ -16,14 +16,19 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get};
 use boss_clock_client::ClockClient;
 use boss_core::publisher::DomainPublisher;
+use boss_policy_client::{CurrentUser, Pair, PolicyClient, controls};
 use serde::Deserialize;
 use sqlx::PgPool;
 
 use super::postgres::PgProcurement;
+use super::signer::{Claimed, Claims, signed_write};
 use super::types::{
     NewVendorAccountTeamMember, NewVendorContact, NewVendorContract, NewVendorInteraction,
 };
 use crate::port::InventoryError;
+
+/// What every write here asks: each record is part of the vendor's.
+const CONTROL: Pair = controls::UPDATE_PURCHASE_ORDER;
 
 #[derive(Clone)]
 pub struct ProcurementApiState {
@@ -36,6 +41,9 @@ pub struct ProcurementApiState {
     /// dyn-safe; brewery wires `ReqwestClockClient` against
     /// clock-api.
     pub clock: Arc<dyn ClockClient>,
+    /// What every write here asks before anything else
+    /// (`super::signer`, backlog bfc23f84).
+    pub policy: Arc<dyn PolicyClient>,
 }
 
 pub fn router(state: ProcurementApiState) -> Router {
@@ -72,18 +80,18 @@ pub fn router(state: ProcurementApiState) -> Router {
         .with_state(shared)
 }
 
-/// Build the enrichment stamp for in-tx event recording (outbox
-/// phase 2). The CRM surface carries no CurrentUser extractor, so the
-/// actor is the publisher's default (mirrors the boss-products
-/// handler helper); `_simulated` resolves via the publisher's clock
-/// probe when one is wired.
-async fn event_stamp(state: &ProcurementApiState) -> boss_core::publisher::EventStamp {
+/// The stamp for in-tx event recording (outbox phase 2), by the actor
+/// that signed the write — [`signed_write`]'s answer, so the fact's
+/// `_actor` and the row name one caller whether or not a publisher is
+/// wired. `_simulated` resolves via the publisher's clock probe when one
+/// is.
+async fn event_stamp(
+    state: &ProcurementApiState,
+    signer: &boss_core::actor::ActorId,
+) -> boss_core::publisher::EventStamp {
     match &state.publisher {
-        Some(p) => p.stamp_with_actor(p.default_actor()).await,
-        None => boss_core::publisher::EventStamp::new(
-            "inventory",
-            boss_core::actor::ActorId::Automation("platform".into()),
-        ),
+        Some(p) => p.stamp_with_actor(signer.clone()).await,
+        None => boss_core::publisher::EventStamp::new("inventory", signer.clone()),
     }
 }
 
@@ -104,9 +112,14 @@ async fn list_contacts(
 
 async fn upsert_contact(
     State(state): State<Arc<ProcurementApiState>>,
+    CurrentUser(user): CurrentUser,
     Path(vendor_id): Path<String>,
-    Json(mut body): Json<NewVendorContact>,
+    Claimed(mut body, claims): Claimed<NewVendorContact>,
 ) -> Response {
+    let signer = match signed_write(state.policy.as_ref(), &user, CONTROL, &claims).await {
+        Ok(signer) => signer,
+        Err(refused) => return refused,
+    };
     if body.vendor_id.is_empty() {
         body.vendor_id = vendor_id.clone();
     } else if body.vendor_id != vendor_id {
@@ -116,7 +129,7 @@ async fn upsert_contact(
         )
             .into_response();
     }
-    let stamp = event_stamp(&state).await;
+    let stamp = event_stamp(&state, &signer).await;
     match PgProcurement::new(state.pool.clone())
         .upsert_contact(body, &stamp)
         .await
@@ -128,9 +141,15 @@ async fn upsert_contact(
 
 async fn delete_contact(
     State(state): State<Arc<ProcurementApiState>>,
+    CurrentUser(user): CurrentUser,
     Path((vendor_id, id)): Path<(String, String)>,
+    claims: Claims,
 ) -> Response {
-    let stamp = event_stamp(&state).await;
+    let signer = match signed_write(state.policy.as_ref(), &user, CONTROL, &claims).await {
+        Ok(signer) => signer,
+        Err(refused) => return refused,
+    };
+    let stamp = event_stamp(&state, &signer).await;
     match PgProcurement::new(state.pool.clone())
         .delete_contact(&vendor_id, &id, &stamp)
         .await
@@ -168,9 +187,14 @@ async fn list_interactions(
 
 async fn insert_interaction(
     State(state): State<Arc<ProcurementApiState>>,
+    CurrentUser(user): CurrentUser,
     Path(vendor_id): Path<String>,
-    Json(mut body): Json<NewVendorInteraction>,
+    Claimed(mut body, claims): Claimed<NewVendorInteraction>,
 ) -> Response {
+    let signer = match signed_write(state.policy.as_ref(), &user, CONTROL, &claims).await {
+        Ok(signer) => signer,
+        Err(refused) => return refused,
+    };
     if body.vendor_id.is_empty() {
         body.vendor_id = vendor_id.clone();
     } else if body.vendor_id != vendor_id {
@@ -180,7 +204,7 @@ async fn insert_interaction(
         )
             .into_response();
     }
-    let stamp = event_stamp(&state).await;
+    let stamp = event_stamp(&state, &signer).await;
     match PgProcurement::new(state.pool.clone())
         .insert_interaction(body, &stamp)
         .await
@@ -190,19 +214,19 @@ async fn insert_interaction(
     }
 }
 
-#[derive(Deserialize)]
-struct SoftDeleteBody {
-    deleted_by: String,
-}
-
 async fn soft_delete_interaction(
     State(state): State<Arc<ProcurementApiState>>,
+    CurrentUser(user): CurrentUser,
     Path((_vendor_id, id)): Path<(String, String)>,
-    Json(body): Json<SoftDeleteBody>,
+    claims: Claims,
 ) -> Response {
-    let stamp = event_stamp(&state).await;
+    let signer = match signed_write(state.policy.as_ref(), &user, CONTROL, &claims).await {
+        Ok(signer) => signer,
+        Err(refused) => return refused,
+    };
+    let stamp = event_stamp(&state, &signer).await;
     match PgProcurement::new(state.pool.clone())
-        .soft_delete_interaction(&id, &body.deleted_by, &stamp)
+        .soft_delete_interaction(&id, &stamp)
         .await
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -227,9 +251,14 @@ async fn list_account_team(
 
 async fn upsert_account_team_member(
     State(state): State<Arc<ProcurementApiState>>,
+    CurrentUser(user): CurrentUser,
     Path(vendor_id): Path<String>,
-    Json(mut body): Json<NewVendorAccountTeamMember>,
+    Claimed(mut body, claims): Claimed<NewVendorAccountTeamMember>,
 ) -> Response {
+    let signer = match signed_write(state.policy.as_ref(), &user, CONTROL, &claims).await {
+        Ok(signer) => signer,
+        Err(refused) => return refused,
+    };
     if body.vendor_id.is_empty() {
         body.vendor_id = vendor_id.clone();
     } else if body.vendor_id != vendor_id {
@@ -239,7 +268,7 @@ async fn upsert_account_team_member(
         )
             .into_response();
     }
-    let stamp = event_stamp(&state).await;
+    let stamp = event_stamp(&state, &signer).await;
     match PgProcurement::new(state.pool.clone())
         .upsert_account_team_member(body, &stamp)
         .await
@@ -251,12 +280,18 @@ async fn upsert_account_team_member(
 
 async fn remove_account_team_member(
     State(state): State<Arc<ProcurementApiState>>,
+    CurrentUser(user): CurrentUser,
     Path((vendor_id, role)): Path<(String, String)>,
+    claims: Claims,
 ) -> Response {
+    let signer = match signed_write(state.policy.as_ref(), &user, CONTROL, &claims).await {
+        Ok(signer) => signer,
+        Err(refused) => return refused,
+    };
     // The prior assignment (who was unassigned) is captured by the
     // adapter INSIDE the delete tx, so the event payload can't race a
     // concurrent reassignment.
-    let stamp = event_stamp(&state).await;
+    let stamp = event_stamp(&state, &signer).await;
     match PgProcurement::new(state.pool.clone())
         .remove_account_team_member(&vendor_id, &role, &stamp)
         .await
@@ -290,9 +325,14 @@ async fn list_contracts(
 
 async fn upsert_contract(
     State(state): State<Arc<ProcurementApiState>>,
+    CurrentUser(user): CurrentUser,
     Path(vendor_id): Path<String>,
-    Json(mut body): Json<NewVendorContract>,
+    Claimed(mut body, claims): Claimed<NewVendorContract>,
 ) -> Response {
+    let signer = match signed_write(state.policy.as_ref(), &user, CONTROL, &claims).await {
+        Ok(signer) => signer,
+        Err(refused) => return refused,
+    };
     if body.vendor_id.is_empty() {
         body.vendor_id = vendor_id.clone();
     } else if body.vendor_id != vendor_id {
@@ -302,7 +342,7 @@ async fn upsert_contract(
         )
             .into_response();
     }
-    let stamp = event_stamp(&state).await;
+    let stamp = event_stamp(&state, &signer).await;
     match PgProcurement::new(state.pool.clone())
         .upsert_contract(body, &stamp)
         .await

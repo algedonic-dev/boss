@@ -56,6 +56,14 @@ is resolved.
    When a registry change needs publication after convergence, retain its
    owner and actual active-row readback obligation until the probe passes.
 
+   A LANDED car whose proof is an event and which has no registered
+   probe is proven by nobody's hand: an agent the registry does not tie
+   to its builder qualifies it from a run of its own, opened with `boss
+   dispatch <car> --qualify` (design 4943a537). The verb refuses an
+   author before it files anything. A STOP recorded on such a car's item
+   is not lifted by this road: do not dispatch it until its owner says so
+   on that item.
+
 3. **Arrange distinct review promptly — before boarding only where a
    rule requires it.** A car waits at the dock for an independent
    review ONLY when its item carries a `trust_boundary` mark or

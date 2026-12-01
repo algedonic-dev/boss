@@ -223,7 +223,13 @@ handler="record"
         1,
         "cached default cannot handle new-lane positions"
     );
-    let isolated = cached.clone();
+    // The lane's own runner loads the registry its lane was bound from;
+    // a cached pre-lane registry never opens a lane consumer.
+    let mut isolated = cached.clone();
+    isolated.registry = Registry::from_raw(boss_dispatcher::rules::registry::RawRegistry {
+        rules: vec![enabled.clone()],
+    })
+    .unwrap();
     assert!(matches!(
         isolated
             .handle_delivery(

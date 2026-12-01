@@ -461,6 +461,62 @@ pub(crate) struct Rebased {
     pub confirmed: bool,
 }
 
+impl Rebased {
+    /// What `boss gate --rebase` prints of the move, and what the
+    /// builder's own worktree, still at the old head, does next.
+    ///
+    /// The move is stated in the past tense ONLY when the forge was
+    /// re-read and holds it (18909a43): a push git accepted is an
+    /// answer, not an effect, and this line once said "04ca1ae7 →
+    /// 64ecfe32 (pushed with a lease)" of a branch that still read
+    /// 04ca1ae7. A branch that did NOT end at the replayed head no
+    /// longer reaches here at all — `rebase_onto_main` retries and
+    /// then refuses — so the only remaining doubt is a forge that
+    /// could not be re-read, and that doubt is printed.
+    pub(crate) fn line(&self, branch: &str) -> String {
+        // A car that already carried a merge of main was merged forward,
+        // not replayed (28eedb03): say which move happened.
+        let (moved, pushed) = if self.merged {
+            (
+                format!("merged origin/main into {branch} (it already carries a merge of main)"),
+                "pushed as a fast-forward of the old head",
+            )
+        } else {
+            (
+                format!(
+                    "replayed {} commit(s) of {branch} onto origin/main",
+                    self.replayed
+                ),
+                "pushed with a lease on the old head",
+            )
+        };
+        let new8 = &self.new_head[..8.min(self.new_head.len())];
+        // Never a reset: after a receipt the worker follows only
+        // descendants, so builder rules 1 and 5 forbid moving the old
+        // head, and this line once advised exactly that (3aef1fbb). A
+        // merged car's new head descends from the old one; a replayed
+        // car's does not, so it is adopted under a local name of its
+        // own, as rule 1 adopts a car for repair.
+        let road = if self.merged {
+            format!("git merge --ff-only origin/{branch}")
+        } else {
+            format!("git checkout -b {branch}-{new8} --track origin/{branch}")
+        };
+        format!(
+            "boss gate: --rebase {moved} — {} → {new8} ({pushed}{}; your own worktree still has \
+             the old head, and reporting the new one needs nothing there. To build on the new \
+             head, run `git fetch origin` there, then `{road}`)",
+            &self.old_head[..8.min(self.old_head.len())],
+            if self.confirmed {
+                " and read back: the forge's branch holds it"
+            } else {
+                ", but the forge could NOT be re-read to confirm the branch holds it — check \
+                 with `git ls-remote origin` before trusting this line"
+            }
+        )
+    }
+}
+
 /// One commit `--rebase` dropped because main already holds its change:
 /// the predecessor car landed by squash, so the change sits on main under
 /// another sha and replaying it adds nothing ([`DroppedHow`] says how
@@ -656,6 +712,37 @@ enum Replay {
     Raced(String),
 }
 
+/// The exact inputs to a replay that stopped at a real conflict
+/// (09530543). The dock's earlier read may have seen different refs.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct ReplayConflictHeads {
+    pub(crate) main: String,
+    pub(crate) head: String,
+}
+
+#[derive(Debug)]
+pub(crate) struct ReplayConflict {
+    pub(crate) heads: ReplayConflictHeads,
+    message: String,
+}
+
+impl ReplayConflict {
+    fn new(main: String, head: String, message: String) -> Self {
+        Self {
+            heads: ReplayConflictHeads { main, head },
+            message,
+        }
+    }
+}
+
+impl std::fmt::Display for ReplayConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ReplayConflict {}
+
 /// Remove a leftover at the replay directory's path before `git worktree
 /// add` claims it. Absent is the ordinary case. Anything else failing was
 /// discarded (`let _ =`) until backlog c0172bbc, and surfaced one step
@@ -844,13 +931,14 @@ fn replay_once(repo: &Path, branch: &str) -> anyhow::Result<Replay> {
             }
             // The replay's own refusal shape, so the dock's
             // `replay_refused` holds the car and names the files.
-            bail!(
+            let message = format!(
                 "boss gate --rebase: REFUSED — merging origin/main@{} into {branch} hit a \
                  conflict in: {files}. Nothing was pushed; {branch} still points at {}. \
                  {MERGE_MAIN_PATH}",
                 &main_head[..8],
                 &old_head[..8]
             );
+            return Err(ReplayConflict::new(main_head, old_head, message).into());
         }
         // Merged to main's own tree: the car's work landed under another
         // sha, and a car with no diff is not one to gate — the landed
@@ -972,13 +1060,14 @@ fn replay_once(repo: &Path, branch: &str) -> anyhow::Result<Replay> {
                     &old_head[..8]
                 );
             }
-            bail!(
+            let message = format!(
                 "boss gate --rebase: REFUSED — replaying {} onto origin/main@{} hit a conflict in: \
                  {files}. Nothing was pushed; {branch} still points at {}. {twin}{MERGE_MAIN_PATH}",
                 &c[..8.min(c.len())],
                 &main_head[..8],
                 &old_head[..8]
             );
+            return Err(ReplayConflict::new(main_head, old_head, message).into());
         }
     }
     // Every commit dropped: the branch is entirely on main. Nothing to
@@ -1345,7 +1434,7 @@ pub(crate) fn stale_base_guard(
 /// the output said which tree was read.
 ///
 /// So the refusal is narrow by construction: it fires only where a
-/// proof would be recorded, which leaves `--dry` as the rehearsal the
+/// proof would be recorded, which leaves `--dry-run` as the rehearsal the
 /// flag exists for — the same text, the same environment, the same
 /// verdict, and nothing written. That is why this refuses rather than
 /// warns despite the packet's own worry about blocking rehearsals on
@@ -1406,8 +1495,8 @@ pub(crate) fn stale_tree_guard(obs: &TreeObservation, records: bool, silenced: b
                  revert.\n  \
                  Fix it — this is one local call, no fetch:\n    \
                  git fetch origin && git merge --ff-only origin/main\n  \
-                 To REHEARSE against this tree without recording anything, pass --dry: \
-                 same probe, same environment, same verdict, no write. To record anyway \
+                 To REHEARSE against this tree without recording anything, run \
+                 `boss prove <car> --from-car --dry-run`: same probe, same environment, same verdict, no write. To record anyway \
                  — a claim about the old tree, deliberately — run with \
                  {FRESHNESS_ENV}=off, the escape every other door answers to."
             ))
@@ -2061,9 +2150,12 @@ mod tests {
         )
         .trim()
         .to_string();
-        let err = rebase_onto_main(&f.clone, "car/overlaps")
-            .unwrap_err()
-            .to_string();
+        let conflict = rebase_onto_main(&f.clone, "car/overlaps").unwrap_err();
+        let heads = &conflict.downcast_ref::<ReplayConflict>().unwrap().heads;
+        let main = Forge::git(&f.clone, &["rev-parse", "origin/main"]);
+        assert_eq!(heads.main, String::from_utf8_lossy(&main.stdout).trim());
+        assert_eq!(heads.head, old_head);
+        let err = conflict.to_string();
         assert!(
             err.contains("landed.rs") && err.contains("conflict"),
             "{err}"
@@ -2176,6 +2268,49 @@ mod tests {
         assert_eq!(f.worktrees(), 1, "the temporary worktree is gone");
     }
 
+    /// THE ROAD THE LINE PRINTS IS ONE THE BUILDER RULES ALLOW (backlog
+    /// 3aef1fbb): it told the builder to `git reset --hard` its worktree,
+    /// which rules 1 and 5 forbid after a receipt and the shared-checkout
+    /// guard refuses. So this runs what the line prints, in a checkout
+    /// standing on the old head, after each of the two moves: it ends at
+    /// the head that was gated, and no branch that was there has lost one.
+    #[test]
+    fn the_road_a_rebase_prints_reaches_the_new_head_and_rewrites_nothing() {
+        for (name, branch, merged) in [
+            ("boss-cli-freshness-road-replayed", "car/disjoint", false),
+            ("boss-cli-freshness-road-merged", "car/merged", true),
+        ] {
+            let f = Forge::build(name);
+            if merged {
+                f.merged_car(branch, &[("later.rs", "fn later() {}\n")]);
+            }
+            Forge::git(&f.clone, &["checkout", "-q", branch]);
+            let old_head = f.head("HEAD");
+
+            let done = rebase_onto_main(&f.clone, branch).expect("the car moves");
+            assert_eq!((done.merged, f.head("HEAD")), (merged, old_head.clone()));
+            let line = done.line(branch);
+            let road: Vec<&str> = line
+                .split('`')
+                .skip(1)
+                .step_by(2)
+                .filter_map(|said| said.strip_prefix("git "))
+                .collect();
+            assert_eq!(road.len(), 2, "a fetch and one move: {line}");
+            for said in road {
+                let args: Vec<&str> = said.split(' ').collect();
+                for word in ["reset", "rebase", "stash", "--amend", "--force", "-f", "&&"] {
+                    assert!(!args.contains(&word), "{line}");
+                }
+                Forge::git(&f.clone, &args);
+            }
+            assert_eq!(f.head("HEAD"), done.new_head, "{line}");
+            let after = f.head(branch);
+            let want = if merged { &done.new_head } else { &old_head };
+            assert_eq!(&after, want, "the old head is still a branch's: {line}");
+        }
+    }
+
     /// A merge-forward that CONFLICTS is refused in the replay's own shape
     /// — `REFUSED … hit a conflict in: <files>` — so the dock's
     /// `replay_refused` still holds the car and names the files, the
@@ -2187,9 +2322,12 @@ mod tests {
             "car/merged",
             &[("mine.rs", "fn mine() {}\nfn mains_own_line() {}\n")],
         );
-        let err = rebase_onto_main(&f.clone, "car/merged")
-            .unwrap_err()
-            .to_string();
+        let conflict = rebase_onto_main(&f.clone, "car/merged").unwrap_err();
+        let heads = &conflict.downcast_ref::<ReplayConflict>().unwrap().heads;
+        let main = Forge::git(&f.clone, &["rev-parse", "origin/main"]);
+        assert_eq!(heads.main, String::from_utf8_lossy(&main.stdout).trim());
+        assert_eq!(heads.head, old_head);
+        let err = conflict.to_string();
         // `REFUSED` is the word `dock_regate::replay_refused` holds a car
         // on (pinned there by `a_replay_refusal_is_told_from_a_failure`).
         assert!(
@@ -3202,7 +3340,13 @@ mod tests {
         // The remedy and both escapes, because a door with no escape
         // gets routed around (CLAUDE.md §Doors).
         assert!(why.contains("merge --ff-only origin/main"), "{why}");
-        assert!(why.contains("--dry"), "{why}");
+        // Parsed, not searched for: `--dry`, which no verb has, passed a
+        // search that `--dry-run` passes too (backlog 3aef1fbb).
+        assert_eq!(
+            crate::printed_commands::runnable(&why),
+            ["boss prove <> --from-car --dry-run"],
+            "{why}"
+        );
         assert!(why.contains("BOSS_DOOR_FRESHNESS=off"), "{why}");
 
         for (records, silenced) in [(false, false), (true, true)] {

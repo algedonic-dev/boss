@@ -3,7 +3,17 @@
 import { safeSitePath } from '@boss/web-kit/links';
 import { readFinanceView, type FinanceView } from './finance/financeQuery';
 import { ROUTE_CATALOG, departmentLanding, type NavItem } from './shell/nav-catalog';
-import { ADDRESSES_LOADING, matchPath, pagePath, rootPagePath, stationAtPath, type StationAddresses } from './shell/page-address';
+import {
+  ADDRESSES_LOADING,
+  matchPath,
+  pagePath,
+  rootPagePath,
+  stationAbove,
+  stationAtPath,
+  stationLabel,
+  type StationAddresses,
+  type StationAt,
+} from './shell/page-address';
 import { treeQuery } from './it/tree/station-tree';
 
 // Removed with step 1 of design 01fa5bdf (David, 2026-11-17: "IT
@@ -88,7 +98,7 @@ export type Route =
    *  design 01fa5bdf: the alarms, and under `at` (`/alarms?at=dock`) the
    *  one board that holds the release and cancel controls, until the
    *  station page takes them (that design's step 4). */
-  | { kind: 'systemYard'; at?: string }
+  | { kind: 'systemYard'; at?: string; heldCar?: string }
   // 'systemConsole' (/it/console) retired with the transit map (R3,
   // backlog 23a4b4d7): its review screen read the floor at a past
   // sequence, and the visuals show real, current activity only (David,
@@ -170,18 +180,39 @@ function segment(s: string): string {
 
 /// The one door an unmatched path offers (design ee3a3a2f Q3). No search
 /// box and no "did you mean" — a suggestion is a guess, which is what the
-/// not-found page refuses. A path under /it led back to the alarms board
-/// until backlog 92bfcb04 retired the prefix with IT (design df0ecd8b):
-/// it is a path like any other now, and leads to My Day.
+/// not-found page refuses. A path under a station's address leads back
+/// to that station, wherever the tree places it (backlog 3998026a:
+/// /finance/<x> offered My Day, because the only prefix this ever knew
+/// was /it, until backlog 92bfcb04 retired it with IT). Any other path,
+/// and every path while the tree is unread, leads to My Day.
 ///
 /// `department` is set when the path IS a page, owned by a department
 /// this instance does not have (sections.ts `withRoster`, backlog
 /// 64656a46). Its own department is then the one place the door cannot
 /// lead, so it leads Home — "Service is not a department on this
 /// instance", with one way back (e543c6fe).
-export function notFoundBack(pathname: string, department?: string): { href: string; label: string } {
+export function notFoundBack(
+  pathname: string,
+  department?: string,
+  at: StationAddresses = ADDRESSES_LOADING,
+): Readonly<{ href: string; label: string }> {
   if (department !== undefined) return { href: myDayPath(), label: 'Back to Home' };
-  return { href: myDayPath(), label: 'Back to My Day' };
+  const station = notFoundStation(pathname, department, at);
+  return station === null
+    ? { href: myDayPath(), label: 'Back to My Day' }
+    : { href: station.prefix, label: `Back to ${stationLabel(station)}` };
+}
+
+/// The station an unmatched path was under — what its door leads to and
+/// where the top bar stands — or null: none is, the tree is unread, the
+/// path is the person's own station's, or its department is not here.
+export function notFoundStation(
+  pathname: string,
+  department: string | undefined,
+  at: StationAddresses,
+): StationAt | null {
+  const raw = routable(pathname);
+  return department !== undefined || underMe(raw) ? null : stationAbove(at, raw);
 }
 
 /// The person's own station's pages (design 01fa5bdf step 3, backlog
@@ -297,11 +328,14 @@ export function hostedPatterns(at: StationAddresses): ReadonlyArray<Readonly<{ p
   });
 }
 
-/// The yard's route: the board, and the station a link selected.
+/// The yard's route includes an optional station and held-car selection.
 function yardRoute(search: string): Route {
   const r: Route = { kind: 'systemYard' };
-  const at = new URLSearchParams(search).get('at');
+  const query = new URLSearchParams(search);
+  const at = query.get('at');
   if (at) (r as { at?: string }).at = at;
+  const heldCar = at === 'dock' ? query.get('car') : null;
+  if (heldCar) (r as { heldCar?: string }).heldCar = heldCar;
   return r;
 }
 

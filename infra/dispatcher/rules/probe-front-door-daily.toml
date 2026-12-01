@@ -1,0 +1,40 @@
+# Read what the company's public names answer, from outside, every day.
+#
+# THE GAP (backlog 183d241d, row A1 of design 8b43be21). Cloudflare Access
+# stands in front of every public name, and no reading of any of them had
+# ever been taken from the internet: a door opened by mistake, in the
+# dashboard or by a declaration, would have been found by a visitor. The
+# design opens `www` only after three clean daily runs of this verb, and
+# after the opening the same runs are what say the rest stayed closed.
+#
+# THE READER. This rule files the read-only probe-front-door for boss-gcp
+# once a day; watch-probe-front-door judges it and files one urgent alarm
+# for any run that is not clean. The list of questions is
+# infra/gcp/front-door.json, in the tree; a packet supplies nothing. The
+# shape is check-suspended-chores-daily's: one verb file, this rule, one
+# watch; no unit, no new kind.
+#
+# NO GUARD. The read is idempotent; a `NOT open_*` guard would let one
+# unfinished request retire the cadence
+# (`a-dedup-guard-silently-retires-a-cadence`).
+#
+# The packet's subject is `front-door`, an identity this rule alone files,
+# so `cadence_roster::clock_cadences` derives a daily
+# `ops-request/front-door` the silence sweep measures: a vantage that
+# stops being asked is itself noticed.
+[[rule]]
+name = "probe-front-door-daily"
+why = """
+A TIMER, the standing exemption: "a day passed and nobody looked from
+outside" is no packet's event — a door that opens by mistake emits
+nothing — so no Workflow consequence can fire it. Decided by David on
+design 8b43be21 (2026-11-29, Q1 to Q4 yes), row A1. It files the
+read-only, argument-free probe-front-door verb; watch-probe-front-door
+turns a wrong or missing answer into an alarm. It adds no routing: one
+firing spawns one ops-request, and what happens next is that protocol's
+row.
+"""
+schedule = { cadence = "daily", anchor_date = "2026-12-02" }
+[[rule.do]]
+handler = "jobs.spawn"
+args = { kind = "\"ops-request\"", subject_kind = "\"custom\"", subject = "\"front-door\"", title = "\"read what the public names answer from outside\"", "metadata.host" = "\"boss-gcp\"", "metadata.verb" = "\"probe-front-door\"", "metadata.area" = "\"platform\"" }

@@ -1,0 +1,43 @@
+{
+  "about": "Sizes only, measured 2026-11-28 from the native evidence envelope ops-request 535a2717-cb87-45e8-b56c-b489a2bc86ec attached to itself (backlog 6f9d80e6). No cluster text is kept here: this tree is mirrored publicly. Both reads were byte-equal in size.",
+  "envelope_sha256": "73f6c1a446110636994f3dfbaf6cad6ce22e03c76d789096728e5d18376857fc",
+  "envelope_bytes": 2819142,
+  "original_bytes": 15968857,
+  "reads": 2,
+  "read_bytes": 7984430,
+  "stdout_bytes": {
+    "pvc": 1576,
+    "pods": 4995462,
+    "pv": 1969,
+    "sc": 1090,
+    "volume": 5008,
+    "replicas": 165324,
+    "nodes": 90523,
+    "overprovisioning": 521,
+    "minimal_available": 520,
+    "csi_pods": 664383,
+    "patch_right": 4,
+    "exec_right": 4,
+    "mount": 991,
+    "pod": 53314,
+    "pvc_back": 1576
+  },
+  "pods": {
+    "Failed": {
+      "count": 3,
+      "bytes": 88909
+    },
+    "Pending": {
+      "count": 3,
+      "bytes": 93003
+    },
+    "Running": {
+      "count": 5,
+      "bytes": 156478
+    },
+    "Succeeded": {
+      "count": 147,
+      "bytes": 4654519
+    }
+  }
+}

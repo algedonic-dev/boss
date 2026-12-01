@@ -16,7 +16,7 @@
     type AssertionJson,
     type PromotionCeremony,
   } from './promotion';
-  import { formatDate } from '@boss/web-kit/ui/date';
+  import { formatDate, formatDateTime } from '@boss/web-kit/ui/date';
 
   type CredentialRow = Readonly<{
     credential_id: string;
@@ -95,8 +95,8 @@
   // Operator access (backlog 3c92c5b8): the platform owner's passkey
   // raises this session to the operator tier, which the IT registries
   // (Agents, Credentials) require. The gateway decides who the owner is
-  // and refuses anyone else in its own words; the tier ends with the
-  // session.
+  // and refuses anyone else in its own words; the tier ends one hour
+  // after the touch (2a228d0c), and the same button starts another.
   let elevatedUntil = $state('');
 
   async function elevate(): Promise<void> {
@@ -104,7 +104,7 @@
     error = '';
     try {
       const granted = await elevateSession();
-      elevatedUntil = formatDate(new Date(granted.expires_at * 1000).toISOString());
+      elevatedUntil = formatDateTime(new Date(granted.expires_at * 1000).toISOString());
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     } finally {
@@ -263,7 +263,7 @@
         {#if elevatedUntil}
           <span class="passkeys-meta">operator until {elevatedUntil}</span>
         {:else}
-          <span class="passkeys-meta">platform owner only · ends with this session</span>
+          <span class="passkeys-meta">platform owner only · lasts one hour</span>
         {/if}
       </div>
     {/if}

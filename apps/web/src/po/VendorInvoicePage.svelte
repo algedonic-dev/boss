@@ -14,6 +14,7 @@
   import Meta from '@boss/web-kit/ui/Meta.svelte';
   import Section from '@boss/web-kit/ui/Section.svelte';
   import { formatMoney } from '@boss/web-kit/ui/money';
+  import { loadVendorInvoices } from '../vendors/api';
   import type { VendorInvoice } from '../vendors/types';
   import { href } from '../router';
 
@@ -32,24 +33,15 @@
     const id = decodeURIComponent(vendorInvoiceId);
     let cancelled = false;
     fetchState = { kind: 'loading' };
-    (async () => {
-      try {
-        const resp = await fetch('/api/inventory/vendor-invoices');
-        if (cancelled) return;
-        if (!resp.ok) throw new Error(`inventory API: ${resp.status}`);
-        const body = await resp.json();
-        const bills: VendorInvoice[] = Array.isArray(body) ? body : (body.data ?? []);
-        const bill = bills.find((vi) => vi.id === id);
-        fetchState = bill ? { kind: 'ready', bill } : { kind: 'notfound' };
-      } catch (e) {
-        if (!cancelled) {
-          fetchState = {
-            kind: 'error',
-            message: e instanceof Error ? e.message : String(e),
-          };
-        }
+    void loadVendorInvoices().then((read) => {
+      if (cancelled) return;
+      if (read.kind === 'failed') {
+        fetchState = { kind: 'error', message: read.error };
+        return;
       }
-    })();
+      const bill = read.data.find((vi) => vi.id === id);
+      fetchState = bill ? { kind: 'ready', bill } : { kind: 'notfound' };
+    });
     return () => {
       cancelled = true;
     };

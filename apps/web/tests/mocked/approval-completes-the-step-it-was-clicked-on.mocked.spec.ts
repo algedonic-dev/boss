@@ -163,6 +163,16 @@ async function approveThenSwitch(page: Page, seen: Seen): Promise<void> {
   seen.release();
 }
 
+/** The refusal belongs to the step it was aimed at: the rail goes back to
+ *  that step and finds it there (b80ea815 — the step-change effect used to
+ *  clear it on the way back, so it showed on no step). */
+async function refusalStandsOnTheBudget(page: Page, text: string): Promise<void> {
+  await page.locator('.sg-rail .rail-row', { hasText: 'Approve the budget' }).click();
+  const surface = page.locator('.sg-detail');
+  await expect(surface.locator('h3')).toHaveText('Approve the budget');
+  await expect(surface.locator('.step-write-error')).toContainText(text);
+}
+
 test('a delayed decision refusal stays off the step now shown', async ({ page }) => {
   const seen = await twoApprovals(page, false, { metadataRefusal: true });
   const refused = page.waitForResponse((response) => response.url().endsWith('/steps/s1/metadata') && response.status() === 403);
@@ -172,6 +182,22 @@ test('a delayed decision refusal stays off the step now shown', async ({ page })
   await expect(surface.getByRole('button', { name: 'Approve', exact: true })).toBeEnabled();
   await expect(surface.locator('.step-write-error')).toHaveCount(0);
   expect(seen.writes.filter((write) => write.step === 's2')).toEqual([]);
+  await refusalStandsOnTheBudget(page, 'budget decision refused');
+});
+
+test('a refusal on one step survives a decision made on the other', async ({ page }) => {
+  const seen = await twoApprovals(page, false, { metadataRefusal: true });
+  await page.goto(`/ux/jobs/${JOB_ID}`);
+  const surface = page.locator('.sg-detail');
+  seen.release();
+  await surface.getByRole('button', { name: 'Approve', exact: true }).click();
+  await expect(surface.locator('.step-write-error')).toContainText('budget decision refused');
+  await page.locator('.sg-rail .rail-row', { hasText: 'Approve the hire' }).click();
+  await expect(surface.locator('h3')).toHaveText('Approve the hire');
+  await expect(surface.locator('.step-write-error')).toHaveCount(0);
+  await surface.getByRole('button', { name: 'Approve', exact: true }).click();
+  await expect(surface.locator('.step-status')).toHaveText('completed');
+  await refusalStandsOnTheBudget(page, 'budget decision refused');
 });
 
 test('a decision refusal remains visible on the step it belongs to', async ({ page }) => {
@@ -236,6 +262,7 @@ test('a presence step switched mid-gesture: nothing is signed, and nothing reach
     'POST s1/sign-offs',
   ]);
   expect(seen.begins).toEqual([]);
+  await refusalStandsOnTheBudget(page, 'Nothing was signed');
 });
 
 // Backlog 7c53b1bf (adversarial review of car fcda5f8b, 2026-09-25): the
@@ -285,6 +312,7 @@ test('the rail moves on while the begin is in flight: the passkey is never asked
     'PATCH s1/metadata',
     'POST s1/sign-offs',
   ]);
+  await refusalStandsOnTheBudget(page, 'Nothing was signed');
 });
 
 test('the page moves on while the begin is in flight: the passkey is never asked', async ({ page }) => {
@@ -326,4 +354,5 @@ test('the rail moves on while the passkey prompt is up: the prompt is aborted an
     'PATCH s1/metadata',
     'POST s1/sign-offs',
   ]);
+  await refusalStandsOnTheBudget(page, 'Nothing was signed');
 });

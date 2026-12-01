@@ -39,11 +39,12 @@
 //! the parse is conservative and the table names that.
 //!
 //! WHAT A VERDICT CARRIES. Per file: OK / MISSING (required) / INVALID
-//! (the loader's own error, never rephrased) / UNKNOWN (a file the
-//! contract does not name — `seeds/agents.toml` in the real tenant was
-//! the first such extension, until its seed landed on 2026-09-17,
-//! backlog f56155f0). Exit 0 when nothing is MISSING or
-//! INVALID. A file that parses to nothing because the loader reads a
+//! (the loader's own error, never rephrased) / UNKNOWN (a file at the
+//! root the contract does not name). A file under `seeds/` it does not
+//! name is INVALID: every one is staged and published by name, so an
+//! unnamed one is rows nobody publishes (backlog 15d97715, 2026-11-30;
+//! until then it read UNKNOWN and the check passed). Exit 0 when nothing
+//! is MISSING or INVALID. A file that parses to nothing because the loader reads a
 //! different table name (`[[rule]]` where the loader reads `[[grants]]`)
 //! is INVALID naming both: no evidence is not a pass.
 
@@ -63,9 +64,10 @@ include!(concat!(env!("OUT_DIR"), "/platform_workflow_kinds.rs"));
 include!(concat!(env!("OUT_DIR"), "/platform_station_files.rs"));
 
 /// The platform's station rows, parsed by the loader the seed publishes
-/// them with — what a tenant workflow's station audience and owner are
-/// judged against, because a tenant declares no stations of its own.
-fn platform_stations() -> Result<Vec<boss_jobs::stations::StationSpec>, String> {
+/// them with — half of what a tenant workflow's station audience and
+/// owner are judged against (the tenant's own are the other), and what
+/// the tenant's own are judged against.
+pub(crate) fn platform_stations() -> Result<Vec<boss_jobs::stations::StationSpec>, String> {
     let mut rows = Vec::new();
     for (name, text) in PLATFORM_STATION_FILES {
         let source = format!("infra/platform/stations/{name}");
@@ -123,6 +125,26 @@ struct Ctx {
     /// The ids `seeds/credentials.toml` declares — what a sensor's
     /// `credential` is checked against, when the tenant wrote one.
     credentials: Declared,
+    /// The stations `seeds/stations.toml` declares (backlog 15d97715),
+    /// beside the platform's what a workflow's owner and station
+    /// audience are checked against. Empty when the tenant wrote none;
+    /// `Err` when the file does not stand, which its own row carries.
+    stations: Result<Vec<boss_jobs::stations::StationSpec>, String>,
+}
+
+/// The tenant's own stations, read and judged against the platform's
+/// bundle ([`boss_jobs::tenant_stations`]). An absent file declares none.
+fn tenant_stations(path: &Path) -> Result<Vec<boss_jobs::stations::StationSpec>, String> {
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let rows = boss_jobs::tenant_stations::load_stations_toml(path)?;
+    let problems = boss_jobs::tenant_stations::judge(&rows, &platform_stations()?);
+    if problems.is_empty() {
+        Ok(rows)
+    } else {
+        Err(problems.join("; "))
+    }
 }
 
 /// What a file a cross-file reference points INTO offers.
@@ -230,7 +252,7 @@ How it lands.
   shape: `kept: <id> differs on <fields> (the instance is the truth;
   --take <registry> overwrites)`. A registry no door overwrites
   (sensors, credentials, locations, the chart, the ledger's rules, the
-  reactors) says so instead of naming a flag. This line is the decision
+  reactors, the stations) says so instead of naming a flag. This line is the decision
   surface: the operator reads what the repo says differently and
   chooses to take it, to export the instance into the repo, or to leave
   both as they are.
@@ -284,9 +306,16 @@ the verb prints `added` / `changed` / `unchanged` / `skipped` per file
 and never deletes one. A registry that marks ownership is exported for
 the tenant only (Workflows by `owning_team`, dispatcher and posting
 rules by `source`, sensors by `tenant_id`); one that does not (classes,
-locations, the chart, tax, calendars, policy, credentials, projections)
-is exported whole, platform rows included. Two files are not rewritten
-wholesale because the instance does not hold everything they say:
+departments, locations, the chart, tax, calendars, policy, credentials,
+projections) is exported whole, platform rows included. Tenant export
+reads `GET /api/departments/export` with the same operator identity as
+tenant publish and includes retired departments and their sort order.
+A station row marks no owner, so the tenant's stations are the live
+rows of the tree the platform does not ship (backlog `15d97715`); a row
+or a field a tenant may not declare is left out and named in a comment
+in `seeds/stations.toml`.
+Two files are not rewritten wholesale because the instance does not
+hold everything they say:
 `tenant.toml` has only its `display_name` line set (to the company
 Subject's label), and a rule's `why` is kept from the `seeds/rules.toml`
 being overwritten — a rule with none gets a `why` saying so.
@@ -320,6 +349,9 @@ pub const CONTRACT: &[Entry] = &[
                 `[gateway] public_reads = [path, ...]` — the API reads the instance answers WITHOUT \
                 a session, from the three the gateway can offer (`/api/workflows`, \
                 `/api/jobs/live`, `/api/events/public-tail`); absent is none (design 11e60367). \
+                The stranger is signed `public:visitor`, role `public-window`, which core grants \
+                nothing: grant it Read on `workflow` for the first and on `job` for the second in \
+                seeds/policy_rules.toml, or that path answers 403 (design d9dd9123). \
                 A manifest that EXISTS but does not parse refuses the gateway's boot naming the \
                 file and toml's line (backlog 4f1ba1f9); only an absent file is an empty manifest",
         parse: parse_manifest,
@@ -389,6 +421,31 @@ pub const CONTRACT: &[Entry] = &[
                 is read any longer (backlog c87e3d6d)",
         parse: parse_departments,
         scaffold: Some(scaffold_departments),
+    },
+    Entry {
+        paths: &["seeds/stations.toml"],
+        required: false,
+        read_by: "POST /api/stations, then POST /api/stations/{name}/publish, per row the \
+                  instance has never held (boss-jobs, the same door an operator authors at) — \
+                  sent by `boss tenant publish` parents first, BEFORE the agents and the \
+                  Workflows, because an agent's seat and a protocol's owner name a station; \
+                  every row is judged against the live ones before the first write, a held row \
+                  that differs is kept and named (no door overwrites a station), and a retired \
+                  one is left retired. An owner or a station audience in seeds/workflows.toml is \
+                  checked against these rows and the platform's together (backlog 15d97715; \
+                  until 2026-11-30 a tenant could not declare a station at all)",
+        shape: "`[[station]]` rows: name (a slug, never a platform station's), title, kind \
+                (`group`), id (stable for good: what `parent` and a workflow's `owner` name), \
+                parent (the id of a platform station or of a row here), mode (`standing`), \
+                predicate (a table of which packets it holds), discipline?, \
+                terminal_window_days?, line?, placement? ({x, y, w, h} on the parent's floor), \
+                lens?. NO CAPACITY: `allocation`, `borrow_limit`, `capacity`, `bays`, \
+                `feed_limit`, `feeds`, `automaton` and `capability` are refused by name. \
+                Validated by \
+                `boss_jobs::tenant_stations`, which runs the publish door's `gate_publish` and \
+                the platform seed's `validate_station_tree`",
+        parse: parse_stations,
+        scaffold: Some(scaffold_stations),
     },
     Entry {
         paths: &["seeds/chart_of_accounts.toml"],
@@ -743,15 +800,25 @@ fn parse_workflows(path: &Path, ctx: &Ctx) -> Result<String, String> {
     let specs = boss_jobs::seed_loader::load_workflows_with_owning_team(path, &ctx.tenant_id)
         .map_err(|e| e.to_string())?;
     refuse_if_stray(&read(path)?, "workflow", specs.len())?;
+    let roster = match &ctx.stations {
+        Ok(own) => Some([platform_stations()?, own.clone()].concat()),
+        Err(_) => None,
+    };
     // The publish gate's station half, run where the loader's lint
     // cannot: a station audience naming no station, or an owner that is
     // no standing station, would publish a step no queue holds. Tenant
     // run ad88fe8f's draft named `marketing` on four steps and passed
-    // here, with no marketing station anywhere (backlog e9bb77b3).
-    let stations = platform_stations()?;
+    // here, with no marketing station anywhere (backlog e9bb77b3). The
+    // roster is the platform's and this tenant's own (15d97715); a
+    // stations file that does not stand is refused by its own row, and
+    // an owner it would have declared is not refused a second time here.
+    let gate = |s: &boss_jobs::registry::WorkflowSpec| match &roster {
+        Some(rows) => boss_jobs::workflow_lint::gate_active_at(s, rows),
+        None => boss_jobs::workflow_lint::gate_active(s),
+    };
     let refused: Vec<String> = specs
         .iter()
-        .filter_map(|s| boss_jobs::workflow_lint::gate_active_at(s, &stations).err())
+        .filter_map(|s| gate(s).err())
         .flatten()
         .map(|e| e.to_string())
         .collect();
@@ -1177,6 +1244,20 @@ fn parse_departments(path: &Path, _: &Ctx) -> Result<String, String> {
     })
 }
 
+fn parse_stations(_: &Path, ctx: &Ctx) -> Result<String, String> {
+    let rows = ctx.stations.as_ref().map_err(Clone::clone)?;
+    Ok(match rows.len() {
+        0 => "0 stations".to_string(),
+        n => format!(
+            "{n} stations: {}",
+            rows.iter()
+                .map(|s| format!("{} ({})", s.name, s.id.as_deref().unwrap_or("no id")))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    })
+}
+
 fn parse_agents(path: &Path, _: &Ctx) -> Result<String, String> {
     let rows = boss_jobs::agents::load_agents_toml(path)?;
     refuse_if_stray(&read(path)?, "agent", rows.len())?;
@@ -1347,9 +1428,8 @@ pub struct Report {
 }
 
 impl Report {
-    /// Exit 0: nothing MISSING or INVALID. UNKNOWN files do not fail a
-    /// check — they are reported so an extension is visible, not
-    /// refused before the contract has a row for it.
+    /// Exit 0: nothing MISSING or INVALID. UNKNOWN, a file at the root
+    /// the contract does not name, is reported and does not fail a check.
     pub fn passed(&self) -> bool {
         !self
             .rows
@@ -1507,6 +1587,7 @@ pub fn check(dir: &Path) -> Report {
             boss_jobs::credentials::load_credentials_toml,
             |c| c.id,
         ),
+        stations: tenant_stations(&dir.join("seeds/stations.toml")),
         tenant_id,
     };
     let mut rows = Vec::new();
@@ -1536,9 +1617,17 @@ pub fn check(dir: &Path) -> Report {
             None => {}
         }
     }
-    // UNKNOWN: every regular file under seeds/, and every *.toml /
-    // *.json at the root, that no entry names. Prose (README, DOMAIN)
-    // and other directories (a tenant engine's data/) are not judged.
+    // The public site, which no CONTRACT entry names because its files
+    // are the tenant's own (tenant_site.rs, design 8b43be21 row A5).
+    rows.extend(crate::tenant_site::rows(dir));
+    // Not named: every regular file under seeds/, which is INVALID, and
+    // every *.toml / *.json at the root, which is UNKNOWN. A seed file
+    // is refused because the converge stages every one of them
+    // (cluster-deploy-lib.sh `tenant_stage`) and publish sends only the
+    // named ones: its rows were declared and go nowhere, and until
+    // 15d97715 the check passed it. A root file never stages. Prose
+    // (README, DOMAIN) and other directories (a tenant engine's data/)
+    // are not judged.
     let mut candidates: Vec<String> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(dir.join("seeds")) {
         candidates.extend(rd.filter_map(|e| e.ok()).filter_map(|e| {
@@ -1560,10 +1649,24 @@ pub fn check(dir: &Path) -> Report {
         candidates
             .into_iter()
             .filter(|c| !named.contains(c))
-            .map(|c| Row {
-                path: c,
-                status: Status::Unknown,
-                detail: "not named by the contract (docs/tenant-contract.md)".to_string(),
+            .map(|path| {
+                let (status, detail) = if path.starts_with("seeds/") {
+                    (
+                        Status::Invalid,
+                        "not named by the contract (docs/tenant-contract.md), so nothing \
+                         publishes it: name the file as the contract does, or remove it",
+                    )
+                } else {
+                    (
+                        Status::Unknown,
+                        "not named by the contract (docs/tenant-contract.md)",
+                    )
+                };
+                Row {
+                    path,
+                    status,
+                    detail: detail.to_string(),
+                }
             }),
     );
     Report { rows }
@@ -1775,6 +1878,7 @@ edit_level = \"data\"\n\
 # wants; a public demo lists the reads its landing page makes, from\n\
 # the three the gateway can offer (docs/tenant-contract.md, the\n\
 # tenant.toml row). A path outside them refuses the gateway's boot.\n\
+# Grant the role `public-window` what it may read there (policy_rules.toml).\n\
 [gateway]\n\
 # public_reads = [\"/api/workflows\", \"/api/jobs/live\", \"/api/events/public-tail\"]\n",
         display = s.display_name,
@@ -1884,6 +1988,31 @@ code = \"executive\"\n\
 display_name = \"Executive\"\n\
 function = \"governance\"\n\
 sort_order = 10\n",
+        display = s.display_name,
+    )
+}
+
+fn scaffold_stations(s: &Scaffold) -> String {
+    format!(
+        "# {display} — the stations this company works at.\n\
+#\n\
+# One [[station]] per place work stands: a department, or a team inside\n\
+# one. Published by `boss tenant publish` through the station door, a row\n\
+# the instance has never held and no other, before the Workflows that\n\
+# name one as `owner`. `id` never changes: it is what `parent` and an\n\
+# owner name. A tenant declares no capacity: allocation, borrow_limit,\n\
+# capacity, bays, feed_limit, feeds, automaton and capability are\n\
+# refused, and a platform station's name is never taken. An empty file\n\
+# is valid.\n\
+#\n\
+# [[station]]\n\
+# name = \"workshop\"\n\
+# title = \"Workshop: where the work is made\"\n\
+# kind = \"group\"\n\
+# id = \"<a new uuid>\"\n\
+# parent = \"<the id of the station it stands in>\"\n\
+# mode = \"standing\"\n\
+# predicate = {{ tags_any = [\"station:workshop\"] }}\n",
         display = s.display_name,
     )
 }
@@ -3878,10 +4007,10 @@ terminal = { outcome = "sponsored" }
     /// A station audience names a station that exists (backlog e9bb77b3).
     /// Tenant run ad88fe8f's draft declared `{ station = "marketing" }` on
     /// four steps and this check said PASS, though no marketing station
-    /// exists anywhere: published, those steps would sit in no queue. A
-    /// tenant declares no stations file, so the roster is the platform's
-    /// own bundle, compiled in. The refusal names the step and the
-    /// station; a station the bundle declares passes.
+    /// exists anywhere: published, those steps would sit in no queue. The
+    /// roster is the platform's own bundle, compiled in, and the tenant's
+    /// stations file when it has one (15d97715). The refusal names the
+    /// step and the station; a station the bundle declares passes.
     #[test]
     fn a_station_audience_naming_no_station_is_invalid_naming_the_step_and_the_station() {
         let dir = scratch_dir("boss-cli-tenant-check-station-audience-missing");
@@ -3978,6 +4107,7 @@ terminal = { outcome = "sponsored" }
     /// the contract no longer names `seeds/demo_agents.toml`, so a
     /// bundle that still ships one is told the file is read by nothing
     /// rather than judged OK by a loader for a service no pod starts.
+    /// Since 15d97715 it is REFUSED, not reported (the test below).
     #[test]
     fn a_demo_roster_is_no_longer_part_of_the_contract() {
         let dir = scratch_dir("boss-cli-tenant-check-retired-demo-roster");
@@ -3985,7 +4115,115 @@ terminal = { outcome = "sponsored" }
         put(&dir, "seeds/demo_agents.toml", "[[agent]]\nid = \"a\"\n");
         let r = check(&dir);
         let row = status_of(&r, "seeds/demo_agents.toml").unwrap();
-        assert_eq!(row.status, Status::Unknown, "{row:?}");
+        assert_eq!(row.status, Status::Invalid, "{row:?}");
+    }
+
+    /// A seed file nothing publishes fails the check (backlog 15d97715).
+    /// On 2026-11-30 a tenant wrote `seeds/stations.toml`, this check
+    /// answered `1 unknown - PASS`, and publish wrote nothing from it:
+    /// no evidence read as a pass. INVALID rather than a new failing
+    /// word, because the converge names the first INVALID or MISSING row
+    /// and reads a failure with neither as "not checked"
+    /// (infra/forge/cluster-deploy-lib.sh `tenant_check`). A file at the
+    /// ROOT that nothing reads is still only reported: the converge
+    /// stages none of them (the same function's contract).
+    #[test]
+    fn a_seed_file_the_contract_does_not_name_fails_the_check() {
+        let dir = scratch_dir("boss-cli-tenant-check-unknown-seed").join("acme");
+        init("acme", Some(&dir)).unwrap();
+        put(&dir, "notes.toml", "a = 1\n");
+        let r = check(&dir);
+        assert!(r.passed(), "{}", r.render(&dir));
+        assert_eq!(status_of(&r, "notes.toml").unwrap().status, Status::Unknown);
+
+        put(&dir, "seeds/teams.toml", "[[team]]\nname = \"a\"\n");
+        let r = check(&dir);
+        let row = status_of(&r, "seeds/teams.toml").unwrap();
+        assert_eq!(row.status, Status::Invalid, "{row:?}");
+        assert!(row.detail.contains("docs/tenant-contract.md"), "{row:?}");
+        assert!(!r.passed());
+        assert!(
+            passing_receipt(&r.render(&dir)).is_err(),
+            "{}",
+            r.render(&dir)
+        );
+    }
+
+    const MARKETING: &str = "11111111-1111-4111-8111-111111111111";
+    const STUDIO: &str = "22222222-2222-4222-8222-222222222222";
+
+    /// Two tenant stations, the second standing in the first and the
+    /// first under the platform's root.
+    fn two_stations() -> String {
+        let root = platform_stations()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id.is_some() && s.parent.is_none())
+            .and_then(|s| s.id)
+            .expect("the bundle has a root");
+        format!(
+            "[[station]]\nname = \"marketing\"\ntitle = \"Marketing\"\nkind = \"group\"\n\
+             id = \"{MARKETING}\"\nparent = \"{root}\"\nmode = \"standing\"\n\
+             predicate = {{ tags_any = [\"station:marketing\"] }}\n\n\
+             [[station]]\nname = \"design-studio\"\ntitle = \"Design Studio\"\n\
+             kind = \"group\"\nid = \"{STUDIO}\"\nparent = \"{MARKETING}\"\n\
+             mode = \"standing\"\npredicate = {{ tags_any = [\"station:design-studio\"] }}\n"
+        )
+    }
+
+    /// A tenant declares its stations (backlog 15d97715), and a workflow
+    /// owned by one, or with a step for one, is judged against them and
+    /// the platform's together. The protocol that could not check was
+    /// owned by a station declared only at the live door.
+    #[test]
+    fn a_tenant_station_owns_a_tenant_workflow() {
+        let dir = scratch_dir("boss-cli-tenant-check-own-stations");
+        put(&dir, "tenant.toml", "[meta]\ntenant_id = \"t\"\n");
+        put(
+            &dir,
+            "seeds/workflows.toml",
+            &station_audience_workflow("marketing", &format!("owner = \"{STUDIO}\"")),
+        );
+        assert_eq!(
+            status_of(&check(&dir), "seeds/workflows.toml")
+                .unwrap()
+                .status,
+            Status::Invalid,
+            "control: with no stations file the owner is refused"
+        );
+        put(&dir, "seeds/stations.toml", &two_stations());
+        let r = check(&dir);
+        assert!(r.passed(), "{}", r.render(&dir));
+        let row = status_of(&r, "seeds/stations.toml").unwrap();
+        assert_eq!(row.status, Status::Ok, "{row:?}");
+        assert!(row.detail.contains("2 stations"), "{row:?}");
+    }
+
+    /// A stations file that does not stand is refused by its own row, and
+    /// the workflow it would own is not refused a second time for it.
+    #[test]
+    fn a_refused_stations_file_is_the_one_refusal() {
+        let dir = scratch_dir("boss-cli-tenant-check-bad-stations");
+        put(&dir, "tenant.toml", "[meta]\ntenant_id = \"t\"\n");
+        put(
+            &dir,
+            "seeds/workflows.toml",
+            &station_audience_workflow("marketing", &format!("owner = \"{STUDIO}\"")),
+        );
+        put(
+            &dir,
+            "seeds/stations.toml",
+            &format!("{}allocation = {{ \"host:w-1\" = 2 }}\n", two_stations()),
+        );
+        let r = check(&dir);
+        let row = status_of(&r, "seeds/stations.toml").unwrap();
+        assert_eq!(row.status, Status::Invalid, "{row:?}");
+        assert!(row.detail.contains("allocation"), "{row:?}");
+        assert!(row.detail.contains("design-studio"), "{row:?}");
+        assert_eq!(
+            status_of(&r, "seeds/workflows.toml").unwrap().status,
+            Status::Ok
+        );
     }
 
     /// CLAUDE.md §9a: the doc's table and the code's contract are one

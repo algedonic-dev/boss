@@ -24,6 +24,6 @@ printf '%s' "$input" | jq -e -c -s "$LONGHORN_LEDGER_JQ"'
         | (lh_expansion($required; $opct; $mpct)) as $why
         | if $why != [] then error($why | join("; ")) else . end
         | {node:$node, uuid:$uuid, name:.name, max:.max, reserved:.reserved,
-           scheduled:.scheduled, count:($g | length), required_bytes:$required,
+           scheduled:.scheduled, available:.available, count:($g | length), required_bytes:$required,
            provisioned_limit:(lh_limit($opct)), scheduled_after:(.scheduled+$required),
            minimal_available:(lh_floor($mpct))} ] | sort_by([.node,.uuid])'

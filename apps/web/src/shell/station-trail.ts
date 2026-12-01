@@ -32,9 +32,9 @@
 // Pure functions of a route and the tree, pinned in station-trail.test.ts;
 // StationTrail.svelte and AppShell.svelte own the strokes.
 
-import type { Route } from '../router';
+import { notFoundStation, type Route } from '../router';
 import { ROUTE_CATALOG, type NavItem } from './nav-catalog';
-import type { StationAddresses, StationAt } from './page-address';
+import { stationLabel, type StationAddresses, type StationAt } from './page-address';
 import { sectionForRoute } from './sections';
 
 /** What a page views: the person's own station (Home), a station of the
@@ -70,15 +70,14 @@ export function viewedBy(route: Route, at: StationAddresses): Viewing {
     const s = at.kind === 'ready' ? at.stations.find((x) => x.prefix === `/${route.code}`) : undefined;
     return s === undefined ? { kind: 'root' } : { kind: 'station', id: s.id };
   }
+  // An unmatched path stands where its one back link leads (design
+  // ee3a3a2f Q4): at the station it was under, when there is one.
+  if (route.kind === 'notFound') {
+    const s = notFoundStation(route.path, route.department, at);
+    return s === null ? { kind: 'root' } : { kind: 'station', id: s.id };
+  }
   const entry = (ROUTE_CATALOG as Record<string, NavItem | undefined>)[sectionForRoute(route)];
   return entry?.host !== undefined ? { kind: 'station', id: entry.host } : { kind: 'root' };
-}
-
-/** A station's short name for a bar: its title's own name (the words
- *  before the dash, "Engineering — makes the change"), else its name. */
-export function stationLabel(s: Readonly<{ name: string; title: string }>): string {
-  const head = s.title.split(' — ')[0]?.trim() ?? '';
-  return head === '' ? s.name : head;
 }
 
 /** One segment of the trail. */

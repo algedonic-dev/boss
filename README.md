@@ -18,9 +18,9 @@ it — and keep a record that proves what happened.
 > that proves the shape, not a stable product:
 > APIs, schemas, and registry contracts will move before the first
 > non-preliminary tag. Expect rough edges — half-built surfaces,
-> wired-but-unsurfaced code, intentional `TODO`s
-> ([`TODO.md`](TODO.md) is the roadmap). Resonates or doesn't?
-> Open an issue.
+> wired-but-unsurfaced code, intentional `TODO`s. Open work is
+> tracked in BOSS itself, on an instance that is not public
+> ([`TODO.md`](TODO.md)). Resonates or doesn't? Open an issue.
 >
 > **Agent-authored.** Every line of syntax — Rust, TypeScript,
 > Svelte, SQL, prose — is written by coding agents under a human
@@ -146,9 +146,12 @@ the brewery demo still runs its jobs without stations of its own,
 so the example above is the model's reading of it, not yet its
 configuration. BOSS's first model named four primitives —
 Subjects, Jobs, Steps and Events — and the source still uses those
-names in many places: a *Workflow* is a protocol, the *event log*
+names in many places: a *Workflow* is a protocol as it is stored, a
+*StepType* is a kind of step a protocol may use, the *event log*
 (`audit_log`) is the audit record, and a *Subject* is the thing a
-job is about (an account, an asset, an employee).
+job is about (an account, an asset, an employee). The taxonomy's
+[Where today's nouns sit](docs/design/factory-taxonomy-v2.md#where-todays-nouns-sit)
+places each one.
 
 ## Why
 
@@ -244,11 +247,16 @@ by the local install on `:4443`):
 
 | If you want to see … | Open |
 |---|---|
-| The home dashboard with live system activity | <http://localhost:4443/> |
-| A Job from the brewery flow with its step graph | <http://localhost:4443/ux/jobs/> (click any open Job) |
-| The full event log streaming as the sim ticks | <http://localhost:4443/it/operate/audit> |
-| The company as a tree of stations, work moving through it | <http://localhost:4443/it/tree> |
-| A workflow's anatomy (Workflow authoring surface) | <http://localhost:4443/it/registry> |
+| The root station, the top of the tree | <http://localhost:4443/> |
+| The audit record as the sim writes it | <http://localhost:4443/operations/audit> |
+| A job from the brewery with its step graph | the same page: open a `jobs.` row and follow its packet link |
+| The stations as a tree, work moving through them | <http://localhost:4443/tree> |
+| A protocol's anatomy (the Workflow registry) | <http://localhost:4443/engineering/registry> |
+
+The tree those pages draw is the one BOSS ships in
+[`infra/platform/stations/`](infra/platform/stations/) — the station
+tree of the company that builds BOSS. The brewery declares no
+stations of its own yet.
 
 The install lands on `:4443` behind local-auth: log in as the
 bootstrap-admin for write access, or use the **Browse as a
@@ -263,13 +271,13 @@ stack.
 | See it in a browser | [Quick start](#quick-start) below — `docker compose up` |
 | Understand the coordination model | [docs/design/factory-taxonomy-v2.md](docs/design/factory-taxonomy-v2.md) — the eight primitives and their rules; [docs/design/station-tree.md](docs/design/station-tree.md) — a worked station tree |
 | Understand the architecture | [docs/architecture-diagram.md](docs/architecture-diagram.md) — four diagrams, conceptual to concrete |
-| Read the BOSS core domain | [CLAUDE.md §Primitives + §Supporting concepts](CLAUDE.md#primitives) |
+| Read how the code stores the model | [CLAUDE.md §Primitives + §Supporting concepts](CLAUDE.md#primitives) |
 | See the public demo tenant | [examples/brewery/DOMAIN.md](examples/brewery/DOMAIN.md) — Algedonic Ales |
 | Read the design pattern docs | [docs/design/](docs/design/) — load-bearing patterns referenced from CLAUDE.md and the decision record |
 | Run BOSS locally | [Quick start](#quick-start) below |
 | Set up a toolchain to work on BOSS itself | [docs/runbooks/dev-environment-bootstrap.md](docs/runbooks/dev-environment-bootstrap.md) |
 | Operate a deployed BOSS | [docs/runbooks/operator.md](docs/runbooks/operator.md), [`boss` CLI](crates/orchestrators/boss-cli/README.md) |
-| Track open work | [TODO.md](TODO.md) |
+| Raise a bug or an idea | [CONTRIBUTING.md](CONTRIBUTING.md); [TODO.md](TODO.md) says why open work is not listed here |
 | Read the decision record | [docs/architecture-decisions.md](docs/architecture-decisions.md) |
 
 ## What's in the box
@@ -288,7 +296,8 @@ The workspace splits into four tiers (see CLAUDE.md):
   surface. A non-company tenant (a research lab, a robot fleet)
   can deploy without these.
 - **Orchestrators** — `crates/orchestrators/`. Binaries that fan out across both tiers:
-  `boss-rebuild`, `boss-cli`, `boss-sim`, `boss-ml-api`, `boss-simulator`.
+  `boss-rebuild`, `boss-cli`, `boss-sim`, `boss-ml-api`, `boss-simulator`,
+  `boss-dispatcher-handlers`, `boss-events-api`.
 - **Tenants** — `crates/tenants/`.
   - **Algedonic Ales** (`boss-brewery-engine`) — the public OSS
     demo tenant. Data-first seeds at `examples/brewery/` (TOML +
@@ -322,6 +331,14 @@ cp .env.example .env
 docker compose up
 ```
 
+> **As of 2026-12-01 the image does not build as written outside the
+> maintainers' network.** The line of
+> `infra/oss-quickstart/Dockerfile` that copies in `kubectl` names a
+> registry only they can reach, so the build stops there. The image it
+> names is a mirror of the public `alpine/k8s:1.33.3`. The fix is open
+> work (backlog `747797ac`); the quickstart README dates the compose
+> path's last end-to-end run.
+
 Open `http://localhost:4443` and log in with the bootstrap-admin
 email you set. The install seeds the brewery tenant through the
 public API and starts the live sim, which builds the demo from an
@@ -338,13 +355,14 @@ from your own tree all live in the one install runbook:
 > asserts a clean rebuild + conservation/integrity.
 
 > ⚠  **Not production-ready.** The quickstart runs the whole
-> platform on one machine behind file-backed local-auth — no
-> SSO, no MFA, no account lockout, no rate limiting, no
-> edge-tier hardening (see the quickstart README's
-> Authentication section). An integrated IAM (Authelia or any
-> OIDC IDP via forward-auth) and a hardened
-> production-infrastructure template are queued under
-> "Post-release" in [`TODO.md`](TODO.md).
+> platform on one machine behind file-backed local-auth: no second
+> factor at sign-in, no account lockout, no edge-tier hardening. The
+> gateway can also sign people in through an external OIDC identity
+> provider; the quickstart leaves that off, and the
+> [quickstart README's Authentication section](infra/oss-quickstart/README.md#authentication)
+> names the settings that turn it on. Forward-auth (identity in
+> headers from a fronting proxy) is not supported, and the repository
+> carries no hardened production template.
 
 ## Production posture
 
@@ -363,15 +381,12 @@ The operator runbook is at
 decisions behind the cluster's topology are in
 [`docs/architecture-decisions.md`](docs/architecture-decisions.md)
 §Deployment, the forge, and the cluster.
-Cloud-provider provisioning recipes (Azure, GCP, AWS,
-Cloudflare, Hetzner) are queued post-release under
-`infra/blueprints/<provider>/` per the TODO entry.
+The repository carries no cloud-provider provisioning recipes.
 
 Multi-VM topologies (warm-standby Postgres replication,
 active/active data planes, edge load balancers) are deliberately
 out of scope for v1 — they get reconsidered when a real tenant's
-SLAs force the conversation. The post-release **Production
-Infrastructure Template** TODO entry is where that work lands.
+SLAs force the conversation.
 
 ## Building & quality
 
@@ -384,9 +399,9 @@ The summary:
 
 | Layer | Mechanism | Where it runs |
 |---|---|---|
-| Static checks | `cargo clippy --workspace --all-features --all-targets -- -D warnings`, `cargo fmt --check`, `bun run typecheck` (svelte-check, strict TS) | CI on every push + PR |
-| Unit + integration tests | ~1,640 Rust `#[test]` cases across the workspace + Svelte component tests; `cargo test --all-features` | CI + local |
-| Lints beyond the type system | `infra/lint/seed-bypass-smell.sh` rejects seed scripts that bypass the Workflow path; `cargo clippy` lint set is the strict superset | CI |
+| Static checks | `cargo clippy --workspace --all-features --all-targets -- -D warnings`, `cargo fmt --check`, `bun run typecheck` (svelte-check, strict TS) | the gate + local |
+| Unit + integration tests | the Rust tests across the workspace (`cargo test --all-features`) + the web suites | the gate + local |
+| Lints beyond the type system | the scripts under `infra/lint/`; one of them, `seed-bypass-smell.sh`, rejects seed scripts that bypass the Workflow path | the gate's pre-flight |
 | Audit-log integrity | `boss-audit-integrity-check` verifies the per-row hash chain on `audit_log` and the `REVOKE UPDATE, DELETE, TRUNCATE` schema-level append-only enforcement | cluster CronJob (daily) in prod |
 | Conservation invariants | `infra/lint/conservation-invariants.sh` proves the five-property correctness protocol — provenance, conservation, closure, idempotence, determinism — across every projection vs. the `audit_log` it derives from | cluster CronJob in prod, on-demand locally |
 | Replay rebuild | `boss-rebuild-all` reconstructs every projection from `audit_log` alone; `infra/postgres/validate-brewery-sim.sh` runs a sim-year and asserts 0 net drift across every rebuilder | on-demand (maintainers, before a release cut) |
@@ -399,21 +414,24 @@ cadence-silence sweep alarms when one stops arriving. A red signal
 anywhere is an incident, not a flaky test to retry.
 
 ```sh
-# Workspace build (15–20 min cold, ~30 s warm).
+# Workspace build.
 cargo build --release --workspace
 
-# Full test sweep — ~1,640 Rust tests + the bun web suite (~3 min cold).
+# Full test sweep — the Rust tests and the web unit suite. The Rust
+# integration tests need a Postgres; see the dev-environment runbook.
 cargo test --all-features
-( cd apps/web && bun run typecheck && bun test )
+( cd apps/web && bun run typecheck && bun run test:unit )
 
 # Run the in-tree integrity checks against a local Postgres.
 infra/lint/conservation-invariants.sh
 ```
 
-CI configuration: [`.forgejo/workflows/ci.yml`](.forgejo/workflows/ci.yml),
-which runs on the internal forge and invokes the one gate definition,
-[`infra/gate.sh`](infra/gate.sh). The public GitHub mirror runs the same
-script, full mode, on every publish PR
+The checks have one definition, [`infra/gate.sh`](infra/gate.sh): a
+cluster gate runs it on every change, and a train of changes merges
+only on a green for its own assembled tree. The internal forge's own workflow
+([`.forgejo/workflows/ci.yml`](.forgejo/workflows/ci.yml)) adds the
+image and host checks on the train's pull request. The public GitHub
+mirror runs the same script, full mode, on every publish PR
 ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)), beside the
 CodeQL and Scorecard security scans — so its green check means the tree
 passed the gate, not only that static analysis found nothing. It gates

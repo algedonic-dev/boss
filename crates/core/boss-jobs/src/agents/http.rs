@@ -912,7 +912,8 @@ async fn publish(
     // the request signed with rides as `_actor` (and is named again
     // as `declared_by` on each inserted row's fact), the stamp is
     // wall-clock, and the source is `jobs` — this service is the one
-    // recording. A trusted sibling with no identity is the platform.
+    // recording. An operator-tier caller whose id names nobody is the
+    // platform.
     let actor = user
         .ambient_actor()
         .unwrap_or_else(|| boss_core::actor::ActorId::Automation("platform".into()));

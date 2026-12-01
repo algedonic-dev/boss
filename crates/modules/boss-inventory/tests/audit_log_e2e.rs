@@ -24,6 +24,7 @@ async fn create_vendor_lands_in_audit_log() {
         clients: None,
         classes_client: None,
         clock: Arc::new(boss_clock_client::WallClockClient),
+        policy: Arc::new(boss_policy_client::PermissivePolicyClient),
     };
     let app_router = router(state);
 
@@ -39,6 +40,7 @@ async fn create_vendor_lands_in_audit_log() {
     });
     TestRequest::post("/api/inventory/vendors")
         .json(&body)
+        .as_user("emp-buyer-pin", "platform-admin")
         .send(&app_router)
         .await
         .assert_status(StatusCode::CREATED);

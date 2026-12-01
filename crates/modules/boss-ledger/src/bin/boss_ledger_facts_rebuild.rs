@@ -69,6 +69,7 @@ async fn main() -> Result<()> {
         events_scanned = report.events_scanned,
         facts_written = report.facts_written,
         events_skipped_missing_field = report.events_skipped_missing_field,
+        events_skipped_bad_value = report.events_skipped_bad_value,
         supersedes_applied = report.supersedes_applied,
         "rebuild_facts complete"
     );
@@ -80,6 +81,16 @@ async fn main() -> Result<()> {
         tracing::warn!(
             count = report.events_skipped_missing_field,
             "some audit_log events skipped — payload missing a projection-required field"
+        );
+    }
+
+    if report.events_skipped_bad_value > 0 {
+        // Each one is named above by the rebuild. Not a failed rebuild:
+        // the event cannot change, so failing here would fail for good.
+        // The deep replay check is what stays red for it.
+        tracing::error!(
+            count = report.events_skipped_bad_value,
+            "some audit_log events owe a fact and hold a value no rule can read (e46bd3e4)"
         );
     }
 

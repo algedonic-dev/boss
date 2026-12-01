@@ -35,7 +35,7 @@ pub struct AgreementsState {
     /// Authoritative clock — every emit stamps from here so sim
     /// mode produces sim-dated audit_log rows.
     pub clock: Arc<dyn boss_clock_client::ClockClient>,
-    /// The policy client the upsert asks. Required, like the invoice
+    /// The policy client the list and the upsert ask. Required, like the invoice
     /// surface's: until backlog d2bea664 (2026-09-27) this router took
     /// no client and the POST asked nothing, so any caller reaching
     /// the port could write any account's agreement.
@@ -101,8 +101,14 @@ const MAX_LIMIT: i64 = 5_000;
 
 async fn list_agreements(
     State(state): State<AgreementsState>,
+    CurrentUser(user): CurrentUser,
     Query(params): Query<ListAgreementsQuery>,
 ) -> Response {
+    // Policy before the query (backlog cda177ef, 2026-11-30): until then
+    // this list answered any caller every account's contract value.
+    if let Err(refused) = require_on(state.policy.as_ref(), &user, controls::READ_AGREEMENT).await {
+        return refused;
+    }
     let limit = params.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let rows: Result<Vec<ServiceAgreement>, _> = sqlx::query_as(
         "SELECT id, account_id, type AS agreement_type, status, start_date, end_date, \

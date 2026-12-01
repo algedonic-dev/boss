@@ -28,8 +28,8 @@ async fn seed_vendor_and_employee(db: &TestDb) {
     .await
     .unwrap();
 
-    // employees row — required FK target for interactions.actor_id +
-    // account_team.employee_id + contracts.signed_by_employee_id. Procurement
+    // employees row — required FK target for account_team.employee_id +
+    // contracts.signed_by_employee_id. Procurement
     // folks live under the `finance` department (per workflows seeding);
     // the employees.department CHECK doesn't list 'procurement'.
     sqlx::query(
@@ -53,10 +53,12 @@ async fn contact_upsert_and_list_round_trip() {
         publisher: None,
         pool: db.pool.clone(),
         clock: std::sync::Arc::new(boss_clock_client::WallClockClient),
+        policy: std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     });
 
     // Create primary contact.
     let resp = TestRequest::post("/api/inventory/vendors/vnd-1/contacts")
+        .as_user("emp-001", "parts-buyer")
         .json(&json!({
             "id": "vc-1",
             "vendor_id": "vnd-1",
@@ -77,6 +79,7 @@ async fn contact_upsert_and_list_round_trip() {
         publisher: None,
         pool: db.pool.clone(),
         clock: std::sync::Arc::new(boss_clock_client::WallClockClient),
+        policy: std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     });
     let resp = TestRequest::get("/api/inventory/vendors/vnd-1/contacts")
         .send(&app)
@@ -94,8 +97,10 @@ async fn contact_upsert_and_list_round_trip() {
         publisher: None,
         pool: db.pool.clone(),
         clock: std::sync::Arc::new(boss_clock_client::WallClockClient),
+        policy: std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     });
     let resp = TestRequest::post("/api/inventory/vendors/vnd-1/contacts")
+        .as_user("emp-001", "parts-buyer")
         .json(&json!({
             "id": "vc-1",
             "vendor_id": "vnd-1",
@@ -122,9 +127,11 @@ async fn only_one_primary_contact_per_vendor() {
         publisher: None,
         pool: db.pool.clone(),
         clock: std::sync::Arc::new(boss_clock_client::WallClockClient),
+        policy: std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     });
 
     let first = TestRequest::post("/api/inventory/vendors/vnd-1/contacts")
+        .as_user("emp-001", "parts-buyer")
         .json(&json!({
             "id": "vc-1", "vendor_id": "vnd-1", "name": "A", "role": "sales-rep",
             "email": "a@x.test", "is_primary": true
@@ -137,8 +144,10 @@ async fn only_one_primary_contact_per_vendor() {
         publisher: None,
         pool: db.pool.clone(),
         clock: std::sync::Arc::new(boss_clock_client::WallClockClient),
+        policy: std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     });
     let second = TestRequest::post("/api/inventory/vendors/vnd-1/contacts")
+        .as_user("emp-001", "parts-buyer")
         .json(&json!({
             "id": "vc-2", "vendor_id": "vnd-1", "name": "B", "role": "sales-rep",
             "email": "b@x.test", "is_primary": true
@@ -158,12 +167,13 @@ async fn interaction_insert_list_and_soft_delete() {
         publisher: None,
         pool: db.pool.clone(),
         clock: std::sync::Arc::new(boss_clock_client::WallClockClient),
+        policy: std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     });
     let resp = TestRequest::post("/api/inventory/vendors/vnd-1/interactions")
+        .as_user("emp-001", "parts-buyer")
         .json(&json!({
             "id": "vi-1",
             "vendor_id": "vnd-1",
-            "actor_id": "emp-001",
             "kind": "call",
             "body": "Confirmed Q2 pricing; sales rep to send revised rate card by Friday.",
             "commitments": [
@@ -179,6 +189,7 @@ async fn interaction_insert_list_and_soft_delete() {
         publisher: None,
         pool: db.pool.clone(),
         clock: std::sync::Arc::new(boss_clock_client::WallClockClient),
+        policy: std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     });
     let resp = TestRequest::get("/api/inventory/vendors/vnd-1/interactions")
         .send(&app)
@@ -194,9 +205,10 @@ async fn interaction_insert_list_and_soft_delete() {
         publisher: None,
         pool: db.pool.clone(),
         clock: std::sync::Arc::new(boss_clock_client::WallClockClient),
+        policy: std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     });
     let resp = TestRequest::delete("/api/inventory/vendors/vnd-1/interactions/vi-1")
-        .json(&json!({"deleted_by": "emp-001"}))
+        .as_user("emp-001", "parts-buyer")
         .send(&app)
         .await;
     resp.assert_status(StatusCode::NO_CONTENT);
@@ -206,6 +218,7 @@ async fn interaction_insert_list_and_soft_delete() {
         publisher: None,
         pool: db.pool.clone(),
         clock: std::sync::Arc::new(boss_clock_client::WallClockClient),
+        policy: std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     });
     let resp = TestRequest::get("/api/inventory/vendors/vnd-1/interactions")
         .send(&app)
@@ -224,8 +237,10 @@ async fn account_team_unique_per_role() {
         publisher: None,
         pool: db.pool.clone(),
         clock: std::sync::Arc::new(boss_clock_client::WallClockClient),
+        policy: std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     });
     let resp = TestRequest::post("/api/inventory/vendors/vnd-1/account-team")
+        .as_user("emp-001", "parts-buyer")
         .json(&json!({
             "id": "vat-1", "vendor_id": "vnd-1", "employee_id": "emp-001",
             "role": "primary"
@@ -240,8 +255,10 @@ async fn account_team_unique_per_role() {
         publisher: None,
         pool: db.pool.clone(),
         clock: std::sync::Arc::new(boss_clock_client::WallClockClient),
+        policy: std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     });
     let resp = TestRequest::post("/api/inventory/vendors/vnd-1/account-team")
+        .as_user("emp-001", "parts-buyer")
         .json(&json!({
             "id": "vat-2", "vendor_id": "vnd-1", "employee_id": "emp-001",
             "role": "primary", "notes": "hand-off from original"
@@ -254,6 +271,7 @@ async fn account_team_unique_per_role() {
         publisher: None,
         pool: db.pool.clone(),
         clock: std::sync::Arc::new(boss_clock_client::WallClockClient),
+        policy: std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     });
     let resp = TestRequest::get("/api/inventory/vendors/vnd-1/account-team")
         .send(&app)
@@ -275,8 +293,10 @@ async fn contract_upsert_with_nested_terms() {
         publisher: None,
         pool: db.pool.clone(),
         clock: std::sync::Arc::new(boss_clock_client::WallClockClient),
+        policy: std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     });
     let resp = TestRequest::post("/api/inventory/vendors/vnd-1/contracts")
+        .as_user("emp-001", "parts-buyer")
         .json(&json!({
             "id": "vct-1",
             "vendor_id": "vnd-1",
@@ -303,6 +323,7 @@ async fn contract_upsert_with_nested_terms() {
         publisher: None,
         pool: db.pool.clone(),
         clock: std::sync::Arc::new(boss_clock_client::WallClockClient),
+        policy: std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     });
     let resp = TestRequest::get("/api/inventory/vendors/vnd-1/contracts?status=active")
         .send(&app)
@@ -323,8 +344,10 @@ async fn path_vs_body_vendor_id_mismatch_is_400() {
         publisher: None,
         pool: db.pool.clone(),
         clock: std::sync::Arc::new(boss_clock_client::WallClockClient),
+        policy: std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     });
     let resp = TestRequest::post("/api/inventory/vendors/vnd-1/contacts")
+        .as_user("emp-001", "parts-buyer")
         .json(&json!({
             "id": "vc-9", "vendor_id": "vnd-OTHER", "name": "X",
             "role": "sales-rep", "email": "x@x.test"

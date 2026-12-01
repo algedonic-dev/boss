@@ -41,8 +41,9 @@
 #     to give is the stall this file exists to end;
 #   - a turn that exits non-zero, or whose CLI says it hit a rate or
 #     capacity limit, is a FAILED turn: the loop writes a restart note on
-#     the factory's open work-session and waits 2, 5, 10, 20 minutes,
-#     then 30 minutes every time after, and never gives up. A clean turn
+#     the factory's open work-session and waits until a reported reset
+#     it can read. Otherwise it waits 2, 5, 10, 20 minutes, then 30
+#     minutes every time after, and never gives up. A clean turn
 #     resets the ladder. The limit words are read only on a non-zero exit
 #     (the turn's last lines) or on the CLI's OWN error line (`ERROR: `
 #     or `Error: `, as codex prints one): a clean turn whose final
@@ -358,7 +359,7 @@ backoff=(120 300 600 1200 1800)
 # "Codex is currently experiencing high load."), matched case-blind on
 # a failed turn's LAST lines or on the CLI's own error line — never on a
 # clean turn's work, which may mention capacity or relay a restart note.
-limit_re='rate[ _-]?limit|usage[ _-]?limit|capacity[ _-]?(limit|unavailable)|at capacity|model capacity|overloaded|too many requests|quota exceeded|currently experiencing high load'
+limit_re='rate[ _-]?limit|usage[ _-]?limit|capacity[ _-]?(limit|unavailable)|at capacity|model capacity|overloaded|too many requests|quota exceeded|currently experiencing high load|\b(weekly|daily|session)[ _-]limit\b|\bhit your ([[:alpha:]]+[[:blank:]]+){0,4}limit\b'
 
 # A resume that failed on the ID, read only off the CLI's own error line:
 # "no rollout found for thread id" is codex-cli 0.159.3's measured words
@@ -496,7 +497,7 @@ end_session() {
 
 # The restart note: reason, exit code, wait, log. Best-effort.
 note_restart() {
-  local reason=$1 code=$2 wait=$3 sid stamp note_key
+  local reason=$1 code=$2 wait=$3 resets_at=${4:-} sid stamp note_key
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
   note_key=factory_restart_$stamp
   if ! sid=$(open_session) || [ -z "$sid" ]; then
@@ -505,9 +506,10 @@ note_restart() {
   fi
   jq -n --arg k "$note_key" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg by "$actor" \
     --arg reason "$reason" --argjson code "$code" --argjson wait "$wait" --arg log "$log" \
-    --arg cli "$cli" --arg seat "$seat_name" \
-    '{($k): {at: $at, by: ($by + " factory-loop"), seat: $seat, reason: $reason, exit_code: $code,
-      backoff_seconds: $wait, cli: $cli, log: $log}}' >"$note_body"
+    --arg cli "$cli" --arg seat "$seat_name" --arg resets_at "$resets_at" \
+    '{($k): ({at: $at, by: ($by + " factory-loop"), seat: $seat, reason: $reason, exit_code: $code,
+      backoff_seconds: $wait, cli: $cli, log: $log}
+      + (if $resets_at == "" then {} else {resets_at: $resets_at} end))}' >"$note_body"
   if boss-api PATCH "/api/jobs/$sid/metadata" "$note_body" >/dev/null 2>&1; then
     say "restart note $note_key written on work-session $sid"
   else
@@ -704,6 +706,47 @@ climb() {
   wait_s=${backoff[$i]}
   failures=$((failures + 1))
 }
+
+# Read a reset only from the limit lines that classified this failed
+# turn (4d092b09). Accept an explicit UTC timestamp or the provider's
+# UTC clock form, where the reset is the next occurrence unless the
+# previous one fell within the retry ladder's maximum wait.
+# Do not hand arbitrary CLI prose to date or let a bad date park the
+# seat past a weekly renewal. Ambiguous or missing times use the ladder.
+reported_limit_reset() (
+  local now=$1 line candidate result='' hour minute day clock_age
+  local absolute='(try again at|resets at)[[:blank:]]+([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)([[:blank:].]|$)'
+  local clock='resets[[:blank:]]+([0-9]{1,2})(:([0-9]{2}))?([ap]m)[[:blank:]]+\(UTC\)[[:blank:]]*$'
+  shopt -s nocasematch
+  while IFS= read -r line; do
+    [ "${#line}" -le 4096 ] || continue
+    if [[ $line =~ $absolute ]]; then
+      candidate=$(date -u -d "${BASH_REMATCH[2]}" +%s 2>/dev/null) || continue
+    elif [[ $line =~ $clock ]]; then
+      hour=$((10#${BASH_REMATCH[1]}))
+      minute=$((10#${BASH_REMATCH[3]:-0}))
+      (( hour >= 1 && hour <= 12 && minute < 60 )) || continue
+      if [[ ${BASH_REMATCH[4]} == pm ]]; then
+        hour=$((hour % 12 + 12))
+      else
+        hour=$((hour % 12))
+      fi
+      day=$((now - now % 86400))
+      candidate=$((day + hour * 3600 + minute * 60))
+      # A repeated clock report just after reset may still mean the old
+      # occurrence, including when it fell just before UTC midnight.
+      clock_age=$(((now - candidate + 86400) % 86400))
+      (( clock_age > backoff[-1] )) || continue
+      (( candidate > now )) || candidate=$((candidate + 86400))
+    else
+      continue
+    fi
+    (( candidate > now && candidate - now <= 7 * 86400 )) || continue
+    [[ -z $result || $result == "$candidate" ]] || return 1
+    result=$candidate
+  done
+  [ -n "$result" ] && printf '%s\n' "$result"
+)
 
 # The identity the pull signs as, resolved as `boss` resolves it
 # (crates/orchestrators/boss-cli/src/identity.rs, review f8cbaa0e
@@ -1026,9 +1069,11 @@ while :; do
   cli_errors=$(grep -E "$err_re" "$turn_out")
   last=$(tail -n 20 "$turn_out")
   reason=''
-  if grep -Eiq "$limit_re" <<<"$cli_errors"; then
+  limit_lines=''
+  reset_at=''
+  if limit_lines=$(grep -Ei "$limit_re" <<<"$cli_errors"); then
     reason='model rate or capacity limit'
-  elif [ "$code" -ne 0 ] && grep -Eiq "$limit_re" <<<"$last"; then
+  elif [ "$code" -ne 0 ] && limit_lines=$(grep -Ei "$limit_re" <<<"$last"); then
     reason='model rate or capacity limit'
   elif [ "$code" -ne 0 ]; then
     reason="exit $code"
@@ -1055,8 +1100,13 @@ while :; do
       fi
     fi
     climb
+    if [ -n "$limit_lines" ] && now=$(date -u +%s) &&
+      reset=$(reported_limit_reset "$now" <<<"$limit_lines") &&
+      reset_at=$(date -u -d "@$reset" +%Y-%m-%dT%H:%M:%SZ); then
+      wait_s=$((reset - now))
+    fi
     say "turn $turn FAILED ($reason, exit $code); relaunching in ${wait_s}s (failure $failures in a row)"
-    note_restart "$reason" "$code" "$wait_s"
+    note_restart "$reason" "$code" "$wait_s" "$reset_at"
   fi
 
   end_pass

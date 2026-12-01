@@ -24,6 +24,7 @@ fn build_app(pool: PgPool) -> Router {
         Arc::new(FakeAssetsClient::with_count(0)),
         Arc::new(boss_clock_client::WallClockClient),
         None,
+        std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     )
 }
 

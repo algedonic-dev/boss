@@ -12,6 +12,7 @@
   import {
     formatUsd,
     loadIncomeStatement,
+    whyFailed,
     type IncomeStatement,
     type StatementLine,
   } from './ledger';
@@ -25,6 +26,7 @@
   let from = $state(startOfYearISO());
   let to = $state(appToday());
   let data = $state<IncomeStatement | null>(null);
+  let failure = $state('');
   let loading = $state(true);
 
   $effect(() => {
@@ -35,7 +37,8 @@
     (async () => {
       const d = await loadIncomeStatement(f || null, t || null);
       if (!cancelled) {
-        data = d;
+        data = d?.kind === 'ready' ? d.data : null;
+        failure = whyFailed(d);
         loading = false;
       }
     })();
@@ -114,7 +117,7 @@
       {#if loading && !data}
         <p class="empty">Loading income statement…</p>
       {:else if !data}
-        <p class="empty load-failed" role="alert">Ledger unavailable.</p>
+        <p class="empty load-failed" role="alert">Ledger unavailable. {failure}</p>
       {:else}
         {@const d = data}
         <table class="tb-table">

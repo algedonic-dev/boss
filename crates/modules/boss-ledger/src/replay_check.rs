@@ -11,14 +11,23 @@
 //! 1. Open a transaction holding the same advisory lock `rebuild` uses
 //!    so we don't race concurrent writers.
 //! 2. Snapshot the live `gl_journal_entries`/`gl_journal_lines` for
-//!    *open* periods. (Locked periods are immutable by design — their
-//!    `rule_version_id` is pinned, so they are out of scope.)
+//!    *open* periods. A locked period keeps the rules it was locked
+//!    under, so its entries are never re-posted; they are held to the
+//!    checksum the lock recorded, and every fact it owns must have one
+//!    ([`LockedPeriodCheck`], read-only).
 //! 3. Inside the same transaction, DELETE entries in open periods and
 //!    re-project every fact through `post_fact_in_tx`.
 //! 4. Read the rebuilt rows back out.
 //! 5. Diff the snapshot against the rebuilt set on the natural key
 //!    `(fact_id, rule_version_id)`.
 //! 6. **ROLLBACK.** Live state is untouched.
+//!
+//! The deep check also compares every fact with the log, whatever period
+//! it falls in or none: the log decides a fact, the period only whether
+//! it may still post. Until 2026-12-01 both checks read open periods
+//! alone, and with every month locked the nightly compared nothing and
+//! said OK over a fact the books did not hold (backlog 21f1f91b). A run
+//! that compared nothing is not OK now, and says so.
 //!
 //! Wire as a daily systemd timer alongside `boss-audit-integrity-check`,
 //! and as a CI step on every PR that touches `gl_rule_versions`.
@@ -27,9 +36,11 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::error::LedgerError;
-use crate::postgres::post_fact_in_tx;
+use crate::periods::compute_period_checksum;
+use crate::postgres::{PERIOD_CLOSED_FACT, post_fact_in_tx};
 use crate::rebuild::REBUILD_LOCK_KEY;
 use crate::rebuild_facts::{RebuildFactsReport, rebuild_facts_in_tx};
+use crate::rules::is_gl_inert;
 use crate::types::FactRef;
 
 /// Natural key for a financial fact: the `(kind, source_table, source_id)`
@@ -66,6 +77,118 @@ pub enum FactDivergence {
     },
 }
 
+/// What the check read of one locked period. `Display` is the line an
+/// operator reads, and says which half was not compared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockedPeriodCheck {
+    pub kind: String,
+    pub starts_on: chrono::NaiveDate,
+    pub ends_on: chrono::NaiveDate,
+    pub entries: u64,
+    /// The checksum the lock recorded, if it recorded one.
+    pub locked_checksum: Option<String>,
+    /// The same checksum over the entries as they are now.
+    pub checksum: String,
+    /// Live facts the period owns that post an entry and have none.
+    pub unposted: Vec<FactKey>,
+}
+
+impl LockedPeriodCheck {
+    /// The entries are not the ones that were locked.
+    pub fn drifted(&self) -> bool {
+        self.locked_checksum
+            .as_ref()
+            .is_some_and(|locked| *locked != self.checksum)
+    }
+
+    pub fn is_ok(&self) -> bool {
+        self.unposted.is_empty() && !self.drifted()
+    }
+
+    /// Whether there was anything here to hold to the lock.
+    fn compared(&self) -> bool {
+        self.locked_checksum.is_some() && (self.entries > 0 || self.drifted())
+    }
+}
+
+impl std::fmt::Display for LockedPeriodCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "locked {} {} to {}: {} entries, ",
+            self.kind, self.starts_on, self.ends_on, self.entries
+        )?;
+        match &self.locked_checksum {
+            Some(locked) if self.drifted() => write!(
+                f,
+                "CHANGED since the lock (locked {locked}, now {})",
+                self.checksum
+            ),
+            Some(_) => write!(f, "as locked"),
+            None => write!(f, "NOT compared, the lock recorded no checksum"),
+        }?;
+        if !self.unposted.is_empty() {
+            write!(f, "; {} facts have NO entry", self.unposted.len())?;
+        }
+        write!(
+            f,
+            "; not re-posted, a locked period keeps the rules it was locked under"
+        )
+    }
+}
+
+/// Read every locked period, live: called before the shadows exist.
+async fn check_locked_periods(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<Vec<LockedPeriodCheck>, LedgerError> {
+    let periods = sqlx::query(
+        "SELECT p.id, p.kind, p.starts_on, p.ends_on, p.locked_checksum, \
+                (SELECT COUNT(*) FROM gl_journal_entries e WHERE e.period_id = p.id) AS entries \
+         FROM gl_periods p \
+         WHERE p.status = 'locked' \
+         ORDER BY p.starts_on, p.kind",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|e| LedgerError::Storage(e.to_string()))?;
+
+    let mut out = Vec::with_capacity(periods.len());
+    for p in &periods {
+        let kind: String = p.get("kind");
+        let (starts_on, ends_on) = (p.get("starts_on"), p.get("ends_on"));
+        // The CASE is `owning_period_kind`, as OPEN_PERIOD_FACTS_SQL has it.
+        let unposted: Vec<FactKey> = sqlx::query_as(
+            "SELECT f.kind, COALESCE(f.source_table, ''), COALESCE(f.source_id, '') \
+             FROM financial_facts f \
+             WHERE f.happened_on BETWEEN $1 AND $2 \
+               AND $3 = CASE WHEN f.kind = $4 THEN 'year' ELSE 'month' END \
+               AND f.supersede_reason IS NULL \
+               AND NOT EXISTS (SELECT 1 FROM gl_journal_entries e WHERE e.fact_id = f.id) \
+             ORDER BY 1, 2, 3",
+        )
+        .bind::<chrono::NaiveDate>(starts_on)
+        .bind::<chrono::NaiveDate>(ends_on)
+        .bind(&kind)
+        .bind(PERIOD_CLOSED_FACT)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|e| LedgerError::Storage(e.to_string()))?;
+        out.push(LockedPeriodCheck {
+            starts_on,
+            ends_on,
+            entries: p.get::<i64, _>("entries") as u64,
+            locked_checksum: p.get("locked_checksum"),
+            checksum: compute_period_checksum(tx, p.get("id")).await?,
+            unposted: unposted
+                .into_iter()
+                .filter(|(fact_kind, ..)| !is_gl_inert(fact_kind))
+                .collect(),
+            kind,
+        });
+    }
+    Ok(out)
+}
+
 /// End-to-end audit-log-rooted replay-check. Composes
 /// `rebuild_facts_in_tx` (audit_log → financial_facts) with
 /// `rebuild`'s in-tx replay (financial_facts → gl_journal_entries),
@@ -86,12 +209,25 @@ pub struct DeepReplayCheckReport {
     pub live_entries: u64,
     pub replay_entries: u64,
     pub entry_divergences: Vec<Divergence>,
+    pub locked_periods: Vec<LockedPeriodCheck>,
     pub rebuild_report: RebuildFactsReport,
 }
 
 impl DeepReplayCheckReport {
     pub fn is_ok(&self) -> bool {
-        self.fact_divergences.is_empty() && self.entry_divergences.is_empty()
+        // A value the projection cannot read owes the books a fact that
+        // neither side of the diff holds, so the diff alone reads clean.
+        self.fact_divergences.is_empty()
+            && self.entry_divergences.is_empty()
+            && self.rebuild_report.events_skipped_bad_value == 0
+            && self.locked_periods.iter().all(LockedPeriodCheck::is_ok)
+            && !self.compared_nothing()
+    }
+
+    /// Neither side held a fact or an entry: no verdict, so not a pass.
+    pub fn compared_nothing(&self) -> bool {
+        self.facts_in_live + self.facts_in_replay + self.live_entries + self.replay_entries == 0
+            && !self.locked_periods.iter().any(LockedPeriodCheck::compared)
     }
 }
 
@@ -127,7 +263,8 @@ pub async fn replay_check_from_audit_log(
             .await
             .map_err(|e| LedgerError::Storage(e.to_string()))?;
 
-    let live_facts = load_facts_for_periods(&mut tx, &open_period_ids).await?;
+    let locked_periods = check_locked_periods(&mut tx).await?;
+    let live_facts = load_facts(&mut tx).await?;
     let live_entries = load_entries_for_periods(&mut tx, &open_period_ids).await?;
 
     // Shadow the mutable tables — every unqualified reference below
@@ -143,7 +280,7 @@ pub async fn replay_check_from_audit_log(
 
     // Now project facts → entries, scoped to open periods (mirrors
     // `rebuild`'s behavior). Only facts within open-period dates
-    // re-post; locked-period facts stay untouched.
+    // re-post; a locked period's are compared as facts alone.
     let fact_rows = sqlx::query(crate::postgres::OPEN_PERIOD_FACTS_SQL)
         .bind(crate::postgres::PERIOD_CLOSED_FACT)
         .fetch_all(&mut *tx)
@@ -169,7 +306,7 @@ pub async fn replay_check_from_audit_log(
             .fetch_all(&mut *tx)
             .await
             .map_err(|e| LedgerError::Storage(e.to_string()))?;
-    let replay_facts = load_facts_for_periods(&mut tx, &post_open_period_ids).await?;
+    let replay_facts = load_facts(&mut tx).await?;
     let replay_entries = load_entries_for_periods(&mut tx, &post_open_period_ids).await?;
 
     tx.rollback()
@@ -188,6 +325,7 @@ pub async fn replay_check_from_audit_log(
         live_entries: live_entries.len() as u64,
         replay_entries: replay_entries.len() as u64,
         entry_divergences,
+        locked_periods,
         rebuild_report,
     })
 }
@@ -256,20 +394,14 @@ fn diff_entries(
     out
 }
 
-async fn load_facts_for_periods(
+async fn load_facts(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    period_ids: &[Uuid],
 ) -> Result<std::collections::BTreeMap<FactKey, FactShape>, LedgerError> {
     let rows = sqlx::query(
         "SELECT f.kind, f.happened_on, f.source_table, f.source_id, f.created_by, f.payload \
          FROM financial_facts f \
-         JOIN gl_periods p \
-            ON p.kind = 'month' \
-           AND f.happened_on BETWEEN p.starts_on AND p.ends_on \
-         WHERE p.id = ANY($1) \
-           AND f.supersede_reason IS NULL",
+         WHERE f.supersede_reason IS NULL",
     )
-    .bind(period_ids)
     .fetch_all(&mut **tx)
     .await
     .map_err(|e| LedgerError::Storage(e.to_string()))?;
@@ -351,11 +483,20 @@ pub struct ReplayCheckReport {
     pub live_entries: u64,
     pub replay_entries: u64,
     pub divergences: Vec<Divergence>,
+    pub locked_periods: Vec<LockedPeriodCheck>,
 }
 
 impl ReplayCheckReport {
     pub fn is_ok(&self) -> bool {
         self.divergences.is_empty()
+            && self.locked_periods.iter().all(LockedPeriodCheck::is_ok)
+            && !self.compared_nothing()
+    }
+
+    /// As [`DeepReplayCheckReport::compared_nothing`], for entries.
+    pub fn compared_nothing(&self) -> bool {
+        self.live_entries + self.replay_entries == 0
+            && !self.locked_periods.iter().any(LockedPeriodCheck::compared)
     }
 }
 
@@ -426,6 +567,7 @@ pub async fn replay_check(pool: &PgPool) -> Result<ReplayCheckReport, LedgerErro
             .await
             .map_err(|e| LedgerError::Storage(e.to_string()))?;
 
+    let locked_periods = check_locked_periods(&mut tx).await?;
     let live = load_entries_for_periods(&mut tx, &open_period_ids).await?;
 
     // Shadow the journal tables (facts stay LIVE — the entry-level
@@ -507,6 +649,7 @@ pub async fn replay_check(pool: &PgPool) -> Result<ReplayCheckReport, LedgerErro
         live_entries: live.len() as u64,
         replay_entries: replay.len() as u64,
         divergences,
+        locked_periods,
     })
 }
 

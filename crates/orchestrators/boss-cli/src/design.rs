@@ -229,8 +229,9 @@ pub(crate) fn feedback_question(design_title: &str, design_id: &str) -> String {
     let short = &design_id[..8.min(design_id.len())];
     format!(
         "Decide design '{design_title}' ({short}) at /ux/jobs/{design_id} — answering its \
-         questions there completes this step: approved when they are all decided, and the \
-         build goes ahead as the design proposes."
+         questions there completes this step: answered as it proposes, the build goes ahead; \
+         answered in other words, they are recorded here and the build waits for the design's \
+         fold to state what is built."
     )
 }
 

@@ -24,6 +24,23 @@
 # is: the design packet's own obligation, on the agent, and nothing
 # the founder waits on.
 #
+# v2 (backlog 541db596, 2026-11-30): EVERY QUESTION ANSWERED IS NOT
+# EVERY PROPOSAL APPROVED. v1 wrote `the build goes ahead as it
+# proposes` whatever the answers said. On eb004073 the answer directed a
+# different pathway; on 83cd9401 it was `None of the four, not yet`, and
+# 4692cd2f's build was ready and unheld one second later. The three
+# `judged_step` args have the handler read the review's answers against
+# its proposals (boss_jobs::design_answer). All as proposed, or no
+# question asked: the line v1 wrote, at the moment v1 wrote it. Any other
+# answer: the item is made to wait on the design's `fold` first, with the
+# block `boss block <item> --on <design>:fold` records, and then the step
+# completes saying it was answered otherwise, with the words. The fold's
+# completion ends the wait (jobs-clear-waiting-on-step). What this does
+# NOT do: the build step's own status still goes ready, because its
+# `ready_when` reads the verdict alone; the packet's block is what every
+# pull and offer passes over. A verdict of its own would be a new version
+# of both kinds' rows.
+#
 # WHY THE VERDICT IS STILL `approved`. design-doc's review step
 # declares `resolutions` required at done with `covers = "questions"`,
 # so the step cannot complete until EVERY question carries a decision
@@ -56,9 +73,9 @@ because the completion fired on `published`, one agent step later.
 The founder's decision is made at the review; the packet it answers
 says so at the same moment, not after the fold.
 """
-version = 1
+version = 2
 on_event = "step.done.review-design"
 when = 'workflow_kind = "design-doc" AND spec_slug = "review"'
 [[rule.do]]
 handler = "jobs.complete_linked_step"
-args = { link = "\"answers\"", steps = "\"design-review\"", done_metadata = '"{\"verdict\": \"approved\", \"answer\": \"design decided: {title} ({car}) — every question resolved at the review; the build goes ahead as it proposes\"}"', evidence_key = "\"decided_by\"" }
+args = { link = "\"answers\"", steps = "\"design-review\"", done_metadata = '"{\"verdict\": \"approved\", \"answer\": \"design decided: {title} ({car}) — every question resolved at the review; the build goes ahead as it proposes\"}"', judged_step = "\"review\"", held_until = "\"fold\"", otherwise_metadata = '"{\"verdict\": \"approved\", \"answer\": \"design answered otherwise than it proposed: {title} ({car}) — {otherwise}. The verdict is the route to the build and approves no proposal: what is built is what the fold of the design states\"}"', evidence_key = "\"decided_by\"" }

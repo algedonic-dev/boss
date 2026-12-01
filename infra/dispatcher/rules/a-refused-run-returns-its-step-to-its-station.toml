@@ -24,6 +24,10 @@
 # own `report` (the refusal's reason, bounded): the next builder's brief
 # prints the step's metadata verbatim, so the next attempt starts from
 # why the last one stopped instead of re-deriving it.
+# The ending building step can also record a worker admission refusal.
+# Carry its bounded `returned_to_waiting` evidence beside the report
+# (c6a2a42a, backlog dd49f300). This receipt describes the worker
+# attempt and may predate another start on the same run.
 #
 # WHY NO BOUND. The death rules keep "dead" and "free" an `after_hours`
 # apart so the record says the run is dead before its work moves. A
@@ -53,8 +57,8 @@ hand released them. It adds no routing beyond the release: the step
 returns to `ready` and unassigned at its own station, the state the
 claim took it from.
 """
-version = 1
+version = 2
 schedule = { cadence = "every-15-minutes", anchor_date = "2026-11-27" }
 [[rule.do]]
 handler = "jobs.reclaim_abandoned_step"
-args = { run_kind = "\"agent-run\"", run_step = "\"building\"", dead_result = "\"refused\"", link = "\"agent_run\"", after_hours = "\"0\"", evidence_key = "\"returned_refused\"", carry_run = "\"report\"" }
+args = { run_kind = "\"agent-run\"", run_step = "\"building\"", dead_result = "\"refused\"", link = "\"agent_run\"", after_hours = "\"0\"", evidence_key = "\"returned_refused\"", carry_run = "\"report\"", carry_step_bounded = "\"returned_to_waiting\"" }

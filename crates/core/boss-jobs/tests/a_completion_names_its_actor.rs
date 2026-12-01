@@ -532,3 +532,153 @@ async fn completion_proxy_attribution_is_reported_without_changing_the_actor() {
     assert_eq!(observations[0].observation.recorded_allowed, Some(true));
     assert_eq!(observations[0].observation.would_deny, None);
 }
+
+/// WHO MAY NAME SOMEONE ELSE (backlog f5dbc226). A proxy — the sim, a
+/// firing rule, a runner — names the person whose work its write is, and
+/// both step doors credit that person. A request with no identity is
+/// nobody's proxy: until this, `anonymous` was in the same predicate, so
+/// a headerless caller a policy rule let through was credited to whoever
+/// its body named. Every caller is listed, so a change to the predicate
+/// shows whose credit it moves.
+#[tokio::test]
+async fn only_a_proxy_credits_the_person_its_body_names() {
+    use boss_policy_client::User;
+    const NAMED: &str = "emp-named";
+    const NOBODY: &str = "automation:platform";
+    // (id, role, credited); an id of `None` sends no `x-boss-user`.
+    let callers: [(Option<&str>, &str, &str); 14] = [
+        (None, User::ANONYMOUS_ROLE, NOBODY),
+        (Some(User::ANONYMOUS_ID), User::ANONYMOUS_ROLE, NOBODY),
+        (Some(User::ANONYMOUS_ID), "platform-admin", NOBODY),
+        (Some("automation:sim"), "system-sim", NAMED),
+        (Some("automation:boss-dispatcher"), "platform-admin", NAMED),
+        (Some("rule:bill-approve"), "platform-admin", NAMED),
+        (Some("brewery-sim"), "platform-admin", NAMED),
+        (Some("workforce-runner"), "platform-admin", NAMED),
+        (Some("emp-simulated"), "system-sim", NAMED),
+        (Some("boss-ops"), "system", NAMED),
+        (Some(ADMIN_ID), "platform-admin", ADMIN_ID),
+        (Some("agent-claude"), "platform-admin", "agent-claude"),
+        (
+            Some("claude@algedonic.dev"),
+            "platform-admin",
+            "claude@algedonic.dev",
+        ),
+        (Some("claude:opus-5"), "platform-admin", "claude:opus-5"),
+    ];
+
+    let mut policy = FakePolicyClient::builder()
+        .allow(
+            "platform-admin",
+            Action::Create,
+            Resource::job(),
+            Scope::All,
+        )
+        .allow("platform-admin", Action::Read, Resource::job(), Scope::All);
+    let mut granted: Vec<&str> = callers.iter().map(|(_, role, _)| *role).collect();
+    granted.sort_unstable();
+    granted.dedup();
+    for role in granted {
+        policy = policy.allow(role, Action::Update, Resource::step(), Scope::All);
+    }
+    let bus = RecordingEventBus::new();
+    let bus_dyn: Arc<dyn EventBus> = bus.clone();
+    // No kind registry, as `a_step_born_completed_carries_the_same_stamps`.
+    let app = router(JobsApiState::minimal(
+        Arc::new(InMemoryJobs::new()),
+        bus,
+        DomainPublisher::new(bus_dyn, "jobs"),
+        Arc::new(policy.build()) as Arc<dyn PolicyClient>,
+        Arc::new(boss_clock_client::WallClockClient),
+    ));
+    let (status, job) = send(
+        &app,
+        req(
+            "POST",
+            "/api/jobs",
+            serde_json::json!({
+                "kind": "generic",
+                "subject": {"subject_kind": "custom", "id": "who-is-credited"},
+                "title": "t", "owner_id": ADMIN_ID,
+                "status": "open", "priority": "standard",
+                "metadata": {}, "tags": [],
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "job create failed: {job}");
+    let job_id = job["id"].as_str().expect("job id").to_string();
+
+    let as_caller = |id: Option<&str>, role: &str, mut request: Request<Body>| {
+        request.headers_mut().remove("x-boss-user");
+        if let Some(id) = id {
+            let user = User {
+                id: id.into(),
+                role: role.into(),
+                ..User::anonymous()
+            };
+            let header = serde_json::to_string(&user).expect("user");
+            request
+                .headers_mut()
+                .insert("x-boss-user", header.parse().expect("header"));
+        }
+        request
+    };
+    let step = |id: &str, status: &str, assignee: Option<&str>| {
+        serde_json::json!({
+            "id": id, "job_id": job_id, "kind": "generic", "title": id,
+            "status": status, "assignee_id": assignee, "blocked_by": [],
+            "sign_offs_required": [], "sign_offs": [], "metadata": {},
+        })
+    };
+    let mut credited = Vec::new();
+    for (id, role, _) in callers {
+        let posted = uuid::Uuid::new_v4().to_string();
+        let put = uuid::Uuid::new_v4().to_string();
+        let steps = format!("/api/jobs/{job_id}/steps");
+        for request in [
+            as_caller(
+                id,
+                role,
+                req("POST", &steps, step(&posted, "completed", Some(NAMED))),
+            ),
+            req("POST", &steps, step(&put, "ready", None)),
+            as_caller(
+                id,
+                role,
+                req(
+                    "PUT",
+                    &format!("{steps}/{put}"),
+                    serde_json::json!({"status": "completed", "completed_by": NAMED}),
+                ),
+            ),
+        ] {
+            let (status, body) = send(&app, request).await;
+            assert!(status.is_success(), "{id:?} as {role}: {status} {body}");
+        }
+        let (status, full) = send(
+            &app,
+            req("GET", &format!("/api/jobs/{job_id}"), serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "job read: {full}");
+        let by = |step_id: &str| {
+            full["steps"]
+                .as_array()
+                .expect("steps")
+                .iter()
+                .find(|s| s["id"] == step_id)
+                .and_then(|s| s["completed_by"].as_str().map(str::to_string))
+                .expect("the step is completed")
+        };
+        credited.push((id, role, by(&posted), by(&put)));
+    }
+    let expected: Vec<_> = callers
+        .into_iter()
+        .map(|(id, role, who)| (id, role, who.to_string(), who.to_string()))
+        .collect();
+    assert_eq!(
+        credited, expected,
+        "(caller, role, POST credit, PUT credit)"
+    );
+}

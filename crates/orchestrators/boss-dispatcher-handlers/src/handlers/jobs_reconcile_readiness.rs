@@ -110,6 +110,32 @@ mod tests {
         result
     }
 
+    /// The one BOSS call longer than the shared client's bound (65.4 s
+    /// measured, backlog 2fee79e8): its own request states 120 s, which
+    /// must REPLACE that bound, never be cut at it.
+    #[tokio::test]
+    async fn the_sweep_outlives_the_shared_bound_and_still_ends() {
+        let service = crate::handlers::listing_stub::silent().await;
+        let handler = JobsReconcileReadiness::new(service.base.clone());
+        let ctx = InvocationContext {
+            rule_name: "pending-readiness-every-five-minutes".into(),
+            triggering_event_id: "tick-1".into(),
+            triggering_topic: "clock.tick".into(),
+            event_payload: json!({}),
+            event_timestamp: None,
+        };
+        let (out, waited) = service.waited_out(handler.invoke(&[], &ctx)).await;
+        assert!(
+            matches!(out, Some(Err(HandlerError::Downstream(_)))),
+            "{out:?}"
+        );
+        assert!(
+            waited > std::time::Duration::from_secs(115),
+            "cut at {waited:?}"
+        );
+        assert_eq!(service.asked(), ["POST /api/jobs/readiness"]);
+    }
+
     #[tokio::test]
     async fn a_clock_firing_requires_a_complete_global_zero_after_recovery() {
         invoke_reply(json!({"complete":true,"global":true,"satisfied_pending":0,"errors":[]}))

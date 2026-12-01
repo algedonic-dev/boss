@@ -87,6 +87,11 @@ pub enum Cmd {
         /// of its id, or the full uuid). Recorded as `duplicate_of`.
         #[arg(long)]
         of: Option<String>,
+        /// Classify a backlog item under a registered company outcome slug or
+        /// `upkeep`. Omit to retain the existing classification. An untagged
+        /// item reads as upkeep.
+        #[arg(long, value_name = "SLUG")]
+        company_outcome: Option<String>,
         /// Mark the item trust-boundary: its car waits at the dock HELD
         /// for an adversarial review. One of the areas
         /// `infra/platform/trust-areas.toml` lists (a name it does not
@@ -462,6 +467,7 @@ pub async fn dispatch(cmd: Cmd) -> Result<()> {
             evidence,
             evidence_file,
             of,
+            company_outcome,
             trust_boundary,
             trust_reason,
         } => {
@@ -489,7 +495,10 @@ pub async fn dispatch(cmd: Cmd) -> Result<()> {
                 &disposition,
                 &evidence,
                 of.as_deref(),
-                mark.as_ref(),
+                TriageLabels {
+                    mark: mark.as_ref(),
+                    company_outcome: company_outcome.as_deref(),
+                },
             )
             .await
         }
@@ -1580,15 +1589,19 @@ pub(crate) fn self_closing_warning(packet: &Value, disposition: &str) -> Option<
     ))
 }
 
-pub(crate) async fn triage(
+#[derive(Default)]
+struct TriageLabels<'a> {
+    mark: Option<&'a crate::trust_boundary::Mark>,
+    company_outcome: Option<&'a str>,
+}
+
+async fn triage(
     wire: &Wire,
     item: &str,
     disposition: &str,
     evidence: &str,
     of: Option<&str>,
-    // The trust-boundary mark, already judged against the list at the
-    // verb's edge (`trust_boundary::mark`), or none.
-    mark: Option<&crate::trust_boundary::Mark>,
+    labels: TriageLabels<'_>,
 ) -> Result<()> {
     triage_with(
         wire,
@@ -1596,7 +1609,7 @@ pub(crate) async fn triage(
         disposition,
         evidence,
         of,
-        mark,
+        labels,
         crate::trust_boundary::read_areas_for_the_verb,
     )
     .await
@@ -1605,17 +1618,27 @@ pub(crate) async fn triage(
 /// [`triage`], with the reader of the trust-area list handed in — the
 /// verb's is [`crate::trust_boundary::read_areas_for_the_verb`], and a
 /// test's is a list or a failure it chose.
-pub(crate) async fn triage_with(
+async fn triage_with(
     wire: &Wire,
     item: &str,
     disposition: &str,
     evidence: &str,
     of: Option<&str>,
-    mark: Option<&crate::trust_boundary::Mark>,
+    labels: TriageLabels<'_>,
     read_areas: impl FnOnce() -> Result<Vec<crate::trust_boundary::Area>>,
 ) -> Result<()> {
     let packet = wire.resolve(item, None).await?;
     let step = open_step(&packet, "triage").map_err(|e| anyhow!("{e}"))?;
+    let TriageLabels {
+        mark,
+        company_outcome,
+    } = labels;
+    if let Some(slug) = company_outcome {
+        if packet.get("kind").and_then(Value::as_str) != Some("backlog-item") {
+            bail!("{}: --company-outcome is for backlog items", short(&packet));
+        }
+        crate::company_outcomes::validate_slug(slug)?;
+    }
     // The original a duplicate names is RESOLVED, not copied: the
     // record carries the full id of a packet that exists, read back,
     // never the eight characters that were typed.
@@ -1657,19 +1680,54 @@ pub(crate) async fn triage_with(
     } else {
         None
     };
-    // THE MARK BEFORE THE ROUTE (backlog 486dde37): once `build` is
-    // recorded the item can be dispatched, and a dispatch that reads it
-    // unmarked briefs its builder to gate unheld. Every refusal above
-    // has already had its say, so a mark never lands on a refused route.
+    // The labels go on the packet before triage opens the route. Dispatch
+    // needs the trust mark (486dde37) and the outcome (106a015f) at claim time.
+    let mut job_writes = Map::new();
     if let Some(m) = mark {
-        wire.patch_job_metadata(jid, json!({ crate::trust_boundary::KEY: m.value() }))
-            .await
-            .context("writing the trust-boundary mark onto the packet")?;
+        job_writes.insert(crate::trust_boundary::KEY.into(), m.value());
     }
-    wire.complete_step(jid, step, &writes).await?;
+    if let Some(slug) = company_outcome {
+        job_writes.insert(boss_jobs::COMPANY_OUTCOME_KEY.into(), json!(slug));
+    }
+    if !job_writes.is_empty() {
+        wire.patch_job_metadata(jid, Value::Object(job_writes))
+            .await
+            .context("writing triage labels onto the packet")?;
+    }
+    if let Some(slug) = company_outcome {
+        let tagged = wire.packet(jid).await.context(
+            "the metadata door answered, but the classification could not be read back; the triage completion was not sent",
+        )?;
+        if tagged["metadata"][boss_jobs::COMPANY_OUTCOME_KEY] != slug {
+            bail!(
+                "{}: the metadata door answered, but company_outcome reads back as {} instead of {slug}; the triage completion was not sent",
+                short(&packet),
+                tagged["metadata"][boss_jobs::COMPANY_OUTCOME_KEY]
+            );
+        }
+    }
+    let completion = wire.complete_step(jid, step, &writes).await;
+    if let Some(slug) = company_outcome {
+        completion.with_context(|| {
+            format!(
+                "completing the triage step after company_outcome={slug} was written and read back"
+            )
+        })?;
+    } else {
+        completion?;
+    }
 
     let after = wire.packet(jid).await?;
     confirm_completed(step_after(&after, sid)?, &writes)?;
+    if let Some(slug) = company_outcome
+        && after["metadata"][boss_jobs::COMPANY_OUTCOME_KEY] != slug
+    {
+        bail!(
+            "{}: triage completed, but company_outcome reads back as {} instead of {slug}",
+            short(&packet),
+            after["metadata"][boss_jobs::COMPANY_OUTCOME_KEY]
+        );
+    }
     if let Some(m) = mark
         && crate::trust_boundary::declared(&after).as_ref() != Some(m)
     {
@@ -1689,7 +1747,7 @@ pub(crate) async fn triage_with(
         eprintln!("{}", crate::trust_boundary::offer(areas, jid));
     }
     println!(
-        "boss triage: {} \"{}\" — triage completed: {disposition}{}{}\n  {}",
+        "boss triage: {} \"{}\" — triage completed: {disposition}{}{}{}\n  {}",
         short(&packet),
         title_of(&packet),
         original
@@ -1698,6 +1756,9 @@ pub(crate) async fn triage_with(
             .unwrap_or_default(),
         mark.and_then(|m| m.area.as_deref())
             .map(|a| format!(", marked trust-boundary ({a}) — its car is gated held"))
+            .unwrap_or_default(),
+        company_outcome
+            .map(|slug| format!(", company outcome {slug}"))
             .unwrap_or_default(),
         standing(&after)
     );
@@ -4803,7 +4864,7 @@ mod tests {
             "duplicate",
             "same defect, older packet",
             Some("236529aa"),
-            None,
+            TriageLabels::default(),
         )
         .await
         .expect("completes");
@@ -4841,6 +4902,137 @@ mod tests {
         );
     }
 
+    #[test]
+    fn triage_accepts_a_company_outcome_option() {
+        use clap::Parser;
+
+        let cmd = crate::Cli::try_parse_from([
+            "boss",
+            "triage",
+            "0d2e1655",
+            "build",
+            "--evidence",
+            "holds on main",
+            "--company-outcome",
+            "public-front-door",
+        ]);
+        if let Err(error) = cmd {
+            panic!("{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn triage_records_an_explicit_company_outcome_before_routing() {
+        for slug in ["public-front-door", boss_jobs::COMPANY_OUTCOME_UPKEEP] {
+            let mut item = packet("backlog-item", vec![backlog_triage("ready")]);
+            item["metadata"]["keep"] = json!("stored");
+            let s = stub(vec![item]).await;
+            let wire = Wire::at(s.base.clone(), named()).unwrap();
+            triage_with(
+                &wire,
+                "0d2e1655",
+                "build",
+                "holds on main",
+                None,
+                TriageLabels {
+                    company_outcome: Some(slug),
+                    ..Default::default()
+                },
+                || Ok(vec![]),
+            )
+            .await
+            .unwrap();
+
+            let puts = s.puts.lock().unwrap();
+            assert_eq!(puts.len(), 3);
+            assert_eq!(puts[0].0, "/0d2e1655-02c0-47d1-942a-5c8ae661f27f/metadata");
+            assert_eq!(puts[0].1, json!({ "company_outcome": slug }));
+            assert_eq!(puts[2].1, json!({ "status": "completed" }));
+            let after = s.packets.lock().unwrap();
+            assert_eq!(after[0]["metadata"]["company_outcome"], slug);
+            assert_eq!(after[0]["metadata"]["keep"], "stored");
+        }
+    }
+
+    #[tokio::test]
+    async fn triage_without_a_company_outcome_keeps_the_recorded_classification() {
+        let mut item = packet("backlog-item", vec![backlog_triage("ready")]);
+        item["metadata"]["company_outcome"] = json!("product-owns-catalog");
+        let s = stub(vec![item]).await;
+        let wire = Wire::at(s.base.clone(), named()).unwrap();
+        triage_with(
+            &wire,
+            "0d2e1655",
+            "build",
+            "holds on main",
+            None,
+            TriageLabels::default(),
+            || Ok(vec![]),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(s.puts.lock().unwrap().len(), 2);
+        assert_eq!(
+            s.packets.lock().unwrap()[0]["metadata"]["company_outcome"],
+            "product-owns-catalog"
+        );
+    }
+
+    #[tokio::test]
+    async fn triage_refuses_unknown_outcomes_and_other_packet_kinds_before_writes() {
+        for (kind, slug, expected) in [
+            (
+                "backlog-item",
+                "invented-outcome",
+                "unknown company outcome",
+            ),
+            ("user-feedback", "public-front-door", "is for backlog items"),
+        ] {
+            let s = stub(vec![packet(kind, vec![backlog_triage("ready")])]).await;
+            let wire = Wire::at(s.base.clone(), named()).unwrap();
+            let err = triage(
+                &wire,
+                "0d2e1655",
+                "build",
+                "holds on main",
+                None,
+                TriageLabels {
+                    company_outcome: Some(slug),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains(expected), "{err:#}");
+            assert!(s.puts.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn triage_does_not_route_an_outcome_the_packet_fails_to_reflect() {
+        let s = stub(vec![packet("backlog-item", vec![backlog_triage("ready")])]).await;
+        s.drop_puts.store(true, std::sync::atomic::Ordering::SeqCst);
+        let wire = Wire::at(s.base.clone(), named()).unwrap();
+        let err = triage_with(
+            &wire,
+            "0d2e1655",
+            "build",
+            "holds on main",
+            None,
+            TriageLabels {
+                company_outcome: Some("public-front-door"),
+                ..Default::default()
+            },
+            || Ok(vec![]),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("triage completion was not sent"));
+        assert_eq!(s.puts.lock().unwrap().len(), 1);
+        assert_eq!(s.packets.lock().unwrap()[0]["steps"][0]["status"], "ready");
+    }
+
     #[tokio::test]
     async fn an_unexpired_recovery_hold_refuses_stale_before_any_write() {
         let mut held = packet(
@@ -4868,7 +5060,7 @@ mod tests {
             "stale",
             "actor is moving again",
             None,
-            None,
+            TriageLabels::default(),
         )
         .await;
         assert!(result.is_err(), "recovery is not hold expiry: {result:?}");
@@ -4931,7 +5123,10 @@ mod tests {
                 "stale",
                 "clear",
                 None,
-                Some(&mark),
+                TriageLabels {
+                    mark: Some(&mark),
+                    ..Default::default()
+                },
                 || Ok(vec![])
             )
             .await
@@ -4967,7 +5162,7 @@ mod tests {
                 "stale",
                 "the relevant condition no longer holds",
                 None,
-                None,
+                TriageLabels::default(),
             )
             .await
             .unwrap();
@@ -4986,9 +5181,16 @@ mod tests {
             let s = stub(vec![unread]).await;
             let wire = Wire::at(s.base.clone(), named()).unwrap();
             let before = s.packets.lock().unwrap().clone();
-            let error = triage(&wire, "0d2e1655", "stale", "clear", None, None)
-                .await
-                .expect_err("unread metadata is not observed absence");
+            let error = triage(
+                &wire,
+                "0d2e1655",
+                "stale",
+                "clear",
+                None,
+                TriageLabels::default(),
+            )
+            .await
+            .expect_err("unread metadata is not observed absence");
             assert!(format!("{error:#}").contains("recovery hold"));
             assert!(s.puts.lock().unwrap().is_empty());
             assert_eq!(*s.packets.lock().unwrap(), before);
@@ -5014,7 +5216,7 @@ mod tests {
             "build",
             "real work remains",
             None,
-            None,
+            TriageLabels::default(),
             || Ok(vec![]),
         )
         .await
@@ -5052,7 +5254,10 @@ mod tests {
             "stale",
             "clear",
             None,
-            Some(&mark),
+            TriageLabels {
+                mark: Some(&mark),
+                ..Default::default()
+            },
             || Ok(vec![]),
         )
         .await
@@ -5086,9 +5291,19 @@ mod tests {
             area: Some("credentials".into()),
             reason: Some("reads the broker's Secret".into()),
         };
-        let err = triage(&wire, "0d2e1655", "wontfix", "x", None, Some(&mark))
-            .await
-            .expect_err("a refused route");
+        let err = triage(
+            &wire,
+            "0d2e1655",
+            "wontfix",
+            "x",
+            None,
+            TriageLabels {
+                mark: Some(&mark),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("a refused route");
         assert!(err.to_string().contains("wontfix"), "{err}");
         assert!(s.puts.lock().unwrap().is_empty(), "no mark without a route");
 
@@ -5098,7 +5313,10 @@ mod tests {
             "build",
             "holds on main",
             None,
-            Some(&mark),
+            TriageLabels {
+                mark: Some(&mark),
+                ..Default::default()
+            },
         )
         .await
         .expect("routes and marks");
@@ -5261,17 +5479,31 @@ mod tests {
         )])
         .await;
         let wire = Wire::at(s.base.clone(), named()).unwrap();
-        let err = triage(&wire, "0d2e1655", "wontfix", "x", None, None)
-            .await
-            .expect_err("wontfix");
+        let err = triage(
+            &wire,
+            "0d2e1655",
+            "wontfix",
+            "x",
+            None,
+            TriageLabels::default(),
+        )
+        .await
+        .expect_err("wontfix");
         assert!(
             err.to_string()
                 .contains("[verify, design, build, duplicate, stale, decline]"),
             "{err}"
         );
-        let err = triage(&wire, "0d2e1655", "duplicate", "x", None, None)
-            .await
-            .expect_err("no --of");
+        let err = triage(
+            &wire,
+            "0d2e1655",
+            "duplicate",
+            "x",
+            None,
+            TriageLabels::default(),
+        )
+        .await
+        .expect_err("no --of");
         assert!(err.to_string().contains("--of"), "{err}");
         let err = triage(
             &wire,
@@ -5279,16 +5511,23 @@ mod tests {
             "duplicate",
             "x",
             Some("ffffffff-0000-0000-0000-000000000000"),
-            None,
+            TriageLabels::default(),
         )
         .await
         .expect_err("--of names nothing");
         assert!(err.to_string().contains("--of ffffffff"), "{err}");
         // Backlog 5083d6f5: a write nobody named does not go out.
         let unnamed = Wire::at(s.base.clone(), None).unwrap();
-        let err = triage(&unnamed, "0d2e1655", "stale", "gone", None, None)
-            .await
-            .expect_err("unnamed");
+        let err = triage(
+            &unnamed,
+            "0d2e1655",
+            "stale",
+            "gone",
+            None,
+            TriageLabels::default(),
+        )
+        .await
+        .expect_err("unnamed");
         assert!(err.to_string().contains(identity::ACTOR_ENV), "{err}");
         assert!(
             s.puts.lock().unwrap().is_empty(),
@@ -5296,9 +5535,16 @@ mod tests {
         );
         // And the one that is not a refusal: already triaged.
         s.packets.lock().unwrap()[0]["steps"][1]["status"] = json!("completed");
-        let err = triage(&wire, "0d2e1655", "stale", "gone", None, None)
-            .await
-            .expect_err("done");
+        let err = triage(
+            &wire,
+            "0d2e1655",
+            "stale",
+            "gone",
+            None,
+            TriageLabels::default(),
+        )
+        .await
+        .expect_err("done");
         assert!(err.to_string().contains("`triage` is completed"), "{err}");
         assert!(s.puts.lock().unwrap().is_empty());
     }
@@ -5318,9 +5564,15 @@ mod tests {
         .await;
         let wire = Wire::at(s.base.clone(), named()).unwrap();
         for route in ["build", "design"] {
-            let err = triage_with(&wire, "0d2e1655", route, "holds", None, None, || {
-                Err(anyhow!("no list: looked in the cwd, BOSS_TREE"))
-            })
+            let err = triage_with(
+                &wire,
+                "0d2e1655",
+                route,
+                "holds",
+                None,
+                TriageLabels::default(),
+                || Err(anyhow!("no list: looked in the cwd, BOSS_TREE")),
+            )
             .await
             .expect_err("no list, no route");
             let err = format!("{err:#}");
@@ -5347,9 +5599,17 @@ mod tests {
         )])
         .await;
         let wire = Wire::at(s.base.clone(), named()).unwrap();
-        triage_with(&wire, "0d2e1655", "stale", "gone", None, None, unreadable)
-            .await
-            .expect("a stale route offers nothing, so it needs no list");
+        triage_with(
+            &wire,
+            "0d2e1655",
+            "stale",
+            "gone",
+            None,
+            TriageLabels::default(),
+            unreadable,
+        )
+        .await
+        .expect("a stale route offers nothing, so it needs no list");
 
         let s = stub(vec![packet(
             "backlog-item",
@@ -5359,9 +5619,17 @@ mod tests {
         s.packets.lock().unwrap()[0]["metadata"][crate::trust_boundary::KEY] =
             json!({ "area": "credentials", "reason": "marked by hand" });
         let wire = Wire::at(s.base.clone(), named()).unwrap();
-        triage_with(&wire, "0d2e1655", "build", "holds", None, None, unreadable)
-            .await
-            .expect("an item already marked is offered nothing");
+        triage_with(
+            &wire,
+            "0d2e1655",
+            "build",
+            "holds",
+            None,
+            TriageLabels::default(),
+            unreadable,
+        )
+        .await
+        .expect("an item already marked is offered nothing");
     }
 
     /// And where the list IS read, the route goes through: the areas
@@ -5374,9 +5642,15 @@ mod tests {
         )])
         .await;
         let wire = Wire::at(s.base.clone(), named()).unwrap();
-        triage_with(&wire, "0d2e1655", "build", "holds", None, None, || {
-            Ok(areas())
-        })
+        triage_with(
+            &wire,
+            "0d2e1655",
+            "build",
+            "holds",
+            None,
+            TriageLabels::default(),
+            || Ok(areas()),
+        )
         .await
         .expect("routes");
         assert_eq!(s.puts.lock().unwrap().len(), 2, "the merge, the status");
@@ -5395,9 +5669,16 @@ mod tests {
         let s = stub(vec![packet("backlog-item", vec![backlog_triage("ready")])]).await;
         s.drop_puts.store(true, std::sync::atomic::Ordering::SeqCst);
         let wire = Wire::at(s.base.clone(), named()).unwrap();
-        let err = triage(&wire, "0d2e1655", "stale", "gone", None, None)
-            .await
-            .expect_err("a dropped write must not read as triaged");
+        let err = triage(
+            &wire,
+            "0d2e1655",
+            "stale",
+            "gone",
+            None,
+            TriageLabels::default(),
+        )
+        .await
+        .expect_err("a dropped write must not read as triaged");
         assert!(
             err.to_string().contains("reads back as ready"),
             "the failure names what the step holds instead: {err}"

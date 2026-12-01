@@ -40,6 +40,10 @@ export type FeedbackPacket = Readonly<{
   >;
 }>;
 
+/** How many packets the guest home reads, newest first. As many as this
+ *  read back means there may be older ones the counts do not cover. */
+export const FEEDBACK_WINDOW = 100;
+
 /** The track a guest sees, in order.
  *
  *  Five stops, not the protocol's nine steps. A visitor is being shown
@@ -95,12 +99,16 @@ export type TrackStop = Readonly<{
 
 export type PacketTrack = Readonly<{
   stops: readonly TrackStop[];
-  /** Everything real that has ever been sent. */
+  /** Everything real among the packets read; all that was ever sent
+   *  unless `windowed`. */
   received: number;
   /** Reached the `closed` terminal — feedback that changed something. */
   done: number;
   /** Left the track: duplicates and the ones turned down. */
   setAside: number;
+  /** The read came back full, so every count above is of the newest
+   *  `FEEDBACK_WINDOW` packets and there may be older ones. */
+  windowed: boolean;
   /** Anything at all to show. */
   any: boolean;
 }>;
@@ -110,6 +118,7 @@ export const NO_TRACK: PacketTrack = {
   received: 0,
   done: 0,
   setAside: 0,
+  windowed: false,
   any: false,
 };
 
@@ -146,7 +155,8 @@ export function stopOf(packet: FeedbackPacket): StopKey | null {
 /** Place the feedback corpus on the track.
  *
  *  `perStop` caps how many cards stand at any one stop so a busy stop
- *  cannot push the track off the page; the counts are over everything.
+ *  cannot push the track off the page; the counts are over everything
+ *  handed in, and `windowed` says when that may not be all there is.
  *  Simulated packets are dropped entirely — the demo tenant generates
  *  synthetic work, and counting it here would turn a true claim into a
  *  marketing number. */
@@ -187,6 +197,7 @@ export function placeOnTrack(
     received: real.length,
     done: byStop.get('done')!.length,
     setAside,
+    windowed: packets.length >= FEEDBACK_WINDOW,
     any: real.length > 0,
   };
 }

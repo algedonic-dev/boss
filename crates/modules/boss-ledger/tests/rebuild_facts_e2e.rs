@@ -179,6 +179,196 @@ async fn malformed_event_is_skipped_not_failed() {
     assert_eq!(count, 1);
 }
 
+/// Backlog e46bd3e4: until 2026-11-30 one event whose date was not a
+/// date returned a storage error from the loop, so the whole rebuild
+/// rolled back and every later fact was unreachable until the log
+/// changed, which it never does.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_event_with_a_mistyped_date_is_kept_counted_and_named() {
+    let db = TestDb::new().await;
+    let mut mistyped = Vec::new();
+    // The last is well formed to chrono and outside Postgres' DATE: it
+    // reached the INSERT and aborted there, one layer further on.
+    for (id, issued_on) in [
+        ("inv-slashes", "11/10/2026"),
+        ("inv-feb-30", "2026-02-30"),
+        ("inv-before-dates", "-9999-01-01"),
+    ] {
+        let event_id = insert_audit_event(
+            &db,
+            "commerce.invoice.created",
+            "2026-11-10T08:00:00Z".parse().unwrap(),
+            "commerce",
+            &serde_json::json!({"id": id, "issued_on": issued_on}),
+        )
+        .await;
+        mistyped.push((event_id, issued_on));
+    }
+    let missing = insert_audit_event(
+        &db,
+        "commerce.invoice.created",
+        "2026-11-10T08:30:00Z".parse().unwrap(),
+        "commerce",
+        &serde_json::json!({"id": "inv-no-date"}),
+    )
+    .await;
+    insert_audit_event(
+        &db,
+        "commerce.invoice.created",
+        "2026-11-10T09:00:00Z".parse().unwrap(),
+        "commerce",
+        &serde_json::json!({"id": "inv-good", "issued_on": "2026-11-10"}),
+    )
+    .await;
+
+    let first = rebuild_facts(&db.pool).await.unwrap();
+
+    // Conservation: every scanned event is a fact or is accounted for.
+    assert_eq!(first.events_scanned, 5);
+    assert_eq!(first.facts_written, 1);
+    assert_eq!(first.events_skipped_missing_field, 1);
+    assert_eq!(first.events_skipped_bad_value, 3);
+    assert_eq!(
+        first.facts_written + first.unprojectable.len() as u64,
+        first.events_scanned
+    );
+
+    // Named: the event, its kind, the fact it owed, and the value.
+    for (event_id, value) in &mistyped {
+        let named = first
+            .unprojectable
+            .iter()
+            .find(|u| u.event_id == *event_id)
+            .unwrap_or_else(|| panic!("{value} is named: {:?}", first.unprojectable));
+        let line = named.to_string();
+        for part in [
+            event_id.to_string().as_str(),
+            "commerce.invoice.created",
+            "finance.invoice.issued",
+            value,
+        ] {
+            assert!(line.contains(part), "`{part}` is in: {line}");
+        }
+        assert!(!named.error.is_missing_field());
+    }
+    assert!(
+        first
+            .unprojectable
+            .iter()
+            .any(|u| u.event_id == missing && u.error.is_missing_field()),
+        "a missing field is named as well as counted: {:?}",
+        first.unprojectable
+    );
+
+    // Kept: the log still holds every event.
+    let held: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE event_id = ANY($1)")
+        .bind(mistyped.iter().map(|(id, _)| *id).collect::<Vec<_>>())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(held, 3);
+
+    // Determinism: the same log rebuilds to the same facts and names the
+    // same events in the same (commit) order.
+    let second = rebuild_facts(&db.pool).await.unwrap();
+    assert_eq!(first.unprojectable, second.unprojectable);
+    let ids: Vec<String> =
+        sqlx::query_scalar("SELECT source_id FROM financial_facts ORDER BY source_id")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(ids, vec!["inv-good".to_string()]);
+}
+
+/// Backlog 37e93185: the bound is what Postgres' DATE can hold, not the
+/// years 0 to 9999. A typed live write records each of these dates, so a
+/// rebuild owes each of them, posted into its month.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_date_postgres_can_store_survives_the_rebuild_and_posts() {
+    let db = TestDb::new().await;
+    db.declare_revenue_categories_of("brewery").await;
+    // The first and last days the bound admits, and the packet's own.
+    let days = ["-4712-01-01", "+10000-01-01", "+262142-12-31"];
+    for day in days {
+        let payload = serde_json::json!({
+            "id": day,
+            "issued_on": day,
+            "line_items": [{"category": "taproom", "amount_cents": 100}],
+        });
+        let mut tx = db.pool.begin().await.unwrap();
+        boss_ledger::record_fact_in_tx(
+            &mut tx,
+            boss_ledger::FactWrite {
+                kind: "finance.invoice.issued",
+                happened_on: day.parse().unwrap(),
+                payload: &payload,
+                source_table: Some("invoices"),
+                source_id: Some(day),
+                created_by: "commerce",
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        insert_audit_event(
+            &db,
+            "commerce.invoice.created",
+            "2026-11-10T08:00:00Z".parse().unwrap(),
+            "commerce",
+            &payload,
+        )
+        .await;
+    }
+    let held = || async {
+        sqlx::query_as::<_, (String, chrono::NaiveDate)>(
+            "SELECT source_id, happened_on FROM financial_facts ORDER BY happened_on",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap()
+    };
+    let live = held().await;
+    assert_eq!(live.len(), days.len());
+    // One day below the bound: Postgres holds the day and not its month.
+    let below = insert_audit_event(
+        &db,
+        "commerce.invoice.created",
+        "2026-11-10T08:00:00Z".parse().unwrap(),
+        "commerce",
+        &serde_json::json!({"id": "inv-below", "issued_on": "-4713-12-31"}),
+    )
+    .await;
+
+    let report = rebuild_facts(&db.pool).await.unwrap();
+
+    assert_eq!(held().await, live, "{:?}", report.unprojectable);
+    assert_eq!(report.unprojectable.len(), 1, "{:?}", report.unprojectable);
+    assert_eq!(report.unprojectable[0].event_id, below);
+    let posted = boss_ledger::rebuild(&db.pool).await.unwrap();
+    assert_eq!(posted.entries_created, days.len() as u64);
+}
+
+/// The GL-inert pass skipped an event with no `source_id` and said
+/// nothing at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inert_event_without_its_key_is_named() {
+    let db = TestDb::new().await;
+    let event_id = insert_audit_event(
+        &db,
+        "inventory.item.received",
+        "2026-11-10T08:00:00Z".parse().unwrap(),
+        "inventory",
+        &serde_json::json!({"received_on": "2026-11-10"}),
+    )
+    .await;
+
+    let report = rebuild_facts(&db.pool).await.unwrap();
+
+    assert_eq!(report.events_skipped_missing_field, 1);
+    assert_eq!(report.unprojectable.len(), 1, "{:?}", report.unprojectable);
+    assert_eq!(report.unprojectable[0].event_id, event_id);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn invoice_created_tax_lines_survive_rebuild() {
     // Regression: the live `finance.invoice.issued` fact carries a

@@ -1426,6 +1426,36 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    // tree-wide pin — the rule and its writer can change in different gate scopes.
+    #[test]
+    fn refused_return_rule_reads_the_worker_admission_evidence_key() {
+        let path = boss_testing::dispatcher_rules_dir()
+            .join("a-refused-run-returns-its-step-to-its-station.toml");
+        let registry = boss_dispatcher::rules::registry::parse_raw_path(path)
+            .expect("parse the shipped refused-return rule");
+        let rule = registry
+            .rules
+            .iter()
+            .find(|rule| rule.name == "a-refused-run-returns-its-step-to-its-station")
+            .expect("the refused-return rule is present");
+        let reclaim = rule
+            .do_steps
+            .iter()
+            .find(|step| step.handler == "jobs.reclaim_abandoned_step")
+            .expect("the rule invokes the reclaim handler");
+        let carry_key: String = serde_json::from_str(
+            reclaim
+                .args
+                .get("carry_step_bounded")
+                .expect("the rule carries building-step evidence"),
+        )
+        .expect("the evidence key is a string literal");
+        assert_eq!(
+            carry_key, RETURNED_KEY,
+            "the refused return reads the key written by worker admission"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn explicit_parent_read_is_checked_before_any_repair_write() {
         use axum::response::IntoResponse;

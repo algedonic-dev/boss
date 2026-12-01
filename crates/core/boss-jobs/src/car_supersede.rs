@@ -102,7 +102,8 @@ pub fn supersede_writes(car: &Value, r: &Removal) -> Result<RetireWrites, String
             "car {id} is pinned to ship-a-change v{}, which has no `{SUPERSEDED_SLUG}` \
              terminal. An in-flight packet keeps the version it was admitted under; `boss \
              job convert {id}` moves it to the active version, and if that version has no \
-             `{SUPERSEDED_SLUG}` either, `boss workflow publish ship-a-change` is owed first.",
+             `{SUPERSEDED_SLUG}` either, `boss workflow publish ship-a-change \
+             infra/platform/workflows/ship-a-change.toml` is owed first.",
             car.get("workflow_version")
                 .map(Value::to_string)
                 .unwrap_or_else(|| "?".into())
@@ -145,7 +146,9 @@ pub fn supersede_writes(car: &Value, r: &Removal) -> Result<RetireWrites, String
             }),
             status_body: json!({"status": "completed"}),
         },
-        // A landed car's review step is done; there is no hold to lift.
+        // A landed car's review step is done; there is no hold to lift,
+        // and no fold either: a fold names a car still at the dock.
+        unfold: None,
         held_review: None,
         marker,
     })
@@ -222,6 +225,26 @@ mod tests {
         };
         let w = supersede_writes(&landed_car(), &by_sha).unwrap();
         assert_eq!(w.marker.get("removed_by_car"), None);
+    }
+
+    /// THE FOLD LIFECYCLE (review 64fabfc9 finding 1, 2026-11-25): every
+    /// `RetireWrites` producer answers `unfold`, and this one answered
+    /// nothing — car f82e386f's merge of main at c903011d failed E0063
+    /// here, before any input ran (gate 786c1192). A fold names a car
+    /// still at the dock (`car_fold::may_fold` refuses any other), so a
+    /// LANDED car's supersession ends no fold and lifts no hold, the way
+    /// `disproved` and `unlanded` answer — even when a stale mark is
+    /// planted on its completed review step.
+    #[test]
+    fn a_landed_cars_supersession_ends_no_fold() {
+        let w = supersede_writes(&landed_car(), &removal()).unwrap();
+        assert!(w.unfold.is_none(), "{:?}", w.unfold);
+        let mut marked = landed_car();
+        marked["steps"][0]["metadata"][crate::car_fold::FOLDED_INTO] =
+            json!("aaaaaaaa-0000-4000-8000-000000000001");
+        let w = supersede_writes(&marked, &removal()).unwrap();
+        assert!(w.unfold.is_none(), "{:?}", w.unfold);
+        assert_eq!(w.held_review, None);
     }
 
     /// A blank reading, a car that never landed, and a version without

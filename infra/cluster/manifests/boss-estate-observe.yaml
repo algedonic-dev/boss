@@ -635,6 +635,49 @@ spec:
                   else
                     echo "dispatcher lag unread: $(cat "$WORK/dispatcher-health.err")"
                   fi
+                  # THE SITE INTAKE'S FENCE, TRIED FROM HERE (backlog
+                  # 53486ae9; boss-site-intake.yaml says what the fence is).
+                  # This pod is one the policy must refuse, so what it gets
+                  # at the intake's port is the fence observed and not read
+                  # off the API server. Nothing need listen there: a refusal
+                  # by the pod's own kernel says the packet ARRIVED, and only
+                  # silence says it was dropped. Silence proves nothing alone
+                  # (a pod that is down is silent), so `fenced` also needs the
+                  # gateway to answer and the port beside it, where nothing
+                  # listens, to refuse before AND after. A connection is
+                  # `open` whatever else was read; anything else is `unread`.
+                  # Best-effort and bounded like the reads above: four tries
+                  # of at most eight seconds, no identity, no token.
+                  # SITE-INTAKE-FENCE-BEGIN
+                  SITE_INTAKE="${SITE_INTAKE:-http://boss-site-intake.boss.svc.cluster.local}"
+                  fence_try() { # <port> - connected | refused | dropped | unread: curl N
+                    local rc=0 at
+                    at=$(curl -q -s -o /dev/null --connect-timeout 5 -m 8 -w '%{time_connect}' "$SITE_INTAKE:$1/" 2>/dev/null) || rc=$?
+                    case "$at" in
+                      ''|*[!0-9.]*) echo "unread: curl $rc"; return 0 ;;
+                      *[1-9]*) echo connected; return 0 ;;
+                    esac
+                    case "$rc" in
+                      7) echo refused ;;
+                      28) echo dropped ;;
+                      *) echo "unread: curl $rc" ;;
+                    esac
+                  }
+                  fence_gateway=$(fence_try 4443)
+                  fence_dark=$(fence_try 4446)
+                  fence_intake=$(fence_try 4445)
+                  fence_dark_after=$(fence_try 4446)
+                  case "$fence_intake/$fence_gateway/$fence_dark/$fence_dark_after" in
+                    connected/*) fence=open ;;
+                    refused/connected/refused/refused) fence=open ;;
+                    dropped/connected/refused/refused) fence=fenced ;;
+                    *) fence=unread ;;
+                  esac
+                  site_intake_fence=$(jq -cn --arg verdict "$fence" --arg intake "$fence_intake" \
+                    --arg gateway "$fence_gateway" --arg dark_port "$fence_dark" --arg dark_port_after "$fence_dark_after" \
+                    '{ $verdict, $intake, $gateway, $dark_port, $dark_port_after }')
+                  echo "site intake fence: $site_intake_fence"
+                  # SITE-INTAKE-FENCE-END
                   # jq, not python: directive 26d61c97 retired python
                   # from the estate's shell, and infra/estate/observe-host.sh
                   # (the host-scope sibling) is the shape to match.
@@ -646,7 +689,8 @@ spec:
                   # exact .5-GiB tie now rounds up instead of to the
                   # nearest even integer.
                   jq --slurpfile free "$WORK/free.json" --argjson disk_free_source "$disk_free_source" \
-                     --argjson dispatcher "$dispatcher" --arg dispatcher_unread "$dispatcher_unread" '
+                     --argjson dispatcher "$dispatcher" --arg dispatcher_unread "$dispatcher_unread" \
+                     --argjson site_intake_fence "$site_intake_fence" '
                     def gib:
                       if . == null then null
                       elif endswith("Ki") then (((rtrimstr("Ki") | tonumber) + 524288) / 1048576 | floor)
@@ -660,6 +704,7 @@ spec:
                       scope: "kubernetes-nodes",
                       disk_free_source: $disk_free_source,
                       dispatcher: $dispatcher,
+                      site_intake_fence: $site_intake_fence,
                       nodes: ([ (.items // [])[]
                         | (.metadata // {}) as $md
                         | (.status // {}) as $st

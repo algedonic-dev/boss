@@ -48,13 +48,13 @@
 //! WHAT IT DOES NOT DO. An OIDC or password login mints `user` and stays
 //! there until this ceremony. A break-glass session carries no employee
 //! and cannot begin it. The elevation is not a new session: the cookie's
-//! `expiry` is kept, and THAT is the bound — the session cookie is
-//! decoded statelessly, so an elevated cookie verifies until its own
-//! expiry (24 h at most, `session::DEFAULT_TTL_SECONDS`), wherever a
-//! copy of it is. A logout or a fresh login gives THIS browser a new
-//! user-tier cookie; it does not revoke a copy of the old one. Whether to
-//! shorten that bound or revoke is David's TTL decision, filed apart
-//! (review M1); nothing here pretends to more.
+//! `expiry` is kept, and the tier ends one hour after the assertion
+//! (`boss_core::session_claims::tier_at`, judged wherever the tier is
+//! read; design 2cb6256f Q3, David 2026-09-28). The session then stays
+//! signed in at the user tier, and this same ceremony elevates it again.
+//! There is no revocation list: the cookie is decoded statelessly, a
+//! logout gives THIS browser a new cookie and does not end a copy of the
+//! old one, so the hour is what bounds a copy (review M1).
 //!
 //! ON THE RECORD. A grant RECORDS `auth.session.elevated` — who, when the
 //! assertion was verified, when the elevation ends, and which key (its
@@ -76,6 +76,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use boss_core::platform_owner::{self, Holder, PlatformOwner, PlatformOwnerError};
 use boss_core::presence::now_epoch;
 use boss_core::roles::PLATFORM_ADMIN_ROLE;
+use boss_core::session_claims::elevation_ends_at;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use webauthn_rs::prelude::{PublicKeyCredential, Uuid};
@@ -457,6 +458,7 @@ pub(crate) async fn grant(
             );
         }
     };
+    let ends_at = elevation_ends_at(asserted_at, elevated.expiry);
     let recorded = state
         .passkey
         .audit
@@ -464,7 +466,7 @@ pub(crate) async fn grant(
             email: &elevated.username,
             employee_id,
             elevated_at: asserted_at,
-            expires_at: elevated.expiry,
+            expires_at: ends_at,
             credential_label: key["label"].as_str().unwrap_or_default(),
             credential_registered_at: key["registered_at"].as_str().unwrap_or_default(),
         })
@@ -495,9 +497,9 @@ pub(crate) async fn grant(
         StatusCode::OK,
         headers,
         Json(json!({
-            "access_tier": elevated.access_tier(),
+            "access_tier": elevated.access_tier(asserted_at),
             "elevated_at": asserted_at,
-            "expires_at": elevated.expiry,
+            "expires_at": ends_at,
         })),
     )
         .into_response()
@@ -564,7 +566,7 @@ mod tests {
     fn only_the_owners_platform_admin_session_is_elevated() {
         let owners = session_of(Some(OWNER), Some(PLATFORM_ADMIN_ROLE));
         let up = elevate(&owners, OWNER, 1_700_000_000).expect("the owner is elevated");
-        assert_eq!(up.access_tier(), OPERATOR_TIER);
+        assert_eq!(up.access_tier(1_700_000_000), OPERATOR_TIER);
         assert_eq!(up.elevated_at(), Some(1_700_000_000));
         assert_eq!(up.expiry, owners.expiry, "the elevation never extends");
         assert_eq!(up.employee_id, owners.employee_id);
@@ -607,7 +609,7 @@ mod tests {
     #[test]
     fn the_elevation_rides_the_signed_cookie() {
         let fresh = session_of(Some(OWNER), Some(PLATFORM_ADMIN_ROLE));
-        assert_eq!(fresh.access_tier(), "user");
+        assert_eq!(fresh.access_tier(42), "user");
         assert_eq!(fresh.elevated_at(), None);
         assert!(
             !serde_json::to_string(&fresh).unwrap().contains("\"ea\""),
@@ -615,8 +617,50 @@ mod tests {
         );
         let up = elevate(&fresh, OWNER, 42).unwrap();
         let back = Session::decode(&up.encode(KEY), KEY).unwrap();
-        assert_eq!(back.access_tier(), OPERATOR_TIER);
+        assert_eq!(back.access_tier(42), OPERATOR_TIER);
         assert_eq!(back.elevated_at(), Some(42));
+    }
+
+    /// The way back (2a228d0c): past the hour the same signed-in session
+    /// reads user, and the same ceremony raises it for another hour. The
+    /// session's own expiry does not move either time.
+    #[test]
+    fn a_session_past_its_hour_is_elevated_again() {
+        let fresh = session_of(Some(OWNER), Some(PLATFORM_ADMIN_ROLE));
+        let first = elevate(&fresh, OWNER, 1_000_000).unwrap();
+        assert_eq!(first.access_tier(1_003_601), "user");
+        let again = elevate(&first, OWNER, 1_003_601).expect("elevated again");
+        assert_eq!(again.access_tier(1_003_601), OPERATOR_TIER);
+        assert_eq!(again.access_tier(1_007_201), OPERATOR_TIER);
+        assert_eq!(again.access_tier(1_007_202), "user");
+        assert_eq!(again.expiry, fresh.expiry);
+    }
+
+    /// The answer and the event both name when the TIER ends: the hour on
+    /// a day-long session, the session's expiry on a shorter one.
+    #[tokio::test]
+    async fn the_grant_says_when_the_hour_ends() {
+        for (ttl, lasts) in [(24 * 3600, 3600), (600, 600)] {
+            let cap = Arc::new(Captured::default());
+            let st = state(Arc::new(Fixed(OWNER.into())), AuthAudit::spawn(cap.clone()));
+            let now = now_epoch();
+            let mut sess = session_of(Some(OWNER), Some(PLATFORM_ADMIN_ROLE));
+            sess.expiry = now + ttl;
+            let resp = grant(&st, &sess, OWNER, now, &key()).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let cookie = set_cookie_of(&resp).unwrap();
+            let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["access_tier"], OPERATOR_TIER);
+            assert_eq!(body["expires_at"], now + lasts);
+            let recorded = cap.0.lock().unwrap()[0].payload["expires_at"].clone();
+            let ends = chrono::DateTime::parse_from_rfc3339(recorded.as_str().unwrap()).unwrap();
+            assert_eq!(ends.timestamp() as u64, now + lasts);
+            let value = cookie.split(';').next().unwrap();
+            let value = value.strip_prefix("boss_session=").unwrap();
+            let back = Session::decode(value, KEY).unwrap();
+            assert_eq!(back.expiry, sess.expiry, "the sign-in is not shortened");
+        }
     }
 
     /// The grant elevates the owner, RECORDS `auth.session.elevated`
@@ -645,7 +689,7 @@ mod tests {
             .map(|(_, v)| v)
             .unwrap();
         let back = Session::decode(value, KEY).unwrap();
-        assert_eq!(back.access_tier(), OPERATOR_TIER);
+        assert_eq!(back.access_tier(now), OPERATOR_TIER);
         assert_eq!(back.elevated_at(), Some(now));
         assert_eq!(back.expiry, sess.expiry);
 

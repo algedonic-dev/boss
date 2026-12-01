@@ -6,8 +6,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 
+use super::income::{Books, Income};
 use super::*;
 
 // --- tax filings ----------------------------------------------------------
@@ -78,25 +78,26 @@ pub(super) async fn create_tax_filing(
     // entry — the fact's unique (kind, source_table, source_id) index
     // would catch a duplicate anyway, but a short-circuit saves a round
     // trip through the ledger write path.
-    if let Ok(Some(existing)) = crate::tax_filings::get(&state.pool, &body.id).await {
-        return Json(TaxFilingView::from(existing)).into_response();
+    match crate::tax_filings::get(&state.pool, &body.id).await {
+        Ok(Some(existing)) => return Json(TaxFilingView::from(existing)).into_response(),
+        Ok(None) => {}
+        Err(e) => return unread(&format!("tax filing `{}`", body.id), e),
     }
 
     // Resolve the GL accounts + amount-derivation for this tax kind from
     // the `tax_kinds` reference table (data, not a hardcoded match in the
     // dispatcher or an allow-list CHECK).
-    let resolved: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+    let resolved: Result<Option<(String, Option<String>, Option<String>)>, _> = sqlx::query_as(
         "SELECT liability_account, expense_account, derive_basis \
          FROM tax_kinds WHERE kind = $1",
     )
     .bind(&body.kind)
     .fetch_optional(&state.pool)
-    .await
-    .ok()
-    .flatten();
+    .await;
     let (liability_account, expense_account, derive_basis) = match resolved {
-        Some(t) => t,
-        None => {
+        Ok(Some(t)) => t,
+        Err(e) => return unread(&format!("tax kind `{}`", body.kind), e),
+        Ok(None) => {
             return (
                 StatusCode::BAD_REQUEST,
                 format!(
@@ -136,7 +137,8 @@ pub(super) async fn create_tax_filing(
     //   amount_cents = prior_quarter_net_income × 21% (federal corp rate)
     //
     // No estimated-margin guess: we compute margin DIRECTLY from
-    // the GL by summing the kind buckets (revenue, cogs, expense).
+    // the GL through the statements' own income definition, so a
+    // filing cannot disagree with the statement over its quarter.
     // If the prior quarter ran a loss, amount = 0 (no tax on losses).
     // If the prior quarter has no activity yet, fall back to the
     // caller's body.amount_cents so early-sim days still produce a
@@ -162,20 +164,10 @@ pub(super) async fn create_tax_filing(
             // lower bound nets the prior quarter's remit-drain so each
             // quarter's 2150 fully clears. Mirrors the period-sales-tax
             // (2300) and period-excise (2320) arms.
-            let row: Result<Option<(i64,)>, _> = sqlx::query_as(
-                "SELECT COALESCE( \
-                    SUM(l.credit_cents - l.debit_cents), \
-                    0)::bigint \
-                 FROM gl_journal_lines l \
-                 JOIN gl_journal_entries e ON l.journal_entry_id = e.id \
-                 WHERE l.account_id = ( \
-                        SELECT id FROM gl_accounts WHERE code = '2150' LIMIT 1) \
-                   AND e.posted_on <= $1::date",
-            )
-            .bind(body.period_end)
-            .fetch_optional(&state.pool)
-            .await;
-            let derived: i64 = row.ok().flatten().map(|(r,)| r).unwrap_or(0);
+            let derived = match accrued_through(&state.pool, "2150", body.period_end).await {
+                Ok(cents) => cents,
+                Err(e) => return storage_err(e),
+            };
             tracing::info!(
                 period_start = %body.period_start,
                 period_end = %body.period_end,
@@ -207,20 +199,10 @@ pub(super) async fn create_tax_filing(
             // drain and under-derive every period after the first.
             // Mirrors the period-payroll-941 (2150) and period-excise
             // (2320) arms.
-            let row: Result<Option<(i64,)>, _> = sqlx::query_as(
-                "SELECT COALESCE( \
-                    SUM(l.credit_cents - l.debit_cents), \
-                    0)::bigint \
-                 FROM gl_journal_lines l \
-                 JOIN gl_journal_entries e ON l.journal_entry_id = e.id \
-                 WHERE l.account_id = ( \
-                        SELECT id FROM gl_accounts WHERE code = '2300' LIMIT 1) \
-                   AND e.posted_on <= $1::date",
-            )
-            .bind(body.period_end)
-            .fetch_optional(&state.pool)
-            .await;
-            let derived: i64 = row.ok().flatten().map(|(r,)| r).unwrap_or(0);
+            let derived = match accrued_through(&state.pool, "2300", body.period_end).await {
+                Ok(cents) => cents,
+                Err(e) => return storage_err(e),
+            };
             tracing::info!(
                 period_start = %body.period_start,
                 period_end = %body.period_end,
@@ -253,20 +235,10 @@ pub(super) async fn create_tax_filing(
             // `>= period_start` bound would net that drain back out and
             // under-derive every period after the first, leaving 2320
             // un-cleared.
-            let row: Result<Option<(i64,)>, _> = sqlx::query_as(
-                "SELECT COALESCE( \
-                    SUM(l.credit_cents - l.debit_cents), \
-                    0)::bigint \
-                 FROM gl_journal_lines l \
-                 JOIN gl_journal_entries e ON l.journal_entry_id = e.id \
-                 WHERE l.account_id = ( \
-                        SELECT id FROM gl_accounts WHERE code = '2320' LIMIT 1) \
-                   AND e.posted_on <= $1::date",
-            )
-            .bind(body.period_end)
-            .fetch_optional(&state.pool)
-            .await;
-            let derived: i64 = row.ok().flatten().map(|(r,)| r).unwrap_or(0);
+            let derived = match accrued_through(&state.pool, "2320", body.period_end).await {
+                Ok(cents) => cents,
+                Err(e) => return storage_err(e),
+            };
             tracing::info!(
                 period_start = %body.period_start,
                 period_end = %body.period_end,
@@ -285,31 +257,18 @@ pub(super) async fn create_tax_filing(
                 .period_start
                 .checked_sub_months(chrono::Months::new(3))
                 .unwrap_or(body.period_start);
-            let prior_q_end = body.period_start;
-            let pnl_row: Result<Option<(i64, i64, i64)>, _> = sqlx::query_as(
-                "SELECT \
-                    COALESCE(SUM(CASE WHEN a.kind='revenue' \
-                                      THEN l.credit_cents - l.debit_cents \
-                                      ELSE 0 END), 0)::bigint AS revenue, \
-                    COALESCE(SUM(CASE WHEN a.code LIKE '5%' \
-                                      THEN l.debit_cents - l.credit_cents \
-                                      ELSE 0 END), 0)::bigint AS cogs, \
-                    COALESCE(SUM(CASE WHEN a.kind='expense' AND a.code NOT LIKE '5%' \
-                                      THEN l.debit_cents - l.credit_cents \
-                                      ELSE 0 END), 0)::bigint AS opex \
-                 FROM gl_journal_lines l \
-                 JOIN gl_accounts a ON l.account_id = a.id \
-                 JOIN gl_journal_entries e ON l.journal_entry_id = e.id \
-                 WHERE e.posted_on >= $1::date \
-                   AND e.posted_on < $2::date",
-            )
-            .bind(prior_q_start)
-            .bind(prior_q_end)
-            .fetch_optional(&state.pool)
-            .await;
-            let (revenue_cents, cogs_cents, opex_cents): (i64, i64, i64) =
-                pnl_row.ok().flatten().unwrap_or((0, 0, 0));
-            let net_income_cents = revenue_cents - cogs_cents - opex_cents;
+            let prior_q_end = body.period_start.pred_opt().unwrap_or(body.period_start);
+            let income =
+                match Income::read(&state.pool, Books::Journal, prior_q_start, prior_q_end).await {
+                    Ok(income) => income,
+                    Err(e) => return ledger_err(e),
+                };
+            let (revenue_cents, cogs_cents, opex_cents) = (
+                income.revenue_cents,
+                income.cogs_cents,
+                income.operating_expenses_cents,
+            );
+            let net_income_cents = income.net_cents;
             // 21% federal corporate income tax rate. No state tax in
             // v1; tenants that need a state component layer it via
             // a second filing with a different `derive_basis` later.
@@ -420,43 +379,62 @@ pub(super) async fn create_tax_filing(
             return ledger_err(e);
         }
     }
-    if let Err(e) = tx.commit().await {
-        return storage_err(e);
-    }
 
-    if accrue {
+    // Only a filing this request created accrues, in the transaction that
+    // creates it. Until 953e94db (2026-12-01) the row committed first, so
+    // a refused accrual left a filing the repeat POST above answers 200
+    // for and never books.
+    if upserted.inserted && accrue {
         let expense_account = expense_account
             .as_deref()
             .expect("accrue implies an expense account from tax_kinds");
-        if let Err(e) = post_accrual_entry(
-            &state.pool,
-            &stamp,
-            &filing,
-            expense_account,
-            body.period_start,
-        )
-        .await
+        if let Err(e) =
+            post_accrual_entry_in_tx(&mut tx, &stamp, &filing, expense_account, body.period_start)
+                .await
         {
-            return e;
+            return ledger_err(e);
         }
+    }
+    if let Err(e) = tx.commit().await {
+        return storage_err(e);
     }
 
     Json(TaxFilingView::from(filing)).into_response()
 }
 
+/// The net credit on a liability account through a date: what a
+/// `period-*` filing drains. A failed read is the caller's error and
+/// never a 0, which means "nothing accrued yet" and books the amount the
+/// request carried (backlog 10595eba). The aggregate always answers one
+/// row, so an account with no lines is a 0 that was read.
+async fn accrued_through(pool: &PgPool, code: &str, through: NaiveDate) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "SELECT COALESCE( \
+            SUM(l.credit_cents - l.debit_cents), \
+            0)::bigint \
+         FROM gl_journal_lines l \
+         JOIN gl_journal_entries e ON l.journal_entry_id = e.id \
+         WHERE l.account_id = ( \
+                SELECT id FROM gl_accounts WHERE code = $1 LIMIT 1) \
+           AND e.posted_on <= $2::date",
+    )
+    .bind(code)
+    .bind(through)
+    .fetch_one(pool)
+    .await
+}
+
 /// Post `finance.tax.accrued` for a newly-created filing. Runs in its
-/// own tx so the filing row lands whether or not the accrual entry
-/// succeeds — but a failing accrual returns the error to the caller
-/// so they can retry.
-async fn post_accrual_entry(
-    pool: &PgPool,
+/// creator's transaction: the filing, its creation event, the fact, the
+/// entry and the accrual event all land or none does, so a failed
+/// accrual leaves nothing and the caller's retry is a first attempt.
+async fn post_accrual_entry_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     stamp: &boss_core::publisher::EventStamp,
     filing: &crate::tax_filings::TaxFiling,
     expense_account: &str,
     posted_on: NaiveDate,
-) -> Result<(), Response> {
-    let mut tx = pool.begin().await.map_err(storage_err)?;
-
+) -> Result<(), crate::error::LedgerError> {
     let payload = serde_json::json!({
         "filing_id": filing.id,
         "kind": filing.kind,
@@ -469,7 +447,7 @@ async fn post_accrual_entry(
         "period_end": filing.period_end,
     });
     let live_fact_id = crate::events::record_fact_in_tx(
-        &mut tx,
+        tx,
         crate::events::FactWrite {
             kind: "finance.tax.accrued",
             happened_on: posted_on,
@@ -481,8 +459,7 @@ async fn post_accrual_entry(
             created_by: "ledger",
         },
     )
-    .await
-    .map_err(ledger_err)?
+    .await?
     .id;
 
     let fact = crate::types::FactRef {
@@ -491,17 +468,9 @@ async fn post_accrual_entry(
         happened_on: posted_on,
         payload: &payload,
     };
-    crate::postgres::post_fact_in_tx(&mut tx, &fact)
-        .await
-        .map_err(ledger_err)?;
+    crate::postgres::post_fact_in_tx(tx, &fact).await?;
 
-    crate::events::record_ledger_event_in_tx(&mut tx, stamp, "ledger.tax.accrued", payload)
-        .await
-        .map_err(ledger_err)?;
-
-    tx.commit().await.map_err(storage_err)?;
-
-    Ok(())
+    crate::events::record_ledger_event_in_tx(tx, stamp, "ledger.tax.accrued", payload).await
 }
 
 // --- standalone tax accrual -----------------------------------------------
@@ -1010,7 +979,7 @@ pub(super) async fn remit_tax_filing(
     // in the GL yet (rebuild edge cases) — let it through; the
     // posting rule rejects negative amounts and the conservation
     // lint catches drift in CI.
-    let accrued_row: Result<Option<(i64,)>, _> = sqlx::query_as(
+    let accrued: Result<i64, _> = sqlx::query_scalar(
         "SELECT COALESCE(SUM(l.credit_cents - l.debit_cents), 0)::bigint \
          FROM gl_journal_lines l \
          JOIN gl_accounts a ON l.account_id = a.id \
@@ -1019,12 +988,18 @@ pub(super) async fn remit_tax_filing(
     )
     .bind(&existing.liability_account)
     .bind(existing.period_end)
-    .fetch_optional(&mut *tx)
+    .fetch_one(&mut *tx)
     .await;
-    if let Ok(Some((accrued,))) = accrued_row
-        && accrued > 0
-        && existing.amount_cents > accrued
-    {
+    let accrued = match accrued {
+        Ok(cents) => cents,
+        Err(e) => {
+            return unread(
+                &format!("the accrued balance of {}", existing.liability_account),
+                e,
+            );
+        }
+    };
+    if accrued > 0 && existing.amount_cents > accrued {
         return (
             StatusCode::CONFLICT,
             format!(

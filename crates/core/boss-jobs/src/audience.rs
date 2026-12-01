@@ -103,7 +103,9 @@ impl Selectors {
 pub fn selectors_for(audience: &Audience) -> Selectors {
     match audience {
         Audience::Individual(id) => Selectors {
-            assignee_id: Some(id.clone()),
+            // A blank names nobody, as it does at the step doors
+            // (439ad3ed): stored, it is a holder no claim can displace.
+            assignee_id: crate::active_holder::stored(Some(id.clone())),
             ..Default::default()
         },
         Audience::Role(role) => Selectors {
@@ -160,6 +162,17 @@ mod tests {
         let json = serde_json::to_value(&a).unwrap();
         assert_eq!(json, serde_json::json!({"role": "platform-admin"}));
         assert_eq!(serde_json::from_value::<Audience>(json).unwrap(), a);
+    }
+
+    /// Backlog 439ad3ed (2): a blank person was projected as
+    /// `Some("")`, and materialisation stored it — a holder to both claim
+    /// CASes, so the step was born held by nobody who could claim it.
+    #[test]
+    fn a_blank_person_is_nobody() {
+        for blank in ["", " \t"] {
+            let s = selectors_for(&Audience::Individual(blank.into()));
+            assert_eq!(s, Selectors::default(), "{blank:?}");
+        }
     }
 
     #[test]

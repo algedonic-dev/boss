@@ -24,6 +24,7 @@
     loadPeriods,
     loadTrialBalance,
     reverseEntry,
+    whyFailed,
     type LedgerEntry,
     type LedgerEntryDetail,
     type Period,
@@ -81,6 +82,7 @@
 
   let asOf = $state('');
   let tb = $state<TrialBalanceResponse | null>(null);
+  let tbFailure = $state('');
   let tbLoading = $state(true);
   let periods = $state<ReadonlyArray<Period>>([]);
   let periodsRead = $state<ReadState>(okRead);
@@ -127,7 +129,8 @@
     (async () => {
       const d = await loadTrialBalance(a || null);
       if (!cancelled) {
-        tb = d;
+        tb = d?.kind === 'ready' ? d.data : null;
+        tbFailure = whyFailed(d);
         tbLoading = false;
       }
     })();
@@ -276,7 +279,7 @@
       {#if tbLoading && !tb}
         <p class="empty">Loading trial balance…</p>
       {:else if !tb}
-        <p class="empty load-failed" role="alert">Ledger unavailable.</p>
+        <p class="empty load-failed" role="alert">Ledger unavailable. {tbFailure}</p>
       {:else}
         {@const visibleRows = tb.rows.filter((r) => r.debit_total_cents > 0 || r.credit_total_cents > 0)}
         <table class="tb-table">

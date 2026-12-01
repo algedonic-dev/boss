@@ -189,6 +189,7 @@ fn build_app(pool: PgPool) -> Router {
         clients: None,
         classes_client: None,
         clock: std::sync::Arc::new(boss_clock_client::WallClockClient),
+        policy: Arc::new(boss_policy_client::PermissivePolicyClient),
     };
     router(state)
 }
@@ -240,6 +241,7 @@ async fn rebuild_reproduces_all_four_inventory_projections() {
                 "category": cat,
                 "behavior": behavior,
             }))
+            .as_user("emp-buyer-pin", "platform-admin")
             .send(&app)
             .await
             .assert_status(StatusCode::CREATED);
@@ -266,6 +268,7 @@ async fn rebuild_reproduces_all_four_inventory_projections() {
                 "provenance": {"source": "hand_set", "template": "hops-supplier"},
             },
         }))
+        .as_user("emp-buyer-pin", "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::NO_CONTENT);
@@ -276,6 +279,7 @@ async fn rebuild_reproduces_all_four_inventory_projections() {
             {"part_sku": "HOPS-CASCADE", "bin": "B-01", "on_hand": 100, "allocated": 0, "reorder_point": 20, "reorder_qty": 50, "trailing_90d_usage": 60},
             {"part_sku": "MALT-PILSNER", "bin": "B-02", "on_hand": 200, "allocated": 0, "reorder_point": 50, "reorder_qty": 100, "trailing_90d_usage": 150},
         ]))
+        .as_user("emp-buyer-pin", "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::OK);
@@ -289,6 +293,7 @@ async fn rebuild_reproduces_all_four_inventory_projections() {
                 {"part_sku": "HOPS-CITRA",   "qty": 30, "unit_cost_cents": 1800, "currency": "USD"},
             ],
         }))
+        .as_user("emp-buyer-pin", "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::CREATED);
@@ -303,6 +308,7 @@ async fn rebuild_reproduces_all_four_inventory_projections() {
     // 5. Update PO status (Submitted → InTransit).
     TestRequest::put(format!("/api/inventory/orders/{po_id}/status"))
         .json(&serde_json::json!({"status": "in-transit"}))
+        .as_user("emp-buyer-pin", "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::OK);
@@ -324,6 +330,7 @@ async fn rebuild_reproduces_all_four_inventory_projections() {
             "discrepancy_cents": null,
             "discrepancy_kind": null,
         }))
+        .as_user("emp-buyer-pin", "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::CREATED);
@@ -331,6 +338,7 @@ async fn rebuild_reproduces_all_four_inventory_projections() {
     // 7. Consume some of HOPS-CASCADE.
     TestRequest::post("/api/inventory/items/HOPS-CASCADE/consume")
         .json(&serde_json::json!({"qty": 12}))
+        .as_user("emp-buyer-pin", "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::OK);
@@ -426,11 +434,13 @@ async fn rebuild_handles_vendor_delete() {
             "payment_terms": "net-30",
             "category": "general",
         }))
+        .as_user("emp-buyer-pin", "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::CREATED);
 
     TestRequest::delete("/api/inventory/vendors/VND-DEL")
+        .as_user("emp-buyer-pin", "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::NO_CONTENT);

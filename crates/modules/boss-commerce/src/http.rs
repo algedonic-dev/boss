@@ -1,4 +1,10 @@
 //! Axum HTTP handlers for the commerce API.
+//!
+//! The five data reads (the revenue lines, the summary, the open
+//! receivables, the invoice list, one invoice) ask policy (backlog
+//! cda177ef, 2026-11-30): `Read` on `invoice`, at scope `all`, through
+//! the same [`require_on`] the writes ask. Until then each answered any
+//! caller, a Basic guest included.
 
 use std::sync::Arc;
 
@@ -63,7 +69,7 @@ pub struct CommerceApiState<R: CommerceRepository> {
     /// Wrapped in `Arc<dyn>` so the production binary plugs in
     /// `ReqwestPeopleClient` and tests can substitute a fake.
     pub people_client: Arc<dyn PeopleClient>,
-    /// Row-level authorization for every write here. Required: until
+    /// Authorization for every read and write here. Required: until
     /// backlog 2b49ab60 (2026-09-27) this was an `Option` and `None`
     /// let every write through — fail-open by configuration, guarded
     /// only by a comment and a source pin on the binary. Now no
@@ -127,7 +133,11 @@ async fn health() -> Json<boss_core::startup::HealthResponse> {
 
 async fn list_revenue<R: CommerceRepository + 'static>(
     State(state): State<Arc<CommerceApiState<R>>>,
+    CurrentUser(user): CurrentUser,
 ) -> Response {
+    if let Err(refused) = require(&state, &user, controls::READ_INVOICE).await {
+        return refused;
+    }
     match state.commerce.all_revenue().await {
         Ok(data) => Json(data).into_response(),
         Err(e) => error_response(e),
@@ -136,7 +146,11 @@ async fn list_revenue<R: CommerceRepository + 'static>(
 
 async fn commerce_summary<R: CommerceRepository + 'static>(
     State(state): State<Arc<CommerceApiState<R>>>,
+    CurrentUser(user): CurrentUser,
 ) -> Response {
+    if let Err(refused) = require(&state, &user, controls::READ_INVOICE).await {
+        return refused;
+    }
     // Source `today` from ClockClient so AR aging buckets +
     // TTM revenue window respect sim-time. Pre-Clock fix: both
     // queries used PostgreSQL's `CURRENT_DATE` (wallclock) and
@@ -155,7 +169,11 @@ async fn commerce_summary<R: CommerceRepository + 'static>(
 /// is always `data.len()` (backlog 5257bfa9).
 async fn open_ar_by_account<R: CommerceRepository + 'static>(
     State(state): State<Arc<CommerceApiState<R>>>,
+    CurrentUser(user): CurrentUser,
 ) -> Response {
+    if let Err(refused) = require(&state, &user, controls::READ_INVOICE).await {
+        return refused;
+    }
     match state.commerce.open_ar_by_account().await {
         Ok(data) => {
             let n = data.len() as i64;
@@ -173,8 +191,12 @@ async fn open_ar_by_account<R: CommerceRepository + 'static>(
 
 async fn list_invoices<R: CommerceRepository + 'static>(
     State(state): State<Arc<CommerceApiState<R>>>,
+    CurrentUser(user): CurrentUser,
     Query(filter): Query<ListFilter>,
 ) -> Response {
+    if let Err(refused) = require(&state, &user, controls::READ_INVOICE).await {
+        return refused;
+    }
     let limit = filter.limit();
     let offset = filter.offset();
     match state
@@ -195,8 +217,12 @@ async fn list_invoices<R: CommerceRepository + 'static>(
 
 async fn get_invoice<R: CommerceRepository + 'static>(
     State(state): State<Arc<CommerceApiState<R>>>,
+    CurrentUser(user): CurrentUser,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(refused) = require(&state, &user, controls::READ_INVOICE).await {
+        return refused;
+    }
     match state.commerce.invoice_by_id(&id).await {
         Ok(Some(inv)) => Json(inv).into_response(),
         Ok(None) => (StatusCode::NOT_FOUND, format!("no invoice with ID {id}")).into_response(),
@@ -276,9 +302,9 @@ async fn check_revenue_category(
     }
 }
 
-/// Ask policy for an invoice control (`CREATE_INVOICE`, `UPDATE_INVOICE`), answering the
-/// response that refuses. Every write handler here asks it, so the
-/// batch door and the status moves ask exactly what create asks —
+/// Ask policy for an invoice control (`READ_INVOICE`, `CREATE_INVOICE`, `UPDATE_INVOICE`),
+/// answering the response that refuses. Every handler here but health
+/// asks it. The batch door and the status moves ask what create asks —
 /// until backlog 6c0f6547 (2026-09-26) create was the only one that
 /// asked at all, and the batch door is the live invoice-issue path.
 async fn require<R: CommerceRepository>(
@@ -289,7 +315,7 @@ async fn require<R: CommerceRepository>(
     require_on(state.policy.as_ref(), user, control).await
 }
 
-/// One policy question for a commerce write, and the response that
+/// One policy question for a commerce door, and the response that
 /// refuses it. A Deny is 403; a policy service that cannot answer
 /// refuses with the client error's own response (503 + Retry-After),
 /// never a pass.
@@ -303,6 +329,12 @@ async fn require<R: CommerceRepository>(
 /// refused, naming the scope it held. Measured before refusing: no
 /// live policy rule grants a write on invoice, agreement or asset at
 /// any scope but `all`.
+///
+/// The reads ask it too (backlog cda177ef, 2026-11-30), for the same
+/// reason: an aggregate has no row to narrow by, and `?account_id=` is
+/// the caller's query, not a limit on them, so a narrower read grant is
+/// refused rather than widened to every row or answered with an empty
+/// list that reads as "no invoices".
 pub(crate) async fn require_on(
     policy: &dyn PolicyClient,
     user: &boss_policy_client::User,
@@ -313,7 +345,7 @@ pub(crate) async fn require_on(
         Ok(Decision::Allow { scope }) => Err((
             StatusCode::FORBIDDEN,
             format!(
-                "{} on {} is granted to role {} only at scope {}; this write has no \
+                "{} on {} is granted to role {} only at scope {}; this door has no \
                  row predicate, so only scope all admits it",
                 control.action().as_str(),
                 control.resource_name(),

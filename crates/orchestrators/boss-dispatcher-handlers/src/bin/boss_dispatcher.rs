@@ -53,6 +53,7 @@ use boss_dispatcher_handlers::handlers::{
     jobs_complete_step_matching::JobsCompleteStepMatching,
     jobs_converge_trains_on_rolled::JobsConvergeTrainsOnRolled,
     jobs_dock_red_returns_the_build::JobsDockRedReturnsTheBuild,
+    jobs_end_qualification_with_its_car::JobsEndQualificationWithItsCar,
     jobs_end_unlaunched_car::JobsEndUnlaunchedCar,
     jobs_factory_idle_watch::JobsFactoryIdleWatch,
     jobs_flight_overdue::JobsFlightOverdue,
@@ -78,6 +79,7 @@ use boss_dispatcher_handlers::handlers::{
     jobs_sweep_resource_leases::JobsSweepResourceLeases,
     jobs_unheld_review_watch::JobsUnheldReviewWatch,
     jobs_urgent_item_watch::JobsUrgentItemWatch,
+    jobs_urgent_pin_watch::JobsUrgentPinWatch,
     ledger_bill_approve::LedgerBillApprove,
     ledger_keg_deposit_settle::LedgerKegDepositSettle,
     ledger_payroll_run_submit::LedgerPayrollRunSubmit,
@@ -659,6 +661,13 @@ async fn main() -> Result<()> {
                 cfg.messages_api_url.clone(),
                 platform_owner.clone(),
             ));
+            // An urgent nomination nobody starts (3eb1d84d): one alarm for
+            // the rule's station, naming each pin and why it stands. The
+            // same row declares the exits `boss dispatch` may take past it.
+            handlers.register(JobsUrgentPinWatch::new(
+                cfg.jobs_api_url.clone(),
+                platform_owner.clone(),
+            ));
             // The pre-board held-review queue also ages after a claim.
             handlers.register(JobsHeldReviewAgeWatch::new(
                 cfg.jobs_api_url.clone(),
@@ -684,6 +693,11 @@ async fn main() -> Result<()> {
             // newer one stands on its Subject (design 47c74967 Q4,
             // backlog 21679131). Which kind rides the rule row.
             handlers.register(JobsSupersedeByNext::new(cfg.jobs_api_url.clone()));
+            // An unheld qualification ends when its car has left the set
+            // one may be opened on (backlog d5676e2d).
+            handlers.register(JobsEndQualificationWithItsCar::new(
+                cfg.jobs_api_url.clone(),
+            ));
             handlers.register(JobsReceiptOverdue::new(
                 cfg.jobs_api_url.clone(),
                 platform_owner.clone(),

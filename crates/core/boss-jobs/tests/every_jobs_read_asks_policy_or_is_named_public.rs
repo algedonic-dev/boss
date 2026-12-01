@@ -79,7 +79,11 @@ enum Door {
     /// own port — which is why its reason must still hold for anyone.
     Gated,
     /// A `PUBLISHABLE` row: a stranger reaches it through the gateway on
-    /// any instance whose tenant manifest declares it.
+    /// any instance whose tenant manifest declares it, as the named
+    /// principal the gateway stamps. NO ROW HERE IS ONE since
+    /// `/api/jobs/live` asked policy (design d9dd9123, backlog 9274e151):
+    /// the gateway still offers the path, and this service answers it to
+    /// nobody who does not say who they are.
     Publishable,
     /// A `PUBLIC_BY_DESIGN` row: a stranger reaches it through the
     /// gateway on every instance.
@@ -102,11 +106,6 @@ const PUBLIC: &[(&str, Door, &str)] = &[
         "/api/jobs/health",
         Door::Gated,
         "liveness and build; the off-cluster watchdog reads it with no identity, and the machine gate exempts it for the same reason",
-    ),
-    (
-        "/api/jobs/live",
-        Door::Publishable,
-        "the public landing window: open counts per kind and twelve recent titles, deliberately unscoped (19f08bd6 left it so)",
     ),
     (
         "/api/jobs/sim-clock/stream",

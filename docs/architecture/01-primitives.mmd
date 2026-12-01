@@ -1,15 +1,15 @@
 %%{init: {'theme':'base', 'themeVariables': { 'primaryColor':'#fafaf9', 'primaryBorderColor':'#57534e', 'primaryTextColor':'#1c1917', 'lineColor':'#78716c', 'fontFamily':'ui-sans-serif, system-ui, sans-serif', 'fontSize':'17px'}}}%%
 flowchart TB
 
-    subgraph Primitives ["Foundational primitives &mdash; the state-machine vocabulary (4)"]
+    subgraph Primitives ["How the code stores a packet and its record &mdash; four of the model's names (the eight primitives: factory-taxonomy-v2.md)"]
         direction LR
-        SUBJ["Subject<br/><code>boss-core::primitives</code> (trait)<br/><small>identity-bearing thing BOSS tracks<br/>kind() + id() pair; every concrete<br/>subject implements the trait</small>"]
-        JOB["Job<br/><code>boss-jobs</code><br/><small>bounded unit of coordinated work<br/>has subject, owner, status, Steps</small>"]
-        STEP["Step<br/><code>boss-jobs</code><br/><small>typed transition inside a Job<br/>kind + status + sign-off + metadata<br/>Step.embedded_job &rarr; nested Jobs</small>"]
+        SUBJ["Subject<br/><code>boss-core::primitives</code> (trait)<br/><small>what a job packet is about<br/>kind() + id() pair; every concrete<br/>subject implements the trait</small>"]
+        JOB["Job<br/><code>boss-jobs</code><br/><small>a job packet: one bounded unit of work<br/>has subject, owner, status, Steps</small>"]
+        STEP["Step<br/><code>boss-jobs</code><br/><small>a job step: typed transition in a Job<br/>kind + status + sign-off + metadata<br/>Step.embedded_job &rarr; nested Jobs</small>"]
         EV["Event<br/><code>boss-core::event</code><br/><small>immutable fact about something<br/>that happened: id, ts, source,<br/>kind, payload. The audit-log atom.</small>"]
     end
 
-    subgraph Supporting ["Core types &mdash; hang off the primitives"]
+    subgraph Supporting ["Core types &mdash; hang off the four"]
         direction LR
         CLASS["Class<br/><code>boss-core::primitives</code><br/><small>logical grouping of Subjects of one<br/>kind. Membership predicate +<br/>display metadata. Not a Subject.</small>"]
         PART["Part<br/><code>boss-core::primitives</code><br/><small>composition role:<br/>SubjectPart (identity) +<br/>AttributePart (structured data)</small>"]
@@ -29,9 +29,9 @@ flowchart TB
 
     subgraph Registries ["Registries &mdash; new work ships as data, not code"]
         direction LR
-        JK["Workflow registry<br/><code>workflows</code><br/><small>append-only, versioned<br/>declares steps + subject kinds</small>"]
-        SP["StepPlugin registry<br/><code>step_plugins</code><br/><small>custom step UX as JS bundles<br/>authored at /it/registry/step-plugins</small>"]
-        ST["StepType catalog<br/><code>boss-jobs/step_registry</code><br/><small>~39 step kinds with field schemas</small>"]
+        JK["Workflow registry<br/><code>workflows</code><br/><small>how a protocol is stored:<br/>append-only, versioned<br/>declares steps + subject kinds</small>"]
+        SP["StepPlugin registry<br/><code>step_plugins</code><br/><small>custom step UX as JS bundles<br/>listed at /engineering/registry/step-plugins</small>"]
+        ST["StepType catalog<br/><code>boss-jobs/step_registry</code><br/><small>the step kinds, with field schemas</small>"]
         SK["SubjectKind registry<br/><code>subject_kinds</code><br/><small>tenant-defined subject kinds<br/>validated on Job creates</small>"]
     end
 

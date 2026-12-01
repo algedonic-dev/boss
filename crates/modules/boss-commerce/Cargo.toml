@@ -63,6 +63,10 @@ name = "an_invoice_is_created_once_per_id"
 required-features = ["postgres"]
 
 [[test]]
+name = "every_commerce_read_asks_policy_or_is_named_public"
+required-features = ["postgres"]
+
+[[test]]
 name = "financial_facts_e2e"
 required-features = ["postgres"]
 

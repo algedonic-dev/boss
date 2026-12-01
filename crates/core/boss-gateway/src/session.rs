@@ -48,7 +48,7 @@ pub struct Session {
     /// WebAuthn assertion from the platform owner's operator-tier
     /// passkey (backlog 3c92c5b8; until then this comment promised an
     /// elevation nothing did). Read it through [`Session::access_tier`],
-    /// which says "operator" only when `elevated_at` is set too.
+    /// which says "operator" only through the hour after `elevated_at`.
     access_tier: String,
     /// When the passkey assertion that elevated this session was
     /// verified, seconds since epoch. `None` on every session that was
@@ -159,12 +159,13 @@ impl Session {
 
     /// The downstream `x-boss-user` shape, shared by proxy headers and
     /// presence reads (cebf1588). Scope stays as captured at login;
-    /// identity, role and tier use the Session's existing resolution.
-    pub fn user_json(&self) -> String {
+    /// identity, role and tier use the Session's existing resolution,
+    /// the tier at the instant `at` this is forwarded.
+    pub fn user_json(&self, at: u64) -> String {
         serde_json::json!({
             "id": self.policy_id(),
             "role": self.effective_role(),
-            "access_tier": self.access_tier(),
+            "access_tier": self.access_tier(at),
             "territory_account_ids": self.territory_account_ids,
             "direct_report_ids": self.direct_report_ids,
             "department": self.department,
@@ -172,18 +173,14 @@ impl Session {
         .to_string()
     }
 
-    /// The tier every reader forwards: "operator" ONLY for a session
-    /// that was elevated — the stored tier AND the elevation's instant —
-    /// and "user" for everything else, whatever a cookie's `t` says. The
-    /// two fields are written together by [`Session::into_operator`]
-    /// alone, so the conjunction is belt and braces, not a second rule
-    /// (adversarial review of car 0bde9b99, M2).
-    pub fn access_tier(&self) -> &'static str {
-        if self.access_tier == OPERATOR_TIER && self.elevated_at.is_some() {
-            OPERATOR_TIER
-        } else {
-            USER_TIER
-        }
+    /// The tier every reader forwards, at `at`: "operator" ONLY within
+    /// the hour after this session was elevated, and "user" for everything
+    /// else, whatever a cookie's `t` says (`session_claims::tier_at`, the
+    /// one rule). The instant is an argument because the answer changes
+    /// while the cookie does not: a reader that could leave it out is how
+    /// an elevation lasted the cookie's 24 hours (2a228d0c).
+    pub fn access_tier(&self, at: u64) -> &'static str {
+        boss_core::session_claims::tier_at(&self.access_tier, self.elevated_at, at)
     }
 
     /// When this session was elevated, if it was.
@@ -318,7 +315,7 @@ mod tests {
     #[test]
     fn downstream_user_json_preserves_the_session_fields_and_escaping() {
         let mut session = Session::new("guest\"@example.com", 600);
-        let guest: serde_json::Value = serde_json::from_str(&session.user_json()).unwrap();
+        let guest: serde_json::Value = serde_json::from_str(&session.user_json(now())).unwrap();
         assert_eq!(
             guest,
             serde_json::json!({
@@ -332,7 +329,7 @@ mod tests {
         session.department = Some("fixture-department".into());
         session.territory_account_ids = vec!["account-a".into(), "account-b".into()];
         session.direct_report_ids = vec!["employee-a".into()];
-        let user: serde_json::Value = serde_json::from_str(&session.user_json()).unwrap();
+        let user: serde_json::Value = serde_json::from_str(&session.user_json(now())).unwrap();
         assert_eq!(
             user,
             serde_json::json!({
@@ -360,7 +357,11 @@ mod tests {
         assert_eq!(verified.claims(), &session.wire());
         assert_eq!(verified.policy_id(), session.policy_id());
         assert_eq!(verified.effective_role(), session.effective_role());
-        assert_eq!(verified.access_tier(), session.access_tier());
+        // One rule, two readers: they agree on both sides of the bound.
+        for (at, tier) in [(42, "operator"), (3642, "operator"), (3643, "user")] {
+            assert_eq!(verified.access_tier(at), tier, "read at {at}");
+            assert_eq!(session.access_tier(at), tier, "read at {at}");
+        }
         assert_eq!(Session::decode(&encoded, KEY).unwrap(), session);
         assert_eq!(
             serde_json::to_value(&session).unwrap(),
@@ -374,8 +375,8 @@ mod tests {
         let not_elevated = Session::from_wire(wire);
         let claims =
             boss_core::session_claims::verify(&not_elevated.encode(KEY), KEY, now()).unwrap();
-        assert_eq!(claims.access_tier(), "user");
-        assert_eq!(not_elevated.access_tier(), "user");
+        assert_eq!(claims.access_tier(42), "user");
+        assert_eq!(not_elevated.access_tier(42), "user");
         let roleless = Session::new("guest", 3600);
         let claims = boss_core::session_claims::verify(&roleless.encode(KEY), KEY, now()).unwrap();
         assert_eq!(claims.effective_role(), roleless.effective_role());
@@ -399,11 +400,51 @@ mod tests {
     fn a_stored_operator_tier_without_an_elevation_reads_user() {
         let bare: Session =
             serde_json::from_str(r#"{"u":"x","e":9999999999,"t":"operator"}"#).unwrap();
-        assert_eq!(bare.access_tier(), USER_TIER);
+        assert_eq!(bare.access_tier(1), USER_TIER);
         let elevated: Session =
             serde_json::from_str(r#"{"u":"x","e":9999999999,"t":"operator","ea":1}"#).unwrap();
-        assert_eq!(elevated.access_tier(), OPERATOR_TIER);
-        assert_eq!(Session::new("alice", 60).access_tier(), USER_TIER);
+        assert_eq!(elevated.access_tier(1), OPERATOR_TIER);
+        assert_eq!(Session::new("alice", 60).access_tier(1), USER_TIER);
+    }
+
+    /// The header every service reads carries the tier at the instant it
+    /// is written: operator at 3,600 seconds, user at 3,601 (2a228d0c),
+    /// with the identity and role beside it unchanged.
+    #[test]
+    fn the_forwarded_user_is_operator_for_one_hour() {
+        let mut session = Session::new("owner@example.com", 24 * 3600);
+        session.employee_id = Some("emp-owner".into());
+        session.role = Some("platform-admin".into());
+        let since = now();
+        let session = crate::elevation::elevate(&session, "emp-owner", since).unwrap();
+        let user = |at: u64| -> serde_json::Value {
+            serde_json::from_str(&session.user_json(at)).unwrap()
+        };
+        assert_eq!(user(since + 3600)["access_tier"], OPERATOR_TIER);
+        assert_eq!(user(since + 3601)["access_tier"], USER_TIER);
+        assert_eq!(user(since - 1)["access_tier"], USER_TIER);
+        assert_eq!(user(since + 3601)["id"], "emp-owner");
+        assert_eq!(user(since + 3601)["role"], "platform-admin");
+        let cookie = session.encode(KEY);
+        assert!(
+            Session::decode_at(&cookie, KEY, since + 3601).is_ok(),
+            "past the hour the session is still signed in"
+        );
+    }
+
+    /// A native copy carries the browser's own elevation instant, so its
+    /// tier ends when the browser's does: the copy starts no new hour.
+    #[test]
+    fn a_native_copy_starts_no_new_hour() {
+        let since = now();
+        let mut browser = Session::new("owner@example.com", 24 * 3600);
+        browser.employee_id = Some("emp-owner".into());
+        browser.role = Some("platform-admin".into());
+        let native = crate::elevation::elevate(&browser, "emp-owner", since)
+            .unwrap()
+            .for_native("fixture", since + 3000);
+        assert_eq!(native.access_tier(since + 3600), OPERATOR_TIER);
+        assert_eq!(native.access_tier(since + 3601), USER_TIER);
     }
 
     #[test]

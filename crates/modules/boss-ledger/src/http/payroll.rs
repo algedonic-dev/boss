@@ -86,8 +86,10 @@ pub(super) async fn create_payroll_run(
 
     // Idempotency: if the run already exists, return it without emitting
     // a second fact or double-posting the journal entry.
-    if let Ok(Some(existing)) = crate::payroll::get(&state.pool, &body.id).await {
-        return Json(PayrollRunView::from(existing)).into_response();
+    match crate::payroll::get(&state.pool, &body.id).await {
+        Ok(Some(existing)) => return Json(PayrollRunView::from(existing)).into_response(),
+        Ok(None) => {}
+        Err(e) => return unread(&format!("payroll run `{}`", body.id), e),
     }
 
     post_payroll_run(
@@ -279,8 +281,10 @@ pub(super) async fn synthesize_payroll_run(
     // returns the existing run rather than double-posting.
     let id = format!("payroll-{}", body.run_date.format("%Y%m%d"));
 
-    if let Ok(Some(existing)) = crate::payroll::get(&state.pool, &id).await {
-        return Json(PayrollRunView::from(existing)).into_response();
+    match crate::payroll::get(&state.pool, &id).await {
+        Ok(Some(existing)) => return Json(PayrollRunView::from(existing)).into_response(),
+        Ok(None) => {}
+        Err(e) => return unread(&format!("payroll run `{id}`"), e),
     }
 
     // Pull active full-time employees with a real salary. Same

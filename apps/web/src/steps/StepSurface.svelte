@@ -28,6 +28,7 @@
   import ReceivingSurface from './ReceivingSurface.svelte';
   import ProcurementSurface from './ProcurementSurface.svelte';
   import StepPluginMount from './StepPluginMount.svelte';
+  import { stepRefusals, type StepRefusals } from './refusals.svelte';
   import { probeActivePlugin } from './pluginHost';
   import {
     loadStepTypeRegistry,
@@ -69,6 +70,10 @@
     onUpdate: () => void;
   };
   let { step, jobId, onUpdate }: Props = $props();
+
+  // Held here, above every surface: this instance outlives a rail switch,
+  // which reuses or destroys the surface under it (refusals.svelte.ts).
+  const refusals = stepRefusals();
 
   // Async-resolved: does the boss-jobs step-plugin registry have
   // an active row for this kind? Until the fetch returns we
@@ -139,7 +144,12 @@
   // it became a table when the generic fallback started taking the
   // decision-context panel as children (feedback 26ae4d44), which
   // needed one place that says "platform surface or not".
-  type SurfaceProps = { step: StepData; jobId: string; onUpdate: () => void };
+  type SurfaceProps = {
+    step: StepData;
+    jobId: string;
+    onUpdate: () => void;
+    refusals: StepRefusals;
+  };
   const PLATFORM_SURFACES: Readonly<Record<string, Component<SurfaceProps>>> = {
     approval: ApprovalSurface,
     repair: RepairSurface,
@@ -231,6 +241,7 @@
     {jobId}
     {onUpdate}
     currentUser={user}
+    {refusals}
   />
 {:else}
   {#if registryDegraded}
@@ -255,9 +266,16 @@
   {/snippet}
   {#if Platform}
     {@render theCase()}
-    <Platform {step} {jobId} {onUpdate} />
+    <Platform {step} {jobId} {onUpdate} {refusals} />
   {:else}
-    <GenericSurface {step} {jobId} {onUpdate}>{@render theCase()}</GenericSurface>
+    <!-- One instance per STEP (backlog 59b3de0b): reused across a rail
+         switch, it sent step A's unsaved edits to step B — a key B does
+         not declare among them, which nothing on B showed — and a save of
+         A's still in flight rewrote what B's boxes were measured against.
+         The key is the id, so a re-read of the same step keeps its edits. -->
+    {#key step.id}
+      <GenericSurface {step} {jobId} {onUpdate} {refusals}>{@render theCase()}</GenericSurface>
+    {/key}
   {/if}
 {/if}
 

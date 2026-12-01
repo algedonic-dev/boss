@@ -98,7 +98,7 @@ async fn main() -> Result<()> {
     if report.externalisations_unverified > 0 {
         warn!(
             externalisations_unverified = report.externalisations_unverified,
-            "rebuilt jobs carry evidence externalisations whose references do not name the originals they replaced; see the per-event warnings above"
+            "rebuilt jobs carry evidence externalisations that did not verify against the previous Job row; see the per-event warnings above"
         );
     }
     Ok(())

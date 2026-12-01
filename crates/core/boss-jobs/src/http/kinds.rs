@@ -26,9 +26,9 @@ pub(super) fn kind_registry_or_503<R: JobsRepository, B: EventBus>(
 /// The who + when every registry write hands to the adapter, which
 /// builds and records the outbox event atomically with the row.
 /// Actor per the Level-B stamping invariant: the authenticated
-/// session identity, falling back to the platform automation for
-/// header-less internal calls. `now` is clock-routed — never
-/// wallclock — so sim-mode registry edits stamp sim time.
+/// session identity, falling back to the platform automation for a
+/// caller policy admitted whose id names nobody. `now` is clock-routed —
+/// never wallclock — so sim-mode registry edits stamp sim time.
 /// Shared with the step-plugin handlers (`plugins.rs`), whose
 /// writes carry the same stamp contract.
 pub(super) async fn write_stamp<R: JobsRepository, B: EventBus>(

@@ -617,8 +617,10 @@ test.describe('/me/inbox — the composer', () => {
     const reads = backend.inboxReads.length;
     await send.click();
     await expect(modal(page).getByRole('button', { name: 'Sending...' })).toBeDisabled();
+    // Sending… paints when the press is handled, not when the POST has
+    // reached the mock, so the body is waited for (backlog fd60fd3a).
     // No kind: the server defaults a composed message to direct.
-    expect(sent).toEqual({ sender_id: DAVID.id, recipient_id: BO.id, subject: 'Hello', body: 'A message.' });
+    await expect.poll(() => sent).toEqual({ sender_id: DAVID.id, recipient_id: BO.id, subject: 'Hello', body: 'A message.' });
     release();
     await expect(modal(page)).toHaveCount(0);
     await expect.poll(() => backend.inboxReads.length).toBe(reads + 1);

@@ -78,6 +78,24 @@ export function stationAtPath(at: StationAddresses, path: string): StationAt | n
   return at.kind === 'ready' ? (at.stations.find((s) => s.prefix !== '' && s.prefix === path) ?? null) : null;
 }
 
+/** The station `path` is under: the nearest one whose address holds it,
+ *  whole segments only, if the tree is read. Never the root, whose
+ *  address every path is under, and never the station at `path` itself. */
+export function stationAbove(at: StationAddresses, path: string): StationAt | null {
+  if (at.kind !== 'ready') return null;
+  return at.stations
+    .filter((s) => s.prefix !== '' && path.startsWith(`${s.prefix}/`))
+    .reduce<StationAt | null>((near, s) => (near === null || s.prefix.length > near.prefix.length ? s : near), null);
+}
+
+/** A station's short name for a bar or a link: its title's own name (the
+ *  words before the dash, "Engineering — makes the change"), else its
+ *  name. */
+export function stationLabel(s: Readonly<{ name: string; title: string }>): string {
+  const head = s.title.split(' — ')[0]?.trim() ?? '';
+  return head === '' ? s.name : head;
+}
+
 /** Where a catalog entry is: a hosted page at its host's prefix plus its
  *  slug (a `:param` segment left as the pattern), an unhosted one at the
  *  path it still spells, a person's page at its /me path (backlog

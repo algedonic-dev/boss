@@ -4,8 +4,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 /** A step plugin's step PUT carries the status and nothing else (backlog
  *  e39a9d2a, design 93d2bddb, Stage 2 car 3).
  *
- *  The step PUT replaces `metadata` wholesale, and the decided end state
- *  is that it refuses ANY metadata body: metadata goes to the step merge
+ *  The step PUT refuses ANY metadata body: metadata goes to the step merge
  *  door (`PATCH …/steps/{id}/metadata`), the status alone to the PUT.
  *  The web's own surfaces are held to that by the one door file
  *  `@boss/web-kit/step-doors` (car 2, `a-step-put-carries-no-metadata`).

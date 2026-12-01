@@ -250,14 +250,22 @@ describe('the floor', () => {
   test('a group’s admission is judged by its subtree’s arrivals, never dashed while its parts move (backlog 42fed52a)', () => {
     // The live read of 2026-11-21, engineering-shaped: the group's own
     // predicate matched nothing, but its row is now the distinct steps
-    // that arrived anywhere in its subtree — fewer than the parts' sum,
-    // because a step two parts admit arrived once.
-    const live = flowOf([['engineering', 240, 322], ['gates', 179, 269], ['loading-dock', 2, 0], ['design', 0, 0], ['forge', 18, 18], ['probe-shed', 25, 22]]);
+    // that arrived anywhere in its subtree. That is no sum of the parts'
+    // rows, and may fall either side of it: a step two parts admit
+    // arrived once, and work addressed into the subtree that no part's
+    // predicate admits is in the group's row alone. Here the parts come
+    // to 224 and the group read 240 (84dea947).
+    const rows = [['engineering', 240, 322], ['gates', 179, 269], ['loading-dock', 2, 0], ['design', 0, 0], ['forge', 18, 18], ['probe-shed', 25, 22]] as const;
+    const live = flowOf(rows);
     const m = floorModel(tree(), 'engineering', reads({ flow: live }), NOW);
     const admission = m.routes.filter((r) => r.key.startsWith('admission>'));
     expect(admission.map((r) => r.key)).toEqual(['admission>design', 'admission>forge', 'admission>gates']);
     expect(admission.every((r) => !r.dashed && !r.unread)).toBe(true);
     expect(admission[0]!.title).toBe('240 arrivals anywhere in engineering in the last day');
+    // What the comment above says of this read, held to its own figures.
+    const parts = rows.slice(1).reduce((sum, [, arrived]) => sum + arrived, 0);
+    expect(parts).toBe(224);
+    expect(rows[0][1]).toBeGreaterThan(parts);
     // Zero is still a fact the route draws, and says where it counted.
     const still = floorModel(tree(), 'engineering', reads({ flow: flowOf([['engineering', 0, 0], ['gates', 0, 0]]) }), NOW);
     const quiet = still.routes.find((r) => r.key === 'admission>gates')!;

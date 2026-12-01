@@ -19,7 +19,30 @@ from datetime import datetime
 
 GIB = 1073741824
 TARGET = ('boss-dev', 'boss-dev-work')
+# 6f9d80e6: request 535a2717 was refused after David's passkey because 147 of
+# its 158 boss-dev pods were finished Jobs, 4.65 MB of each 4.99 MB roster.
+# Every container of a Succeeded pod has exited, so it consumes no claim; the
+# API server leaves those out. Failed stays in: a lost node's pod is marked
+# Failed while its containers may still run, and it must still refuse.
+NOT_FINISHED = 'status.phase!=Succeeded'
+# Whole reads the carrier must still hold, beyond room()'s spare, when the
+# patch is sent: its own record and one readback (Native.patch).
+PATCH_READS = 2
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def load_carrier():
+    """The verified file record door every over-cap envelope rides (1200f7a7)."""
+    spec=importlib.util.spec_from_file_location('dev_work_evidence',ROOT/'infra/forge/dev-work-evidence.py')
+    carrier=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(carrier)
+    return carrier
+
+
+# b4594ba1: one copy of the bounds. The converge's renderer reads the same
+# ceiling the plan does, so a tree that can grow the claim can always render it.
+_BOUNDS = load_carrier()
+SMALLEST_GIB, CEILING_GIB = _BOUNDS.SMALLEST_GIB, _BOUNDS.CEILING_GIB
 
 
 def need(condition, message):
@@ -144,7 +167,8 @@ def qualified_longhorn_image(value, component):
 
 def dev_build_scheduling(pods, claims, volumes, reads, deadline=None):
     """Observed existing reservations, never worker admission or resize authority."""
-    result = {'state': 'OBSERVED', 'basis': 'existing reservations; zero additional growth; not placement admission',
+    result = {'state': 'OBSERVED', 'basis': 'existing reservations of pods not yet Succeeded; '
+                                            'zero additional growth; not placement admission',
               'workers': []}
     try:
         workers = [p for p in whole(pods, 'Pod', TARGET[0])
@@ -232,11 +256,31 @@ def planned(reads, requested):
         raise ValueError('native observation incomplete: ' + str(error)) from error
 
 
-def _plan(r, requested):
+def target_bytes(requested):
     need(type(requested) is str and re.fullmatch(r'[1-9][0-9]{0,2}Gi', requested) is not None,
          'explicit whole GiB target required')
     wanted = size(requested)
-    need(65 * GIB <= wanted <= 128 * GIB, 'target outside approved 65..128 GiB range')
+    need(SMALLEST_GIB * GIB <= wanted <= CEILING_GIB * GIB,
+         f'target outside approved {SMALLEST_GIB}..{CEILING_GIB} GiB range')
+    return wanted
+
+
+def after_filling(disk):
+    """What one replica disk holds once this growth is written (b4594ba1).
+
+    Admission judges the moment and reserves no bytes, so a disk that admits
+    the growth can still fall under Longhorn's floor as it fills; Longhorn
+    then refuses new replicas and growth there. A figure to approve by. It
+    counts this growth only, not bytes other volumes have yet to write.
+    """
+    left, floor = disk['available'] - disk['required_bytes'], disk['minimal_available']
+    word = 'above' if left > floor else 'at' if left == floor else 'below'
+    return (f"{disk['node']} {disk['name']}: {disk['available']} bytes free less {disk['required_bytes']} of growth "
+            f"leaves {left} after filling, {word} the floor {floor}; reported only, refuses nothing")
+
+
+def _plan(r, requested):
+    wanted = target_bytes(requested)
     pvc = r['pvc']
     claim = identity(pvc, 'PersistentVolumeClaim', TARGET[1], TARGET[0])
     need(pvc['status']['phase'] == 'Bound', 'claim is not Bound')
@@ -347,7 +391,8 @@ def _plan(r, requested):
     # tmux client between render and approval voided 06873bac (4f60b5b2).
     binding = {k: mount[k] for k in ('filesystem', 'source', 'mountpoint', 'device', 'boot_id')}
     live = {'basis': 'live figures admission was judged on; printed and recorded, never signed (4f60b5b2)',
-            'disks': ledger_rows, 'csi_selection': csi_selection,
+            'disks': ledger_rows, 'after_filling': [after_filling(d) for d in ledger_rows],
+            'csi_selection': csi_selection,
             'mount': {'available_bytes': mount['available_bytes'], 'processes': processes}}
     proposal = {'purpose': 'dev-work-volume', 'claim': dict(claim, namespace=TARGET[0]), 'pv': pv_id,
             'summary': f'Grow boss-dev/boss-dev-work from {before//GIB}Gi to {wanted//GIB}Gi; '
@@ -393,7 +438,7 @@ def render_manifest(template, claim):
     identity(claim,'PersistentVolumeClaim',TARGET[1],TARGET[0])
     need(claim['spec']['storageClassName'] == 'longhorn-dev-disposable', 'live dev work class changed')
     current = claim['spec']['resources']['requests']['storage']
-    need(40*GIB <= size(current) <= 128*GIB, 'live request outside approved dev work range; never shrink')
+    need(40*GIB <= size(current) <= CEILING_GIB*GIB, 'live request outside approved dev work range; never shrink')
     documents[index] = re.sub(r'^      storage: 40Gi$', '      storage: '+current, documents[index], flags=re.M)
     return '\n---\n'.join(documents)
 
@@ -493,14 +538,6 @@ print(json.dumps(rows[0],sort_keys=True))
 '''
 
 
-def load_carrier():
-    """The verified file record door every over-cap envelope rides (1200f7a7)."""
-    spec=importlib.util.spec_from_file_location('dev_work_evidence',ROOT/'infra/forge/dev-work-evidence.py')
-    carrier=importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(carrier)
-    return carrier
-
-
 class Native:
     """Existing operator kubectl adapter. Every original stream and exit retained."""
     def __init__(self, kubectl, budget_seconds=180):
@@ -547,12 +584,14 @@ class Native:
         except (ValueError, UnicodeError) as error:
             raise ValueError('native response is not one whole typed JSON document') from error
 
-    def get(self, resource, name=None, namespace=None):
+    def get(self, resource, name=None, namespace=None, field_selector=None):
         args = ['get', resource]
         if name is not None:
             args.append(name)
         if namespace is not None:
             args += ['-n', namespace]
+        if field_selector is not None:
+            args.append('--field-selector=' + field_selector)
         return self.call(args + ['-o', 'json', '--request-timeout=20s'])
 
     def read(self):
@@ -563,7 +602,7 @@ class Native:
         volume = pvc['spec']['volumeName']
         need(re.fullmatch(r'pvc-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', volume) is not None,
              'invalid bound volume name')
-        pods = self.get('pods', namespace=TARGET[0])
+        pods = self.get('pods', namespace=TARGET[0], field_selector=NOT_FINISHED)
         consumers = [p for p in whole(pods, 'Pod', TARGET[0]) if any(
             v.get('persistentVolumeClaim', {}).get('claimName') == TARGET[1] for v in p['spec'].get('volumes', []))]
         need(len(consumers) == 1, 'current work claim consumer unavailable or ambiguous')
@@ -603,13 +642,24 @@ class Native:
         self.largest_read = max(self.largest_read, len(render(self.records[start:]).encode()))
         return reads
 
+    def fits_apply(self):
+        """Refuse at the plan, before a passkey is asked, what patch() would refuse.
+
+        6f9d80e6: 535a2717's plan answered over the same carrier its apply
+        could not use. An apply makes two whole reads before patch() judges
+        room; the plan has made one of them, so it needs one more than patch().
+        """
+        need(self.room() >= PATCH_READS + 1,
+             'native evidence carrier cannot hold an apply: its two reads, the patch record, a readback '
+             'and a spare; no plan offered, so nothing to sign')
+
     def patch(self, value):
         # The whole native evidence must still fit its carrier after the
         # patch's own returned record AND a readback before we ask for an
         # effect. That record is one claim, smaller than a whole read (which
         # gets the claim twice), so two whole reads beyond the spare cover
         # both (review b9075eb9: one was not enough). Otherwise refuse here.
-        need(self.room() >= 2, 'native evidence leaves its carrier no room for the patch record and a readback; nothing patched')
+        need(self.room() >= PATCH_READS, 'native evidence leaves its carrier no room for the patch record and a readback; nothing patched')
         self.call(['patch','pvc','boss-dev-work','-n','boss-dev','--type=json','-p',json.dumps(value),
                    '-o','json','--request-timeout=20s'])
 
@@ -700,7 +750,7 @@ def main(args):
     planning = len(args) == 2 and args[0] == '--plan'
     need(planning or len(args) == 2, 'usage: --plan <size> OR <size> <approved-plan-sha256>')
     requested = args[1] if planning else args[0]
-    need(re.fullmatch(r'(6[5-9]|[7-9][0-9]|1[01][0-9]|12[0-8])Gi', requested) is not None, 'fixed65..128Gi purpose only')
+    target_bytes(requested)
     need(planning or re.fullmatch(r'[0-9a-f]{64}',args[1]) is not None, 'exact approved-plan hash required')
     # Parse the door from the trusted wrapper, never from a request parameter.
     door = shlex.split(os.environ.get('BOSS_DEV_WORK_KUBECTL', ''))
@@ -715,6 +765,10 @@ def main(args):
                 # 4f60b5b2: printed beside the signed bytes, never in them;
                 # one prefixed line, so from_packet never reads it as evidence.
                 print('dev-work-live: '+json.dumps(live, sort_keys=True), file=sys.stderr)
+                for line in live['after_filling']:
+                    print('dev-work-after-filling: '+line, file=sys.stderr)
+                # Before the worker diagnostic: an apply makes no such reads.
+                native.fits_apply()
             finally:
                 # ONE compact line (review 2814c3c5): from_packet reads every
                 # stderr line starting with '{' as the evidence document, and

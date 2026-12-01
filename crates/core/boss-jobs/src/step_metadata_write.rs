@@ -1,13 +1,13 @@
 //! THE TWO STEP-METADATA DOORS, AS PURE RULES (backlog e39a9d2a).
 //!
-//! A step's metadata has two writers: the step PUT, which overlays its
-//! body onto the stored step and so REPLACES `metadata` wholesale, and
+//! A step's metadata had two writers: the step PUT, which overlaid its
+//! body onto the stored step and so REPLACED `metadata` wholesale, and
 //! the merge door, `PATCH /api/jobs/{id}/steps/{step_id}/metadata`,
 //! which lands keys one at a time and deletes a key sent as `null`.
 //!
-//! The PUT refuses ANY body that carries `metadata`
-//! ([`put_carries_metadata`]), so the merge door is the one writer of
-//! step metadata; the merge door answers a re-send that changes
+//! The PUT now refuses ANY body that carries `metadata`
+//! ([`put_carries_metadata`]), so a body's keys have one way in, the
+//! merge door; the merge door answers a re-send that changes
 //! nothing on a terminal step with success ([`patch_is_noop`]). Both
 //! rules are here, pure, so the handlers do only the I/O and the test
 //! doubles that answer the way the real API does (the boss-cli stub,

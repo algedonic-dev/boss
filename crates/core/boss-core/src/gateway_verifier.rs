@@ -148,7 +148,7 @@ impl GatewayVerifier for FixtureGatewayVerifier {
             GatewaySessionClaims {
                 policy_id: session.policy_id().into(),
                 role: session.effective_role().into(),
-                access_tier: session.access_tier().into(),
+                access_tier: session.access_tier(at).into(),
                 department: wire.department.clone(),
                 territory_account_ids: wire.territory_account_ids.clone(),
                 direct_report_ids: wire.direct_report_ids.clone(),

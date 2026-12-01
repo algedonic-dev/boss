@@ -58,21 +58,19 @@ pub const SUPPORT_CASE_OPENED: &str = "accounts.support-case.opened";
 /// Rebuild applies the same COALESCE-style update.
 pub const SUPPORT_CASE_UPDATED: &str = "accounts.support-case.updated";
 
-/// Resolve the outbox event stamp for a request. Accounts write
-/// handlers carry no CurrentUser extractor; the publisher's
-/// `default_actor` resolves the request identity from the task-local
-/// context (else `automation:accounts`), and its clock probe settles
-/// `_simulated` — the same envelope the retired post-commit emits
-/// carried (outbox phase 2).
+/// The outbox event stamp for a write, by the actor that signed it —
+/// [`crate::signer::signed_write`]'s answer, so the fact's `_actor` and
+/// the row name one caller whether or not a publisher is wired (backlog
+/// af409641; with none, every fact here was `automation:accounts`). The
+/// publisher settles `_simulated` — the same envelope the retired
+/// post-commit emits carried (outbox phase 2).
 #[cfg(feature = "postgres")]
 pub(crate) async fn event_stamp(
     publisher: &Option<boss_core::publisher::DomainPublisher>,
+    signer: &boss_core::actor::ActorId,
 ) -> boss_core::publisher::EventStamp {
     match publisher {
-        Some(p) => p.stamp_with_actor(p.default_actor()).await,
-        None => boss_core::publisher::EventStamp::new(
-            "accounts",
-            boss_core::actor::ActorId::Automation("accounts".into()),
-        ),
+        Some(p) => p.stamp_with_actor(signer.clone()).await,
+        None => boss_core::publisher::EventStamp::new("accounts", signer.clone()),
     }
 }

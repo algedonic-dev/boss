@@ -1671,7 +1671,6 @@ pub fn reevaluate(
     subject: &Subject,
     job_metadata: &serde_json::Value,
 ) -> Vec<usize> {
-    let mut changed = Vec::new();
     let pairing = pair_steps(spec, steps);
 
     // A DIVERGED SHAPE IS NO LONGER FATAL — it is reported.
@@ -1707,8 +1706,23 @@ pub fn reevaluate(
         );
     }
 
+    advance(spec, steps, &pairing, subject, job_metadata)
+}
+
+/// The engine's own fixpoint, with no report of the shape it ran over:
+/// [`reevaluate`] warns about a diverged shape once per write and then
+/// calls this; [`moves_owed`] calls it every few minutes over every open
+/// packet, where the same warning would be noise.
+fn advance(
+    spec: &WorkflowSpec,
+    steps: &mut [Step],
+    pairing: &[Option<usize>],
+    subject: &Subject,
+    job_metadata: &serde_json::Value,
+) -> Vec<usize> {
+    let mut changed = Vec::new();
     loop {
-        let ctx = build_context(spec, steps, &pairing, subject, job_metadata);
+        let ctx = build_context(spec, steps, pairing, subject, job_metadata);
         let mut moved = false;
         for (i, spec_step) in spec.steps.iter().enumerate() {
             let Some(j) = pairing.get(i).copied().flatten() else {
@@ -1719,7 +1733,7 @@ pub fn reevaluate(
             }
             let next = match eval_ready_when(&spec_step.ready_when, &ctx) {
                 Some(true) => Some(StepStatus::Ready),
-                Some(false) | None => (refs_all_terminal(spec, steps, &pairing, i)
+                Some(false) | None => (refs_all_terminal(spec, steps, pairing, i)
                     && !predicate_refs_job_metadata(&spec_step.ready_when))
                 .then_some(StepStatus::Skipped),
             };
@@ -1736,6 +1750,43 @@ pub fn reevaluate(
         }
     }
     changed
+}
+
+/// One move [`reevaluate`] would make on a packet as it stands now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwedMove {
+    /// Index into the packet's own steps.
+    pub step: usize,
+    /// `Ready`, or `Skipped` for a branch that can no longer be taken.
+    pub to: StepStatus,
+    pub ready_when: String,
+}
+
+/// PURE: every move [`reevaluate`] would make on these steps, made on a
+/// copy of them and written nowhere. The readiness sweep's one judge
+/// (backlog 7d75ba8f): it asked [`read_step`] which predicates hold, so
+/// it saw a lost promotion and never a lost SKIP, and certified a clean
+/// zero over a packet the engine still owed a move.
+pub fn moves_owed(
+    spec: &WorkflowSpec,
+    steps: &[Step],
+    subject: &Subject,
+    job_metadata: &serde_json::Value,
+) -> Vec<OwedMove> {
+    let pairing = pair_steps(spec, steps);
+    let mut judged = steps.to_vec();
+    advance(spec, &mut judged, &pairing, subject, job_metadata)
+        .into_iter()
+        .map(|step| OwedMove {
+            step,
+            to: judged[step].status,
+            ready_when: pairing
+                .iter()
+                .position(|p| *p == Some(step))
+                .map(|i| spec.steps[i].ready_when.clone())
+                .unwrap_or_default(),
+        })
+        .collect()
 }
 
 /// What a packet's protocol says about ONE of its steps, read against

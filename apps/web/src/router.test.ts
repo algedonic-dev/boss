@@ -11,9 +11,9 @@ import { describe, expect, test } from 'bun:test';
 import { notFoundBack, parseRoute } from './router';
 import { RETIRED_ROUTES } from '../tests/mocked/_routes';
 import { ADDRESSES } from '../tests/fixtures/station-tree';
-import { addressesOf } from './shell/page-address';
+import { ADDRESSES_LOADING, addressesOf, type StationAddresses } from './shell/page-address';
 import { parseTree } from './it/tree/station-tree';
-import { chainRows, treeRead } from '../tests/fixtures/station-tree';
+import { TREE_ROWS, chainRows, treeRead } from '../tests/fixtures/station-tree';
 
 // Every path is read against the shared fixture's station tree, the
 // server's read standing in: a hosted page's address is its host
@@ -273,6 +273,50 @@ describe('an unmatched path is notFound, naming the path', () => {
     // My Day's own address: the person's station (backlog 5cb56bb3).
     expect(notFoundBack('/ux/no-such')).toEqual({ href: '/me', label: 'Back to My Day' });
     expect(notFoundBack('/items')).toEqual({ href: '/me', label: 'Back to My Day' });
+  });
+
+  // An unknown path under a station's address leads back to that station
+  // (backlog 3998026a): /finance/x offered My Day, because the one prefix
+  // the door knew was /it. Read off the tree, so no prefix is spelled.
+  test('the one back link goes to the station the path was under, wherever the tree places it', () => {
+    const titled = (rows: typeof TREE_ROWS) => {
+      const at = addressesOf(parseTree(treeRead('company', rows)));
+      if (at.kind !== 'ready') throw new Error('the fixture tree did not read');
+      const named: StationAddresses = { kind: 'ready', stations: at.stations.map((s) => ({
+        ...s, title: `${s.name.charAt(0).toUpperCase()}${s.name.slice(1)} — what it is for`,
+      })) };
+      return (path: string, department?: string) => notFoundBack(path, department, named);
+    };
+    const back = titled(TREE_ROWS);
+    expect(back('/finance/no-such')).toEqual({ href: '/finance', label: 'Back to Finance' });
+    expect(back('/dashboard/finance/no/such/')).toEqual({ href: '/finance', label: 'Back to Finance' });
+    expect(back('/operations/no-such')).toEqual({ href: '/operations', label: 'Back to Operations' });
+    // The nearest station, not its department.
+    expect(back('/engineering/design/no-such')).toEqual({ href: '/engineering/design', label: 'Back to Design' });
+    // A whole segment, never a prefix of one.
+    expect(back('/finances/no-such')).toEqual({ href: '/me', label: 'Back to My Day' });
+    // No station above it but the root, the person's own, or /ux: My Day.
+    for (const path of ['/no/such', '/me/no-such', '/ux/finance/no-such', '/it/no-such', '/']) {
+      expect({ path, back: back(path) }).toEqual({ path, back: { href: '/me', label: 'Back to My Day' } });
+    }
+    // Never a link to the page it stands on.
+    expect(back('/finance')).toEqual({ href: '/me', label: 'Back to My Day' });
+    // A department this instance does not have still leads Home.
+    expect(back('/finance/no-such', 'sales')).toEqual({ href: '/me', label: 'Back to Home' });
+    // Re-parented, the door moves with the station and nothing here does.
+    const moved = titled(TREE_ROWS.map((r) => (r.name === 'design' ? { ...r, parent: 'operations' } : r)));
+    expect(moved('/operations/design/no-such')).toEqual({ href: '/operations/design', label: 'Back to Design' });
+    expect(moved('/engineering/design/no-such')).toEqual({ href: '/engineering', label: 'Back to Engineering' });
+    // An unread tree places nothing.
+    for (const at of [ADDRESSES_LOADING, { kind: 'failed', why: 'registry unavailable' }] as const) {
+      expect(notFoundBack('/finance/no-such', undefined, at)).toEqual({ href: '/me', label: 'Back to My Day' });
+    }
+  });
+
+  test("the person's own station is My Day even when the tree holds its row", () => {
+    const at = addressesOf(parseTree(treeRead('company', [...TREE_ROWS, { name: 'me', parent: 'company' }])));
+    expect(at.kind).toBe('ready');
+    expect(notFoundBack('/me/no-such', undefined, at)).toEqual({ href: '/me', label: 'Back to My Day' });
   });
 
   test('a department this instance does not have sends the reader Home, even from /it', () => {
@@ -596,6 +640,13 @@ describe('/it?at= — the Department Map carries its selection in the query', ()
     expect(parse('/operations/estate', '?at=gates')).toEqual({ kind: 'systemEstate' });
     // The board's own address reads it as the landing does.
     expect(parse('/alarms', '?at=gates')).toEqual({ kind: 'systemYard', at: 'gates' });
+  });
+
+  test('a car deep link selects the exact car only in the dock', () => {
+    expect(parse('/alarms', '?at=dock&car=car%20%2F%23'))
+      .toEqual({ kind: 'systemYard', at: 'dock', heldCar: 'car /#' });
+    expect(parse('/alarms', '?at=garage&car=car-9')).toEqual({ kind: 'systemYard', at: 'garage' });
+    expect(parse('/alarms', '?at=dock&car=')).toEqual({ kind: 'systemYard', at: 'dock' });
   });
 });
 

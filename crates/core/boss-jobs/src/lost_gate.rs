@@ -11,9 +11,11 @@
 //! same branch, the same sha, the same `--park-*` prose. Mechanical
 //! operations belong to the machine (CLAUDE.md §Diagnosis).
 //!
-//! WHO ACTS. The conductor: it already holds the gates Role and owns
-//! `launch_gate(branch, sha, Requester::Car, marks)`, the path the dock's
-//! re-gate uses (owner decision on the packet, `owner_decision_20261016`).
+//! WHO ACTS. The conductor: it already files the dock's re-gates, and it
+//! gives a relaunch the same durable place in the gate line
+//! (`queue_gate`), which the resident supervisor launches in its turn
+//! (backlog fc994023, design e8abd8b3; owner decision on the packet,
+//! `owner_decision_20261016`).
 //! This module is the pure half, so it lives in core beside
 //! [`crate::stranded::park_intent`] and is tested without a socket; the
 //! conductor reads the facts, asks [`answer`], and writes what it says.
@@ -48,6 +50,12 @@ use serde_json::{Map, Value, json};
 /// off the record.
 pub const RELAUNCH_OF: &str = "relaunch_of";
 
+/// PURE: the lost gate-run a gate-run's metadata says it relaunches, when
+/// it is one ([`RELAUNCH_OF`]; a blank value names none).
+pub fn relaunched(metadata: &Value) -> Option<&str> {
+    text(metadata, RELAUNCH_OF)
+}
+
 /// The stamp the conductor writes on a LOST gate-run once it has acted
 /// on it: `{action, at, run?, item?, reason?}`. Its presence ends the
 /// question for that run — every later pass skips it silently.
@@ -73,10 +81,11 @@ pub const ATTEMPTING: &str = "attempting";
 /// the next pass replays THAT request and recovers THAT item rather than
 /// filing another (backlog cedc8e69). Unfinished: owed past the window.
 pub const FILING: &str = "filing";
-/// Launches refused before anything was filed (the gate bound, train
-/// priority unreadable): `{count, first_at, last: [{at, cause}]}`. Not a
-/// try — retried every pass — but when the window closes on them the
-/// loss is handed back naming them, never dropped.
+/// Launches refused before anything was filed (the gates hold, an unread
+/// census or head, a manifest that cannot be read; never the gate bound
+/// since fc994023, which queues): `{count, first_at, last: [{at, cause}]}`.
+/// Not a try — retried every pass — but when the window closes on them
+/// the loss is handed back naming them, never dropped.
 pub const REFUSALS: &str = "lost_relaunch_refusals";
 /// How many refusal causes the record keeps (the latest).
 pub const REFUSALS_KEPT: usize = 5;

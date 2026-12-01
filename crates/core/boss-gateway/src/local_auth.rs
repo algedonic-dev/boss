@@ -571,10 +571,11 @@ pub enum GuestAccess {
     /// The OSS default: a `visitor` session, which reads only what the
     /// install grants that role as policy data — on every read that
     /// asks policy. Not every read does yet: the employee roster, the
-    /// DTC customers, the assets and the shipments do (backlog cda177ef),
-    /// but many module services' reads (accounts, invoices, inventory,
-    /// products, campaigns, the catalog) still answer any session, this
-    /// one included, until each is given its check.
+    /// DTC customers, the accounts, the assets, the shipments, the
+    /// invoices and the service agreements do (backlog cda177ef), but
+    /// many module services' reads (inventory, products, campaigns, the
+    /// catalog) still answer any session, this one included, until each
+    /// is given its check.
     Basic,
     /// An instance's explicit opt-in to the system-audit read: an
     /// `audit-readonly` session, Read on every shipped resource (the
@@ -749,7 +750,9 @@ pub async fn login(
             email,
             employee_id: sess.employee_id.clone(),
             role: sess.role.clone(),
-            access_tier: sess.access_tier().to_string(),
+            access_tier: sess
+                .access_tier(boss_core::presence::now_epoch())
+                .to_string(),
         }),
     )
         .into_response()
@@ -835,7 +838,9 @@ pub async fn guest(State(state): State<Arc<LocalAuthState>>) -> Response {
             email: GUEST_EMAIL.to_string(),
             employee_id: None,
             role: sess.role.clone(),
-            access_tier: sess.access_tier().to_string(),
+            access_tier: sess
+                .access_tier(boss_core::presence::now_epoch())
+                .to_string(),
         }),
     )
         .into_response()
@@ -876,7 +881,9 @@ pub async fn me(State(state): State<Arc<LocalAuthState>>, headers: HeaderMap) ->
         email: session.username.clone(),
         employee_id: session.employee_id.clone(),
         role: session.role.clone(),
-        access_tier: session.access_tier().to_string(),
+        access_tier: session
+            .access_tier(boss_core::presence::now_epoch())
+            .to_string(),
     })
     .into_response()
 }
@@ -1824,6 +1831,32 @@ mod tests {
             let why = GuestAccess::from_env_value(Some(raw)).expect_err(raw);
             assert!(why.contains(raw), "the refusal names {raw:?}: {why}");
             assert_eq!(GuestAccess::from_env_or_off(Some(raw)), GuestAccess::Off);
+        }
+    }
+
+    /// The session's own answer names the tier it acts at now (design
+    /// 2cb6256f Q3): operator within the hour of its elevation, user
+    /// after it, and still signed in.
+    #[tokio::test]
+    async fn me_answers_user_an_hour_after_the_elevation() {
+        let (_td, st) = guest_state(GuestAccess::Off);
+        let now = boss_core::presence::now_epoch();
+        for (elevated_at, tier) in [(now - 60, "operator"), (now - 3601, "user")] {
+            let mut sess = Session::new("owner@example.com", 24 * 3600);
+            sess.employee_id = Some("emp-owner".into());
+            sess.role = Some("platform-admin".into());
+            let sess = crate::elevation::elevate(&sess, "emp-owner", elevated_at).unwrap();
+            let resp = me(
+                State(st.clone()),
+                cookie_headers(&sess.encode(&st.session_key)),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "still signed in");
+            assert_eq!(
+                body_json(resp).await["access_tier"],
+                tier,
+                "elevated at {elevated_at}"
+            );
         }
     }
 

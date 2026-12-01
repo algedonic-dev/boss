@@ -459,6 +459,29 @@ pub fn reviewer_of_record(car: &Value) -> Option<&str> {
     })
 }
 
+/// PURE: does `verdict`, recorded by `run`, still stand on `car`'s review
+/// step, so that no fresh review is owed there? One definition for every
+/// reader that counts a held car as reviewed: the dispatch door, the
+/// urgent-first door and the held-review age watch (backlog 1f3f000d).
+///
+/// A RELEASE stands only while the step still NAMES its run
+/// ([`dispatched_reviewer`]), the run the release-on-verdict rule and the
+/// yard's release control act on. Freed from it, neither sees a verdict:
+/// on 2026-11-29 car b09cabc8's review step was released over run
+/// 37ed65c7's RELEASE, the yard read "no reviewer has been dispatched to
+/// its review step yet", and the dispatch door refused the re-review David
+/// ordered as already decided. So a freed RELEASE is owed a fresh review.
+/// CHANGES stands on the run of record ([`reviewer_of_record`]), freed or
+/// not: what a freed CHANGES is owed is its repair (backlog 091ed832).
+pub fn verdict_stands(car: &Value, run: &str, verdict: &str) -> bool {
+    let reviewer = if verdict == RELEASE {
+        dispatched_reviewer(car)
+    } else {
+        reviewer_of_record(car)
+    };
+    !run.is_empty() && reviewer == Some(run)
+}
+
 /// PURE: may a release free this car's review step at all? Only while
 /// the step is open, which means the car stands at the dock. This is the
 /// CLI's `steps::holdable` rule, asked by the door.
@@ -1058,6 +1081,12 @@ pub async fn may_release_as(
     car: &Value,
     by: &str,
 ) -> Result<(), String> {
+    // A FOLDED CAR IS RELEASED BY NO ONE (design 2f75d67d Q1, backlog
+    // 6e6ab9ac). Asked here because every hold-lifting door already asks
+    // this function: the review release's judge, the step merge door
+    // clearing a review step's hold, the bare `boss release`, the strike
+    // release. A person is refused too — the 10-16 slip was a person's.
+    crate::car_fold::refuse_release(car)?;
     let md = review_step(car)
         .and_then(|s| s.get("metadata"))
         .unwrap_or(&Value::Null);
@@ -1481,6 +1510,13 @@ pub async fn judge(
 }
 
 /// The raw authority every hold-clearing write compares under the row lock.
+///
+/// [`crate::car_fold::FOLDED_INTO`] is one of its keys (review e1dfd7f8
+/// P1, backlog 6e6ab9ac): a release judged on a review step that carried
+/// no fold, landing after a fold did, is refused at its write — the door's
+/// [`may_release_as`] could not refuse it, because the fold was not there
+/// when it looked. The fold judges its own write on the same keys, so the
+/// two cannot pass each other in either order.
 pub fn release_write_expectation(car: &Value) -> serde_json::Map<String, Value> {
     let md = review_step(car)
         .and_then(|s| s.get("metadata"))
@@ -1490,6 +1526,7 @@ pub fn release_write_expectation(car: &Value) -> serde_json::Map<String, Value> 
         crate::car::HOLD_SHA,
         crate::car::RELEASER,
         crate::car::OPERATOR_STOP,
+        crate::car_fold::FOLDED_INTO,
     ]
     .into_iter()
     .map(|key| (key.to_string(), md.get(key).cloned().unwrap_or(Value::Null)))
@@ -1682,6 +1719,10 @@ pub async fn decision_for(
             )
         }
     };
+    // A folded car's row names the fold first, whether or not a reviewer
+    // was dispatched: the yard draws no Release control for it, and the
+    // reason it gives is the one that holds (design 2f75d67d Q1).
+    let outcome = crate::car_fold::refuse_release(car).and(outcome);
     Decision {
         head_matches: reviewed_sha
             .as_ref()
@@ -1742,6 +1783,28 @@ mod tests {
         freed["steps"][0]["metadata"][crate::step_release::KEY][crate::step_release::FROM_RUN] =
             Value::Null;
         assert_eq!(reviewer_of_record(&freed), None);
+    }
+
+    /// A freed RELEASE no longer stands, a freed CHANGES does, and a newer
+    /// claim answers for neither (backlog 1f3f000d, over 091ed832).
+    #[test]
+    fn a_release_stands_only_while_the_step_names_its_run() {
+        let car = held_car();
+        let mut freed = car.clone();
+        freed["steps"][0]["metadata"]["agent_run"] = Value::Null;
+        freed["steps"][0]["metadata"][crate::step_release::KEY] =
+            json!({crate::step_release::FROM_RUN: REVIEWER});
+        let mut reclaimed = freed.clone();
+        reclaimed["steps"][0]["metadata"]["agent_run"] = json!(BUILDER);
+        for (case, car, release, changes) in [
+            ("named", &car, true, true),
+            ("freed", &freed, false, true),
+            ("reclaimed", &reclaimed, false, false),
+        ] {
+            assert_eq!(verdict_stands(car, REVIEWER, RELEASE), release, "{case}");
+            assert_eq!(verdict_stands(car, REVIEWER, "changes"), changes, "{case}");
+            assert!(!verdict_stands(car, "", RELEASE), "{case}: no run");
+        }
     }
 
     #[test]
@@ -1955,8 +2018,10 @@ mod tests {
             .expect("the hold as read is granted");
         assert_eq!(
             granted.expect,
-            json!({"hold": "area policy", "hold_sha": H1, crate::car::RELEASER: null, crate::car::OPERATOR_STOP: null}),
-            "the write is judged against the hold as read"
+            json!({"hold": "area policy", "hold_sha": H1, crate::car::RELEASER: null,
+                   crate::car::OPERATOR_STOP: null, crate::car_fold::FOLDED_INTO: null}),
+            "the write is judged against the hold as read, on there being no operator stop \
+             and on there being no fold"
         );
         let rewrite = |hold: Value, sha: Value| {
             let mut c = held_car();
@@ -2916,6 +2981,60 @@ mod tests {
                 .expect_err("refused");
             assert!(why.contains(says), "{says}: {why}");
         }
+    }
+
+    /// A FOLDED CAR IS RELEASED BY NO ONE (backlog 6e6ab9ac, design
+    /// 2f75d67d Q1, David 2026-11-13). The 10-16 slip was a person's
+    /// release on a review that vouched, so the refusal binds a person
+    /// with a vouching review too — at the door, and in the yard row the
+    /// Release control is drawn from, even before a reviewer is
+    /// dispatched. The bare door (`may_release_as`, which the step merge
+    /// door asks when a write clears the hold) refuses it the same way.
+    #[tokio::test]
+    async fn a_folded_car_is_released_by_no_one_and_its_row_says_why() {
+        let carrier = "a4d3f84e-0000-4000-8000-000000000000";
+        let mut car = held_car();
+        car["steps"][0]["metadata"][crate::car_fold::FOLDED_INTO] = json!(carrier);
+        let run = reviewer(review_at(H1, RELEASE, ""));
+        for by in ["emp-david", RULE_ACTOR] {
+            let why = judge(&Advisory, &car, &run, &ask(None), by, "t")
+                .await
+                .expect_err("a folded car is not released");
+            assert!(why.contains("folded into car a4d3f84e"), "{by}: {why}");
+        }
+        let why = may_release_as(&Advisory, &car, "emp-david")
+            .await
+            .expect_err("the bare door refuses it too");
+        assert!(why.contains("--undo"), "{why}");
+
+        let d = decision(&Advisory, &car, Ok(&run)).await;
+        assert!(!d.releasable, "{d:?}");
+        assert!(d.refusal.unwrap().contains("folded into car a4d3f84e"));
+        let mut undispatched = car.clone();
+        undispatched["steps"][0]["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("agent_run");
+        let d = decision(&Advisory, &undispatched, Err("unread".into())).await;
+        assert!(
+            d.refusal.unwrap().contains("folded into car a4d3f84e"),
+            "the row names the fold, not a missing reviewer"
+        );
+
+        // Undone, the same car releases as before — and the release it
+        // grants is judged on there being no fold, so a fold that lands
+        // between this judgement and its write refuses the write
+        // (review e1dfd7f8 P1).
+        car["steps"][0]["metadata"][crate::car_fold::FOLDED_INTO] = Value::Null;
+        let granted = judge(&Advisory, &car, &run, &ask(None), "emp-david", "t")
+            .await
+            .expect("an undone fold releases as any held car");
+        assert_eq!(
+            granted.expect.get(crate::car_fold::FOLDED_INTO),
+            Some(&Value::Null),
+            "{:?}",
+            granted.expect
+        );
     }
 
     /// THE ONE HAPPY PATH: an unmarked held car whose dispatched

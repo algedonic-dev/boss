@@ -379,18 +379,31 @@ pub fn alarm_body(i: &Idle, owner: &str, now: DateTime<Utc>, rule: &str) -> Json
     })
 }
 
-/// When the open alarm's NEWEST episode began: the episode `alarm_item`
-/// last appended, else the one it was filed for. `None` for a stamp
-/// that does not parse — an alarm whose start cannot be read is not
-/// closed on a guess.
-pub fn episode_began(alarm: &Json) -> Option<DateTime<Utc>> {
+/// The alarm's NEWEST episode: the one `alarm_item` last appended, else
+/// the one it was filed for. Empty when it names neither.
+pub fn newest_episode(alarm: &Json) -> &str {
     let last = text(alarm, &format!("/metadata/{}", alarm_item::LAST_EPISODE));
-    let stamp = if last.is_empty() {
+    if last.is_empty() {
         text(alarm, &format!("/metadata/{EPISODE_KEY}"))
     } else {
         last
-    };
-    DateTime::parse_from_rfc3339(stamp)
+    }
+}
+
+/// Does `alarm`, open or closed, already report the episode of `since`:
+/// the one it was filed for, or the newest appended to it? An append
+/// moves only `last_episode`, so a check of `factory_idle_since` alone
+/// filed a second urgent alarm for an episode whose appended alarm a
+/// person had closed (backlog 3d9b96ae).
+pub fn alarmed(alarm: &Json, since: &str) -> bool {
+    text(alarm, &format!("/metadata/{EPISODE_KEY}")) == since || newest_episode(alarm) == since
+}
+
+/// When the open alarm's [`newest_episode`] began. `None` for a stamp
+/// that does not parse — an alarm whose start cannot be read is not
+/// closed on a guess.
+pub fn episode_began(alarm: &Json) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(newest_episode(alarm))
         .ok()
         .map(|t| t.with_timezone(&Utc))
 }
@@ -431,7 +444,7 @@ impl JobsFactoryIdleWatch {
 
     /// The owner's message, through the one definition every alarm
     /// watch sends by (`common::tell_owner`, backlog 35dabc3d), keyed on
-    /// the alarm's episode so each appended episode tells once.
+    /// the alarm's newest episode so each appended episode tells once.
     async fn tell(
         &self,
         alarm: &Json,
@@ -443,7 +456,7 @@ impl JobsFactoryIdleWatch {
             &self.client,
             &self.messages_base,
             SCOPE,
-            text(alarm, &format!("/metadata/{EPISODE_KEY}")),
+            newest_episode(alarm),
             alarm_id,
             alarm,
             owner,
@@ -595,9 +608,7 @@ impl Handler for JobsFactoryIdleWatch {
         )
         .await?;
         let open = |r: &&Json| text(r, "/status") == "open";
-        let this_episode = filed
-            .iter()
-            .find(|r| text(r, &format!("/metadata/{EPISODE_KEY}")) == ep.since);
+        let this_episode = filed.iter().find(|r| alarmed(r, &ep.since));
         // A floor's start slides with the page, so a floor episode is
         // held by ANY open alarm of this watch, not by its key alone.
         let held = this_episode.or_else(|| ep.floor.then(|| filed.iter().find(open)).flatten());
@@ -654,13 +665,21 @@ impl Handler for JobsFactoryIdleWatch {
         )
         .in_episode(idle.episode.since.as_str());
         let open_alarm = filed.iter().find(|r| alarm_item::is_open(r));
+        // An append carries the new episode's reading whole, as a
+        // silent-session relapse does, so a message re-sent off the item
+        // says it. The item stays keyed on the episode it was filed for,
+        // and `told` is who was told of that one.
+        let mut refresh = open_alarm
+            .and_then(|_| alarm["metadata"].as_object().cloned())
+            .unwrap_or_default();
+        refresh.retain(|k, _| k != EPISODE_KEY && k != "told");
         let (id, told_to) = match alarm_item::raise_minted(
             &self.client,
             self.base(),
             open_alarm,
             alarm.clone(),
             &occ,
-            Default::default(),
+            refresh,
             rule,
         )
         .await?
@@ -979,12 +998,66 @@ mod tests {
             "factory-idle:2026-11-17T06:31:25Z:emp-owner"
         );
         assert_eq!(sent[1].1["entity_ref"]["entity_id"], "a0");
+        // The item reads what the new episode read, and stays keyed on
+        // the episode it was filed for (backlog 3d9b96ae).
+        assert_eq!(
+            sent[0].1["detail"],
+            sent[1].1["body"].as_str().unwrap()
+                [..sent[0].1["detail"].as_str().unwrap_or_default().len()],
+        );
+        assert!(
+            sent[0].1["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("2026-11-17T06:31:25Z"),
+            "{sent:?}"
+        );
+        assert!(sent[0].1.get(EPISODE_KEY).is_none(), "{sent:?}");
 
         let mut closed = old;
         closed["status"] = json!("closed");
         let stub = listing_stub::serve(live(json!({"data": [closed], "total": 1}))).await;
         handler(&stub).invoke(&args(), &ctx()).await.unwrap();
         assert_eq!(stub.sent()[0].0, "POST /api/jobs");
+    }
+
+    /// The alarm an earlier episode filed and this one was appended to.
+    fn appended_alarm(status: &str) -> Json {
+        json!({"id": "a0", "status": status, "owner_id": "emp-owner", "title": "FACTORY IDLE",
+            "metadata": {EPISODE_KEY: "2026-11-16T20:00:00Z", "detail": "d",
+                alarm_item::LAST_EPISODE: "2026-11-17T06:31:25Z", alarm_item::OCCURRENCES: 2}})
+    }
+
+    /// A PERSON'S CLOSE STANDS (backlog 3d9b96ae): an appended episode
+    /// moves only `last_episode`, so the check that read
+    /// `factory_idle_since` alone re-filed an urgent alarm, and told the
+    /// owner again, about an episode a person had already closed.
+    #[tokio::test]
+    async fn an_appended_episode_whose_alarm_a_person_closed_is_not_alarmed_again() {
+        let closed = json!({"data": [appended_alarm("closed")], "total": 1});
+        let stub = listing_stub::serve(live(closed)).await;
+        handler(&stub).invoke(&args(), &ctx()).await.unwrap();
+        assert!(stub.writes().is_empty(), "{:?}", stub.sent());
+    }
+
+    /// And while it stands open, the episode is held by the same check:
+    /// only its own message is re-sent, under the appended episode's id.
+    #[tokio::test]
+    async fn an_appended_episode_held_open_resends_its_own_message() {
+        let open = json!({"data": [appended_alarm("open")], "total": 1});
+        let stub = listing_stub::serve(live(open)).await;
+        handler(&stub).invoke(&args(), &ctx()).await.unwrap();
+        let sent = stub.sent();
+        assert_eq!(stub.writes(), vec!["POST /api/messages/send"], "{sent:?}");
+        assert_eq!(
+            sent[0].1["id"],
+            "factory-idle:2026-11-17T06:31:25Z:emp-owner"
+        );
+        assert_eq!(
+            stub.read_count(&format!("{RUNS}&full=false&limit=500&offset=0")),
+            0,
+            "held before the alarm is composed"
+        );
     }
 
     #[tokio::test]

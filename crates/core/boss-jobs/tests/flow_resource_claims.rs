@@ -3888,6 +3888,7 @@ async fn nominated<J: JobsRepository>(
         Priority::Standard,
         stamp.timestamp.date_naive(),
     );
+    job.status = boss_core::job::JobStatus::Open;
     job.metadata = metadata;
     f.jobs
         .create_job_at(
@@ -3957,6 +3958,7 @@ fn router_with_stations<J: JobsRepository + 'static>(
                 Scope::All,
             )
             .allow("platform-admin", Action::Read, Resource::job(), Scope::All)
+            .allow("owner", Action::Read, Resource::job(), Scope::Self_)
             .build(),
     );
     router(JobsApiState {
@@ -4424,6 +4426,202 @@ async fn a_run_draws_its_vcpu_from_its_owners_floating_host_share<J: JobsReposit
     claim_as(&app, &seventh, "emp-runner")
         .await
         .assert_status(StatusCode::OK);
+}
+
+// A DECLARED FEED LIMIT REFUSES NO CLAIM YET (backlog 277df300, design
+// 09bf454d R1): the limit is data on the rows, and this pin is what says so.
+// The fixture is `run_stations` with a limit of 1 on the gates and build
+// feeding them; three builder runs at build, each past that limit, are
+// claimed through the claim door on both adapters and bill exactly what
+// they bill without one. The car that judges the limit at the claim door
+// (22d20e93) is the one that changes this test.
+//
+// AND GET /api/stations/load COUNTS WHAT THE DOOR RECORDED (f8ae2894): off
+// the claims themselves, so the served count and the claim cannot drift.
+fn limited_stations() -> Vec<boss_jobs::stations::StationSpec> {
+    let mut rows = run_stations();
+    for row in &mut rows {
+        match row.name.as_str() {
+            "gates" => row.feed_limit = Some(1),
+            "build" => row.feeds = vec!["gates".into()],
+            _ => {}
+        }
+        boss_jobs::station_lint::gate_active(row).unwrap();
+    }
+    assert_eq!(
+        boss_jobs::stations::validate_station_feeds(&rows, &rows),
+        Vec::new()
+    );
+    rows
+}
+
+boss_testing::adapters_agree! {
+    adapters {
+        in_memory => {
+            let pools=Arc::new(boss_jobs::pools::InMemoryPools::default());
+            let workflows=Arc::new(boss_jobs::registry::InMemoryWorkflows::for_fixture());
+            let jobs=Arc::new(boss_jobs::InMemoryJobs::new().with_workflows(workflows.clone()).with_resource_pools(pools.clone()).with_station_rows(limited_stations()));
+            (Fixture{jobs,pools,workflows,log:None},())
+        },
+        postgres => {
+            let db=TestDb::new().await;
+            let stations=boss_jobs::stations::PgStations::new(db.pool.clone());
+            for row in limited_stations() {
+                boss_jobs::stations::StationRegistry::publish_declared(&stations, row, &ActorId::automation("flow-contract"), Utc::now()).await.unwrap();
+            }
+            (Fixture{jobs:Arc::new(PgJobs::for_fixture(db.pool.clone())),pools:Arc::new(PgPools::new(db.pool.clone())),workflows:Arc::new(PgWorkflows::for_fixture(db.pool.clone())),log:Some(db.pool.clone())},db)
+        },
+    }
+    cases { a_declared_feed_limit_refuses_no_claim_yet, }
+}
+
+async fn a_declared_feed_limit_refuses_no_claim_yet<J: JobsRepository + 'static>(
+    f: &Fixture<J>,
+    adapter: &str,
+) {
+    use boss_jobs::stations::{InMemoryStations, PgStations, StationRegistry};
+    let stations: Arc<dyn StationRegistry> = match &f.log {
+        Some(pool) => Arc::new(PgStations::new(pool.clone())),
+        None => {
+            let stations = InMemoryStations::new();
+            for row in limited_stations() {
+                stations.seed(row).unwrap();
+            }
+            Arc::new(stations)
+        }
+    };
+    let gates = stations.get_active("gates").await.unwrap();
+    let build = stations.get_active("build").await.unwrap();
+    assert_eq!(
+        (gates.feed_limit, build.feeds.as_slice()),
+        (Some(1), ["gates".to_string()].as_slice()),
+        "{adapter}: the limit this claims past is on the rows the door reads"
+    );
+    let app = router_with_stations(f, Some(stations));
+    let stamp = boss_core::publisher::EventStamp::new("jobs", ActorId::automation("flow-contract"));
+    let spec: WorkflowSpec = serde_json::from_value(json!({"kind":"agent-run","label":"agent-run","category":"test","version":1,"status":"active","subject_kinds":["custom"],"owning_team":"platform","created_at":stamp.timestamp,
+        "metadata":{"owner":ENGINEERING},
+        "steps":[{"title":"start","kind":"trigger","ready_when":"true"},
+            {"title":"building","kind":"task","duration_hours":2,"ready_when":"steps.start.done","resources":{"model":"from-run"},"metadata_defaults":{"at":BUILD}},
+            {"title":"done","kind":"outcome","ready_when":"steps.building.done","terminal":{"outcome":"done"}}]})).unwrap();
+    let mut gate_run = spec.clone();
+    gate_run.kind = "gate-run".into();
+    gate_run.steps[1].resources = None;
+    for spec in [spec, gate_run] {
+        f.workflows
+            .publish_authored(spec, JobId::new(), stamp.actor(), stamp.timestamp)
+            .await
+            .unwrap();
+    }
+    f.pools
+        .publish_declared(
+            serde_json::from_value(json!({"name":"robots:opus","version":1,"status":"active","unit":"slot","kind":"flow","capacity":{"state":"configured","amount":"10"},"models":["opus-5-5"],"created_at":stamp.timestamp})).unwrap(),
+            stamp.actor(),
+            stamp.timestamp,
+        )
+        .await
+        .unwrap();
+    let load = async |who: &str, role: &str| {
+        let read = TestRequest::get("/api/stations/load")
+            .as_user(who, role)
+            .send(&app)
+            .await;
+        read.assert_status(StatusCode::OK);
+        let body: serde_json::Value = read.assert_json();
+        let row = |name: &str| {
+            let rows = body["data"].as_array().unwrap();
+            rows.iter().find(|r| r["station"] == name).unwrap().clone()
+        };
+        assert!(
+            row("build")["feed"].is_null(),
+            "{adapter}: no limit, no feed"
+        );
+        row("gates")
+    };
+    // One packet at the gates, and a reviewer's run building at build.
+    let mut gated = Job::new(
+        "gate-run",
+        Subject::new("custom", "gate-run"),
+        "Gate: main",
+        "emp-owner",
+        Priority::Standard,
+        stamp.timestamp.date_naive(),
+    );
+    gated.status = boss_core::job::JobStatus::Open;
+    gated.tags = vec!["station:gates".into()];
+    f.jobs
+        .create_job_at(
+            &gated,
+            stamp.timestamp,
+            &[stamp.event(boss_jobs::events::JOB_CREATED, json!(gated))],
+        )
+        .await
+        .unwrap();
+    let run_of = |profile: &str| json!({"model": "opus-5-5", "profile": profile});
+    let reviewer = nominated(f, &stamp, "agent-run", "building", run_of("reviewer"), None).await;
+    claim_as(&app, &reviewer, "emp-runner")
+        .await
+        .assert_status(StatusCode::OK);
+    let empty = load("emp-runner", "platform-admin").await;
+    assert_eq!(empty["feed"]["count"], 1, "{adapter}: the depth alone");
+    assert_eq!(empty["feed"]["runs"], json!([]), "{adapter}: {empty}");
+    let mut counted = Vec::new();
+    for n in 1..=3 {
+        let run = nominated(f, &stamp, "agent-run", "building", run_of("builder"), None).await;
+        let ready = load("emp-runner", "platform-admin").await;
+        assert_eq!(
+            ready["feed"]["count"], n,
+            "{adapter}: run {n} is not claimed"
+        );
+        claim_as(&app, &run, "emp-runner")
+            .await
+            .assert_status(StatusCode::OK);
+        let held = f.jobs.get_step(&run.id).await.unwrap().unwrap();
+        assert_eq!(held.status, StepStatus::Active, "{adapter}: run {n}");
+        assert_eq!(
+            held.metadata["resource_claim"]["allocations"],
+            json!([{"pool":"robots:opus","version":1,"amount":"1","reserved":"0","borrowed":"1"}]),
+            "{adapter}: run {n}"
+        );
+        assert!(
+            held.metadata.get("waiting_on").is_none(),
+            "{adapter}: run {n}"
+        );
+        counted.push(json!({"run": run.job_id, "station": "build"}));
+        let gates = load("emp-runner", "platform-admin").await;
+        let feed = &gates["feed"];
+        let mut runs = feed["runs"].as_array().unwrap().clone();
+        let by_run = |r: &serde_json::Value| r["run"].as_str().unwrap().to_string();
+        runs.sort_by_key(by_run);
+        counted.sort_by_key(by_run);
+        assert_eq!(runs, counted, "{adapter}: run {n}");
+        assert_eq!(feed["depth"], gates["depth"], "{adapter}: the row's own");
+        assert_eq!(
+            (
+                &feed["limit"],
+                &feed["count"],
+                &feed["room"],
+                &feed["may_start"]
+            ),
+            (&json!(1), &json!(n + 1), &json!(0), &json!(false)),
+            "{adapter}: {feed}"
+        );
+        assert_eq!(feed["fed_by"], json!(["build"]), "{adapter}");
+        assert_eq!(feed["unread"], json!([]), "{adapter}");
+    }
+    // A caller who reads some packets is told the feed was not read: the
+    // depth that row serves is the caller's own, and a feed made of it
+    // would be short.
+    let narrow = load("emp-owner", "owner").await;
+    assert_eq!(
+        narrow["depth"], 1,
+        "{adapter}: the caller owns the gate-run"
+    );
+    let feed = &narrow["feed"];
+    for key in ["count", "room", "may_start", "runs", "depth"] {
+        assert!(feed[key].is_null(), "{adapter} {key}: {feed}");
+    }
+    assert_eq!(feed["unread"].as_array().map(Vec::len), Some(2), "{feed}");
 }
 
 // A BILLED CLAIM WHOSE STATION WAS NOT RESOLVED IS REFUSED, NEVER JUDGED AT
@@ -5078,7 +5276,11 @@ async fn a_claim_the_door_writes_is_version_three_which_the_reader_before_it_ref
 // ---------------------------------------------------------------------------
 
 const WIDE_SIBLINGS: usize = 4000;
-const DEEP_LINE: usize = 400;
+/// Deep enough that a line of names AT the publish bound passes the packet
+/// budget on its names alone: 1,600 * 256 bytes, recorded in the claim and
+/// again in the step its fact carries. It was 400 names of 1,009 bytes until
+/// the publish gate refused a name past 256 (backlog 6cd25f86).
+const DEEP_LINE: usize = 1600;
 
 fn fixture_station_id(group: u32, i: usize) -> String {
     format!("00000000-0000-4000-{group:04x}-{i:012}")
@@ -5086,7 +5288,7 @@ fn fixture_station_id(group: u32, i: usize) -> String {
 
 /// `run_stations`, plus the review's 4,000 zero-reservation siblings under
 /// the root, plus a line [`DEEP_LINE`] stations deep under the root, each
-/// with a 1,000-byte name and no reservation.
+/// with a name at the publish bound and no reservation.
 fn wide_stations() -> Vec<boss_jobs::stations::StationSpec> {
     let mut rows = run_stations();
     let root = rows[0].id.clone();
@@ -5106,7 +5308,11 @@ fn wide_stations() -> Vec<boss_jobs::stations::StationSpec> {
     let mut parent = root;
     for i in 0..DEEP_LINE {
         let mut row = template.clone();
-        row.name = format!("deep-{i:03}-{}", "y".repeat(1000));
+        row.name = format!(
+            "{:y<bound$}",
+            format!("deep-{i:04}-"),
+            bound = boss_jobs::stations::STATION_NAME_MAX_BYTES
+        );
         row.id = Some(fixture_station_id(0x8002, i));
         row.parent = parent;
         row.allocation.clear();
@@ -5141,7 +5347,7 @@ boss_testing::adapters_agree! {
     }
 }
 
-/// The committed log, drained WHOLE: the wide fixture's 4,400 station
+/// The committed log, drained WHOLE: the wide fixture's 5,600 station
 /// publishes stand in the outbox ahead of any claim, past one batch of
 /// [`committed_log`].
 async fn whole_committed_log<J>(f: &Fixture<J>) {
@@ -5297,8 +5503,8 @@ async fn a_claim_on_a_wide_tree_records_a_bounded_witness_under_the_packet_budge
     );
 }
 
-/// A line no witness can shorten: the claim stands 400 stations deep, each
-/// level a 1,000-byte name, so its `jobs.step.reserved` fact — the claim
+/// A line no witness can shorten: the claim stands [`DEEP_LINE`] stations
+/// deep, each level a name at the publish bound, so its `jobs.step.reserved` fact — the claim
 /// and the step carrying it — would encode past the packet budget. It is
 /// refused at the claim door, 413, naming the budget, and NOTHING is
 /// written: no token on the step, no held allocation, no fact.

@@ -879,7 +879,7 @@ pub(crate) async fn stop(wire: &Wire, packet_ref: &str, dry: bool, clock: Clock)
                     let remedy = if settled == "published" {
                         format!(
                             "the control is v{}; publishing its text with `boss workflow \
-                             publish {}` is the rollback",
+                             publish {} <its file>` is the rollback",
                             d.control, d.kind
                         )
                     } else {

@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import random
 import unittest
 import tempfile
 import base64
@@ -105,7 +106,14 @@ mapping={'pvc':'pvc','pv':'pv','storageclass':'sc','volumes.longhorn.io':'volume
 if a[:2]==['get','pod']:print(json.dumps(d['pods']['items'][0]));sys.exit(0)
 listed=a[0]=='get' and len(a)>2 and a[2]=='-n'
 if listed and 'fail-list:'+a[1] in d:sys.stderr.write(d['fail-list:'+a[1]]);sys.exit(1)
-if a[:2]==['get','pods']:key='pods' if a[a.index('-n')+1]=='boss-dev' else 'csi_pods'
+if a[:2]==['get','pods']:
+    key='pods' if a[a.index('-n')+1]=='boss-dev' else 'csi_pods'
+    for selector in [x for x in a if x.startswith('--field-selector=')]:
+        # The API server's own filter over the one field pods are selected on.
+        left,refused=selector[len('--field-selector='):].split('!=')
+        assert left=='status.phase',selector
+        if not (b/'ignore-selector').exists():
+            d[key]=dict(d[key],items=[p for p in d[key]['items'] if p['status']['phase']!=refused])
 elif a[:2]==['get','settings.longhorn.io']:key='overprovisioning' if a[2]=='storage-over-provisioning-percentage' else 'minimal_available'
 elif listed and 'list:'+a[1] in d:key='list:'+a[1]
 elif a[0]=='get' and a[1] in mapping:key=mapping[a[1]]
@@ -124,6 +132,45 @@ def stubbed(directory, data, noise=0):
     (base/'data.json').write_text(json.dumps(data))
     (base/'kubectl.py').write_text(STUB)
     return MODULE.Native([os.sys.executable,str(base/'kubectl.py')],budget_seconds=120)
+
+
+RETAINED = json.loads((ROOT / 'infra/forge/tests/dev-work-volume-535a2717.json').read_text())
+
+
+def sized(value, target, rng):
+    """Pad a native object to the byte count kubectl printed for the real one.
+
+    Ten random hex characters in each 64 compress about as the estate's own
+    text did, so the envelope reproduces too and not only the originals.
+    """
+    annotations = value['metadata'].setdefault('annotations', {})
+    annotations['filler'] = ''
+    short = target - len(json.dumps(value))
+    assert short >= 0, (value['kind'], target)
+    text = ''.join('%010x' % rng.getrandbits(40) + '.' * 54 for _ in range(short // 64 + 1))
+    annotations['filler'] = text[:short]
+    return value
+
+
+def estate_of_535a2717(phase_of=lambda phase: phase):
+    """inputs() at the sizes and pod phases request 535a2717 really read (6f9d80e6)."""
+    rng, data, roster = random.Random(535), inputs(), RETAINED['pods']
+    stdout = RETAINED['stdout_bytes']
+    for key in ('replicas', 'nodes', 'csi_pods'):
+        sized(data[key]['items'][0], stdout[key] - 64, rng)
+    for key in ('pvc', 'pv', 'sc', 'volume'):
+        sized(data[key], stdout[key], rng)
+    consumer = data['pods']['items'][0]
+    sized(consumer, stdout['pod'], rng)
+    for phase, seen in roster.items():
+        count, total = seen['count'], seen['bytes']
+        if phase == 'Running':
+            count, total = count - 1, total - stdout['pod']
+        for index in range(count):
+            pod = obj('Pod', 'other-%s-%d' % (phase.lower(), index), 'boss-dev',
+                      spec={'containers': [{'name': 'other'}]}, status={'phase': phase_of(phase)})
+            data['pods']['items'].append(sized(pod, total // count - 2, rng))
+    return data
 
 
 def calls(directory):
@@ -520,6 +567,153 @@ class Planning(unittest.TestCase):
                 MODULE.execute(native.read,native.patch,'96Gi',approved,room=native.room)
             self.assertNotIn('patch',[call[0] for call in calls(directory)])
 
+    def main(self, native, args):
+        """main's stdout and its refusal, if any, with the attach door stubbed."""
+        real = MODULE.load_carrier()
+        carrier = types.SimpleNamespace(MAX_ORIGINAL=real.MAX_ORIGINAL, MAX_ENVELOPE=real.MAX_ENVELOPE,
+                                        record=lambda raw, request, failure: {'complete': True, 'failure': failure})
+        env = {'BOSS_DEV_WORK_KUBECTL': ' '.join(native.kubectl),
+               'OPS_REQUEST_ID': '535a2717-cb87-45e8-b56c-b489a2bc86ec'}
+        out, refusal = io.StringIO(), None
+        with unittest.mock.patch.object(MODULE, 'load_carrier', lambda: carrier), \
+                unittest.mock.patch.dict(os.environ, env), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                MODULE.main(args)
+            except ValueError as error:
+                refusal = str(error)
+        return out.getvalue(), refusal
+
+    def test_the_estate_that_refused_535a2717_completes_its_apply(self):
+        # 6f9d80e6: the plan answered, David's passkey was spent, and the
+        # apply refused at the patch over 147 finished Jobs' pods.
+        with tempfile.TemporaryDirectory(prefix='dev-work-fixture-') as directory:
+            native = stubbed(directory, estate_of_535a2717())
+            printed, refusal = self.main(native, ['--plan', '96Gi'])
+            self.assertIsNone(refusal)
+            approved = hashlib.sha256(printed.encode()).hexdigest()
+            (Path(directory) / 'pending').touch()
+            slept = []
+            clock = types.SimpleNamespace(monotonic=time.monotonic, time=time.time, sleep=slept.append)
+            with unittest.mock.patch.object(MODULE, 'time', clock), \
+                    self.assertRaisesRegex(ValueError, 'holds no further readback'):
+                MODULE.execute(native.read, native.patch, '96Gi', approved, wait_seconds=600, room=native.room)
+            self.assertEqual([call[0] for call in calls(directory)].count('patch'), 1)
+            # A resize that never finishes is still watched for most of its
+            # 600 s; 535a2717's estate left no readback at all.
+            self.assertGreaterEqual(len(slept), 10)
+            # The carrier still takes every byte of it.
+            raw = native.evidence_bytes()
+            self.assertLessEqual(len(raw), native.carrier.MAX_ENVELOPE)
+            self.assertLessEqual(len(MODULE.render(native.records).encode()), native.carrier.MAX_ORIGINAL)
+
+        with tempfile.TemporaryDirectory(prefix='dev-work-fixture-') as directory:
+            native = stubbed(directory, estate_of_535a2717())
+            approved = hashlib.sha256(self.main(native, ['--plan', '96Gi'])[0].encode()).hexdigest()
+            printed, refusal = self.main(native, ['96Gi', approved])
+            self.assertIsNone(refusal)
+            self.assertEqual(json.loads(printed)['capacity_bytes'], 96 * GIB)
+            self.assertEqual([call[0] for call in calls(directory)].count('patch'), 1)
+
+    def test_a_true_overflow_is_refused_at_the_plan_and_again_before_the_patch(self):
+        # The negative control, at the very bytes 535a2717 carried: the same
+        # roster with every pod still consuming refuses, and the plan says so
+        # before a passkey is asked instead of the apply after one.
+        with tempfile.TemporaryDirectory(prefix='dev-work-fixture-') as directory:
+            native = stubbed(directory, estate_of_535a2717(
+                lambda phase: 'Running' if phase == 'Succeeded' else phase))
+            approved = MODULE.digest(self.plan(native.read()))
+            applying = MODULE.Native(native.kubectl, budget_seconds=120)
+            with self.assertRaisesRegex(ValueError, 'no room for the patch record and a readback; nothing patched'):
+                MODULE.execute(applying.read, applying.patch, '96Gi', approved, room=applying.room)
+            # Reproduced from the retained envelope, not merely something large.
+            self.assertAlmostEqual(applying.largest_read / RETAINED['read_bytes'], 1, delta=0.02)
+            self.assertAlmostEqual(len(applying.evidence_bytes()) / RETAINED['envelope_bytes'], 1, delta=0.1)
+            printed, refusal = self.main(native, ['--plan', '96Gi'])
+            self.assertEqual(printed, '', 'a plan the apply cannot carry must not be signable')
+            self.assertRegex(refusal, 'cannot hold an apply.*nothing to sign')
+            self.assertNotIn('patch', [call[0] for call in calls(directory)])
+
+    def test_the_plan_refuses_exactly_where_its_apply_would(self):
+        # One bound judged twice: a carrier that holds the apply is planned,
+        # one that does not is refused with nothing for a passkey to sign.
+        with tempfile.TemporaryDirectory(prefix='dev-work-fixture-') as directory:
+            probe = stubbed(directory, inputs(), noise=50)
+            probe.read()
+            per = probe.largest_read
+            for field in ('MAX_ORIGINAL', 'MAX_ENVELOPE'):
+                unit = per if field == 'MAX_ORIGINAL' else len(probe.evidence_bytes())
+                for reads in (3.5, 4.5, 4.8, 5.2, 5.5, 8):
+                    bounds = dict({'MAX_ORIGINAL': 8 * GIB, 'MAX_ENVELOPE': 8 * GIB}, **{field: int(unit * reads)})
+                    planning, applying = (MODULE.Native(probe.kubectl, budget_seconds=120) for _ in range(2))
+                    for native in (planning, applying):
+                        native.carrier = types.SimpleNamespace(**bounds)
+                    planning.read()
+                    refused = []
+                    # Never the write itself: the stub would grow the claim.
+                    applying.call = lambda args, *rest, real=applying.call: (
+                        refused.append('patched') if args[0] == 'patch' else real(args, *rest))
+                    applying.read()
+                    applying.read()
+                    with self.subTest(field=field, reads=reads):
+                        try:
+                            applying.patch([])
+                        except ValueError:
+                            refused.append('refused')
+                        self.assertEqual(refused, ['patched' if reads > 5 else 'refused'])
+                        if reads > 5:
+                            planning.fits_apply()
+                        else:
+                            with self.assertRaisesRegex(ValueError, 'nothing to sign'):
+                                planning.fits_apply()
+
+    def second_consumer(self, phase):
+        data = inputs()
+        data['pods']['items'].append(obj('Pod', 'boss-dev-second', 'boss-dev',
+            spec={'nodeName': 'w-1', 'containers': [{'name': 'other'}],
+                  'volumes': [{'name': 'work', 'persistentVolumeClaim': {'claimName': 'boss-dev-work'}}]},
+            status={'phase': phase}))
+        return data
+
+    def test_every_pod_that_may_still_run_is_a_consumer_of_the_claim(self):
+        # 6f9d80e6: the roster leaves out Succeeded alone. A pod marked Failed
+        # on a lost node can still be running, so it must still refuse, at the
+        # observation (before any mount is read) and again at the plan.
+        for phase in ('Pending', 'Running', 'Failed', 'Unknown'):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory(prefix='dev-work-fixture-') as directory:
+                native = stubbed(directory, self.second_consumer(phase))
+                with self.assertRaisesRegex(ValueError, 'consumer unavailable or ambiguous'):
+                    native.read()
+                self.assertNotIn('exec', [call[0] for call in calls(directory)])
+                with self.assertRaisesRegex(ValueError, 'exactly one current consumer'):
+                    self.plan(self.second_consumer(phase))
+
+    def test_only_finished_pods_of_the_claims_namespace_leave_the_record(self):
+        with tempfile.TemporaryDirectory(prefix='dev-work-fixture-') as directory:
+            native = stubbed(directory, self.second_consumer('Succeeded'))
+            observed = native.read()
+            self.assertEqual([pod['metadata']['name'] for pod in observed['pods']['items']], ['boss-dev-running'])
+            self.assertEqual(self.plan(observed), self.plan())
+            # The selector rides the recorded argv, so a reader of the
+            # originals sees what was left out; no other read carries one.
+            selected = [call for call in calls(directory) if any('selector' in arg for arg in call)]
+            self.assertEqual(selected, [['get', 'pods', '-n', 'boss-dev', '--field-selector=status.phase!=Succeeded',
+                                         '-o', 'json', '--request-timeout=20s']])
+            # A server that ignored the selector answers a larger roster,
+            # which is judged whole: never a wider pass.
+            (Path(directory) / 'ignore-selector').touch()
+            with self.assertRaisesRegex(ValueError, 'consumer unavailable or ambiguous'):
+                MODULE.Native(native.kubectl).read()
+
+    def test_the_original_pod_gone_from_the_roster_after_the_patch_is_unproven(self):
+        # The readback's pod identity is fed by the same narrowed roster.
+        native = inputs()
+        approved = MODULE.digest(self.plan(native))
+        def patch(_):
+            native['pods']['items'] = []
+        with self.assertRaisesRegex(ValueError, 'request stands; original pod missing'):
+            MODULE.execute(lambda: copy.deepcopy(native), patch, '96Gi', approved)
+
     def test_ledger_requires_exactly_one_document(self):
         import subprocess
         for raw in ('', ' \n', '{}\n{}\n'):
@@ -572,21 +766,99 @@ class Planning(unittest.TestCase):
         data['mount']['available_bytes'] = available_gib * GIB
         return data
 
-    def test_the_plan_ceiling_alone_refuses_129Gi_from_a_96Gi_claim(self):
-        # Review 2814c3c5 M3: from today's 64Gi claim the 2x bound refuses
-        # 129Gi first, so nothing killed a wider _plan ceiling. From 96Gi the
-        # 2x bound admits 192Gi and the 65..128 ceiling is the only refusal.
-        data = self.grown(96, 40)
-        self.assertEqual(self.plan(data, '128Gi')['target_bytes'], 128 * GIB)
-        with self.assertRaisesRegex(ValueError, 'outside approved 65..128'):
-            self.plan(data, '129Gi')
+    def test_the_one_ceiling_is_the_300Gi_david_granted(self):
+        # b4594ba1: 128 stood in six places. The carrier's decoder reads the
+        # same constant the planner, its argument check and the converge do.
+        self.assertEqual(MODULE.CEILING_GIB, 300)
+        self.assertEqual(MODULE.load_carrier().CEILING_GIB, MODULE.CEILING_GIB)
+
+    def test_the_plan_ceiling_alone_refuses_301Gi_from_a_256Gi_claim(self):
+        # Review 2814c3c5 M3: below half the ceiling the 2x bound refuses
+        # first, so nothing killed a wider _plan ceiling. From 256Gi the 2x
+        # bound admits 512Gi and the 65..300 ceiling is the only refusal.
+        data = self.grown(256, 40)
+        for requested in ('257Gi', '299Gi', '300Gi'):
+            self.assertEqual(self.plan(data, requested)['target_bytes'], MODULE.size(requested))
+        for requested in ('301Gi', '512Gi', '999Gi'):
+            with self.subTest(requested=requested), self.assertRaisesRegex(ValueError, 'outside approved 65..300'):
+                self.plan(data, requested)
+
+    def test_the_twofold_bound_alone_refuses_257Gi_from_a_128Gi_claim(self):
+        # b4594ba1: the live claim is 128Gi, so 300 is two signed operations,
+        # 256 and then 300. Raising the ceiling leaves at most 2x per plan.
+        data = self.grown(128, 51)
+        for requested in ('129Gi', '192Gi', '256Gi'):
+            self.assertEqual(self.plan(data, requested)['target_bytes'], MODULE.size(requested))
+        for requested in ('257Gi', '300Gi'):
+            with self.subTest(requested=requested), self.assertRaisesRegex(ValueError, 'at most twice'):
+                self.plan(data, requested)
+
+    def test_the_two_grants_to_300Gi_each_execute_their_own_signed_plan(self):
+        data = self.grown(128, 51)
+        for before, after in ((128, 256), (256, 300)):
+            requested = '%dGi' % after
+            approved = MODULE.digest(self.plan(data, requested))
+            writes = []
+            def patch(value):
+                writes.append(value)
+                data.update({key: copy.deepcopy(self.grown(after, 51 + after - 128)[key])
+                             for key in ('pvc', 'pv', 'volume', 'mount')})
+            receipt = MODULE.execute(lambda: copy.deepcopy(data), patch, requested, approved)
+            self.assertEqual(receipt['capacity_bytes'], after * GIB)
+            self.assertEqual([op['value'] for op in writes[0] if op['path'].endswith('/storage')],
+                             ['%dGi' % before, requested])
+            self.assertEqual(len(writes), 1)
+
+    def test_an_over_ceiling_argument_reads_nothing(self):
+        # The program's own argument check, before any native command starts.
+        with tempfile.TemporaryDirectory(prefix='dev-work-fixture-') as directory:
+            probe = stubbed(directory, self.grown(256, 40))
+            env = {'BOSS_DEV_WORK_KUBECTL': ' '.join(probe.kubectl),
+                   'OPS_REQUEST_ID': '7fb17ef5-1f8e-4d27-a373-fc8f85b4b67d'}
+            for args in (['--plan', '301Gi'], ['--plan', '64Gi'], ['301Gi', 'a'*64], ['--plan', '0300Gi'],
+                         ['--plan', '300G'], ['--plan', '1000Gi'], ['--plan', '300Gi\n']):
+                with self.subTest(args=args), unittest.mock.patch.dict(os.environ, env), \
+                        self.assertRaises(ValueError):
+                    MODULE.main(args)
+            self.assertFalse((Path(directory)/'calls').exists(), 'no native command may start')
+
+    def test_the_plan_prints_what_the_disk_holds_after_filling_and_signs_none_of_it(self):
+        # b4594ba1: admission judges the moment and reserves no bytes, so a
+        # disk that admits 300Gi can still fall under Longhorn's floor once
+        # the growth is written. The plan says the figure; it refuses nothing.
+        for available, leaves, word in ((400, 356, 'above'), (169, 125, 'at'), (160, 116, 'below')):
+            data = self.grown(256, 51)
+            disk = data['nodes']['items'][0]['status']['diskStatus']['disk']
+            disk['storageAvailable'] = available * GIB
+            # Reserved bytes count as free to ValidateDiskAvailableForExpansion
+            # and are not physically free here: that gap is what is printed.
+            data['nodes']['items'][0]['spec']['disks']['disk']['storageReserved'] = 100 * GIB
+            if word == 'above':
+                signed = MODULE.render(self.plan(data, '300Gi'))
+            with self.subTest(word=word), tempfile.TemporaryDirectory(prefix='dev-work-fixture-') as directory:
+                probe = stubbed(directory, data)
+                env = {'BOSS_DEV_WORK_KUBECTL': ' '.join(probe.kubectl),
+                       'OPS_REQUEST_ID': '7fb17ef5-1f8e-4d27-a373-fc8f85b4b67d'}
+                out, err = io.StringIO(), io.StringIO()
+                with unittest.mock.patch.dict(os.environ, env), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    MODULE.main(['--plan', '300Gi'])
+                line = ('w-1 disk: %d bytes free less %d of growth leaves %d after filling, %s the floor %d; '
+                        'reported only, refuses nothing' % (available * GIB, 44 * GIB, leaves * GIB, word, 125 * GIB))
+                lines = err.getvalue().splitlines()
+                self.assertEqual([x for x in lines if x.startswith('dev-work-after-filling: ')],
+                                 ['dev-work-after-filling: ' + line])
+                live = json.loads([x for x in lines if x.startswith('dev-work-live: ')][0][len('dev-work-live: '):])
+                self.assertEqual(live['after_filling'], [line])
+                self.assertEqual(out.getvalue(), signed, 'one plan hash whatever the disk holds')
+                self.assertNotIn('filling', out.getvalue())
 
     def test_the_plan_floor_alone_refuses_64Gi_from_a_40Gi_claim(self):
         # Review 2814c3c5 M4: the 65GiB lower bound was redundant with
         # grow-only from 64Gi. From the 40Gi manifest floor 64Gi passes
         # grow-only, 2x and headroom, so only the range refuses it.
         data = self.grown(40, 5)
-        with self.assertRaisesRegex(ValueError, 'outside approved 65..128'):
+        with self.assertRaisesRegex(ValueError, 'outside approved 65..300'):
             self.plan(data, '64Gi')
         self.assertEqual(self.plan(data, '65Gi')['target_bytes'], 65 * GIB)
 
@@ -629,7 +901,7 @@ class Planning(unittest.TestCase):
         self.assertIn('synthetic escape', err.getvalue())
 
     def test_only_grows_with_explicit_cap(self):
-        for size in ['64Gi', '39Gi', '53Gi', '129Gi', '256Gi', '064Gi', '64G', '64.0Gi', '-1Gi', '64Gi ignored']:
+        for size in ['64Gi', '39Gi', '53Gi', '129Gi', '256Gi', '301Gi', '1000Gi', '064Gi', '64G', '64.0Gi', '-1Gi', '64Gi ignored']:
             with self.subTest(size=size), self.assertRaises(ValueError):
                 self.plan(size=size)
 
@@ -768,17 +1040,31 @@ class Planning(unittest.TestCase):
         grown['spec']['resources']['requests']['storage']='96Gi'
         rendered=MODULE.render_manifest(source,grown)
         self.assertEqual(rendered,source.replace('      storage: 40Gi\n','      storage: 96Gi\n',1))
-        for value in ['40Gi', '64Gi', '65Gi', '96Gi', '128Gi']:
+        for value in ['40Gi', '64Gi', '65Gi', '96Gi', '128Gi', '129Gi', '256Gi', '300Gi']:
             live = copy.deepcopy(grown)
             live['spec']['resources']['requests']['storage'] = value
             self.assertEqual(MODULE.render_manifest(source, live),
                              source.replace('      storage: 40Gi\n', '      storage: '+value+'\n', 1))
         self.assertEqual(MODULE.render_manifest(source,None),source)
-        for value in ['39Gi','129Gi','256Gi']:
+        for value in ['39Gi','301Gi','512Gi']:
             bad=copy.deepcopy(grown)
             bad['spec']['resources']['requests']['storage']=value
             with self.subTest(value=value), self.assertRaises(ValueError):
                 MODULE.render_manifest(source,bad)
+        # b4594ba1: the converge's own entry, at a claim above the old cap: a
+        # converge of a tree that refuses it stops before its first apply.
+        with tempfile.TemporaryDirectory(prefix='dev-work-fixture-') as directory:
+            template, claim = Path(directory)/'boss-dev.yaml', Path(directory)/'claim.json'
+            for value in ['256Gi', '300Gi', '301Gi']:
+                grown['spec']['resources']['requests']['storage']=value
+                template.write_text(source)
+                claim.write_text(json.dumps(grown))
+                run=subprocess.run([os.sys.executable,'-B',str(ROOT/'infra/forge/dev-work-volume.py'),
+                                    '--render-converge',str(template),str(claim)],capture_output=True,text=True)
+                admitted=value!='301Gi'
+                self.assertEqual(run.returncode,0 if admitted else 78,run.stderr)
+                self.assertEqual(template.read_text(),source.replace('      storage: 40Gi\n','      storage: '+value+'\n',1)
+                                 if admitted else source)
         runner=(ROOT/'infra/forge/cluster-deploy-runner.sh').read_text()
         self.assertLess(runner.index('--render-converge'),runner.index('deposit_config_apply '))
 
@@ -802,10 +1088,14 @@ class Planning(unittest.TestCase):
         self.assertEqual(planner['capture'],'separate-streams')
         self.assertEqual(actuator['capture'],'separate-streams')
         self.assertEqual(planner['params'][0]['pattern'], actuator['params'][0]['pattern'])
-        for amount in range(1, 161):
+        # A row's pattern cannot read the constant, so it is held equal to it.
+        for amount in range(0, 10*MODULE.CEILING_GIB):
             self.assertEqual(bool(__import__('re').fullmatch(planner['params'][0]['pattern'], str(amount)+'Gi')),
-                             65 <= amount <= 128)
-        for value in ['0Gi','64Gi','129Gi','256Gi','064Gi']:
+                             MODULE.SMALLEST_GIB <= amount <= MODULE.CEILING_GIB, amount)
+        bounds='%d..%dGi' % (MODULE.SMALLEST_GIB, MODULE.CEILING_GIB)
+        for row in (planner,actuator):
+            self.assertEqual(__import__('re').findall(r'[0-9]+[.][.][0-9]+Gi',row['about']),[bounds])
+        for value in ['0Gi','64Gi','301Gi','512Gi','064Gi','0300Gi','300Gi ']:
             self.assertIsNone(__import__('re').fullmatch(planner['params'][0]['pattern'],value))
 
     def test_identity_resize_health_and_roster_refusals(self):

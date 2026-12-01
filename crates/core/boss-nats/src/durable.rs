@@ -632,13 +632,15 @@ pub async fn settle_classified(msg: &Message, outcome: Settle) {
             let _ = msg.ack_with(AckKind::Term).await;
         }
         Settle::Hold(reason) => {
-            // A caller without a recheck loop still cannot discard unknown work.
+            // Renewed ONCE, neither ACKed nor NAKed, and control returns:
+            // the recheck is the caller's, as the runner's own loop does
+            // it before settling. This used to renew forever, so a caller
+            // with no recheck held its consumer slot for good, with no
+            // line logged past this one (backlog fede7e3f). A caller that
+            // drops the hold meets an ordinary redelivery at ACK_WAIT.
             warn!(%reason, "delivery held; caller must recheck authoritative routing");
-            loop {
-                if let Err(error) = msg.ack_with(AckKind::Progress).await {
-                    warn!(%error, "held delivery progress unread; source remains pending");
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
+            if let Err(error) = msg.ack_with(AckKind::Progress).await {
+                warn!(%error, "held delivery progress unread; source remains pending");
             }
         }
         Settle::Retry(err) => settle(msg, Err::<(), _>(err)).await,
@@ -1125,5 +1127,68 @@ mod tests {
             async_nats::jetstream::ErrorCode::JETSTREAM_NOT_ENABLED.0,
         )));
         assert!(!ensures_on_open(STREAM_NAME, &unavailable));
+    }
+
+    /// Backlog fede7e3f: `settle_classified`'s Hold arm looped forever on
+    /// progress acks. The runner never met it, because it rechecks before
+    /// it settles; any other caller that passed a Hold would have held one
+    /// consumer slot for good, silent after the first warning. A hold is
+    /// answered with ONE progress ack (no ACK, NAK or Term, so the message
+    /// stays pending) and control goes back to the caller, whose recheck
+    /// it is.
+    #[tokio::test]
+    async fn settling_a_hold_renews_the_message_once_and_returns() {
+        let stub = crate::nats_stub::nats_stub(crate::nats_stub::Reply::Silent).await;
+        let client = async_nats::connect(&stub.url)
+            .await
+            .expect("the stub accepts a client");
+        let message = Message {
+            message: async_nats::Message {
+                subject: "jobs.estate.observed".into(),
+                reply: Some("stub.ack.held".into()),
+                payload: Default::default(),
+                headers: None,
+                status: None,
+                description: None,
+                length: 0,
+            },
+            context: async_nats::jetstream::new(client.clone()),
+        };
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            settle_classified(&message, Settle::Hold("routes unread".into())),
+        )
+        .await
+        .expect("a hold hands control back to its caller");
+        // One connection is read in order, so once the stub has read this
+        // sentinel it has read everything the settle sent before it.
+        client
+            .publish("stub.sentinel", Default::default())
+            .await
+            .expect("the sentinel is sent");
+        client.flush().await.expect("the sentinel is flushed");
+        let sent = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let sent: Vec<(String, Vec<u8>)> = stub
+                    .received()
+                    .into_iter()
+                    .map(|publish| (publish.subject, publish.payload))
+                    .collect();
+                if let Some((_, before)) = sent
+                    .split_last()
+                    .filter(|((subject, _), _)| subject == "stub.sentinel")
+                {
+                    break before.to_vec();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the stub reads the sentinel");
+        assert_eq!(
+            sent,
+            vec![("stub.ack.held".to_string(), b"+WPI".to_vec())],
+            "one renewal, and nothing that settles the message"
+        );
     }
 }

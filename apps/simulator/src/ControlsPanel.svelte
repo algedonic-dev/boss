@@ -25,6 +25,7 @@
   const RESTART_RELOAD_MS = 5_000;
 
   let clock = $state<SimClockState | null>(null);
+  let clockError = $state<string | null>(null);
   // Set true once any control returns 403 — the visitor can't drive
   // the engine. Latches so the whole panel switches to read-only.
   let readOnly = $state(false);
@@ -98,6 +99,9 @@
   async function refreshClock(): Promise<void> {
     try {
       const r = await fetch('/api/jobs/live', { headers: { accept: 'application/json' } });
+      // Said, not swallowed: the read asks policy (9274e151), and a panel
+      // refused it would otherwise call an engine it cannot see running.
+      clockError = r.ok ? null : `The run state is unknown — GET /api/jobs/live answered ${r.status}.`;
       if (!r.ok) return;
       const body = (await r.json()) as JobLiveSummary;
       clock = body.sim_clock ?? null;
@@ -302,12 +306,16 @@
 
 <div class="controls-grid">
   <Section title="Run state">
-    <p class="run-state">
-      The simulator is currently
-      <span class="plate" class:plate-busy={!paused} class:plate-troubled={paused}
-        >{paused ? 'paused' : 'running'}</span
-      >.
-    </p>
+    {#if clockError}
+      <p class="notice err" role="status">{clockError}</p>
+    {:else}
+      <p class="run-state">
+        The simulator is currently
+        <span class="plate" class:plate-busy={!paused} class:plate-troubled={paused}
+          >{paused ? 'paused' : 'running'}</span
+        >.
+      </p>
+    {/if}
     <div class="btn-row">
       <button
         type="button"

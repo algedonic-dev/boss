@@ -22,7 +22,9 @@
 //! THE PLAN IS THE CONTRACT, IN DEPENDENCY ORDER. [`plan`] walks the
 //! directory the way the engines' prepare does: classes (employee and
 //! account writes validate against them) → departments (a row's
-//! function is a Class; backlog 7edf0e97) → the chart of accounts (the
+//! function is a Class; backlog 7edf0e97) → the stations (an agent's
+//! seat and a Workflow's owner name one; backlog 15d97715) → the chart
+//! of accounts (the
 //! ledger's rows, after the classes; backlog 41af5195) → the tax
 //! regime (its kinds name accounts of the chart; backlog 7f163e58) →
 //! locations (an
@@ -115,8 +117,8 @@ use crate::tenant::{self, Status};
 /// overlay PUT, the
 /// Class edit door (`PUT /api/classes/{kind}/{code}`), policy's
 /// `force`, the workflows' supersede. A registry not here has no
-/// overwrite (sensors, credentials, locations, the chart, the tax
-/// regime, the ledger's rules, the reactors) and its line says so.
+/// overwrite (sensors, credentials, locations, stations, the chart, the
+/// tax regime, the ledger's rules, the reactors) and its line says so.
 pub const TAKEABLE: &[&str] = &[
     "classes",
     "departments",
@@ -427,7 +429,7 @@ pub fn service_on_door(base: &str, service: &str) -> Result<String> {
 }
 
 /// One shared door and what this directory sends through it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Door {
     Classes {
         rows: Vec<Value>,
@@ -437,6 +439,12 @@ pub enum Door {
     /// Class under (department, function).
     Departments {
         rows: Vec<boss_jobs::department::declare::DepartmentInput>,
+    },
+    /// The tenant's stations (backlog 15d97715, 2026-11-30), parents
+    /// first. Before the agents, whose seats name one, and the
+    /// Workflows, whose owner names one by id.
+    Stations {
+        rows: Vec<boss_jobs::stations::StationSpec>,
     },
     /// The tenant's chart of accounts (backlog 41af5195, 2026-09-17),
     /// as the ledger door's own rows. After the classes; a code the
@@ -527,6 +535,9 @@ impl Door {
         match self {
             Door::Classes { .. } => "POST /api/classes/batch",
             Door::Departments { .. } => "POST /api/departments/batch",
+            Door::Stations { .. } => {
+                "GET /api/stations, then POST /api/stations + /{name}/publish per absent row"
+            }
             Door::Chart { .. } => "POST /api/ledger/accounts/batch",
             Door::Tax { .. } => "POST /api/ledger/tax/batch",
             Door::Locations { .. } => "POST /api/locations/batch",
@@ -560,6 +571,14 @@ impl Door {
                 rows.len(),
                 rows.iter()
                     .map(|d| d.code.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Door::Stations { rows } => format!(
+                "{} stations (insert-if-absent by name: {}; a held row that differs is named — no door overwrites a station; a retired one stays retired)",
+                rows.len(),
+                rows.iter()
+                    .map(|s| s.name.as_str())
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -667,7 +686,7 @@ impl Door {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Write(Door),
     /// Nothing reads this file; the why is printed, never implied.
@@ -677,14 +696,14 @@ pub enum Action {
     Refused(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Step {
     /// Relative to the tenant directory, as found.
     pub path: String,
     pub action: Action,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
     pub dir: PathBuf,
     pub tenant_id: String,
@@ -934,6 +953,17 @@ pub fn plan(dir: &Path) -> Result<Plan> {
         Ok(Door::Departments {
             rows: boss_jobs::department::declare::load_departments_toml(p)
                 .map_err(anyhow::Error::msg)?,
+        })
+    })?;
+    // 1aa. Stations (backlog 15d97715) — nothing they name is the
+    //    tenant's but each other, and an agent's seat and a Workflow's
+    //    owner name them, so they go before both. Check has judged them
+    //    against the platform's; the send judges them against the live.
+    door(present(dir, &["seeds/stations.toml"]), &|p| {
+        Ok(Door::Stations {
+            rows: boss_jobs::tenant_stations::parents_first(
+                &boss_jobs::tenant_stations::load_stations_toml(p).map_err(anyhow::Error::msg)?,
+            ),
         })
     })?;
     // 1b. The chart of accounts (backlog 41af5195) — the ledger's
@@ -1507,6 +1537,7 @@ fn send(client: &BlockingMachineClient, bases: &Bases, door: &Door, take: &Take)
                 .with_context(|| format!("POST {u}: the outcome did not parse"))?;
             Ok(out.line(Some("departments")))
         }
+        Door::Stations { rows } => publish_stations(client, &bases.jobs, rows),
         Door::Agents { rows } => {
             let u = moded(&bases.jobs, "/api/agents/batch", take.mode("agents"));
             let resp = refuse(client.post(&u).json(rows).send()?, &format!("POST {u}"))?;
@@ -1588,6 +1619,130 @@ fn send(client: &BlockingMachineClient, bases: &Bases, door: &Door, take: &Take)
             Ok(lines.join("; "))
         }
     }
+}
+
+/// The tenant's stations through the station door (backlog 15d97715),
+/// insert-if-absent by NAME over the name's whole history:
+///
+/// - active live: kept, and the declared fields it reads differently are
+///   named. No door overwrites a station;
+/// - any version that was published and is retired: left retired, said
+///   so. A retirement is an operator's act, and a boot that undid it
+///   would be the seed reviving a row (8b2eaff2);
+/// - only drafts: ours, when the newest reads as the file does (a publish
+///   that stopped between its two writes), and it is published; anyone
+///   else's is left alone, said so, because publish promotes the newest
+///   draft whoever wrote it;
+/// - never held: drafted and published.
+///
+/// EVERY ROW IS JUDGED BEFORE THE FIRST WRITE, against the live rows,
+/// with the check's own [`boss_jobs::tenant_stations::judge`]: the door
+/// runs `gate_publish` alone, so an id another live row holds, or a
+/// parent this instance has not got, would land there. A list that is
+/// short of its own total is no list ([`crate::train::every_row`]), and
+/// one that reads empty cannot hold the parent a row names, so a denied
+/// read refuses rather than reading every row as absent.
+fn publish_stations(
+    client: &BlockingMachineClient,
+    jobs_base: &str,
+    rows: &[boss_jobs::stations::StationSpec],
+) -> Result<String> {
+    use boss_jobs::registry::WorkflowStatus;
+    use boss_jobs::stations::StationSpec;
+    use boss_jobs::tenant_stations::{differs, judge};
+
+    let get = |path: &str| -> Result<Vec<StationSpec>> {
+        let u = url(jobs_base, path);
+        let body: Value = refuse(client.get(&u).send()?, &format!("GET {u}"))?
+            .json()
+            .with_context(|| format!("GET {u}: the body did not parse"))?;
+        crate::train::every_row(Some(body))?
+            .into_iter()
+            .map(serde_json::from_value)
+            .collect::<Result<_, _>>()
+            .with_context(|| format!("GET {u}: a row is not a station"))
+    };
+    let live = get("/api/stations")?;
+    let mut out = BatchAnswer {
+        received: rows.len(),
+        ..BatchAnswer::default()
+    };
+    let mut left = Vec::new();
+    // Each row to land, with the version of the draft that already holds
+    // it, if a publish stopped there.
+    let mut to_land: Vec<(StationSpec, Option<i32>)> = Vec::new();
+    for row in rows {
+        if let Some(held) = live.iter().find(|s| s.name == row.name) {
+            match differs(row, held) {
+                d if d.is_empty() => out.unchanged += 1,
+                d => out.kept.push(KeptRow {
+                    id: row.name.clone(),
+                    differs: d,
+                }),
+            }
+            continue;
+        }
+        let history = get(&format!("/api/stations/{}/versions", row.name))?;
+        if history.iter().any(|v| v.status != WorkflowStatus::Draft) {
+            left.push(format!("{} (retired on the instance)", row.name));
+            continue;
+        }
+        match history.iter().max_by_key(|v| v.version) {
+            Some(draft) if !differs(row, draft).is_empty() => left.push(format!(
+                "{} (an unpublished draft v{} that is not this file's)",
+                row.name, draft.version
+            )),
+            draft => to_land.push((row.clone(), draft.map(|d| d.version))),
+        }
+    }
+    let landing: Vec<StationSpec> = to_land.iter().map(|(s, _)| s.clone()).collect();
+    let problems = judge(&landing, &live);
+    if !problems.is_empty() {
+        bail!(
+            "no station was written; on this instance's rows: {}",
+            problems.join("; ")
+        );
+    }
+    for (row, drafted) in &to_land {
+        let name = row.name.as_str();
+        let so_far = out.inserted;
+        let version = match drafted {
+            Some(v) => *v,
+            None => {
+                let u = url(jobs_base, "/api/stations");
+                let resp = refuse(
+                    client.post(&u).json(row).send()?,
+                    &format!("POST {u} ({name}; {so_far} stations landed before it)"),
+                )?;
+                let stored: StationSpec = resp
+                    .json()
+                    .with_context(|| format!("POST {u} ({name}): the draft did not parse"))?;
+                stored.version
+            }
+        };
+        let u = url(jobs_base, &format!("/api/stations/{name}/publish"));
+        let left_behind = format!(
+            "POST {u} ({so_far} stations landed before it; {name} v{version} stands as an \
+             unpublished draft, which the next publish of this file finishes)"
+        );
+        let promoted: StationSpec = refuse(client.post(&u).send()?, &left_behind)?
+            .json()
+            .with_context(|| left_behind.clone())?;
+        if promoted.version != version {
+            bail!(
+                "{name}: publish promoted v{} rather than the v{version} this run drafted — \
+                 another author's draft is now the live row; {so_far} stations landed before it",
+                promoted.version
+            );
+        }
+        out.inserted += 1;
+    }
+    let line = out.line(None);
+    Ok(if left.is_empty() {
+        line
+    } else {
+        format!("{line}; left alone: {}", left.join(", "))
+    })
 }
 
 /// The ledger doors' own outcome: counts, plus every kept row whose
@@ -1906,6 +2061,21 @@ terminal = { outcome = "sponsored" }
              [[department]]\ncode = \"warehouse\"\ndisplay_name = \"Warehouse\"\n\
              function = \"operations\"\nsort_order = 100\nretired = true\n",
         );
+        // Two stations, the team's row written before the department
+        // it stands in (backlog 15d97715).
+        put(
+            &dir,
+            "seeds/stations.toml",
+            &format!(
+                "[[station]]\nname = \"studio\"\ntitle = \"Studio\"\nkind = \"group\"\n\
+                 id = \"studio-id\"\nparent = \"workshop-id\"\nmode = \"standing\"\n\
+                 predicate = {{ tags_any = [\"station:studio\"] }}\n\n\
+                 [[station]]\nname = \"workshop\"\ntitle = \"Workshop\"\nkind = \"group\"\n\
+                 id = \"workshop-id\"\nparent = \"{}\"\nmode = \"standing\"\n\
+                 predicate = {{ tags_any = [\"station:workshop\"] }}\n",
+                root_id()
+            ),
+        );
         put(
             &dir,
             "seeds/employees.json",
@@ -2009,6 +2179,16 @@ terminal = { outcome = "sponsored" }
         dir
     }
 
+    /// The id of the platform's root station.
+    pub(crate) fn root_id() -> String {
+        tenant::platform_stations()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id.is_some() && s.parent.is_none())
+            .and_then(|s| s.id)
+            .unwrap()
+    }
+
     pub(crate) fn rules_toml(version: u32, handler: &str) -> String {
         format!(
             "[[rule]]\nname = \"complete-site-live-on-converge-closed\"\n\
@@ -2085,6 +2265,9 @@ terminal = { outcome = "sponsored" }
         /// the stored draft/active/retired rows with their `source`,
         /// the append-only shape `dispatcher_rules` has.
         pub(crate) rules: Vec<Value>,
+        /// The station rows beyond the platform's bundle, one per (name,
+        /// version), any status: the draft and publish the real door does.
+        pub(crate) stations: Vec<Value>,
     }
 
     impl Stub {
@@ -2102,6 +2285,7 @@ terminal = { outcome = "sponsored" }
                 + self.accounts.len()
                 + self.tax.len()
                 + self.rules.len()
+                + self.stations.len()
                 + self.calendars.len()
                 + self.classes.len()
                 + self.departments.len()
@@ -2306,6 +2490,60 @@ terminal = { outcome = "sponsored" }
                 let mut out = batch_into(&mut st.classes, &rows, key, false);
                 out.as_object_mut().unwrap().remove("updated");
                 (200, out.to_string())
+            }
+            ("GET", "/api/departments/export") => {
+                let rows: Vec<_> = st.departments.values().collect();
+                (200, json!({"data": rows, "total": rows.len()}).to_string())
+            }
+            ("GET", "/api/stations") => {
+                let mut rows: Vec<Value> = tenant::platform_stations()
+                    .unwrap()
+                    .iter()
+                    .map(|s| serde_json::to_value(s).unwrap())
+                    .collect();
+                rows.extend(
+                    st.stations
+                        .iter()
+                        .filter(|s| s["status"] == "active")
+                        .cloned(),
+                );
+                (200, json!({"data": rows, "total": rows.len()}).to_string())
+            }
+            ("GET", p) if p.starts_with("/api/stations/") && p.ends_with("/versions") => {
+                let name = seg(3);
+                let rows: Vec<&Value> = st.stations.iter().filter(|s| s["name"] == name).collect();
+                (200, json!(rows).to_string())
+            }
+            ("POST", "/api/stations") => {
+                let mut row: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                let held = st.stations.iter().filter(|s| s["name"] == row["name"]);
+                row["version"] = json!(
+                    held.filter_map(|s| s["version"].as_i64())
+                        .max()
+                        .unwrap_or(0)
+                        + 1
+                );
+                row["status"] = json!("draft");
+                st.stations.push(row.clone());
+                (201, row.to_string())
+            }
+            ("POST", p) if p.starts_with("/api/stations/") && p.ends_with("/publish") => {
+                let name = seg(3);
+                match st
+                    .stations
+                    .iter_mut()
+                    .filter(|s| s["name"] == name && s["status"] == "draft")
+                    .max_by_key(|s| s["version"].as_i64())
+                {
+                    Some(row) => {
+                        row["status"] = json!("active");
+                        (200, row.to_string())
+                    }
+                    None => (
+                        404,
+                        format!("not found: no draft to publish for station: {name}"),
+                    ),
+                }
             }
             ("POST", "/api/departments/batch") => {
                 let rows = serde_json::from_str::<Vec<Value>>(body).unwrap_or_default();
@@ -2935,6 +3173,157 @@ mod tests {
         );
     }
 
+    /// The stations of `fixture` sent to `st`, by name with what the
+    /// line says. Only that door, so a case reads only its own writes.
+    async fn send_stations(st: &Arc<Mutex<Stub>>, name: &str) -> Result<String> {
+        let p = plan(&real_shape(name)).unwrap();
+        let stations = p
+            .steps
+            .iter()
+            .filter(|s| s.path == "seeds/stations.toml")
+            .cloned()
+            .collect();
+        let base = spawn_stub(st.clone()).await;
+        let only = Plan {
+            steps: stations,
+            ..p
+        };
+        run_publish(only, base).await.map(|l| l.join("\n"))
+    }
+
+    fn station_posts(st: &Arc<Mutex<Stub>>) -> Vec<String> {
+        st.lock()
+            .unwrap()
+            .log
+            .iter()
+            .filter(|(m, ..)| m == "POST")
+            .map(|(_, p, ..)| p.clone())
+            .collect()
+    }
+
+    /// Backlog 15d97715: a tenant's stations land through the station
+    /// door, the parent first though the file writes it second, each a
+    /// draft and then its publish; and a second publish writes nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stations_land_parents_first_and_once() {
+        let st = Arc::new(Mutex::new(Stub::default()));
+        let line = send_stations(&st, "stations-land").await.unwrap();
+        assert!(line.contains("received 2, inserted 2"), "{line}");
+        assert_eq!(
+            station_posts(&st),
+            [
+                "/api/stations",
+                "/api/stations/workshop/publish",
+                "/api/stations",
+                "/api/stations/studio/publish",
+            ]
+        );
+        let rows = st.lock().unwrap().stations.clone();
+        assert_eq!(rows[1]["id"], "studio-id");
+        assert_eq!(rows[1]["parent"], "workshop-id");
+        assert!(rows.iter().all(|r| r["status"] == "active"), "{rows:?}");
+
+        let line = send_stations(&st, "stations-again").await.unwrap();
+        assert!(line.contains("inserted 0, 2 already as declared"), "{line}");
+        assert_eq!(st.lock().unwrap().stations.len(), 2);
+    }
+
+    /// The instance is the truth: a live row that differs is kept and
+    /// its fields named, what a tenant may not declare is no difference,
+    /// and a retired station is not revived.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_station_is_kept_and_a_retired_one_stays_retired() {
+        let st = Arc::new(Mutex::new(Stub::default()));
+        send_stations(&st, "stations-kept-first").await.unwrap();
+        {
+            let mut g = st.lock().unwrap();
+            g.stations[0]["title"] = json!("The operator's title");
+            g.stations[0]["capacity"] = json!(2);
+            g.stations[1]["status"] = json!("retired");
+            g.log.clear();
+        }
+        let line = send_stations(&st, "stations-kept").await.unwrap();
+        assert!(
+            line.contains(
+                "kept: workshop differs on title (the instance is the truth; no door overwrites \
+                 this registry)"
+            ),
+            "{line}"
+        );
+        assert!(
+            line.contains("left alone: studio (retired on the instance)"),
+            "{line}"
+        );
+        assert_eq!(station_posts(&st), Vec::<String>::new());
+    }
+
+    /// A publish that stopped between its two writes is finished by the
+    /// next one; a draft somebody else armed under the name is not
+    /// promoted by it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn its_own_draft_is_finished_and_anothers_is_left() {
+        let st = Arc::new(Mutex::new(Stub::default()));
+        send_stations(&st, "stations-draft-first").await.unwrap();
+        {
+            let mut g = st.lock().unwrap();
+            g.stations.truncate(1);
+            g.stations[0]["status"] = json!("draft");
+            g.log.clear();
+        }
+        let line = send_stations(&st, "stations-draft-own").await.unwrap();
+        assert!(line.contains("inserted 2"), "{line}");
+        assert_eq!(station_posts(&st)[0], "/api/stations/workshop/publish");
+
+        {
+            let mut g = st.lock().unwrap();
+            g.stations[1]["status"] = json!("draft");
+            g.stations[1]["title"] = json!("Another author's");
+            g.log.clear();
+        }
+        let line = send_stations(&st, "stations-draft-other").await.unwrap();
+        assert!(
+            line.contains("left alone: studio (an unpublished draft v1 that is not this file's)"),
+            "{line}"
+        );
+        assert_eq!(station_posts(&st), Vec::<String>::new());
+    }
+
+    /// Judged on the LIVE rows before the first write: an id a live row
+    /// already holds (the door does not ask) writes nothing, and neither
+    /// does a list that answered no rows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_station_the_live_tree_refuses_writes_nothing() {
+        let st = Arc::new(Mutex::new(Stub::default()));
+        send_stations(&st, "stations-live-first").await.unwrap();
+        {
+            let mut g = st.lock().unwrap();
+            g.stations.truncate(1);
+            g.stations[0]["name"] = json!("somewhere-else");
+            g.stations[0]["id"] = json!("studio-id");
+            g.log.clear();
+        }
+        let why = format!(
+            "{:#}",
+            send_stations(&st, "stations-live").await.unwrap_err()
+        );
+        assert!(
+            why.contains("no station was written") && why.contains("an id names one station"),
+            "{why}"
+        );
+        assert_eq!(station_posts(&st), Vec::<String>::new());
+
+        let st = Arc::new(Mutex::new(Stub::default()));
+        let p = plan(&real_shape("stations-empty-list")).unwrap();
+        let base = spawn_stub_with(st.clone(), |st, m, p, b| match (m, p) {
+            ("GET", "/api/stations") => (200, r#"{"data": [], "total": 0}"#.into()),
+            _ => route(st, m, p, b),
+        })
+        .await;
+        let why = format!("{:#}", run_publish(p, base).await.unwrap_err());
+        assert!(why.contains("no station was written"), "{why}");
+        assert!(st.lock().unwrap().stations.is_empty());
+    }
+
     #[test]
     fn the_seed_actor_is_the_seed_users_id() {
         let user: Value = serde_json::from_str(SEED_USER).unwrap();
@@ -2985,6 +3374,7 @@ mod tests {
             [
                 "seeds/classes.json",
                 "seeds/departments.toml",
+                "seeds/stations.toml",
                 "seeds/chart_of_accounts.toml",
                 "seeds/tax.toml",
                 "seeds/locations.toml",
@@ -3000,7 +3390,7 @@ mod tests {
                 "seeds/fact_projection_rules.toml",
                 "seeds/rules.toml",
             ],
-            "classes → departments → chart of accounts → tax → locations → calendars → company → policy → people → agents → workflows → credentials → sensors → posting rules → projections → rules LAST"
+            "classes → departments → stations → chart of accounts → tax → locations → calendars → company → policy → people → agents → workflows → credentials → sensors → posting rules → projections → rules LAST"
         );
         // The tax door (backlog 7f163e58): the seed as the ledger
         // door's own type, after the chart its kinds would name.
@@ -3151,17 +3541,26 @@ mod tests {
             "locations are written, not skipped: {:?}",
             step(&p, "seeds/locations.toml").action
         );
-        // A file the contract does not name at all (agents.toml was
-        // this until f56155f0, 2026-09-17).
-        put(&dir, "seeds/notes.toml", "[[note]]\ntext = \"x\"\n");
+        // A file the contract does not name at all: skipped at the root,
+        // where nothing stages it, and REFUSED under seeds/ (15d97715) —
+        // a skip there was rows declared and never published.
+        put(&dir, "notes.toml", "[[note]]\ntext = \"x\"\n");
         let p = plan(&dir).unwrap();
-        match &step(&p, "seeds/notes.toml").action {
+        match &step(&p, "notes.toml").action {
             Action::Skip(why) => {
                 assert!(why.contains("no reader"), "{why}");
                 assert!(why.contains("not named by the contract"), "{why}");
             }
             other => panic!("{other:?}"),
         }
+        assert!(p.publishable(), "{}", p.render_footer());
+        put(&dir, "seeds/notes.toml", "[[note]]\ntext = \"x\"\n");
+        let p = plan(&dir).unwrap();
+        match &step(&p, "seeds/notes.toml").action {
+            Action::Refused(why) => assert!(why.contains("not named by the contract"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(!p.publishable());
         assert!(
             matches!(
                 step(&p, "seeds/agents.toml").action,
@@ -3180,7 +3579,7 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        let rendered = p.render_step(step(&p, "seeds/notes.toml"), None);
+        let rendered = p.render_step(step(&p, "notes.toml"), None);
         assert!(rendered.contains("skipped:"), "{rendered}");
     }
 

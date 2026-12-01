@@ -69,8 +69,8 @@ use serde_json::{Value as Json, json};
 
 use super::alarm_item::{self, Occurrence, Raised};
 use super::common::{
-    api_client, get_json, jobs_where_slim, open_jobs_of_kind, owner_for_filing, rows_or_refuse,
-    tell_owner, with_lane,
+    Failures, api_client, get_json, jobs_where_slim, open_jobs_of_kind, owner_for_filing,
+    rows_or_refuse, tell_owner, with_lane,
 };
 
 /// The handler's registered name.
@@ -469,13 +469,14 @@ impl Handler for JobsUnheldReviewWatch {
         // An open alarm is assigned to nobody, so its owner is told
         // directly; the re-send collapses on its id, and repairs a send
         // that failed after the filing (backlog 35dabc3d).
+        let mut failures = Failures::default();
         for alarm in open
             .iter()
             .filter(|a| a.pointer("/metadata/scope").and_then(Json::as_str) == Some(SCOPE))
         {
             let id = text(alarm, "id");
             let to = text(alarm, "owner_id");
-            tell_owner(
+            let told = tell_owner(
                 &self.client,
                 &self.messages_base,
                 SCOPE,
@@ -484,7 +485,8 @@ impl Handler for JobsUnheldReviewWatch {
                 &to,
                 rule,
             )
-            .await?;
+            .await;
+            failures.note(format!("the owner's message about {id}"), told);
         }
         let owner = owner_for_filing(self.owner.as_ref(), rule).await;
         let late_n = judged.late.len();
@@ -512,21 +514,26 @@ impl Handler for JobsUnheldReviewWatch {
                 Default::default(),
                 rule,
             )
-            .await?;
-            // A new alarm tells its owner (35dabc3d); an open one was told
-            // above, under its collapsing id.
-            if let Raised::Filed(Some(id)) = &raised {
-                tell_owner(
-                    &self.client,
-                    &self.messages_base,
-                    SCOPE,
-                    id,
-                    &alarm,
-                    &owner,
-                    rule,
-                )
-                .await?;
-                filed += 1;
+            .await;
+            match raised {
+                // A new alarm tells its owner (35dabc3d); an open one was
+                // told above, under its collapsing id.
+                Ok(Raised::Filed(Some(id))) => {
+                    filed += 1;
+                    let told = tell_owner(
+                        &self.client,
+                        &self.messages_base,
+                        SCOPE,
+                        &id,
+                        &alarm,
+                        &owner,
+                        rule,
+                    )
+                    .await;
+                    failures.note(format!("the owner's message about {id}"), told);
+                }
+                Ok(_) => {}
+                Err(error) => failures.note(format!("the alarm for {station}"), Err(error)),
             }
         }
         tracing::info!(
@@ -536,11 +543,12 @@ impl Handler for JobsUnheldReviewWatch {
             unbounded = judged.unbounded,
             undated = judged.undated,
             filed,
+            failed = failures.len(),
             "{HANDLER}: read {} open {} packet(s)",
             packets.len(),
             decl.kind
         );
-        Ok(())
+        failures.into_result()
     }
 }
 
@@ -868,6 +876,54 @@ mod tests {
         let sent = stub.sent();
         assert_eq!(stub.writes(), vec!["POST /api/messages/send"], "{sent:?}");
         assert_eq!(sent[0].1["id"], "unheld-review:al-1:emp-owner");
+    }
+
+    /// [`live`] with the held review late too: two stations to alarm.
+    fn two_late_stations(alarms: Json) -> Vec<(&'static str, Json)> {
+        let mut answers = live();
+        answers[1].1 = lens(&[
+            ("a-landed-review", "2026-11-15T12:00:00Z"),
+            ("b-landed-review", "2026-11-15T13:00:00Z"),
+            ("h-review", "2026-11-15T12:00:00Z"),
+        ]);
+        answers.push((ALARMS, alarms));
+        answers
+    }
+
+    /// FILING OWES NOTHING TO THE MESSAGES SERVICE (backlog 7805b035): a
+    /// failed message — an open alarm's, or a new one's — stops no other
+    /// station's filing, and the tick still ends in its failure, so it
+    /// is retried.
+    #[tokio::test]
+    async fn a_failed_message_stops_no_other_stations_alarm() {
+        let open = board(vec![
+            json!({"id": "al-1", "kind": "backlog-item", "status": "open",
+            "owner_id": "emp-owner", "title": "UNHELD REVIEW",
+            "metadata": {"scope": SCOPE, STATION_KEY: LANDED_AT}}),
+        ]);
+        for (alarms, filings) in [
+            (open, vec![REVIEW_AT]),
+            (listing_stub::empty_listing(), vec![REVIEW_AT, LANDED_AT]),
+        ] {
+            let stub = listing_stub::serve(two_late_stations(alarms)).await;
+            stub.refuse("POST /api/messages/send");
+            let err = handler(&stub).invoke(&args(), &ctx()).await.unwrap_err();
+            assert!(
+                matches!(err, HandlerError::Downstream(ref m) if m.contains("/api/messages/send")),
+                "{err}"
+            );
+            let filed: Vec<String> = stub
+                .sent()
+                .iter()
+                .filter(|(p, _)| p == "POST /api/jobs")
+                .map(|(_, b)| b["metadata"][STATION_KEY].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(filed.len(), filings.len(), "{filed:?}");
+            assert!(
+                filings.iter().all(|f| filed.iter().any(|g| g == f)),
+                "{filed:?}"
+            );
+        }
     }
 
     /// No evidence is not a pass: a lens that dates none of the ready

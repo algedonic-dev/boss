@@ -18,9 +18,10 @@
   // each piece at the stop it reached.
   import PageHeader from '@boss/web-kit/ui/PageHeader.svelte';
   import { jobsWindowUrl } from '../data/paginated';
+  import { readEnvelope } from '../data/shape';
   import { href, navigate } from '../router';
   import { treeHref } from '../it/tree/station-tree';
-  import { NO_TRACK, placeOnTrack, type FeedbackPacket, type PacketTrack } from './packetTrack';
+  import { FEEDBACK_WINDOW, NO_TRACK, placeOnTrack, type FeedbackPacket, type PacketTrack } from './packetTrack';
 
   type Props = Readonly<{ greeting: string }>;
   let { greeting }: Props = $props();
@@ -36,7 +37,8 @@
     let cancelled = false;
     (async () => {
       try {
-        const r = await fetch(jobsWindowUrl('/api/jobs?kind=user-feedback', 100));
+        const url = jobsWindowUrl('/api/jobs?kind=user-feedback', 100);
+        const r = await fetch(url);
         if (!r.ok) {
           // Read scope says no: no panel, no error. Anything else
           // failing is an outage, not an answer.
@@ -45,8 +47,7 @@
           }
           return;
         }
-        const body = await r.json();
-        const rows: FeedbackPacket[] = Array.isArray(body) ? body : (body.data ?? []);
+        const rows = readEnvelope(url, await r.json()).data as unknown as ReadonlyArray<FeedbackPacket>;
         if (!cancelled) {
           track = placeOnTrack(rows);
           trackFailed = null;
@@ -131,7 +132,9 @@
         {/each}
       </div>
       <p class="guest-track-foot">
-        {track.received} pieces of feedback so far, {track.done} of them
+        {track.received} pieces of feedback {track.windowed
+          ? `among the newest ${FEEDBACK_WINDOW} packets`
+          : 'so far'}, {track.done} of them
         built and shipped{#if track.setAside > 0}, {track.setAside} we
         read and didn't take up{/if}. Every card is a job packet with an
         owner and an audit trail — the same machinery that moves a keg.

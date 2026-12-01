@@ -257,6 +257,32 @@ pub async fn handle_public(
     forward_to_upstream(state, req, config).await
 }
 
+/// The proxy for a read the TENANT declared public ([`PUBLISHABLE`]
+/// rows, and nothing else — public_reads.rs `mount_publishable`). A
+/// stranger is forwarded as the one named principal policy can grant a
+/// read to, `public:visitor` (design d9dd9123; backlog 9274e151): until
+/// then it went downstream as nobody, and a service could answer it only
+/// by answering anybody who reached its port.
+///
+/// A signed-in person is forwarded as themself and reads their own scope.
+/// A basic guest is not one: `visitor` is the session a stranger gets by
+/// pressing a button, so it reads here what it would have read without
+/// it, rather than being refused what is open to anybody.
+///
+/// [`PUBLISHABLE`]: crate::public_reads::PUBLISHABLE
+pub async fn handle_public_window(
+    State(state): State<Arc<AppState>>,
+    mut req: Request,
+    config: &'static ProxyConfig,
+) -> Response {
+    let stranger = valid_session(req.headers(), &state.session_key)
+        .is_none_or(|s| s.effective_role() == boss_core::roles::VISITOR_ROLE);
+    if stranger {
+        crate::role_headers::stamp_public_visitor(req.headers_mut());
+    }
+    forward_to_upstream(state, req, config).await
+}
+
 async fn forward_to_upstream(
     state: Arc<AppState>,
     req: Request,

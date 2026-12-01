@@ -25,6 +25,7 @@ const DRAFT_PO = {
   status: 'draft',
   placed_on: '2026-09-20',
   expected_on: '2026-09-30',
+  received_on: null,
   lines: [{ part_sku: 'HOPS-CASCADE', qty: 4, unit_cost_cents: 2_500, currency: 'USD' }],
 };
 

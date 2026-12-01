@@ -101,7 +101,14 @@ fn dock_station_row() -> boss_jobs::StationSpec {
 }
 
 fn app() -> (axum::Router, Arc<InMemoryJobs>, Arc<dyn CadenceRepository>) {
-    let jobs = Arc::new(InMemoryJobs::new());
+    app_over(Arc::new(InMemoryJobs::new()), dock_station_row())
+}
+
+/// [`app`] over `jobs`, with `dock` for its one station row.
+fn app_over(
+    jobs: Arc<InMemoryJobs>,
+    dock: boss_jobs::StationSpec,
+) -> (axum::Router, Arc<InMemoryJobs>, Arc<dyn CadenceRepository>) {
     let policy_client: Arc<dyn PolicyClient> = Arc::new(
         FakePolicyClient::builder()
             .allow("operator", Action::Read, Resource::job(), Scope::All)
@@ -138,9 +145,7 @@ fn app() -> (axum::Router, Arc<InMemoryJobs>, Arc<dyn CadenceRepository>) {
             },
         )]));
     let stations = Arc::new(boss_jobs::InMemoryStations::new());
-    stations
-        .seed(dock_station_row())
-        .expect("seed the dock row");
+    stations.seed(dock).expect("seed the dock row");
     let state = JobsApiState {
         stations: Some(stations),
         cadence: Some(cadence.clone()),
@@ -694,5 +699,106 @@ async fn a_predecessor_outside_the_callers_scope_is_not_named_in_the_hold() {
     assert!(
         why.contains("fix/another-owners-branch") && why.contains("STILL IN FLIGHT"),
         "{hold}"
+    );
+}
+
+/// The dock's flow row and the map's two dock borders count the same
+/// crossings over the same window (backlog 11fb5155, design 5704c7dc; a
+/// fact that lives twice gets an equality test, CLAUDE.md 9a). The marks
+/// are the platform row's own, read off its file.
+#[tokio::test]
+async fn the_docks_flow_row_and_the_maps_dock_borders_count_the_same_crossings() {
+    let bundle =
+        boss_jobs::seed_loader::load_stations(boss_jobs::station_seed::platform_stations_path())
+            .expect("the station bundle loads");
+    let declared = bundle
+        .iter()
+        .find(|s| s.name == "loading-dock")
+        .expect("the dock row");
+    let jobs = Arc::new(InMemoryJobs::new());
+    let at = |hours: i64| t(NOW) - chrono::Duration::hours(hours);
+    let done = |job: &JobId, slug: &str, title: &str, hours: i64| Step {
+        completed_at: Some(at(hours)),
+        ..step(job, slug, title, StepStatus::Completed, json!({}))
+    };
+    let mut n = 0;
+    let mut packet = |kind: &str, status: JobStatus, mut metadata: Value| {
+        n += 1;
+        if status == JobStatus::Closed {
+            metadata["closed_at"] = json!("2026-09-19T11:30:00Z");
+        }
+        job(
+            kind,
+            &format!("77777777-0000-4000-8000-{n:012}"),
+            "a packet",
+            status,
+            metadata,
+        )
+    };
+    for (status, metadata, hours) in [
+        (JobStatus::Open, json!({"branch": "fix/a", "train": "t"}), 2),
+        (JobStatus::Open, json!({"branch": "fix/b"}), 3),
+        (
+            JobStatus::Open,
+            json!({"branch": "fix/c", "hold": "review"}),
+            5,
+        ),
+        (
+            JobStatus::Open,
+            json!({"branch": "fix/d", "train": "t"}),
+            30,
+        ),
+    ] {
+        let car = packet("ship-a-change", status, metadata);
+        jobs.create_job_at(&car, at(40), &[]).await.unwrap();
+        let gate = done(&car.id, "gate", "Green, and observed working", hours);
+        jobs.add_step_at(&gate, at(hours), &[]).await.unwrap();
+    }
+    for (status, metadata, hours) in [
+        (JobStatus::Open, json!({"boarded_jobs": ["a", "d"]}), 1),
+        (
+            JobStatus::Closed,
+            json!({"boarded_jobs": ["e", "f", "g"], "outcome": "arrived"}),
+            6,
+        ),
+        (
+            JobStatus::Closed,
+            json!({"boarded_jobs": ["h", "i"], "outcome": "cancelled"}),
+            7,
+        ),
+    ] {
+        let train = packet("pr-train", status, metadata);
+        jobs.create_job_at(&train, at(40), &[]).await.unwrap();
+        let collect = done(
+            &train.id,
+            "collect",
+            "Collect what is ready to board",
+            hours,
+        );
+        jobs.add_step_at(&collect, at(hours), &[]).await.unwrap();
+    }
+    let app = app_over(jobs, declared.clone()).0;
+
+    let (status, map) = get(&app, "operator", "/api/yard/borders?window=24h").await;
+    assert_eq!(status, StatusCode::OK, "{map}");
+    let (status, flow) = get(&app, "operator", "/api/stations/flow?window_hours=24").await;
+    assert_eq!(status, StatusCode::OK, "{flow}");
+    let dock = flow["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["station"] == "loading-dock")
+        .expect("the dock's row");
+    assert_eq!(
+        (&dock["arrived"], &dock["departed"]),
+        (
+            &border(&map, "gates", "dock")["rate"]["samples"],
+            &border(&map, "dock", "track")["rate"]["samples"],
+        ),
+        "{dock}"
+    );
+    assert_eq!(
+        (&dock["arrived"], &dock["departed"]),
+        (&3.into(), &5.into())
     );
 }

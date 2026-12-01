@@ -93,3 +93,11 @@ required-features = ["postgres"]
 [[test]]
 name = "risk_scores_as_of"
 required-features = ["postgres"]
+
+[[test]]
+name = "every_accounts_read_asks_policy_or_is_named_public"
+required-features = ["postgres"]
+
+[[test]]
+name = "every_accounts_write_asks_policy"
+required-features = ["postgres"]

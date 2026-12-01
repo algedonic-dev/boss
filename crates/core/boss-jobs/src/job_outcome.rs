@@ -23,7 +23,8 @@ pub const OUTCOME_KEY: &str = "outcome";
 /// The hint a refused reopen carries.
 pub const REOPEN_HINT: &str = "a closed or cancelled packet is a finished record and does not \
      reopen. Work that must continue is a new packet — file one that names this one — and a \
-     finding about what this one said is a correction (`boss correct <packet>`).";
+     finding about what this one said is a correction (`boss correct <packet> --step <slug> --field \
+     <name>`).";
 
 /// The hint a refused admission carries (backlog 570e72bd).
 pub const ADMISSION_HINT: &str = "a packet ends through its protocol's terminal, or through a \

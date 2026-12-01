@@ -1,0 +1,108 @@
+# ---------------------------------------------------------------------------
+# car-qualification - a nonauthor qualifies a landed car from a run of its
+# own (design 4943a537, David 2026-11-30, Q1 to Q3 as proposed; backlog
+# 9df91203).
+#
+# WHY A KIND OF ITS OWN. A car's `proven` step is claimed by
+# equipment:probe-shed (design ccfe87ff), declares no agent block, and sits
+# on the held ship-a-change row, so no agent run can be opened on it. A
+# claim that needs a fixture, a browser or an isolated API could then be
+# proven by nobody: measured 2026-11-30 on 77fb2bb2, a46757ac, b622b21a,
+# 3aa1fc10, 5b6ed675 and 2e942f5b. This packet is what the run is opened
+# on; ship-a-change is not edited, `proven` is never claimed here, and the
+# unattended probe door is unchanged.
+#
+# WHO OPENS IT. `boss dispatch <car> --qualify`, which refuses an author,
+# an unreadable builder and a car outside Q1's set before anything is
+# filed (crates/orchestrators/boss-cli/src/qualification.rs). One open
+# packet per car is the jobs API's own fence (`open_per_subject`, the
+# subject being the car), not a read beside a write. `qualify` declares
+# the reviewer profile, so the claim door refuses the builder a second
+# time, by the packet's `built_by`.
+#
+# WHAT IT DOES NOT JUDGE. `boss prove` checks the run, the builder and the
+# commit before it launches the probe, in the CLI. A completion contract
+# on `qualify`, so the server refuses a `proven` outcome the car's record
+# does not show, is the design's second car (item c81e3004).
+#
+# `department` beside `owner`: its live readers are
+# boss_jobs::department::kinds_declaring and
+# boss_jobs::port::DepartmentFilter (GET /api/jobs?department=). It retires
+# with theirs, as backlog-item.toml says of its own.
+#
+# The terminal titles are not the outcome words: a car's own step is
+# `proven`, and a reader matching a slug alone must not find one here.
+#
+# NOT HELD: a kind not yet published is neither held nor passkey-protected
+# (infra/platform/workflow-holds/README.md). Pinned by
+# crates/core/boss-jobs/tests/platform_bundle_car_qualification.rs.
+# ---------------------------------------------------------------------------
+
+[[workflow]]
+kind = "car-qualification"
+label = "Qualify a landed car"
+category = "platform"
+subject_kinds = ["custom"]
+owning_team = "platform"
+description = "A merged car whose proof is an event and has no registered probe, qualified by an agent the registry does not tie to its builder, from a run of its own in a worker bound at the converged commit. Opened by `boss dispatch <car> --qualify`; `boss prove` records the proof on the car from that run."
+metadata = { owner = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5", department = "it", owner_role = "platform-admin", open_per_subject = "one" }
+metadata_schema = { type = "object", required = ["car", "built_by", "merge_ref", "commit"], properties = { car = { type = "string" }, built_by = { type = "string" }, merge_ref = { type = "string" }, commit = { type = "string" } } }
+
+[[workflow.step]]
+title = "filed"
+kind = "trigger"
+ready_when = "true"
+title_template = "Qualification requested"
+metadata_defaults = { trigger_kind = "operator", trigger_name = "boss-dispatch-qualify" }
+
+[[workflow.step]]
+title = "qualify"
+kind = "task"
+ready_when = "steps.filed.done"
+title_template = "Qualify the car at its converged commit"
+authority_role = "platform-admin"
+executor = "model:opus|sol"
+agent = { profile = "reviewer", model = "opus-5-5", budget_usd = 3, effort = "medium" }
+fields = [
+  { name = "outcome", field_type = "proven|not-yet|refused", required = true },
+  { name = "findings", field_type = "string", required = true },
+  { name = "evidence", field_type = "array" },
+]
+[workflow.step.metadata_defaults]
+procedure = '''
+You qualify ONE landed car: the packet's `car`. You did not build it and you change nothing in it. Rule 11 of the reviewer rules is this step's.
+
+READ THE CLAIM. `boss-api GET /api/jobs/<car>`: its `proof_event` is the claim, word for word. Never reword it, and never prove a part of it as the whole (design 4943a537 D6).
+
+THE WORKER STANDS AT THE PACKET'S `commit`. After reading this whole START: `git fetch origin`, then `git worktree add --lock --detach <your working directory>/qualify-<first 8 of your run id> <commit>`, then the worker receipt THE RUN prints, with `--local-root` naming that worktree. Make no commit in it and edit no tracked file: `boss prove` refuses a worker that stands anywhere else or holds a changed tracked file. A fixture or saved evidence that is not in the commit goes in with `dev-build put`, under an untracked path, and the probe text checks its sha256 itself, so the record names the bytes. A saved probe that names /work/boss, a pod's /tmp or a process by name cannot judge in a worker: rewrite it, and leave the saved file as it is.
+
+PROVE FROM IT. From that worktree, with `BOSS_AGENT_RUN=<your run>` on the same line: `boss prove <car> --probe '<cmd>' --expect '<string>' --verified-file <file> --dry-run` first, then the same without `--dry-run`. Before it launches anything the verb checks that this packet names this car, that your run holds this step and its own building step and has its worker receipt, that the car's builder, read again, is not you in any spelling, that the probe reads your own worker at exactly `commit`, and that an installed build reading names that same commit (the jobs API's `capabilities.commit`, or `boss --version` on this pod). Each failure refuses with nothing run. A refusal is an answer: record it and end.
+
+WHAT "INSTALLED" MEANS (Q2). Your worker proves what the code does at the converged commit. If the claim asks for the installed binary itself to be executed, or neither installed reading names `commit` any more, end `not-yet`: the claim goes to the registered receipt of design 236d6dde. If the facts the claim asks for are on the record, which your worker cannot read, register a probe instead (`boss prove <car> --record-probe --probe '<cmd>' --expect '<string>' --verified-file <file>`: it runs nothing, and the forge proves it through the unattended door) and end `not-yet` naming the registration.
+
+END IT, with the step-completion verb on this packet's `qualify` step: `outcome` is `proven`, `not-yet` or `refused`, `findings` comes from a file, and `evidence` is file ids with their sha256 when you kept any. `proven` only after `boss prove` recorded the proof on the car; `not-yet` naming the part the worker could not supply; `refused` when a door refused you, with its words. That completion ends your run's building as delivered, so record the proof first. Then report your run, which retires the worker.
+'''
+
+[[workflow.step]]
+title = "proof-recorded"
+kind = "outcome"
+ready_when = "steps.qualify.done AND steps.qualify.metadata.outcome = \"proven\""
+title_template = "Qualified: the proof is on the car"
+metadata_defaults = { outcome_kind = "completed" }
+terminal = { outcome = "proven" }
+
+[[workflow.step]]
+title = "not-proven-yet"
+kind = "outcome"
+ready_when = "steps.qualify.done AND steps.qualify.metadata.outcome = \"not-yet\""
+title_template = "Not yet: the worker could not supply a part"
+metadata_defaults = { outcome_kind = "completed" }
+terminal = { outcome = "not-yet" }
+
+[[workflow.step]]
+title = "qualification-refused"
+kind = "outcome"
+ready_when = "steps.qualify.done AND steps.qualify.metadata.outcome = \"refused\""
+title_template = "Refused at a door"
+metadata_defaults = { outcome_kind = "aborted" }
+terminal = { outcome = "refused" }

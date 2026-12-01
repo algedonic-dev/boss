@@ -54,11 +54,13 @@
 //! write that grows a packet is refused.
 
 use boss_dispatcher::rules::handler::HandlerError;
+use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Map, Value, json};
 
 use super::common::{
-    hold_priority, post_json, post_json_minted_id, relapse_patch, told_recovered, with_note,
-    write_json,
+    Hold, complete_step, get_json, held_evidence, hold, hold_end_note, hold_note, hold_priority,
+    post_json, post_json_minted_id, recovery_note, relapse_patch, retraction, told_recovered,
+    with_note, withdrawal_fields, write_json,
 };
 
 /// How many times the item's condition has occurred: 1 when filed.
@@ -180,6 +182,28 @@ pub fn open_item<'a>(rows: &'a [Value], key: &str, subject: &str) -> Option<&'a 
     })
 }
 
+/// PURE: how many occurrences `item` records — one for an item filed
+/// before this module counted them.
+pub fn occurrences(item: &Value) -> u64 {
+    item.pointer(&format!("/metadata/{OCCURRENCES}"))
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+}
+
+/// PURE: the key an alarm's owner message collapses on when each
+/// occurrence tells the owner once (backlog 0aadb486): the alarm's id
+/// for its filing, as every message before this one was keyed, and the
+/// id with the occurrence for each one appended. Keyed by the id alone,
+/// a relapse's message carried the id the messages store already held,
+/// and its `ON CONFLICT (id) DO NOTHING` dropped it.
+pub fn message_key(id: &str, occurrence: u64) -> String {
+    if occurrence <= 1 {
+        id.to_string()
+    } else {
+        format!("{id}:{occurrence}")
+    }
+}
+
 /// PURE: is `occ` an occurrence `item` does not already record?
 pub fn is_new_occurrence(item: &Value, occ: &Occurrence) -> bool {
     if told_recovered(item) {
@@ -229,10 +253,6 @@ pub fn clip(s: &str, max: usize) -> String {
 /// withdrawal of the RECOVERED note, which is now false.
 pub fn occurrence_patch(item: &Value, occ: &Occurrence) -> Map<String, Value> {
     let metadata = item.get("metadata");
-    let count = metadata
-        .and_then(|m| m.get(OCCURRENCES))
-        .and_then(Value::as_u64)
-        .unwrap_or(1);
     let mut log: Vec<Value> = metadata
         .and_then(|m| m.get(OCCURRENCE_LOG))
         .and_then(Value::as_array)
@@ -253,7 +273,7 @@ pub fn occurrence_patch(item: &Value, occ: &Occurrence) -> Map<String, Value> {
     let log: Vec<Value> = log.into_iter().skip(keep).collect();
 
     let mut patch = Map::new();
-    patch.insert(OCCURRENCES.into(), json!(count + 1));
+    patch.insert(OCCURRENCES.into(), json!(occurrences(item) + 1));
     if let Some(at) = &occ.at {
         patch.insert(LAST_SEEN.into(), json!(at));
     }
@@ -380,6 +400,97 @@ pub async fn raise_minted(
     .await
 }
 
+/// The open alarm of one handler, read clear: THE HOLD (backlog
+/// f4b0ad41, `common::hold`), for a watch whose alarm is one item per
+/// subject. Moved here from `jobs.held_review_age_watch` when
+/// `jobs.urgent_pin_watch` needed the same recovery (3eb1d84d).
+pub(crate) struct Recovery<'a> {
+    pub client: &'a boss_core::machine_token::Client,
+    pub base: &'a str,
+    pub handler: &'a str,
+    /// The handler's dedup key: the subject the alarm is about.
+    pub key: &'a str,
+    pub rule: &'a str,
+}
+
+impl Recovery<'_> {
+    /// Hold `listed` open RECOVERED for `window`, or withdraw it once the
+    /// window passed quiet. The alarm is read whole first, because the
+    /// slim listing carries no step metadata and the retraction reads
+    /// the triage's route.
+    pub(crate) async fn note(
+        &self,
+        listed: &Value,
+        evidence: &str,
+        now: DateTime<Utc>,
+        window: TimeDelta,
+    ) -> Result<(), HandlerError> {
+        let Recovery {
+            client,
+            base,
+            handler,
+            key,
+            rule,
+        } = self;
+        let text = |row: &Value, at: &str| {
+            row.pointer(at)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let id = text(listed, "/id");
+        let subject = format!("/metadata/{key}");
+        let alarm = get_json(client, &format!("{base}/api/jobs/{id}"), rule).await?;
+        // A close or a change of subject since the listing is not ours.
+        if !is_open(&alarm)
+            || text(&alarm, "/id") != id
+            || text(&alarm, &subject) != text(listed, &subject)
+        {
+            return Ok(());
+        }
+        let Some(retraction) = retraction(&alarm) else {
+            tracing::warn!(rule, packet = %id, "{handler}: the open alarm has no triage step to close");
+            return Ok(());
+        };
+        let note = match hold(&alarm, retraction, Some(now), window) {
+            // A hold already running still owes its priority (595e32f6).
+            Hold::Holding => return hold_priority(client, base, &alarm, rule).await,
+            Hold::Withdraw {
+                step_id,
+                recovered_at,
+                ..
+            } => {
+                let said = format!("{} {evidence}", held_evidence(&alarm, handler, window, now));
+                return complete_step(
+                    client,
+                    base,
+                    &id,
+                    &step_id,
+                    withdrawal_fields(&said, handler, &recovered_at),
+                    rule,
+                )
+                .await;
+            }
+            Hold::Note => hold_note(evidence, handler, &now.to_rfc3339(), window),
+            Hold::End { why_open } => hold_end_note(evidence, &why_open),
+            Hold::Annotate { why_open } => {
+                recovery_note(evidence, handler, &now.to_rfc3339(), &why_open)
+            }
+        };
+        let note = Value::Object(note);
+        write_json(
+            client,
+            reqwest::Method::PATCH,
+            &format!("{base}/api/jobs/{id}/metadata"),
+            &note,
+            rule,
+        )
+        .await?;
+        // The note first: the lowering is guarded on the hold it lowers for.
+        hold_priority(client, base, &with_note(&alarm, &note), rule).await
+    }
+}
+
 async fn execute(
     client: &boss_core::machine_token::Client,
     jobs_base: &str,
@@ -391,7 +502,8 @@ async fn execute(
     // The item as it will read once this raise lands: a relapse
     // withdraws the hold, and what the hold lowered comes back
     // (595e32f6). Judged on every raise, so a restoration that failed
-    // is repaired by the next occurrence's pass.
+    // is repaired by the next raise; a watch that skips the raise for a
+    // condition already recorded owes it on that pass (394ad4b9).
     let after = open.map(|item| match &plan {
         Plan::Patch { merge, .. } => with_note(item, &Value::Object(merge.clone())),
         _ => item.clone(),

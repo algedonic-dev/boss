@@ -42,7 +42,7 @@ fn operator_guard(
     report: Option<&boss_policy_client::role_guard::RoleGuardReporter>,
 ) -> Option<Response> {
     let predicate = |caller: &boss_policy_client::User| {
-        !boss_core::roles::is_read_only_floor(&caller.role) && caller.role != "guest"
+        !boss_core::roles::is_read_only_floor(&caller.role) && !caller.is_anonymous()
     };
     let allowed = match report {
         Some(report) => report.evaluate("sim-clock-control", "admission", &user.0, predicate),

@@ -61,7 +61,10 @@ pub async fn inject_role_headers(
         // gate could never open and the override was dead; a
         // client-supplied cookie deciding who you are is not something
         // to leave lying around unreachable.
-        let user_json = session.user_json();
+        // One instant for both tier headers below, so they cannot
+        // disagree on the second an elevation ends.
+        let at = boss_core::presence::now_epoch();
+        let user_json = session.user_json(at);
         if let Ok(val) = axum::http::HeaderValue::from_str(&user_json) {
             req.headers_mut().insert("x-boss-user", val);
         }
@@ -78,7 +81,7 @@ pub async fn inject_role_headers(
         {
             req.headers_mut().insert("x-boss-employee-id", val);
         }
-        if let Ok(val) = axum::http::HeaderValue::from_str(session.access_tier()) {
+        if let Ok(val) = axum::http::HeaderValue::from_str(session.access_tier(at)) {
             req.headers_mut().insert("x-boss-access-tier", val);
         }
         // Presence ticket swap (docs/design/presence.md): a verified
@@ -164,6 +167,35 @@ pub(crate) fn restamp_for_upstream(
     }
 }
 
+/// Make this request the public visitor's: every identity header on it is
+/// replaced by that one principal's (design d9dd9123; backlog 9274e151).
+/// Asked by `proxy::handle_public_window` alone. It runs after
+/// [`inject_role_headers`] has stripped what the client sent, and strips
+/// again — a basic guest's own headers are on the request by then — so
+/// what leaves is this principal and nothing beside it. The estate-token
+/// mark stays: it is the edge's, not the caller's.
+pub(crate) fn stamp_public_visitor(headers: &mut axum::http::HeaderMap) {
+    let mark = headers.remove(boss_core::machine_token::HEADER);
+    strip_boss_headers(headers);
+    if let Some(mark) = mark {
+        headers.insert(boss_core::machine_token::HEADER, mark);
+    }
+    // A session in memory alone: never encoded, so no cookie carries it.
+    // What goes downstream is the shape `Session` owns (cebf1588).
+    let at = boss_core::presence::now_epoch();
+    let mut visitor = Session::new(boss_core::roles::PUBLIC_VISITOR_ID, 0);
+    visitor.role = Some(boss_core::roles::PUBLIC_WINDOW_ROLE.to_string());
+    for (name, value) in [
+        ("x-boss-user", visitor.user_json(at).as_str()),
+        ("x-boss-role", visitor.effective_role()),
+        ("x-boss-access-tier", visitor.access_tier(at)),
+    ] {
+        if let Ok(value) = axum::http::HeaderValue::from_str(value) {
+            headers.insert(name, value);
+        }
+    }
+}
+
 /// Remove every inbound `x-boss-*` header. HeaderName is always
 /// lowercase in the http crate, so the prefix match is total.
 fn strip_boss_headers(headers: &mut axum::http::HeaderMap) {
@@ -192,7 +224,7 @@ mod tests {
     fn identity_is_the_signed_employee_id() {
         let mut session = Session::new("real@example.com", 3600);
         session.employee_id = Some("emp-001".to_string());
-        let json = session.user_json();
+        let json = session.user_json(1);
         assert!(json.contains("\"id\":\"emp-001\""), "got: {json}");
     }
 
@@ -203,7 +235,7 @@ mod tests {
     fn a_session_without_an_employee_identifies_by_username() {
         let mut session = Session::new("guest@algedonic.dev", 3600);
         session.role = Some("audit-readonly".to_string());
-        let json = session.user_json();
+        let json = session.user_json(1);
         assert!(
             json.contains("\"id\":\"guest@algedonic.dev\""),
             "got: {json}"
@@ -219,7 +251,7 @@ mod tests {
     #[test]
     fn a_session_without_a_role_is_announced_as_a_visitor() {
         let session = Session::new("nobody@example.com", 3600);
-        let json = session.user_json();
+        let json = session.user_json(1);
         let role = boss_core::roles::VISITOR_ROLE;
         assert!(
             json.contains(&format!("\"role\":\"{role}\"")),
@@ -396,7 +428,12 @@ mod tests {
         async fn tier(req: Request<axum::body::Body>) -> String {
             let (mut parts, _) = req.into_parts();
             match CurrentUser::from_request_parts(&mut parts, &()).await {
-                Ok(CurrentUser(user)) => format!("{:?}", user.access_tier),
+                Ok(CurrentUser(user)) => {
+                    let tier = format!("{:?}", user.access_tier);
+                    // The second header is written at the same instant.
+                    assert_eq!(parts.headers["x-boss-access-tier"], tier.to_lowercase());
+                    tier
+                }
                 Err(_) => "refused".to_string(),
             }
         }
@@ -435,12 +472,24 @@ mod tests {
             s.role = Some(boss_core::roles::PLATFORM_ADMIN_ROLE.to_string());
             s
         };
-        let elevated = boss_gateway::elevation::elevate(&login(owner), owner, 1)
-            .expect("the owner's session is elevated");
+        let elevated_at = |at: u64| {
+            boss_gateway::elevation::elevate(&login(owner), owner, at)
+                .expect("the owner's session is elevated")
+        };
+        let now = boss_core::presence::now_epoch();
         assert_eq!(
-            seen_as(elevated).await,
+            seen_as(elevated_at(now - 60)).await,
             format!("{:?}", AccessTier::Operator)
         );
+        // The hour (2a228d0c): the same unexpired cookie, past it, or
+        // dated ahead of the clock that reads it.
+        for at in [now - 3601, now + 600] {
+            assert_eq!(
+                seen_as(elevated_at(at)).await,
+                format!("{:?}", AccessTier::User),
+                "elevated at {at}, read at {now}"
+            );
+        }
         assert_eq!(
             seen_as(login(owner)).await,
             format!("{:?}", AccessTier::User),

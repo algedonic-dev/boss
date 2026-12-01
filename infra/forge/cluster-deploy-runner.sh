@@ -76,6 +76,10 @@ OUTCOME=""
 # A later PostgreSQL failure overrides only its own convergence outcome;
 # unrelated verification keeps the already-recorded source roll semantics.
 POSTGRES_FAILURE=""
+# The policies this run left out of its apply, one Kind/namespace/name a
+# line (apply_instance): the manifests check is told, and the run ends
+# failed naming them.
+POLICIES_HELD=""
 # The image repo this converge pushes (REGISTRY), its stamp (STAMP_FILE
 # — the last build rolled and verified), the quarantine stamp for a head
 # whose BOOT failed (FAILED_FILE — "proven unbootable; do not re-roll
@@ -568,7 +572,8 @@ SOURCE_NAME=""; SOURCE_TENANT_REPO=""; SOURCE_TENANT_REF=""; SOURCE_TENANT_DIR="
 # 31d76e37: dev work growth belongs to its exact-plan approval, never to
 # converge. Preserve the current bounded request in the staged PVC only;
 # every Deployment/template byte is unchanged. A dark/denied read aborts,
-# an absent claim keeps the reviewed 40Gi bootstrap, and >64Gi refuses.
+# an absent claim keeps the reviewed 40Gi bootstrap, and a claim above
+# the purpose's one ceiling (dev-work-evidence.py CEILING_GIB) refuses.
 STAGE="preserve dev work volume request"
 $K get pvc boss-dev-work -n boss-dev --ignore-not-found=true -o json --request-timeout=20s \
     > "$APPLY_DIR/dev-work-claim.json"
@@ -646,6 +651,21 @@ apply_instance() {
         run_summary_json_file standalone_pvc "$APPLY_DIR/standalone-pvc-all.json"
     else
         echo 'standalone-pvc: combined receipt unread; per-instance receipts retained' >&2
+    fi
+    # A POLICY THAT NEEDS A NEWER CILIUM IS NOT APPLIED BLIND (backlog
+    # 5674bad2). The step below is the one that applies this directory,
+    # and everything that writes into it has run, so the version is read
+    # here and a document that would be misread is taken out first. Only
+    # that document: stopping the run would hold every later train on a
+    # fact about the CNI. A judgement that did not finish applies nothing.
+    local floor_receipt="$APPLY_DIR/policy-floor-$ns.json" held nl=$'\n'
+    python3 -B "$REPO/infra/forge/cilium-policy-floor.py" "$APPLY_DIR/$ns" \
+        --kubectl "$K" --receipt "$floor_receipt" || return 1
+    run_summary_json_file "policy_floor_$ns" "$floor_receipt"
+    held=$(jq -r 'select(.state == "held") | .policies[]' "$floor_receipt") || return 1
+    if [ -n "$held" ]; then
+        POLICIES_HELD="${POLICIES_HELD:+$POLICIES_HELD$nl}$held"
+        run_summary_note "policy not applied to $ns: $(jq -r '(.policies | join(", ")) + ": " + .why' "$floor_receipt")"
     fi
     local pg_receipt pg_result=0
     pg_receipt=$(mktemp "$CONVERGE_STATE/postgres-attempt-$HEAD_FULL-$ns.XXXXXX.json")
@@ -760,12 +780,18 @@ tenant_source_verdict() {
 # previous ConfigMap, records `tenant unchanged: …` on this packet as
 # `tenant_check`, files a packet naming the file and line, and RETURNS
 # 0: the software converges and the train arrives; the tenant did not
-# change, and the record says so. The site rides on regardless — it is
-# a directory the gateway serves, not one it boots from.
+# change, and the record says so.
+#
+# THE SITE WAITS ON ITS OWN ROWS of that check (design 8b43be21 row A5,
+# backlog 1f156f3d). A refused seed does not hold it — it is a directory
+# the gateway serves, not one it boots from — but the check now judges
+# what site/ publishes, to anyone, so a refused `site/` row, or a check
+# that gave no verdict to read one from, keeps the previous boss-site
+# ConfigMap and `site_source` says `unchanged`.
 SITE_SOURCE=""
 TENANT_CHECK=""
 converge_tenant() {
-    local iname="$1" ns="$2" trepo="$3" tref="$4" site="${5:-}" dir stage kt sstage n from where check_rc=0 deliver=1
+    local iname="$1" ns="$2" trepo="$3" tref="$4" site="${5:-}" dir stage kt sstage n from where check_rc=0 deliver=1 site_held=""
     [ -n "$trepo" ] || return 0
     dir="$TENANTS_DIR/$iname"
     stage="$TENANTS_DIR/$iname.configmap"
@@ -777,12 +803,17 @@ converge_tenant() {
             TENANT_CHECK="${TENANT_CHECK:+$TENANT_CHECK; }$ns: checked ($trepo@$tref)" ;;
         1)
             deliver=0
+            # A report that is not there to read judged no site row.
+            if [ ! -s "$TENANTS_DIR/$iname.check" ] || grep -Eq '^  (INVALID|MISSING) +site/' "$TENANTS_DIR/$iname.check"; then
+                site_held="boss tenant check refused it"
+            fi
             echo "cluster-deploy-runner: boss-tenant in $ns UNCHANGED — boss tenant check refused $trepo@$tref at $where; the previous ConfigMap stays and the pod never sees this manifest" >&2
             TENANT_CHECK="${TENANT_CHECK:+$TENANT_CHECK; }$ns: tenant unchanged: check refused $where ($trepo@$tref)"
             tenant_check_alert "tenant unchanged in $ns: boss tenant check refused $trepo@$tref at $where" \
                 "The cluster converge checked out $trepo@$tref for instance $iname ($ns) and boss tenant check refused it at $where, so the boss-tenant ConfigMap was NOT applied — the previous one stays and the pod boots from it (a refused manifest would take the system of record down: Recreate, one container). Fix the file in the tenant repository; the next converge delivers it. The verb's report: $(cat "$TENANTS_DIR/$iname.check" 2>/dev/null || echo 'in the cluster-deploy-runner journal')" ;;
         *)
             deliver=0
+            site_held="it was not checked"
             echo "cluster-deploy-runner: boss-tenant in $ns UNCHANGED — the tenant $trepo@$tref could NOT be checked (tenant_check rc $check_rc; boss is not on this host, or died without a verdict); an unchecked manifest is not applied" >&2
             TENANT_CHECK="${TENANT_CHECK:+$TENANT_CHECK; }$ns: tenant unchanged: could not check ($trepo@$tref) — boss is not on this host or gave no verdict (tenant_check rc $check_rc)"
             tenant_check_alert "tenant unchanged in $ns: could not check $trepo@$tref (boss tenant check did not run)" \
@@ -798,6 +829,12 @@ converge_tenant() {
             --dry-run=client -o yaml | $KAPPLY apply -f -
     fi
     [ -n "$site" ] || return 0
+    if [ -n "$site_held" ]; then
+        echo "cluster-deploy-runner: boss-site in $ns UNCHANGED — $trepo@$tref/site was not published to $site: $site_held; the previous ConfigMap stays" >&2
+        SITE_SOURCE="${SITE_SOURCE:+$SITE_SOURCE; }$ns: $site unchanged: $site_held ($trepo@$tref)"
+        run_summary_field site_source "$SITE_SOURCE"
+        return 0
+    fi
     sstage="$TENANTS_DIR/$iname.site.configmap"
     n=$(site_stage "$dir" "$sstage")
     # `--from-file` only when there is a file to take: kubectl refuses
@@ -1321,6 +1358,7 @@ STAGE="verify manifests"
 echo "cluster-deploy-runner: verifying infra/cluster/manifests against the cluster"
 check_rc=0
 check_out=$(KUBECONFIG="$KUBECONFIG_PATH" BOSS_INSTANCES_SKIPPED="$INSTANCES_SKIPPED" \
+    BOSS_POLICIES_HELD="${POLICIES_HELD:-}" \
     "$REPO/infra/cluster/check-manifests-applied.sh") || check_rc=$?
 printf '%s\n' "$check_out"
 check_summary=$(printf '%s\n' "$check_out" | grep '^check-manifests-applied: ' | tail -n 1) || true
@@ -1436,3 +1474,17 @@ fi
 . "$REPO/infra/agent/publication-stage.sh"
 STAGE="agent image publication"
 agent_image_publication_stage "$REPO/infra/agent/publish-image.sh" "$HEAD_FULL" "$CONVERGE_STATE"
+
+# A POLICY HELD BACK FAILS THE RUN, LAST (backlog 5674bad2). Everything the
+# train delivers is applied, rolled and checked by here, so failing now
+# costs none of it, and a run that left a declared policy out must not
+# read ok. The packet carries policy_floor_<namespace> with both versions.
+# An unchanged tick applies nothing, so it neither retries nor repeats
+# this: the next converge reads the version again.
+if [ -n "$POLICIES_HELD" ]; then
+    STAGE="policy floor"
+    echo "cluster-deploy-runner: POLICY HELD BACK — not applied by this run, and nothing live was changed:" >&2
+    printf '%s\n' "$POLICIES_HELD" >&2
+    echo "  Why, with the version read and the floor, is in policy_floor_<namespace> on this packet (infra/forge/cilium-policy-floor.py)." >&2
+    exit 1
+fi

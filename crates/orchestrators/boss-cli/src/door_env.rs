@@ -177,7 +177,18 @@ fn refuse_dev_child(cmd: &mut Command, store: &Path, why: &str) {
 /// a generation. Other hosts retain their existing execution door;
 /// workers have neither the selector nor the credential-bearing
 /// controller filesystem.
+///
+/// THE CALLER'S RUN CROSSES IT TOO (design 4943a537 D4, backlog
+/// 9df91203): the controller reads `BOSS_AGENT_RUN` as the ownership
+/// claim on the worker it moves (backlog 14849e85) and refuses another
+/// run's tree with it. Until then `boss prove` dropped it here, so a
+/// probe could not be tied to the run that asked for it. It is the
+/// controller's alone: nothing hands it, or any identity, to the worker.
 pub(crate) fn published_controller(launcher: &Path) -> Command {
+    published_controller_for(launcher, std::env::var_os(crate::gate::AGENT_RUN_ENV))
+}
+
+fn published_controller_for(launcher: &Path, run: Option<std::ffi::OsString>) -> Command {
     let mut forwarded = Command::new(launcher);
     // A published interpreter is still vulnerable to inherited loader
     // and startup hooks. Only the controller's authentication context
@@ -194,6 +205,9 @@ pub(crate) fn published_controller(launcher: &Path) -> Command {
         if let Some(value) = std::env::var_os(key) {
             forwarded.env(key, value);
         }
+    }
+    if let Some(run) = run.filter(|run| !run.is_empty()) {
+        forwarded.env(crate::gate::AGENT_RUN_ENV, run);
     }
     forwarded
 }
@@ -930,7 +944,40 @@ print(json.dumps(env))
                     | "KUBERNETES_SERVICE_HOST"
                     | "KUBERNETES_SERVICE_PORT"
                     | "KUBERNETES_SERVICE_PORT_HTTPS"
+                    | crate::gate::AGENT_RUN_ENV
             )
         )));
+    }
+
+    /// Design 4943a537 D4: the controller is told the caller's run, so it
+    /// can refuse another run's worker, and the worker is told nothing.
+    /// A shell that names no run hands none on, as before.
+    #[test]
+    fn the_controller_is_told_the_run_and_the_worker_is_not() {
+        const RUN: &str = "5b1d2c3e-0000-4000-8000-000000000001";
+        let launcher = Path::new("/published/dev-build");
+        let named = |run: Option<&str>| {
+            super::published_controller_for(launcher, run.map(Into::into))
+                .get_envs()
+                .find(|(key, _)| *key == crate::gate::AGENT_RUN_ENV)
+                .and_then(|(_, value)| value.map(std::ffi::OsStr::to_os_string))
+        };
+        assert_eq!(named(Some(RUN)), Some(RUN.into()));
+        assert_eq!(named(None), None);
+        assert_eq!(named(Some("")), None);
+
+        // The run reaches the candidate's argv and worker environment by
+        // no road, even when the probe's own command carries it.
+        let mut command = Command::new("bash");
+        command
+            .args(["-c", "true"])
+            .env(crate::gate::AGENT_RUN_ENV, RUN);
+        super::forward_dev_child(&mut command, launcher);
+        assert!(
+            command
+                .get_args()
+                .all(|arg| !arg.to_string_lossy().contains(crate::gate::AGENT_RUN_ENV)),
+            "{command:?}"
+        );
     }
 }

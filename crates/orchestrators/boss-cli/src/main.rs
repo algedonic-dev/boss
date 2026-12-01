@@ -12,6 +12,7 @@ mod bundle;
 mod bundle_lineage;
 mod cadence;
 mod car;
+mod car_fold;
 mod car_retire;
 mod car_unland;
 mod census;
@@ -34,6 +35,8 @@ mod dispatch_hook;
 mod dispatch_launch;
 #[cfg(test)]
 mod dispatch_report_orders;
+mod dispatch_report_race;
+mod dispatch_reviewed;
 mod dispatch_session;
 mod dispatch_started;
 mod dispatch_worker;
@@ -55,6 +58,7 @@ mod freshness;
 mod gate;
 mod gate_hold;
 mod gate_retire;
+mod gate_tally;
 mod gemini_execution;
 mod git_auth;
 mod handoff;
@@ -65,6 +69,7 @@ mod inspect;
 mod item_source;
 mod job;
 mod job_aged_triage;
+mod job_externalise;
 mod kept_probe;
 mod launch;
 mod launch_binding;
@@ -85,6 +90,8 @@ mod own_temp;
 mod owner;
 mod park;
 mod pool;
+#[cfg(test)]
+mod printed_commands;
 mod prior_work;
 mod probe_door_check;
 mod probe_reader;
@@ -93,6 +100,7 @@ mod prose;
 mod prove;
 mod publish;
 mod publish_requests;
+mod qualification;
 mod queue;
 mod reach;
 mod receipt;
@@ -102,6 +110,7 @@ mod reporting_to;
 mod rerail;
 mod review_verdict;
 mod roster;
+mod rule;
 mod running;
 mod scratch_target;
 mod script;
@@ -110,6 +119,7 @@ mod session_window;
 mod shared_checkout;
 mod sor_client;
 mod source_backfill;
+mod stage_timing;
 mod start_inputs;
 mod station_pull;
 mod steps;
@@ -117,6 +127,7 @@ mod strike_release;
 mod tenant;
 mod tenant_export;
 mod tenant_publish;
+mod tenant_site;
 mod tenant_stamp;
 mod top_board;
 mod train;
@@ -733,6 +744,11 @@ enum Commands {
         #[command(subcommand)]
         action: PoolAction,
     },
+    /// Read and author operating rules.
+    Rule {
+        #[command(subcommand)]
+        action: RuleAction,
+    },
     /// A session's first verb: trains in transit, gates running,
     /// stranded greens, the dock, and the task queue — the approach in
     /// one read, with the startup checklist at the end (CLAUDE.md
@@ -860,6 +876,11 @@ enum Commands {
         /// The step's slug. Omit it when the packet is at exactly one.
         #[arg(long, conflicts_with = "report")]
         step: Option<String>,
+        /// Deliberately resume work through the named self-claim door.
+        /// The server checks the recorded recovery window and records
+        /// the choice on the signed claim fact (design 11c82c25).
+        #[arg(long, conflicts_with_all = ["next", "report", "from_hook", "launch", "started", "original", "recover_launch", "replay_launch", "force_standard"])]
+        resume_recovery: bool,
         /// Override the block's model (must be on the rate card).
         #[arg(long, conflicts_with = "report")]
         model: Option<String>,
@@ -946,6 +967,15 @@ enum Commands {
         /// in the path (backlog 2376b89e).
         #[arg(long, requires = "force_standard")]
         why_file: Option<std::path::PathBuf>,
+        /// Qualify a LANDED car you did not build (design 4943a537):
+        /// `<PACKET>` is the car. Opens its `car-qualification` packet,
+        /// or finds the one open, and dispatches its `qualify` step, so
+        /// `boss prove` can record the proof from that run. Refused,
+        /// before anything is filed, for a car that has not merged, has
+        /// a registered probe or no proof_event, whose `proven` is not
+        /// ready, or whose builder is you or cannot be read.
+        #[arg(long, conflicts_with_all = ["next", "report", "from_hook", "launch", "started", "original", "recover_launch", "replay_launch", "step", "force", "resume_recovery"])]
+        qualify: bool,
         /// START the harness the step's model names, instead of only
         /// printing the prompt (backlog 2f7b8c00). The agents registry
         /// row whose default_model is the model names the actor, and the
@@ -1045,10 +1075,22 @@ enum Commands {
         /// Reads git alone: fetch first.
         #[arg(long, conflicts_with_all = ["tiers", "backfill_tiers"])]
         core_changes: bool,
+        /// Print ONLY where the window's delivery time went: gate check
+        /// seconds by check and day, car and train stage timings
+        /// (median and p90), and which tests failed across gates
+        /// (dd4d5f51, 1a75675a). The cohort is the packets OPENED in the
+        /// window, held equal to the terminal report's count of it.
+        /// Default: the last seven whole days. Read-only.
+        #[arg(long, conflicts_with_all = ["channel_source", "delivery_times", "tiers", "backfill_tiers", "core_changes"])]
+        stages: bool,
         /// The window: trains closed on or after this date (YYYY-MM-DD).
         /// Default for the mix: the last 30 days; for the backfill: all.
         #[arg(long)]
         since: Option<chrono::NaiveDate>,
+        /// The window's last day, included (YYYY-MM-DD). Default: today;
+        /// for --stages, yesterday.
+        #[arg(long, conflicts_with_all = ["channel_source", "delivery_times", "backfill_tiers"])]
+        until: Option<chrono::NaiveDate>,
     },
     /// A conflict-skipped car back aboard, with the traps encoded:
     /// new branch from current main (never a force-push), rebase with
@@ -1581,6 +1623,61 @@ enum CarAction {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Fold a car into the open car its commits ride on: two changes
+    /// that must land together are ONE car.
+    ///
+    /// Push the car's commits onto the carrier's branch first (its
+    /// builder's rework road). The verb then proves the carrier's branch
+    /// head on the forge holds every commit of the car — by patch-id, or
+    /// as the same authored commit replayed, accepted only with
+    /// --accept-replay (the proof `boss car retire` runs) — and records
+    /// `folded_into` with that proof on the car, which stays HELD at the
+    /// dock, after first claiming the car on the carrier (`carries`): a
+    /// folded car is never a carrier and a carrier is never folded, so no
+    /// two folds leave a chain or a cycle. No release lifts a folded car,
+    /// a person's included. It is retired landed-twin when its carrier
+    /// lands. Never write "release only with car X" in a note: no reader
+    /// reads one (backlog df57ede3's free-text `rides_with` is the shape
+    /// this replaces).
+    ///
+    /// `--undo --why`: the fold ended on the record, then its claim on
+    /// the carrier withdrawn; the car stays held at the dock and releases
+    /// as any held car does. `--undo --stranded <carrier> --why`: a fold
+    /// stopped between its claim and its mark left a claim no fold rests
+    /// on; this retires and withdraws it on the record.
+    /// WHY (backlog 6e6ab9ac, design 2f75d67d): on 2026-10-16 a car meant
+    /// to land only with another was released alone by a person.
+    Fold {
+        /// The car to fold: its branch, or 8+ characters of its id.
+        car: String,
+        /// The OPEN car that carries its commits (branch or id).
+        #[arg(long, required_unless_present = "undo", conflicts_with = "undo")]
+        into: Option<String>,
+        /// Accept commits carried as a REPLAY (same authored commit, a
+        /// different patch), after the files that differ are named.
+        /// Recorded in the evidence with who accepted it.
+        #[arg(long, requires = "into")]
+        accept_replay: bool,
+        /// End the fold, on the record. The car stays held.
+        #[arg(long)]
+        undo: bool,
+        /// With --undo: instead of ending this car's fold, withdraw the
+        /// claims the named carrier (branch or id) holds for this car that
+        /// no live fold rests on — what a fold stopped between its claim
+        /// and its mark leaves. Each is retired on this car's review step
+        /// with --why, then withdrawn; a live fold's claim is kept.
+        #[arg(long, requires = "undo")]
+        stranded: Option<String>,
+        /// Why the fold is undone. Single-quote it, or use --why-file.
+        #[arg(long, requires = "undo", conflicts_with = "why_file")]
+        why: Option<String>,
+        /// --why read from a file: no shell word expansion touches it.
+        #[arg(long, requires = "undo")]
+        why_file: Option<std::path::PathBuf>,
+        /// Judge and print, write nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Close a car whose landing forge main LOST, and open the successor
     /// that rides again.
     ///
@@ -1923,6 +2020,41 @@ enum CadenceAction {
 }
 
 #[derive(Subcommand)]
+enum RuleAction {
+    /// Show the active row and up to 50 version statuses as JSON.
+    Show {
+        name: String,
+        /// Read history older than this version. The active row is always shown.
+        #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
+        before: Option<i32>,
+    },
+    /// Publish an unheld rule at the version declared in its TOML file.
+    Publish {
+        name: String,
+        file: std::path::PathBuf,
+        /// Validate the authored row without publishing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Restore a published version of an unheld rule as a new version.
+    Revert {
+        name: String,
+        /// The published version to restore.
+        #[arg(long, value_name = "VERSION", value_parser = rule::positive_version)]
+        to: i32,
+        /// The newest version you reviewed in `boss rule show`.
+        #[arg(long, value_name = "VERSION", value_parser = rule::positive_version)]
+        over: i32,
+        /// The reason to record on the new version. SINGLE-quote it, or use --why-file.
+        #[arg(long, required_unless_present = "why_file")]
+        why: Option<String>,
+        /// Read the reason from this file. Exclusive with --why.
+        #[arg(long, conflicts_with = "why")]
+        why_file: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 enum PoolAction {
     /// Publish one pool row at the version its file declares
     /// (`infra/platform/pools/<name>.toml`, or the directory, read by
@@ -2240,6 +2372,25 @@ enum JobAction {
         #[arg(long, value_name = "N", requires = "cohort")]
         limit: Option<usize>,
     },
+    /// Move a packet's large metadata values to the file store, keeping
+    /// every original (backlog 4f8783fb): each is stored, read back and
+    /// hashed, then one write swaps it for its verified reference, and
+    /// every reference on the packet is verified and pinned. Largest
+    /// first until the packet is under half the event bound, and only
+    /// values whose key carries a date or an id: a fixed name moves when
+    /// --key names it, and a key something reads in place never does.
+    /// Refused on a packet already under it. Safe to run again.
+    Externalise {
+        /// Full uuid, 8+ characters of the id, or the car's branch.
+        job: String,
+        /// Move exactly this key, whatever is left (repeatable).
+        #[arg(long = "key", value_name = "KEY")]
+        keys: Vec<String>,
+        /// Print what would move and what the packet would weigh; store
+        /// and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Move a packet's priority, with a reason, on the record (backlog
     /// eb26059d): one narrow write (`PUT /api/jobs/{id}/priority`) that
     /// sets the field and appends from/to/by/why/at to the packet's
@@ -2508,6 +2659,28 @@ async fn main() -> Result<()> {
                 )
                 .await
             }
+            CarAction::Fold {
+                car: given,
+                into,
+                accept_replay,
+                undo,
+                stranded,
+                why,
+                why_file,
+                dry_run,
+            } => match (into, undo) {
+                (Some(into), false) => car_fold::fold(&given, &into, accept_replay, dry_run).await,
+                (None, true) => {
+                    let why = prose::text_or_file("--why", "--why-file", why, why_file.as_deref())?;
+                    match stranded {
+                        Some(carrier) => {
+                            car_fold::undo_stranded(&given, &carrier, &why, dry_run).await
+                        }
+                        None => car_fold::undo(&given, &why, dry_run).await,
+                    }
+                }
+                _ => anyhow::bail!("name exactly one of --into <carrier> or --undo --why <reason>"),
+            },
             CarAction::Unland {
                 car: given,
                 merge_ref,
@@ -2560,6 +2733,21 @@ async fn main() -> Result<()> {
                 over,
             } => pool::publish(&name, &file, dry_run, over).await,
             PoolAction::Request { name, file } => pool::request(&name, &file).await,
+        },
+        Commands::Rule { action } => match action {
+            RuleAction::Show { name, before } => rule::show(&name, before).await,
+            RuleAction::Publish {
+                name,
+                file,
+                dry_run,
+            } => rule::publish(&name, &file, dry_run).await,
+            RuleAction::Revert {
+                name,
+                to,
+                over,
+                why,
+                why_file,
+            } => rule::revert(&name, to, over, why, why_file.as_deref()).await,
         },
         Commands::Job { action } => match action {
             JobAction::ReadPublishSourceGate {
@@ -2657,6 +2845,9 @@ async fn main() -> Result<()> {
                 let why =
                     crate::prose::text_or_file("--why", "--why-file", why, why_file.as_deref())?;
                 file_early::run(&rule, &why).await
+            }
+            JobAction::Externalise { job, keys, dry_run } => {
+                job_externalise::run(&job, &keys, dry_run).await
             }
             JobAction::Priority {
                 job,
@@ -2778,6 +2969,7 @@ async fn main() -> Result<()> {
             from_hook: false,
             packet,
             step,
+            resume_recovery,
             model,
             budget,
             effort,
@@ -2794,6 +2986,7 @@ async fn main() -> Result<()> {
             force_standard,
             why,
             why_file,
+            qualify,
             launch,
             launch_dir,
             launch_minutes,
@@ -2866,6 +3059,8 @@ async fn main() -> Result<()> {
                     force,
                     force_standard,
                     launch,
+                    resume_recovery,
+                    qualify,
                 )
                 .await
             }
@@ -2882,7 +3077,9 @@ async fn main() -> Result<()> {
             backfill_tiers,
             tiers,
             core_changes,
+            stages,
             since,
+            until,
         } => {
             if let Some(head) = compatible_source {
                 cli_inputs::run_compatible(
@@ -2913,13 +3110,15 @@ async fn main() -> Result<()> {
                 )
                 .await
             } else if core_changes {
-                core_changes::run(since, chrono::Utc::now())
+                core_changes::run(since, until, chrono::Utc::now())
+            } else if stages {
+                stage_timing::run(since, until, chrono::Utc::now()).await
             } else if backfill_tiers {
                 channels::backfill_tiers(since).await
             } else if tiers {
-                channels::tiers(since, chrono::Utc::now()).await
+                channels::tiers(since, until, chrono::Utc::now()).await
             } else {
-                channels::run(since, chrono::Utc::now()).await
+                channels::run(since, until, chrono::Utc::now()).await
             }
         }
         Commands::Design {
@@ -3347,6 +3546,31 @@ mod tests {
             bare.command,
             super::Commands::Brief { step: None, .. }
         ));
+    }
+
+    /// `--stages` is its own reading, and `--until` ends every reading
+    /// that has a window: it never reaches the backfill, which writes.
+    #[test]
+    fn a_channels_window_has_an_end_and_stages_is_its_own_reading() {
+        use clap::Parser;
+        let parses = |args: &[&str]| {
+            super::Cli::try_parse_from(["boss", "channels"].iter().chain(args)).is_ok()
+        };
+        let until = ["--since", "2026-10-12", "--until", "2026-10-18"];
+        for mode in [&[][..], &["--tiers"], &["--core-changes"], &["--stages"]] {
+            assert!(parses(&[mode, &until].concat()), "{mode:?}");
+        }
+        assert!(parses(&["--stages"]));
+        for refused in [
+            &["--backfill-tiers", "--until", "2026-10-18"][..],
+            &["--delivery-times", "--until", "2026-10-18"],
+            &["--stages", "--tiers"],
+            &["--stages", "--core-changes"],
+            &["--stages", "--backfill-tiers"],
+            &["--stages", "--delivery-times"],
+        ] {
+            assert!(!parses(refused), "{refused:?}");
+        }
     }
 
     #[test]
@@ -4044,6 +4268,24 @@ mod tests {
                 "--unattended with {flag}"
             );
         }
+    }
+
+    #[test]
+    fn named_recovery_dispatch_requires_a_named_self_claim() {
+        let args = ["boss", "dispatch", "abcd1234", "--resume-recovery"];
+        Cli::try_parse_from(args).expect("a named self-dispatch can request resumption");
+        assert!(
+            Cli::try_parse_from(["boss", "dispatch", "--next", "--resume-recovery"]).is_err(),
+            "queue pulls stay ordinary"
+        );
+        assert!(
+            Cli::try_parse_from(
+                args.into_iter()
+                    .chain(["--launch", "--launch-dir", "launch"])
+            )
+            .is_err(),
+            "an executor cannot confer someone else's intent"
+        );
     }
 
     #[test]

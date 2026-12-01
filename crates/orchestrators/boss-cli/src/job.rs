@@ -238,6 +238,15 @@ pub(crate) fn render_packet(job: &Value, width: usize) -> String {
             .and_then(Value::as_str)
             .unwrap_or("-"),
     );
+    if let Some(outcome) = boss_jobs::effective_company_outcome(
+        g("kind"),
+        job.get("metadata")
+            .and_then(|metadata| metadata.get(boss_jobs::COMPANY_OUTCOME_KEY)),
+    ) {
+        let label = format!("company outcome {}", outcome.escape_debug());
+        out.push_str(&fit(&label, width));
+        out.push('\n');
+    }
 
     let steps = crate::envelope::steps(job);
     if !steps.is_empty() {
@@ -294,6 +303,10 @@ pub(crate) fn render_packet(job: &Value, width: usize) -> String {
         }
     }
 
+    if let Some(notice) = run_delivery_notice(job, &steps) {
+        out.push_str(&format!("\n{}\n", fit(notice, width)));
+    }
+
     // A gate receipt, when the packet carries one. A verdict must name
     // what failed (CLAUDE.md §Diagnosis), so a red lists its fails here
     // rather than sending the reader to re-derive them.
@@ -326,6 +339,111 @@ pub(crate) fn render_packet(job: &Value, width: usize) -> String {
         out.push_str(&format!("    {k}\n"));
     }
     out
+}
+
+/// Read the terminal already on the run. A legacy delivered result with
+/// no bound receipt needs reconciliation (dd49f300, design a0951d90).
+/// The report's free text and an absent link supply no delivery verdict.
+fn run_delivery_notice(run: &Value, steps: &[&Value]) -> Option<&'static str> {
+    if run.get("kind")?.as_str()? != "agent-run" || run.get("status")?.as_str()? != "closed" {
+        return None;
+    }
+    let terminal = crate::dispatch::run_terminal(run)?;
+    let metadata = run.get("metadata")?;
+    let building = steps.iter().find(|step| {
+        step.get("spec_slug").and_then(Value::as_str) == Some(crate::dispatch::BUILDING_SLUG)
+    })?;
+    let result = crate::dispatch::building_result(run);
+    let recorded = |value: Option<&Value>| value.is_some_and(|value| !value.is_null());
+    let gate_link = [
+        boss_jobs::gate_handoff::KEY,
+        "gate_run",
+        "gate_request",
+        "car",
+    ]
+    .iter()
+    .any(|key| recorded(metadata.get(*key)))
+        || steps
+            .iter()
+            .any(|step| recorded(step.pointer("/metadata/gate_run")));
+    let other_delivery = recorded(metadata.get(crate::dispatch::TENANT_RECEIPT_KEY))
+        || recorded(metadata.pointer("/review/verdict"));
+    let delivery = building.pointer("/metadata/delivered");
+
+    if terminal == "evidence-recorded" {
+        return Some(
+            if gate_link
+                || other_delivery
+                || recorded(delivery)
+                || matches!(result, Some("gated" | "delivered"))
+            {
+                "Evidence-recorded terminal conflicts with delivery evidence"
+            } else {
+                "Recorded terminal: evidence-recorded"
+            },
+        );
+    }
+    if !matches!(terminal, "landed" | "unreported") || result != Some("delivered") {
+        return None;
+    }
+    if gate_link {
+        return Some("Legacy delivered result also carries a gate or car reference");
+    }
+    if other_delivery || delivery.is_some_and(|receipt| matching_run_delivery(metadata, receipt)) {
+        return None;
+    }
+    if delivery.is_some_and(|receipt| unbound_legacy_rule_delivery(metadata, receipt)) {
+        return Some(
+            "Legacy rule-written delivery receipt is present with no verified step binding",
+        );
+    }
+    Some("Legacy delivered result lacks a matching receipt on this packet")
+}
+
+/// The original writer named the parent as `car` and only later added
+/// `step`. Without a claim step ID the reader can recognise this receipt
+/// without asserting that it binds to the step for this run (review 7c680467).
+fn unbound_legacy_rule_delivery(metadata: &Value, receipt: &Value) -> bool {
+    let parent = metadata.get("packet").and_then(Value::as_str);
+    metadata.pointer("/claim_receipt/id").is_none()
+        && parent.is_some_and(looks_like_uuid)
+        && receipt.get("by_rule").and_then(Value::as_str)
+            == Some("agent-run-delivers-when-its-step-is-done")
+        && receipt.get("car").and_then(Value::as_str) == parent
+        && receipt
+            .get("packet")
+            .is_none_or(|value| value.as_str() == parent)
+        && receipt
+            .get("step")
+            .is_none_or(|value| value.as_str().is_some_and(looks_like_uuid))
+}
+
+fn matching_run_delivery(metadata: &Value, receipt: &Value) -> bool {
+    let parent = metadata.get("packet").and_then(Value::as_str);
+    let slug = metadata.get("step").and_then(Value::as_str);
+    let step_id = metadata
+        .pointer("/claim_receipt/id")
+        .and_then(Value::as_str);
+    parent.is_some_and(looks_like_uuid)
+        && step_id.is_some_and(looks_like_uuid)
+        && slug.is_some_and(|slug| !slug.is_empty())
+        && parent
+            == metadata
+                .pointer("/claim_receipt/job_id")
+                .and_then(Value::as_str)
+        && slug
+            == metadata
+                .pointer("/claim_receipt/spec_slug")
+                .and_then(Value::as_str)
+        && step_id == receipt.get("step").and_then(Value::as_str)
+        && ["packet", "car"]
+            .iter()
+            .any(|key| receipt.get(*key).and_then(Value::as_str) == parent)
+        && ["packet", "car"].iter().all(|key| {
+            receipt
+                .get(*key)
+                .is_none_or(|value| value.as_str() == parent)
+        })
 }
 
 /// A station's queue: the station's own facts, then one line per packet.
@@ -1032,7 +1150,7 @@ pub(crate) async fn file_admitted_on(
 /// does not say it was fenced came from a jobs API that ignored the
 /// query parameter; the packet it names WAS filed, so the error says
 /// which, rather than that nothing landed.
-async fn create_if_no_open_subject(
+pub(crate) async fn create_if_no_open_subject(
     wire: &crate::steps::Wire,
     kind: &str,
     subject: &str,
@@ -1239,7 +1357,7 @@ async fn pin_references(
 
 /// Try the pin of each reference, appending each one pinned to `report`
 /// and answering, beside it, every one left unpinned with why.
-async fn pin_each(
+pub(crate) async fn pin_each(
     http: &crate::machine_http::MachineClient,
     content_base: &str,
     signature: crate::identity::Signature,
@@ -2120,6 +2238,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn packet_read_shows_effective_company_outcome_for_backlog_only() {
+        let mut job = packet();
+        for metadata in [
+            json!({}),
+            json!({ "company_outcome": "" }),
+            json!({ "company_outcome": null }),
+            json!({ "company_outcome": 7 }),
+        ] {
+            job["metadata"] = metadata;
+            let out = render_packet(&job, 120);
+            assert!(
+                out.lines().any(|line| line == "company outcome upkeep"),
+                "{out}"
+            );
+        }
+
+        job["metadata"]["company_outcome"] = json!("public-front-door");
+        let out = render_packet(&job, 120);
+        assert!(
+            out.lines()
+                .any(|line| line == "company outcome public-front-door"),
+            "{out}"
+        );
+
+        job["metadata"]["company_outcome"] = json!("legacy\nvalue");
+        let out = render_packet(&job, 120);
+        assert!(
+            out.lines()
+                .any(|line| line == r"company outcome legacy\nvalue"),
+            "{out}"
+        );
+
+        job["kind"] = json!("ship-a-change");
+        assert!(!render_packet(&job, 120).contains("company outcome "));
+    }
+
+    #[test]
     fn the_render_answers_what_kind_which_step_is_ready_and_who_owns_it() {
         let out = render_packet(&packet(), 120);
 
@@ -2174,6 +2329,96 @@ pub(crate) mod tests {
         // A reduction that does not say where the full copy is throws
         // away the only copy (CLAUDE.md §Diagnosis).
         assert!(out.contains("--json"), "{out}");
+    }
+
+    #[test]
+    fn packet_read_distinguishes_evidence_terminal_from_legacy_delivery() {
+        let mut run = packet();
+        run["kind"] = json!("agent-run");
+        run["status"] = json!("closed");
+        run["metadata"] = json!({
+            "packet": "e06ae1eb-da3f-43fd-9cdf-d213fcaa30d0",
+            "step": "build",
+            "claim_receipt": {
+                "id": "c8817773-8af1-43a1-b102-00e521ddf055",
+                "job_id": "e06ae1eb-da3f-43fd-9cdf-d213fcaa30d0",
+                "spec_slug": "build"
+            },
+            "report": "No edits, push, preflight, car, gate, or live changes."
+        });
+        run["steps"] = json!([
+            { "kind": "task", "spec_slug": "building", "status": "completed",
+              "metadata": { "result": "delivered" } },
+            { "kind": "outcome", "spec_slug": "landed", "status": "completed" }
+        ]);
+        let unresolved = "Legacy delivered result lacks a matching receipt on this packet";
+        let out = render_packet(&run, 120);
+        assert!(out.contains(unresolved), "{out}");
+        assert!(out.contains("landed"), "{out}");
+        assert!(
+            !out.contains("Recorded terminal: evidence-recorded"),
+            "{out}"
+        );
+
+        run["steps"][0]["metadata"]["delivered"] = json!({
+            "car": "e06ae1eb-da3f-43fd-9cdf-d213fcaa30d0",
+            "step": "c8817773-8af1-43a1-b102-00e521ddf055"
+        });
+        assert!(!render_packet(&run, 120).contains(unresolved));
+        run["steps"][0]["metadata"]["delivered"]["packet"] = json!("another-job");
+        assert!(render_packet(&run, 120).contains(unresolved));
+        run["steps"][0]["metadata"]["delivered"]
+            .as_object_mut()
+            .unwrap()
+            .remove("packet");
+        run["steps"][0]["metadata"]["delivered"]["step"] = json!("another-step");
+        assert!(render_packet(&run, 120).contains(unresolved));
+
+        run["steps"][0]["metadata"] = json!({"result": "evidence-only"});
+        run["steps"][1]["spec_slug"] = json!("evidence-recorded");
+        assert!(render_packet(&run, 120).contains("Recorded terminal: evidence-recorded"));
+        run["metadata"]["handed_to_gate"] = json!({"gate_run": "a-gate"});
+        assert!(
+            render_packet(&run, 120)
+                .contains("Evidence-recorded terminal conflicts with delivery evidence")
+        );
+        run["steps"][1]["status"] = json!("ready");
+        assert!(!render_packet(&run, 120).contains("Recorded terminal: evidence-recorded"));
+    }
+
+    #[test]
+    fn packet_read_names_an_unbound_legacy_rule_receipt() {
+        let mut run = packet();
+        run["kind"] = json!("agent-run");
+        run["status"] = json!("closed");
+        run["metadata"] = json!({
+            "packet": "ad82090a-995d-420c-869b-84ef5ae4150c",
+            "step": "triage"
+        });
+        run["steps"] = json!([
+            { "kind": "task", "spec_slug": "building", "status": "completed",
+              "metadata": { "result": "delivered", "delivered": {
+                "car": "ad82090a-995d-420c-869b-84ef5ae4150c",
+                "step": "eb98bac2-18f4-4e5a-ad32-d936559ae167",
+                "by_rule": "agent-run-delivers-when-its-step-is-done"
+              } } },
+            { "kind": "outcome", "spec_slug": "landed", "status": "completed" }
+        ]);
+
+        let present =
+            "Legacy rule-written delivery receipt is present with no verified step binding";
+        let missing = "Legacy delivered result lacks a matching receipt on this packet";
+        let out = render_packet(&run, 120);
+        assert!(out.contains(present), "{out}");
+        assert!(out.contains("landed"), "{out}");
+        assert!(!out.contains(missing), "{out}");
+
+        let delivery = &mut run["steps"][0]["metadata"]["delivered"];
+        delivery.as_object_mut().unwrap().remove("step");
+        assert!(render_packet(&run, 120).contains(present));
+
+        run["steps"][0]["metadata"]["delivered"]["packet"] = json!("another-job");
+        assert!(render_packet(&run, 120).contains(missing));
     }
 
     #[test]

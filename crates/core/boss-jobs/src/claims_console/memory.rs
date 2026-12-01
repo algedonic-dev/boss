@@ -339,7 +339,7 @@ pub(super) fn projected_rows(
                 Some(name) => {
                     let station = name
                         .as_str()
-                        .filter(|name| !name.trim().is_empty() && name.len() <= 256)
+                        .filter(|name| crate::stations::claimable_station_name(name))
                         .ok_or_else(|| unread("claim station missing or unbounded"))?;
                     if status != "active" || !holder.is_string() {
                         return Err(unread("claim station recorded on a step that is not held"));
@@ -383,7 +383,7 @@ pub(super) fn projected_rows(
             let station = receipt["claim_station"]["name"]
                 .as_str()
                 .or_else(|| receipt["station"]["name"].as_str())
-                .filter(|name| !name.trim().is_empty() && name.len() <= 256)
+                .filter(|name| crate::stations::claimable_station_name(name))
                 .ok_or_else(|| unread("station receipt name missing or unbounded"))?;
             if receipt["selected"]["step_id"] != id
                 || receipt["selected"]["job_id"] != job

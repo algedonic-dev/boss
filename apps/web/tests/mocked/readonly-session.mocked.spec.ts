@@ -17,6 +17,9 @@
 //      MePage's "Reload the page to log in" advice was false (a reload
 //      just re-ran the loop). A probe 401 is an answer, not an expiry;
 //      data 401s still bounce to /login.
+//  (d) Browsing writes nothing for a session that may not write: the
+//      shell's surface-open record asks the role the gateway judges by,
+//      so a guest's navigation is not a 403 per page (315edfab).
 
 import { expect, test, type Page, type Route } from './_test';
 import { servePeopleRows } from './_smokeMocks';
@@ -124,6 +127,48 @@ test('becoming an operator ends the guest: the same surface goes live', async ({
 
   await expect(complete).toBeEnabled();
   await expect(page.getByText(NOTE)).toHaveCount(0);
+});
+
+test.describe('a navigation writes a surface open only for a session that may write', () => {
+  const auditor = { ...OPERATOR, role: 'audit-readonly' };
+  const sessions = [
+    { who: 'an audit guest', role: 'audit-readonly', row: null, opens: [] },
+    { who: 'a basic guest', role: 'visitor', row: null, opens: [] },
+    // Signed in as an employee, so nothing else on the page is read-only.
+    { who: 'an auditor with an employee row', role: 'audit-readonly', row: auditor, opens: [] },
+    // The control: the same navigation, recorded once per route.
+    { who: 'an operator', role: 'platform-admin', row: OPERATOR, opens: ['/me/inbox', '/me'] },
+  ] as const;
+
+  for (const { who, role, row, opens } of sessions) {
+    test(`${who} records ${opens.length} opens`, async ({ page }) => {
+      const posted: string[] = [];
+      await baseMocks(page);
+      await page.route(/\/api\/surface-opens$/, (r) => {
+        posted.push((r.request().postDataJSON() as { route: string }).route);
+        return r.fulfill({ status: 204 });
+      });
+      await page.route(/\/api\/people$/, (r) => json(r, row ? [row] : []));
+      if (row) await servePeopleRows(page, [row]);
+      await page.route(/\/api\/session$/, (r) =>
+        json(r, {
+          username: 'someone', role, policy_user: { id: row?.id ?? 'someone', role },
+          ...(row ? { employee_id: row.id } : {}),
+        }));
+
+      await page.goto('/me/inbox');
+      await expect(page.getByRole('button', { name: 'Compose' })).toBeVisible();
+      await page.evaluate(() => {
+        history.pushState({}, '', '/me');
+        dispatchEvent(new PopStateEvent('popstate'));
+      });
+      await expect(page.getByRole('button', { name: 'Compose' })).toHaveCount(0);
+      // A round trip after the last navigation, so a post it sent has
+      // reached the handler above before the count is read.
+      await page.evaluate(() => fetch('/api/session'));
+      expect(posted).toEqual([...opens]);
+    });
+  }
 });
 
 test.describe('the unauthenticated state is reachable and its copy is true', () => {

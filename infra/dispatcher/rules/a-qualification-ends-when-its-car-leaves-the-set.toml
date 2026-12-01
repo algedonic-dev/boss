@@ -1,0 +1,36 @@
+# A car-qualification packet ends with its car (design 4943a537, backlog
+# d5676e2d, finding N2 of car 9df91203).
+#
+# THE CASE. `boss dispatch <car> --qualify` opens a packet for a merged
+# car whose proof is an event and has no registered probe. The car can
+# leave that set another way while the packet waits for a run: a probe is
+# registered and the forge proves it, or it is abandoned or closed. The
+# next `--qualify` refuses the car before it reaches the packet, so only
+# a hand could end it.
+#
+# WHAT IT DOES. Each open packet whose `qualify` nobody holds has its car
+# read. A car that left the set ends the packet through its own `refused`
+# terminal, by the jobs API's conditional completion, with the reason in
+# `findings`. The judgement is `boss_jobs::car_qualification::left_the_set`,
+# which `--qualify` asks too. A packet a run holds is that run's to end.
+#
+# WHY A TICK AND NOT THE CAR'S CLOSE. A close is not the only way out (a
+# registered probe leaves the car open), it fires once, and it fires for
+# the qualification's own proof too, while its run still holds the step.
+# A run that dies after that close hands the step back to a car that will
+# never close again.
+[[rule]]
+name = "a-qualification-ends-when-its-car-leaves-the-set"
+why = """
+A TIMER over a STATE two protocols hold between them, the standing
+exemption: the packet's row cannot see its car, and no one event says the
+car left the set while nobody held the packet. Measured on backlog
+d5676e2d: the only door that reads both refuses the car before it reads
+the packet, so a packet whose car the forge proved waited for a hand. No
+authority widened: its only write completes an unclaimed `qualify` step
+`refused`, which proves nothing and records nothing on the car.
+"""
+version = 1
+schedule = { cadence = "hourly", anchor_date = "2026-12-01" }
+[[rule.do]]
+handler = "jobs.end_qualification_with_its_car"

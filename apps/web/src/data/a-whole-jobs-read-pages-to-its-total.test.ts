@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { FEEDBACK_WINDOW } from '../me/packetTrack';
 import { jobsWindowUrl } from './paginated';
 
 /** A read of the jobs list that wants the whole set pages to its total
@@ -31,6 +32,29 @@ const DOMAIN_PAGE_READS: Readonly<Record<string, string>> = {
   'apps/web/src/departments/department.ts': '/api/jobs?department=${encodeURIComponent(code)}&terminal=false&limit=${LIVE_PAGE}',
   'apps/web/src/it/yard/human-needs.ts': '/api/jobs?status=open&department=it&human_required_view=true&limit=${NEEDS_YOU_LIMIT}',
 };
+
+/** Every bounded window, and why its page does not pass for the whole
+ *  set. `jobsWindowUrl` answers a bare URL, so nothing makes its caller
+ *  hold the page's total: the guest home dropped it and counted the
+ *  newest 100 feedback packets as all of them (backlog 421437e5). A read
+ *  that has no such reason goes through `fetchPaged` or `fetchEvery`.
+ *  Naming the call in full also holds the page's 100 to the bound the
+ *  track judges a full window by. */
+const WINDOWS: Readonly<Record<string, string>> = {
+  [`apps/web/src/me/GuestHome.svelte: jobsWindowUrl('/api/jobs?kind=user-feedback', ${FEEDBACK_WINDOW})`]:
+    'placeOnTrack marks a full window and the page says its counts cover the newest',
+  "apps/web/src/it/yard/yard.ts: jobsWindowUrl('/api/jobs?kind=pr-train', 40, { full: true })":
+    'the newest 40 trains, drawn as a window; the day is counted from a whole read',
+  "apps/web/src/it/yard/yard.ts: jobsWindowUrl('/api/jobs?kind=gate-run', 60, { full: true })":
+    'the stamps the signals panel reads, two days of gating; nothing is counted',
+};
+
+/** The window calls on a line, but for one whose page `fetchPaged` takes. */
+function windowCalls(name: string, line: string): ReadonlyArray<string> {
+  if (COMMENT.test(line) || line.includes('export function jobsWindowUrl(')) return [];
+  return [...line.matchAll(/(\bfetchPaged(?:<[^>]*>)?\(\s*)?(\bjobsWindowUrl\([^)]*\)?)/g)]
+    .flatMap(([, paged, call]) => (paged === undefined ? [`${name}: ${call}`] : []));
+}
 
 /** A comment line naming the old shape is history, not a read. */
 const COMMENT = /^\s*(\/\/|\*|\/\*)/;
@@ -84,7 +108,7 @@ function offenders(name: string, text: string): ReadonlyArray<string> {
 const SEARCH = Bun.spawnSync(
   [
     'git', 'grep', '-z', '-n', '--full-name', '-I', '--untracked', '--no-color', '-E',
-    '-e', '/api/jobs[?]', '-e', CONST_PREFILTER,
+    '-e', '/api/jobs[?]', '-e', 'jobsWindowUrl[(]', '-e', CONST_PREFILTER,
     '--', '*.ts', '*.svelte', ':!*.test.ts',
   ],
   { cwd: import.meta.dir + '/..', stdout: 'pipe', stderr: 'pipe' },
@@ -162,6 +186,27 @@ describe('a whole read of the jobs list pages to its total', () => {
     expect(offenders('planted', `${declaration}\nfetchPaged<Job>(${url})`)).toEqual([]);
     expect(offenders('planted', `const JOB_CAP = 40;\nfetch(${url})`)).toEqual([]);
     expect(offenders('planted', `${declaration}\njobsWindowUrl('/api/jobs?kind=gate-run', JOB_CAP)`)).toEqual([]);
+  });
+
+  test('every marked window says why its page does not pass for the whole set', () => {
+    const found = MATCHES.flatMap(({ name, text }) => windowCalls(name, text));
+    expect([...found].sort()).toEqual(Object.keys(WINDOWS).sort());
+  });
+
+  test('a new window is caught, and one whose page is read with its total is not', () => {
+    for (const line of [
+      "const r = await fetch(jobsWindowUrl('/api/jobs?kind=x', 100));",
+      'const r = await read(jobsWindowUrl(LIST, 100));',
+      'const url = jobsWindowUrl(',
+    ]) {
+      expect([line, windowCalls('planted', line).length]).toEqual([line, 1]);
+    }
+    for (const line of [
+      "const page = await fetchPaged<Job>(jobsWindowUrl('/api/jobs?kind=x', 100));",
+      '  // it read jobsWindowUrl(LIST, 100)',
+    ]) {
+      expect([line, windowCalls('planted', line)]).toEqual([line, []]);
+    }
   });
 
   test('marked windows keep the existing query, bound and full-packet selection', () => {

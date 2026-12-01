@@ -5,7 +5,7 @@
 // nothing else of its packets: 374 of 540 open packets ran a version
 // below their kind's active one, and 16 of 64 active kinds had never had
 // a packet, and neither was visible here. Both now come from one scoped
-// read, GET /api/jobs/kinds (not the public /api/jobs/live, 9274e151).
+// read, GET /api/jobs/kinds (not the public window, /api/jobs/live).
 //
 // Pinned here: a kind whose in-flight packets lag names how many and on
 // which versions; a kind whose packets are all current says so; a kind

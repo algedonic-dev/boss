@@ -8,6 +8,7 @@
     formatUsd,
     loadEntryDetail,
     reverseEntry,
+    whyFailed,
     type LedgerEntryDetail,
   } from './ledger';
   import { shortId } from '../data/ids';
@@ -25,6 +26,7 @@
   let { entryId, factSourceKind }: Props = $props();
 
   let entry = $state<LedgerEntryDetail | null>(null);
+  let failure = $state('');
   let loading = $state(true);
 
   $effect(() => {
@@ -34,7 +36,8 @@
     (async () => {
       const d = await loadEntryDetail(id);
       if (!cancelled) {
-        entry = d;
+        entry = d?.kind === 'ready' ? d.data : null;
+        failure = whyFailed(d);
         loading = false;
       }
     })();
@@ -78,7 +81,7 @@
 {#if loading && !entry}
   <p class="empty">Loading entry…</p>
 {:else if !entry}
-  <p class="empty load-failed" role="alert">Entry unavailable.</p>
+  <p class="empty load-failed" role="alert">Entry unavailable. {failure}</p>
 {:else}
   {@const e = entry}
   <div class="tb-entry-detail">

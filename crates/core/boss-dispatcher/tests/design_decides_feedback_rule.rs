@@ -314,7 +314,9 @@ async fn the_step_the_rule_completes_is_the_live_design_review_on_both_kinds() {
     let payload = close_marker("design-doc", json!("published"));
     let matched = match_event(&reg, "jobs.job.closed", &payload, &NoOpenCars).matched;
     let m = matched_named(&matched, RULE).expect("the rule matched");
-    completion_matches_the_live_step_contract(m);
+    completion_matches_the_live_step_contract(m, "done_metadata");
+    completion_matches_the_live_step_contract(m, "otherwise_metadata");
+    the_judged_steps_are_the_designs_own(m);
 
     let matched = match_event(
         &reg,
@@ -324,18 +326,50 @@ async fn the_step_the_rule_completes_is_the_live_design_review_on_both_kinds() {
     )
     .matched;
     let m = matched_named(&matched, REVIEW_RULE).expect("the review-time rule matched");
-    completion_matches_the_live_step_contract(m);
+    completion_matches_the_live_step_contract(m, "done_metadata");
+    completion_matches_the_live_step_contract(m, "otherwise_metadata");
+    the_judged_steps_are_the_designs_own(m);
 }
 
-fn completion_matches_the_live_step_contract(m: &MatchedRule) {
+/// Backlog 541db596: each rule judges the design's answers before it
+/// completes anything, off the design-doc step that holds them, and makes
+/// the packet wait on the design-doc step that states what they mean. A
+/// step renamed on the design would be judged as carrying no answer and
+/// hold every build, so both names are held to the shipped Workflow; and
+/// a completion that drops `{otherwise}` would record no word of his.
+fn the_judged_steps_are_the_designs_own(m: &MatchedRule) {
+    let design = seedable_platform_workflows()
+        .into_iter()
+        .find(|w| w.kind == "design-doc")
+        .expect("design-doc is a shipped platform Workflow");
+    let kind_of = |arg: &str| {
+        let slug = arg_of(m, arg).unwrap_or_else(|| panic!("{} names {arg}", m.rule_name));
+        design
+            .steps
+            .iter()
+            .find(|s| s.title == slug)
+            .unwrap_or_else(|| panic!("design-doc has no step `{slug}` for {arg}"))
+            .kind
+            .clone()
+    };
+    assert_eq!(kind_of("judged_step"), "review-design");
+    assert_eq!(kind_of("held_until"), "task");
+    let otherwise = arg_of(m, "otherwise_metadata").expect("otherwise_metadata arg");
+    assert!(
+        otherwise.contains("{otherwise}") && !otherwise.contains("as it proposes"),
+        "{otherwise}"
+    );
+}
+
+fn completion_matches_the_live_step_contract(m: &MatchedRule, template: &str) {
     let steps: Vec<String> = arg_of(m, "steps")
         .expect("steps arg")
         .split(',')
         .map(|s| s.trim().to_string())
         .collect();
     let done: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_str(&arg_of(m, "done_metadata").expect("done_metadata arg"))
-            .expect("done_metadata parses as a JSON object");
+        serde_json::from_str(&arg_of(m, template).unwrap_or_else(|| panic!("{template} arg")))
+            .unwrap_or_else(|e| panic!("{template} parses as a JSON object: {e}"));
     let verdict = done
         .get("verdict")
         .and_then(|v| v.as_str())

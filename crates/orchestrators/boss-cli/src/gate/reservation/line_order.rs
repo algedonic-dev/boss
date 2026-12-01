@@ -20,7 +20,8 @@
 //! module orders the requests BEHIND the claims:
 //!
 //!  1. urgent (or emergency) work — the item the gate answers, the car
-//!     it carries, or the gate-run itself — and anything that has waited
+//!     it carries, or the gate-run itself — a lost gate's one machine
+//!     relaunch (fc994023), and anything that has waited
 //!     past that same bound ([`past_the_bound`]), so a first gate can
 //!     never starve. ONE bound, not two: an aged request that passes the
 //!     dock must also lead the line, or a fresher request sorted before
@@ -78,7 +79,8 @@ pub(crate) fn dock_ahead_of(
 /// declaration order, so `Front` sorts first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Tier {
-    /// Urgent or emergency work, or a request past the age bound.
+    /// Urgent or emergency work, a lost gate's relaunch, or a request past
+    /// the age bound.
     Front,
     /// A car released at the dock: its next stop is a train.
     Released,
@@ -174,6 +176,22 @@ pub(crate) fn standing(
         return Standing {
             tier: Tier::Front,
             why: format!("{}: {said}", pressing_word(rank)),
+        };
+    }
+    // A LOST GATE'S RELAUNCH (backlog fc994023, design e8abd8b3 D3): the
+    // lost run already waited its turn and held a bay, and infrastructure
+    // took the bay back, so the back of the line would charge the car
+    // twice. Bounded: `lost_gate` relaunches a (branch, sha) once.
+    if let Some(lost) = gate
+        .get("metadata")
+        .and_then(boss_jobs::lost_gate::relaunched)
+    {
+        return Standing {
+            tier: Tier::Front,
+            why: format!(
+                "relaunch of lost gate {}: a loss is never a verdict on the branch",
+                short(lost)
+            ),
         };
     }
     if past_the_bound(accepted_at, now, bound_mins) {
@@ -453,6 +471,52 @@ mod tests {
         let s = standing(&bare, &[hot_car], &HashMap::new(), then, now, BOUND);
         assert_eq!(s.tier, Tier::Front);
         assert!(s.why.contains("emergency"), "{}", s.why);
+    }
+
+    /// BACKLOG fc994023, design e8abd8b3 D3. Lost run 0e7a03d7's relaunch
+    /// was refused at the bound 177 times, 01:54Z to 07:53Z on 2026-10-17,
+    /// while every gate that freed a bay gave it to another. In the line it
+    /// stands in the front tier: ahead of older first gates and a released
+    /// car, behind an urgent gate accepted before it, and a waiting train
+    /// still goes before all of them. A blank key is no relaunch.
+    #[test]
+    fn a_lost_gates_relaunch_stands_in_the_front_tier() {
+        let mut relaunch = gate("relaunch", "fix/lost", ("park_backlog_item", "i1"));
+        relaunch["metadata"][boss_jobs::lost_gate::RELAUNCH_OF] =
+            json!("0e7a03d7-0000-4000-8000-000000000001");
+        let gates = vec![
+            gate("first", "fix/first", ("park_backlog_item", "i2")),
+            gate("released", "fix/released", ("park_backlog_item", "i3")),
+            gate("urgent", "fix/urgent", ("park_backlog_item", "hot")),
+            relaunch,
+        ];
+        let cars = vec![car("fix/released", "i3", "ready", json!({}))];
+        let ranks = HashMap::from([("hot".to_string(), 1)]);
+        let accepted = [
+            ("first", "2026-10-17T01:00:00Z"),
+            ("released", "2026-10-17T01:10:00Z"),
+            ("urgent", "2026-10-17T01:50:00Z"),
+            ("relaunch", "2026-10-17T01:54:00Z"),
+        ];
+        assert_eq!(
+            ordered(&accepted, &gates, &cars, &ranks, "2026-10-17T02:00:00Z"),
+            vec!["urgent", "relaunch", "released", "first"]
+        );
+        let stands = |gate: &Value| {
+            let at = at("2026-10-17T01:54:00Z");
+            standing(gate, &cars, &ranks, at, at, BOUND)
+        };
+        let s = stands(&gates[3]);
+        assert_eq!(s.tier, Tier::Front);
+        assert_eq!(
+            s.why,
+            "relaunch of lost gate 0e7a03d7: a loss is never a verdict on the branch"
+        );
+        use crate::gate::{Requester, admits};
+        assert!(!admits(2, 1, 3, Requester::Car), "a train goes before it");
+        let mut blank = gates[3].clone();
+        blank["metadata"][boss_jobs::lost_gate::RELAUNCH_OF] = json!("  ");
+        assert_eq!(stands(&blank).tier, Tier::Arrival);
     }
 
     /// The packet says where it stands and what stands before it.

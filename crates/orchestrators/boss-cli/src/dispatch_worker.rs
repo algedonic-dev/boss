@@ -148,3 +148,18 @@ impl Workers for Published {
         self.call(&["stop-run".as_ref(), run.as_ref()]).await
     }
 }
+
+/// A route that keeps no worker, for the report's wire tests.
+#[cfg(test)]
+pub(crate) struct NoWorker;
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl Workers for NoWorker {
+    async fn ensure(&self, _: &str, _: &Path) -> Result<Option<Value>> {
+        Ok(None)
+    }
+    async fn stop(&self, _: &str) -> Result<Option<Value>> {
+        Ok(None)
+    }
+}

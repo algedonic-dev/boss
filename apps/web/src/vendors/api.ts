@@ -1,14 +1,28 @@
-// Vendor CRM fetch helpers — plain async functions, not hooks.
+// Vendor fetch helpers — plain async functions, not hooks.
 
 import { failedRead, okRead, readStateOfResponse, type ReadState } from '../data/readState';
+import { fetchNamed, type Remote } from '../data/remote';
+import { parseVendorInvoices, parseVendors } from './schemas';
 import type {
+  Vendor,
   VendorAccountTeamMember,
   VendorContact,
   VendorContract,
   VendorInteraction,
+  VendorInvoice,
 } from './types';
 
-const API_BASE = '/api/inventory/vendors';
+export const VENDORS_URL = '/api/inventory/vendors';
+const VENDOR_INVOICES_URL = '/api/inventory/vendor-invoices';
+
+/// The vendor list and the vendor-invoice list, each checked here: a 200
+/// that is not one is a failed read, never no rows (backlog d0900959).
+export function loadVendors(): Promise<Exclude<Remote<ReadonlyArray<Vendor>>, { kind: 'loading' }>> {
+  return fetchNamed(VENDORS_URL, parseVendors);
+}
+export function loadVendorInvoices(): Promise<Exclude<Remote<ReadonlyArray<VendorInvoice>>, { kind: 'loading' }>> {
+  return fetchNamed(VENDOR_INVOICES_URL, parseVendorInvoices);
+}
 
 /// A CRM list and whether the read behind it worked. Until backlog
 /// 865d3d51 a refusal, a non-list body and a network error each became
@@ -24,7 +38,7 @@ async function fetchCrmList<T>(
   // No vendor resolved: there is nothing to read, and nothing is claimed
   // — the page renders no CRM section without a vendor.
   if (!vendorId) return { rows: [], read: okRead };
-  const url = `${API_BASE}/${encodeURIComponent(vendorId)}/${path}`;
+  const url = `${VENDORS_URL}/${encodeURIComponent(vendorId)}/${path}`;
   try {
     const r = await fetch(url);
     const read = readStateOfResponse(url, r);

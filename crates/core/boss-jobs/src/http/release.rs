@@ -33,6 +33,7 @@
 use super::*;
 
 use axum::extract::Path;
+use boss_core::actor::{ActorId, ExecutorKind};
 
 use crate::car_release::{self, ExecutorRecordReader, ReleaseAsk};
 use crate::yard::HeldCarOwed;
@@ -232,7 +233,7 @@ pub(super) fn reserved_review(steps: &[Step]) -> Option<&Step> {
 }
 
 /// The human-required view's line for a car whose release is reserved
-/// for one actor and which the door would grant that actor NOW (backlog
+/// for a person and which the door would grant that person NOW (backlog
 /// 8ad93d25, design 58c72d95). Measured 2026-11-20: the reservation is
 /// metadata on a review step assigned to the reviewer, which declares
 /// no `human_only`, so car 06bca3f0 sat RELEASE-reviewed for seven
@@ -259,7 +260,13 @@ pub(super) async fn reserved_release_line<R: JobsRepository + 'static, B: EventB
 ) -> Option<serde_json::Value> {
     let review = reserved_review(steps)?;
     let car = serde_json::to_value(JobDetail::new(job.clone(), steps.to_vec())).ok()?;
-    let releaser = car_release::reserved_for(&car)?.to_string();
+    let releaser = car_release::reserved_for(&car)?;
+    // The view is for people. Decide from the reservation, even though
+    // the review step itself can be assigned to an agent (bfb71dd4).
+    let actor = releaser.parse::<ActorId>().ok()?;
+    if actor.executor_kind() != ExecutorKind::Human {
+        return None;
+    }
     let run_id = car_release::dispatched_reviewer(&car).and_then(parse_job_id)?;
     let scope = job_read_scope(state, user).await.ok()?;
     let run = readable_job(state, user, &scope, &run_id).await.ok()?;
@@ -268,7 +275,7 @@ pub(super) async fn reserved_release_line<R: JobsRepository + 'static, B: EventB
         &StoreReader { state },
         &car,
         Ok(&run),
-        &releaser,
+        releaser,
         &crate::car::stamp(boss_clock_client::wall_now()),
     )
     .await;

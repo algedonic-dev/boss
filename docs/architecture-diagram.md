@@ -2,7 +2,7 @@
 
 Four views of the system, ordered from conceptual to concrete. Each
 diagram exists once, as Mermaid source in `docs/architecture/*.mmd`.
-The in-app IT Knowledge Base (`/it/kb`) draws them in the browser from
+The in-app Knowledge Base (`/engineering/kb`) draws them in the browser from
 that source every time it opens, and any Mermaid renderer
 ([mermaid.live](https://mermaid.live), `mmdc`) draws them from the
 same file. No rendered SVG or PNG is committed.
@@ -35,7 +35,7 @@ highest level it splits into three things:
   through the same claim door as humans (`boss dispatch`), and policy (row-level authorization as rows, not
   code).
 
-Diagram: [`architecture/00-state-surfaces-work.mmd`](architecture/00-state-surfaces-work.mmd) (drawn at `/it/kb`, §1).
+Diagram: [`architecture/00-state-surfaces-work.mmd`](architecture/00-state-surfaces-work.mmd) (drawn at `/engineering/kb`, §1).
 
 This is MVC stretched to company scale, with one important caveat:
 classic MVC's "Controller" is a thin router between Model and View.
@@ -53,20 +53,27 @@ services run.
 
 ## 1. Primitives & cross-cutting abstractions
 
-**The "why it stays simple" picture.** BOSS models every business
-concept with four primitives, declares new work as registry data
+**The "why it stays simple" picture.** BOSS models a company with the
+eight primitives of
+[factory-taxonomy-v2.md](design/factory-taxonomy-v2.md). This diagram
+draws how the code stores them: it declares new work as registry data
 instead of new code paths, puts hexagonal ports between domain and
 infrastructure, and emits every state change as an immutable fact onto
 a single event backbone.
 
-Diagram: [`architecture/01-primitives.mmd`](architecture/01-primitives.mmd) (drawn at `/it/kb`, §2).
+Diagram: [`architecture/01-primitives.mmd`](architecture/01-primitives.mmd) (drawn at `/engineering/kb`, §2).
 
 **Load-bearing choices:**
 
-- **Four primitives** (Subjects · Jobs · Steps · Events) carry the
-  state-machine vocabulary. New entities are modeled as Subject kinds;
-  new work as Workflows; new transitions as StepTypes. The Class
-  registry, StepPlugins, and Policy are supporting concepts on top.
+- **Four stored names carry the packet's record.** A Job is a job
+  packet, a Step is a job step, an Event is one entry in the audit
+  record, and a Subject is what a packet is about. A Workflow is how a
+  protocol is stored; a StepType is a kind of step it may use. New
+  entities are modeled as Subject kinds, new work as Workflows, new
+  transitions as StepTypes. The Class registry, StepPlugins, and Policy
+  are supporting concepts on top. Stations, pools, executors and
+  machines are not drawn here; their rows are `infra/platform/stations/`
+  and `infra/platform/pools/`, and the agents registry.
 - **Registries over match branches.** A new work type is a `workflows`
   row, a new step UX is a `step_plugins` row + a JS bundle. Zero core
   code changes. Workflows are version-pinned so in-flight Jobs keep the
@@ -97,7 +104,7 @@ registry row as `<name> :<port>`, and `boss-ports`'s
 a row not drawn, or a node with no row, fails by name (backlog
 f1d84e3f).
 
-Diagram: [`architecture/02-service-map.mmd`](architecture/02-service-map.mmd) (drawn at `/it/kb`, §3).
+Diagram: [`architecture/02-service-map.mmd`](architecture/02-service-map.mmd) (drawn at `/engineering/kb`, §3).
 
 **How to read it:**
 
@@ -169,7 +176,7 @@ which runs cleanly today (0 violations across 27 core crates).
 the quickstart, `infra/oss-quickstart/` (backlog 34717528, decided
 2026-09-25).
 
-Diagram: [`architecture/03-deployment.mmd`](architecture/03-deployment.mmd) (drawn at `/it/kb`, §4).
+Diagram: [`architecture/03-deployment.mmd`](architecture/03-deployment.mmd) (drawn at `/engineering/kb`, §4).
 
 **Key facts:**
 
@@ -186,7 +193,7 @@ Diagram: [`architecture/03-deployment.mmd`](architecture/03-deployment.mmd) (dra
 - Credentials and attachment bytes live in the `boss-auth` and
   `boss-files` volumes; back up `boss-files` with `postgres-data`.
 - Where a given instance actually runs — ours is a cluster — is data
-  in its estate registry, rendered live at `/it/estate`. The diagram
+  in its estate registry, rendered live at `/operations/estate`. The diagram
   does not draw it, because a drawing would be a second copy.
 
 ---
@@ -197,7 +204,7 @@ These diagrams are part of the repo. Update the `.mmd` source in the
 same commit as whatever architectural change triggered the update —
 if a new client crate lands, the service map should reflect it; if a
 new primitive or rail lands, the primitives diagram should too. There
-is nothing to regenerate: the `.mmd` is the diagram, and `/it/kb`
+is nothing to regenerate: the `.mmd` is the diagram, and `/engineering/kb`
 shows the edit on the next deploy.
 
 Stale architecture diagrams are worse than none — if this file drifts

@@ -64,6 +64,18 @@ pub fn no_such_parent(reply_to: &str) -> MessageError {
     MessageError::BadRequest(format!("reply_to names no message: {reply_to}"))
 }
 
+/// Which of its two successes a send was (backlog 0d4851d1). Both are
+/// `Ok`: a redelivered notice must settle. They are not the same fact,
+/// and the send door answered 201 Created to both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendOutcome {
+    /// The message was written and its sent fact recorded.
+    Inserted,
+    /// The id was already held — by whatever message holds it — so
+    /// nothing was written or recorded.
+    AlreadyHeld,
+}
+
 /// What one inbox read asks for: which of a recipient's messages, and
 /// which page of them (backlog 74da899d, page audit 5477d9eb GAP 3).
 /// The read was every row, unpaged, and the page filtered the lot in
@@ -186,8 +198,9 @@ pub trait MessageRepository: Send + Sync {
     /// stored as sent, a `read_at` or `archived_at` included, every
     /// time to the microsecond the column keeps. A NUL byte in any
     /// field, or a `reply_to` naming no message, is refused
-    /// `BadRequest` and writes nothing.
-    async fn send(&self, msg: &Message, stamp: &EventStamp) -> Result<(), MessageError>;
+    /// `BadRequest` and writes nothing. The answer says which of the
+    /// two happened.
+    async fn send(&self, msg: &Message, stamp: &EventStamp) -> Result<SendOutcome, MessageError>;
     /// Records `messages.message.deleted` (`{id, deleted_at}`) in-tx
     /// after the row actually deleted.
     async fn delete_message(
@@ -258,7 +271,15 @@ pub trait MessageRepository: Send + Sync {
         now: DateTime<Utc>,
         stamp: &EventStamp,
     ) -> Result<(), MessageError>;
-    /// Return all messages in a thread (the root message + its direct
-    /// replies), oldest first, a tie in BYTE order of id.
-    async fn thread(&self, message_id: &str) -> Result<Vec<Message>, MessageError>;
+    /// Return the messages in a thread (the root message + its direct
+    /// replies), oldest first, a tie in BYTE order of id — with a
+    /// `party`, only those that person sent or received: being party to
+    /// the root is not being party to every reply to it (backlog
+    /// 0d4851d1). `None` is the whole thread, so a caller that filters
+    /// nothing says so.
+    async fn thread(
+        &self,
+        message_id: &str,
+        party: Option<&str>,
+    ) -> Result<Vec<Message>, MessageError>;
 }

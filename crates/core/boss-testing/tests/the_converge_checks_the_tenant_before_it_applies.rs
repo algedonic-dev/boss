@@ -28,6 +28,9 @@
 //!   * `boss` absent on the host: NOT applied, `could not check` naming
 //!     the binary — never 'checked' when nothing ran; and a `boss` that
 //!     dies without a verdict is the same 'could not check';
+//!   * the SITE waits on its own rows of the check (backlog 1f156f3d): a
+//!     refused `site/` row or no verdict holds the boss-site ConfigMap,
+//!     a refused seed does not;
 //!   * the stub's rows are the CLI's own render shape, pinned against
 //!     tenant.rs so the parser here reads what the real verb prints.
 
@@ -88,6 +91,9 @@ if grep -q 'kind = "a$' "$dir/seeds/workflows.toml"; then
   fail=1
 else
   echo "  OK       seeds/workflows.toml  1 workflow"
+fi
+if [ -f "$dir/site/index.html" ] && grep -q 10.1.2.3 "$dir/site/index.html"; then
+  echo "  INVALID  site/index.html       line 2: a LAN address"; fail=1
 fi
 if [ "$fail" = 1 ]; then echo "1 ok, 0 missing, 1 invalid, 0 unknown — FAIL"; exit 1; fi
 echo "2 ok, 0 missing, 0 invalid, 0 unknown — PASS"
@@ -163,6 +169,18 @@ fn converge_tenant_text() -> String {
 }
 
 fn converge(name: &str, bad: bool, env: &[(&str, &str)], with_boss: bool) -> Run {
+    converge_site(name, bad, env, with_boss, None)
+}
+
+/// [`converge`] for an instance that declares a site, whose checkout
+/// carries `page` as its index.
+fn converge_site(
+    name: &str,
+    bad: bool,
+    env: &[(&str, &str)],
+    with_boss: bool,
+    page: Option<&str>,
+) -> Run {
     let dir = scratch_dir(&format!("converge-checks-tenant-{name}"));
     let bin = dir.join("bin");
     boss_testing::create_dir(&bin);
@@ -172,6 +190,10 @@ fn converge(name: &str, bad: bool, env: &[(&str, &str)], with_boss: bool) -> Run
     stub_docker(&bin);
     stub_curl(&bin);
     let src = checkout(&dir, bad);
+    if let Some(page) = page {
+        boss_testing::create_dir(&src.join("site"));
+        write_file(&src.join("site/index.html"), page);
+    }
     let tenants = dir.join("tenants");
     let summary = dir.join("summary.json");
     let log = dir.join("calls");
@@ -181,7 +203,8 @@ fn converge(name: &str, bad: bool, env: &[(&str, &str)], with_boss: bool) -> Run
          REPO='{repo}'\nTENANTS_DIR='{tenants}'\nKUBECONFIG_PATH='{kc}'\n\
          KAPPLY='docker run --rm -i kubectl'\nSITE_SOURCE=''\n\
          tenant_checkout() {{ rm -rf \"$3\"; cp -R '{src}' \"$3\"; }}\n\
-         {fun}\nconverge_tenant boss-x boss-x david/tenant-x main\n",
+         {fun}\nconverge_tenant boss-x boss-x david/tenant-x main {site}\n",
+        site = page.map_or("''", |_| "www.example.test"),
         summary = repo_root().join(RUN_SUMMARY).display(),
         lib = repo_root().join(LIB).display(),
         repo = dir.display(),
@@ -226,6 +249,12 @@ fn applied_boss_tenant(calls: &str) -> bool {
     calls
         .lines()
         .any(|l| l.starts_with("docker ") && l.contains("create configmap boss-tenant "))
+}
+
+fn applied_boss_site(calls: &str) -> bool {
+    calls
+        .lines()
+        .any(|l| l.starts_with("docker ") && l.contains("create configmap boss-site "))
 }
 
 fn tenant_check_field(run: &Run) -> String {
@@ -485,6 +514,80 @@ fn an_absent_cli_applies_nothing_and_says_it_could_not_check() {
         "{}",
         packet["title"]
     );
+}
+
+/// The site is published to anyone, so it waits on its own rows of the
+/// check and on nothing else (backlog 1f156f3d, design 8b43be21 A5).
+#[test]
+fn a_refused_or_unchecked_site_keeps_the_previous_one_and_a_refused_seed_does_not_hold_it() {
+    const CLEAN: &str = "<p>one</p>\n<p>two</p>\n";
+    const LAN: &str = "<p>one</p>\n<p>10.1.2.3</p>\n";
+    let site_source = |run: &Run| {
+        run.recorded["site_source"]
+            .as_str()
+            .unwrap_or_else(|| panic!("site_source rides the packet: {}", run.recorded))
+            .to_string()
+    };
+
+    let run = converge_site("site-clean", false, &[], true, Some(CLEAN));
+    assert_eq!(run.rc, 0, "{}\n{}", run.out, run.err);
+    assert!(
+        applied_boss_tenant(&run.calls) && applied_boss_site(&run.calls),
+        "a clean checkout delivers both; calls:\n{}",
+        run.calls
+    );
+    assert_eq!(
+        site_source(&run),
+        "boss-x: www.example.test (1 files from david/tenant-x@main)"
+    );
+
+    let run = converge_site("site-seed", true, &[], true, Some(CLEAN));
+    assert_eq!(run.rc, 0, "{}\n{}", run.out, run.err);
+    assert!(
+        !applied_boss_tenant(&run.calls) && applied_boss_site(&run.calls),
+        "a refused seed holds the seeds and not the site; calls:\n{}",
+        run.calls
+    );
+
+    let run = converge_site("site-lan", false, &[], true, Some(LAN));
+    assert_eq!(run.rc, 0, "the converge goes on: {}\n{}", run.out, run.err);
+    assert!(
+        !applied_boss_site(&run.calls),
+        "a refused page is not published; calls:\n{}",
+        run.calls
+    );
+    assert_eq!(
+        site_source(&run),
+        "boss-x: www.example.test unchanged: boss tenant check refused it (david/tenant-x@main)"
+    );
+    assert_eq!(
+        tenant_check_field(&run),
+        "boss-x: tenant unchanged: check refused site/index.html:2 (david/tenant-x@main)"
+    );
+    assert_eq!(run.spooled.len(), 1, "one packet: {:?}", run.spooled);
+
+    // Both refused: the first refused row is the seed's, and the site's
+    // own is still read.
+    let run = converge_site("site-both", true, &[], true, Some(LAN));
+    assert!(!applied_boss_site(&run.calls), "calls:\n{}", run.calls);
+
+    for (name, env, with_boss) in [
+        ("site-absent", &[][..], false),
+        ("site-crash", &[("STUB_CHECK", "crash")][..], true),
+    ] {
+        let run = converge_site(name, false, env, with_boss, Some(CLEAN));
+        assert_eq!(run.rc, 0, "{}\n{}", run.out, run.err);
+        assert!(
+            !applied_boss_site(&run.calls) && !applied_boss_tenant(&run.calls),
+            "{name}: nobody judged it, so it is not published; calls:\n{}",
+            run.calls
+        );
+        assert_eq!(
+            site_source(&run),
+            "boss-x: www.example.test unchanged: it was not checked (david/tenant-x@main)",
+            "{name}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------

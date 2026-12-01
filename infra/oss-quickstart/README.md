@@ -141,7 +141,7 @@ load and fills in as the sim runs.
 
 Try:
 
-- `/it/tree` — the company as a tree of stations, the work moving
+- `/tree` — the company as a tree of stations, the work moving
   through it.
 - `/operations/audit` — the audit log, with performance as a tab.
 - `/engineering/kb` — the reading frame and the architecture diagrams
@@ -232,7 +232,7 @@ takes one of three answers, and the quickstart ships `basic`:
 
 | value | what a stranger who clicks the button gets |
 |---|---|
-| `basic` (the quickstart's) | a session as `guest@algedonic.dev` with the `visitor` role. Core grants it Read on workflows and step plugins — the operating model this install has published, active and retired versions alike; an unpublished draft of a workflow or a station is read only by a role that may author one, and counting steps in flight takes Read on steps — and nothing more; on every read that asks policy, it reads anything else only where this install's policy grants `visitor` more (rules naming that role in the tenant's `policy_rules.toml`): a page whose data the role cannot read shows empty or refused, not an error. **Not every read asks yet.** The employee roster, the shop's customers, the assets and the shipments do; many module services' reads — accounts, invoices, inventory, products, campaigns, the catalog — still answer any session, a guest's included. Until they ask, offer `basic` guests only on an install whose records you would publish. |
+| `basic` (the quickstart's) | a session as `guest@algedonic.dev` with the `visitor` role. Core grants it Read on workflows and step plugins — the operating model this install has published, active and retired versions alike; an unpublished draft of a workflow or a station is read only by a role that may author one, and counting steps in flight takes Read on steps — and nothing more; on every read that asks policy, it reads anything else only where this install's policy grants `visitor` more (rules naming that role in the tenant's `policy_rules.toml`): a page whose data the role cannot read shows empty or refused, not an error. **Not every read asks yet.** The employee roster, the shop's customers, the accounts (their contacts, notes, team, facts and support cases included), the assets, the shipments, the invoices and the service agreements do; many module services' reads — inventory, products, campaigns, the catalog — still answer any session, a guest's included. Until they ask, offer `basic` guests only on an install whose records you would publish. |
 | `audit` | the `audit-readonly` role: Read on every shipped resource, the employee roster and the books included — except the policy rule table, which an anonymous visitor never reads whatever its role. Right for a public demo whose company is synthetic; wrong for your own records. |
 | `0`, or unset | no button. A login is the only way in. |
 
@@ -284,7 +284,10 @@ only way in.
 > account lockout, no email-based password reset, no MFA.
 > OIDC sign-in is built in but off in this stack: set
 > `BOSS_OIDC_ISSUER`, `BOSS_OIDC_CLIENT_ID` and
-> `BOSS_OIDC_CLIENT_SECRET` on the gateway to turn it on.
+> `BOSS_OIDC_CLIENT_SECRET` on the gateway to turn it on. Set
+> `BOSS_PUBLIC_URL` with them unless the stack is reached at
+> `http://127.0.0.1:4443`, its default: the gateway builds the OIDC
+> redirect address from it, and this compose file does not set it.
 > Fronting the gateway with Authelia (or any proxy) via
 > forward-auth headers is not supported today; the mid-2026
 > roadmap's **Integrated IAM** entry that described it is in git

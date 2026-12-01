@@ -34,6 +34,9 @@
 //!   backlog f4425aad completes the two missing declarations. Both
 //!   reviews admit `model:opus|sol`; an unknown or unlisted class is
 //!   still refused. Admission is separate from advisory launch settings.
+//! - `car-qualification/qualify` — a nonauthor's qualification of a landed
+//!   car (design 4943a537 D1) admits what `landed-review` admits, for the
+//!   same reason: the distinct reader may be of either family.
 //!
 //! A step that names a class nobody can carry strands: no robot is
 //! nominated and every claim is refused. So the second pin holds every
@@ -78,6 +81,7 @@ fn model_steps(bundle: &[WorkflowSpec]) -> BTreeSet<String> {
 fn decided_model_steps() -> BTreeSet<String> {
     [
         "backlog-item/build model:opus|sol",
+        "car-qualification/qualify model:opus|sol",
         "ship-a-change/landed-review model:opus|sol",
         "ship-a-change/review model:opus|sol",
     ]

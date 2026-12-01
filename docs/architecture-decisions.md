@@ -89,7 +89,7 @@ quietly becomes decoration.
 | VSM | BOSS | where it lives |
 |---|---|---|
 | **S1** — the operational units that do the work | **Actors executing Steps.** Humans and registered agents are the CPUs; nothing moves without one claiming a step and doing it | the claim door; `agents` registry |
-| **S2** — coordination, damping oscillation between units | **Stations, and the bounds enforced at the claim.** A station is a data-defined priority queue that holds a packet until there is bandwidth or capability — which is S2's job stated in the network's own words | station rows; `agent_budget.rs` |
+| **S2** — coordination, damping oscillation between units | **Stations, and the bounds enforced at the claim.** A station's admission queue holds a packet until there is bandwidth or capability — which is S2's job stated in the network's own words | station rows; `agent_budget.rs` |
 | **S3** — internal control, resource allocation, here-and-now | **The dispatcher, plus the registry rows that bound it.** Rules fire on `step.done.<kind>` and threshold events; the numbers they enforce are registry data, not code | `infra/dispatcher/rules/`; `agents.max_concurrent_runs` |
 | **S3\*** — the audit channel that bypasses the line | **The audit log and sensor readings.** The log holds what *did* happen; readings are measurements *about* the system rather than work it performed | `audit_log`; `agent_runs`; sensors |
 
@@ -184,13 +184,18 @@ they are urgent.
 
 ## Primitives & information architecture
 
-Four primitives model everything: **Subjects** (identity-bearing
-things work is about), **Jobs** (bounded units of coordinated
-work), **Steps** (typed transitions inside a Job), **Events** (the
-immutable record — the system of record). Three supporting
-concepts hang off them: the **Class registry** (every taxonomy as
-data), **StepPlugins** (step UX as data), and **Policy**
-(row-level privilege rules).
+Eight primitives model everything (design `4b27a65a`, David,
+2026-11-06; `docs/design/factory-taxonomy-v2.md`): **resource pools**,
+**job packets**, **job steps**, **stations**, **executors** (human,
+robot or automaton), **machines**, **protocols** and the **audit
+record**. The code stores the packet and its record under the first
+model's four names: a **Job** is a job packet, a **Step** a job step,
+an **Event** one entry in the audit record (the system of record), and
+a **Subject** the identity-bearing thing a packet is about. A
+**Workflow** row is how a protocol is stored and a **StepType** a kind
+of step it may use. Three supporting concepts hang off them: the
+**Class registry** (every taxonomy as data), **StepPlugins** (step UX
+as data), and **Policy** (row-level privilege rules).
 
 **Subject is a trait, not an enum.** Each kind implements it with
 its own KB view; the wire shape is a flattened
@@ -528,7 +533,9 @@ close, parents must handle every possible child outcome, and the
 dispatcher performs the close → resolve write-back. Required
 metadata is checked **at done, not at create**;
 `PUT /api/jobs/{id}/steps/{step_id}` has PATCH semantics
-(top-level fields replace wholesale; clients merge metadata keys).
+(a field the body leaves out keeps its value) and refuses any body that
+carries `metadata`, which is written key by key through the step merge
+door, `PATCH …/steps/{step_id}/metadata` (below).
 The Jobs list takes exactly one subject filter — `?subject_id=` —
 and the Job's subject column is `subject_id`.
 
@@ -557,8 +564,8 @@ is now (1) `boss hold` / `boss release` through the merge door —
 landed (#586); (2..n) every fresh-metadata writer moved to
 read-merge-write or the merge door, the gate runner and `car.rs` first,
 each converged on its host before the next; (last) the server refusal,
-which closes the item. Until it lands, the PATCH semantics above hold,
-wipe of unmentioned keys included.
+which closes the item. Until it landed, a PUT replaced metadata wholesale
+and wiped every unmentioned key.
 
 **And then the step PUT refused every metadata body after all** (design
 `93d2bddb`, decided_2026_09_24b on `e39a9d2a`: the same end state, reached
@@ -1082,11 +1089,17 @@ undeclared job-id fields without raising.
 
 **Stations are the network's nodes, and everything about one is
 registry data** (living reference: `docs/design/station-tree.md`; the
-v1 design, `stations.md`, is folded here and deleted). A
-station is an abstract priority queue that routes or holds packet
+v1 design, `stations.md`, is folded here and deleted). **A
+station is defined by its allocation**: the pools it holds, drawn from
+its parent, and the executors it can seat (design `4b27a65a`,
+2026-11-06, taxonomy v2 §4). Every station also has an admission
+priority queue (R13), which routes or holds packet
 traffic until there is bandwidth or capability to handle it —
 **queuing separated from dispatching**: a station holds and orders,
-the router moves. The registry lives in `boss-jobs` beside the
+the router moves. What follows describes the registry row as v1 built
+it; v2 retires the generic/equipment split and bays as a kind (decision
+history below), and as of 2026-12-01 the rows still carry both words
+for the builds that read them. The registry lives in `boss-jobs` beside the
 workflow registry, same append-only versioned posture, one active
 row per name. Four kinds share one row shape, in two families. The
 GENERIC station, sorted by who serves it: **actor** (every executor
@@ -1974,9 +1987,16 @@ nothing else computes it. Flow is counted over each step's two stamps,
 `became_ready_at` and `completed_at` (`boss_jobs::station_window`; the
 `step-window-v1` basis of `GET /api/stations/flow` and the yard's
 marshalling read): an arrival is a step that became ready at the station
-in the window, a departure a step that completed there, and a skipped
-step is neither; waiting is the current queue, and age is now minus the
-oldest standing step's ready flip. Nothing replays the audit log to draw a
+in the window, a departure a step that completed there, and either counts
+only where the record holds the step's whole stay, so what arrived less
+what departed is the change in the steps standing there; a skipped step,
+and one completed with no ready flip, is neither and is counted apart as
+`unrecorded` (backlog `1d5a01be`). Waiting is the current queue, and age
+is now minus the oldest standing step's ready flip. A station whose
+crossing is recorded on another packet's step names its two crossing steps
+on its row and is counted by their completions, as the loading dock is by
+the car's `gate` and the train's `collect` (backlog `11fb5155`, design
+`5704c7dc`). Nothing replays the audit log to draw a
 picture; the log stays the system of record, and `?basis=step-events`
 keeps the ready/done event cube only as a separate unit, never as a
 fallback. What is given up is the span of a packet that passed through a
@@ -4367,7 +4387,12 @@ another department's — is refused 403 by `GET /api/jobs`, naming the
 caller and the action and nothing about the packets hidden, as the
 station reads already do through `readable_predicate`. No endpoint
 answers that caller an empty 200; an allowed scope that matches nothing
-still does, and `/api/jobs/live` keeps its own declared public window. A
+still does. `/api/jobs/live` keeps its declared public window at the
+gateway, where a tenant opens it to a stranger, and the service asks
+policy like any packet read: the gateway signs that stranger as
+`public:visitor`, role `public-window`, which core grants nothing and the
+tenant's seed grants what its landing shows (design `d9dd9123` Q1,
+2026-11-28, item `9274e151`); a headerless caller is refused 403. A
 future exception is a named, reviewed endpoint contract. Readers render
 the refusal as a refusal, never as calm: the Incidents page must not
 paint "No active incidents" for it. (Q2) An allowed caller with no
@@ -5505,11 +5530,11 @@ assertion**, `elevated_at` + 3600 checked where the tier is read; the
 session then stays signed in at user tier, and there is no revocation
 list, because the short bound is the revocation. Built: the workflow
 `infra/platform/workflows/passkey-promotion.toml`, the vouched finish in
-`boss-gateway/src/promotion.rs`, and the people door with its event and
-pins. Not built, measured on origin/main `b0aa242e2` 2026-11-17: the
-hour. `Session::access_tier` answers operator whenever `elevated_at` is
-set, and an elevation keeps the cookie's own expiry of up to 24 hours;
-item `2a228d0c` is open.
+`boss-gateway/src/promotion.rs`, the people door with its event and
+pins, and the hour, as of 2026-11-30:
+`boss_core::session_claims::tier_at` is the one rule, and every reader
+of the tier names the instant it reads at. An event stream opened within
+the hour is not closed by it (item `2a228d0c`).
 
 **A native app gets its own gateway session from a browser sign-in,
 through a one-use code** (design `a6811b70`, David 2026-11-22, both
@@ -5525,8 +5550,8 @@ the browser session's expiry. Built: the gateway routes, the page, the
 code store and both events (`e06d70c0b`, 2026-11-23). As of 2026-11-28
 two things are owed: the Cockpit's half, which lives outside this tree
 (`edb8f5e6`), and one live round trip by David, which `702eb491` stays
-open for. The one-hour elevation above is not built, so it bounds no
-native session either.
+open for. The one-hour elevation above bounds a native session too, from
+the browser's own assertion.
 
 **Presence tickets are signed with their own derived key** (design-doc
 *Presence tickets get their own key*, `c22f36c6`, David 2026-09-26, both
@@ -7799,11 +7824,11 @@ Two install paths: single-VM bare metal (`infra/oss-quickstart/`)
 and Docker compose. File-backed auth is for evaluation; HA
 topologies return as opt-in blueprints under `infra/blueprints/`.
 Crates split into **Tier 1 — core state-machine OS**
-(`crates/core/`, 26 crates: the four primitives' services, policy,
+(`crates/core/`, 25 crates: the services that store the primitives, policy,
 gateway, dispatcher, clock, expression DSL, taxonomy registries,
 calendar, content, docs, ML stack, testing, ports,
 plus `*-client` crates) and **Tier 2 — company-modeling layer**
-(`crates/modules/`, 16 crates: people, accounts, commerce,
+(`crates/modules/`, 18 crates: people, accounts, commerce,
 inventory, shipping, ledger, products, messages, catalog, assets,
 clients, ML plugins). A non-company tenant deploys Tier 1 alone.
 **Orchestrators** (`crates/orchestrators/`: `boss-rebuild`,
@@ -9843,6 +9868,24 @@ one record every path writes, the arrival run, an event rerun, a person,
 the independent prover and the owed-proof payment alike. `boss prove`
 stays the one judge.
 
+**A nonauthor proves a landed car's event from a run of its own, and on
+such a car nobody else's hand proof is recorded.** Design `4943a537`,
+Q1 to Q3 as proposed by David on 2026-11-30, met six landed cars whose
+claim needs a fixture, a browser or an isolated API: `proven` is the probe
+shed's to claim, so no run could be opened on it. Decided: a separate
+`car-qualification` packet, opened by `boss dispatch <car> --qualify`, with
+one reviewer-profile step and a worker bound at the converged commit. On a
+merged car that carries a `proof_event` and no registered probe, `boss
+prove` records a proof only from such a run, by an agent the registry does
+not tie to the builder, with the run, the commit and the installed build
+readings in the proof. A worker at the converged commit meets "installed"
+for what the code does, when an installed reading names the same commit;
+a claim that asks for the installed binary itself to be executed is
+not-yet there and belongs to the registered receipt of design `236d6dde`.
+The unattended probe door, the equipment rule on `proven` and the held
+ship-a-change row are unchanged, and a car with a registered probe is
+untouched.
+
 **An attended browser observation is evidence, and it qualifies a claim
 only through an independent typed judgment, never as a `boss prove`
 receipt.** Design `ec6fc29a`, its one question accepted on 2026-10-15,
@@ -9914,12 +9957,30 @@ decided as proposed on 2026-10-22, found `/work` under its 18 GB floor at
 the 64Gi ceiling of the expansion door (9687bcaf), with 555 live worktrees,
 220 of them harness locks left by builder runs. Decided, both in order:
 the ceiling rises to **128Gi** (the 64Gi bound encoded an estate that
-could not place larger replicas; the plan verb admits 65..128Gi on main);
+could not place larger replicas; David's grant on 2026-12-01, below,
+replaced it);
 locked worktrees are bounded at **40 per actor**, the oldest closed-run lock
 released first; and a detached head no ref holds is reclaimed after **7
 days**, its commits first saved under `refs/reclaimed/` so removing a
 checkout never loses work. Measured by `/work` free space staying above
 18 GB on each reclaim receipt for seven days.
+
+**The dev-work ceiling is 300Gi, in one place, and the 2x bound stays.**
+David granted `/work` 300 GB on 2026-12-01 (backlog `b4594ba1`, part of
+`6f9d80e6`). The ceiling stood in six places at 128Gi. It is one constant
+now, `CEILING_GIB` in `infra/forge/dev-work-evidence.py`, read by the
+planner, its argument check, the converge's renderer and the packet
+decoder; the two verb rows' patterns cannot read it, and a test holds
+them equal. Each operation still grows at most 2x, so 128Gi reaches 300Gi
+in two signed runs, 256Gi and then 300Gi. The converge renders the live
+claim with the same ceiling, so a tree from before this change refuses
+every converge of a claim above 128Gi: the change converges before the
+first patch, and is not reverted after it. The plan prints, unsigned,
+what each replica's disk holds once the growth is written against
+Longhorn's floor, because admission judges the moment and reserves no
+bytes; the line refuses nothing. Design `0a647b93` Q2, decided the same
+day, replaces the typed ceilings and the 2x bound with a published row;
+backlog `d92ff903` builds it.
 
 **A volume claim is retired by a passkey-approved verb, never by hand.**
 Design `b4b1c99d`, filed with no open questions; David decided it on

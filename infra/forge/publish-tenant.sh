@@ -226,9 +226,8 @@ TAKEN=$(cut -f2 <<< "$TAKEN_PAIRS" | sed '/^$/d' | sort -u | paste -sd, -)
 # identity; its header says what it normalises and why.
 #
 # WHAT THE EXPORT READ (F3). The export's report names one line per file
-# it read; a tenant file in none of them (seeds/departments.toml: the
-# export has no departments read) has no live side here at all, and the
-# report says NOT READ rather than comparing the tree with itself.
+# it read. The report marks a tenant file absent from those lines as
+# NOT READ.
 live_read() {
     local dir="$1" name out rc=0
     name=$(basename "$dir")
@@ -279,8 +278,8 @@ render() {
     echo "== the live registries against the tree, row by row (boss tenant export through the door) =="
     live_read "$WORK/live"
     # A take of a registry the export does not read would overwrite live
-    # rows this plan neither shows nor guards (F3: departments, the
-    # 2026-09-25 hand publish). Refused until the export reads it.
+    # rows this plan cannot show or guard (F3). Refused until the export
+    # reads the registry.
     while IFS=$'\t' read -r reg f; do
         [ -n "$f" ] || continue
         case ",$READ," in

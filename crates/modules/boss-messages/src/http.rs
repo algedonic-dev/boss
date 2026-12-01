@@ -15,7 +15,7 @@ use boss_core::publisher::DomainPublisher;
 use boss_policy::{AccessTier, User};
 use boss_policy_client::CurrentUser;
 
-use crate::port::{MessageError, MessageRepository};
+use crate::port::{MessageError, MessageRepository, SendOutcome};
 use crate::types::{EntityRef, Message, MessageKind};
 
 /// Gate used by the scoped message endpoints: **operator-tier callers**
@@ -97,10 +97,11 @@ async fn batch_messages<R: MessageRepository + 'static>(
     let stamp = event_stamp(&state).await;
     let mut inserted = 0usize;
     for msg in &body {
-        if let Err(e) = state.messages.send(msg, &stamp).await {
-            return send_refused(e);
+        match state.messages.send(msg, &stamp).await {
+            Ok(SendOutcome::Inserted) => inserted += 1,
+            Ok(SendOutcome::AlreadyHeld) => {}
+            Err(e) => return send_refused(e),
         }
-        inserted += 1;
     }
     (
         StatusCode::OK,
@@ -190,7 +191,7 @@ async fn inbox<R: MessageRepository + 'static>(
     Query(params): Query<InboxParams>,
 ) -> Response {
     // Security gate: a real session may only read its own inbox;
-    // operators or trusted internal callers may read any.
+    // operator-tier callers may read any.
     if !is_trusted(&user) && user.id != employee_id {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -278,8 +279,8 @@ struct ExpiredResponse {
 /// Deliberately NOT gated on the caller matching a recipient: this
 /// expires across every recipient of a finished thing, which is the
 /// point — the dispatcher calls it once per closed job rather than
-/// once per person. `is_trusted` still keeps it to operator-tier and
-/// loopback callers.
+/// once per person. `is_trusted` still keeps it to operator-tier
+/// callers.
 async fn expire_signals<R: MessageRepository + 'static>(
     State(state): State<Arc<MessageApiState<R>>>,
     CurrentUser(user): CurrentUser,
@@ -396,7 +397,11 @@ async fn thread<R: MessageRepository + 'static>(
     if let Err(refused) = owner_or_trusted(&state, &user, &id, sender_or_recipient).await {
         return refused;
     }
-    match state.messages.thread(&id).await {
+    // The gate above is on the root alone, and a reply can pass between
+    // two other people: the read is narrowed to the messages this caller
+    // sent or received. A trusted caller reads the whole thread.
+    let party = (!is_trusted(&user)).then_some(user.id.as_str());
+    match state.messages.thread(&id, party).await {
         Ok(msgs) => Json(msgs).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
@@ -463,7 +468,8 @@ struct ComposeRequest {
     /// (JetStream at-least-once) collapses on the messages `ON CONFLICT
     /// (id) DO NOTHING` insert instead of minting a duplicate inbox row.
     /// Absent for direct/human callers → a random `msg-{uuid}` (never
-    /// time-based, so same-instant sends don't collide).
+    /// time-based, so same-instant sends don't collide). Only a trusted
+    /// caller may supply one (backlog 0d4851d1).
     #[serde(default)]
     id: Option<String>,
     sender_id: String,
@@ -519,14 +525,42 @@ async fn send_message<R: MessageRepository + 'static>(
     Json(body): Json<ComposeRequest>,
 ) -> Response {
     // Security gate: a real session may only send as itself;
-    // operators or trusted internal callers may spoof any sender
-    // (e.g., system-authored escalation signals).
+    // operator-tier callers may spoof any sender (e.g.,
+    // system-authored escalation signals).
     if !is_trusted(&user) && user.id != body.sender_id {
         return (
             StatusCode::FORBIDDEN,
             "sender_id does not match authenticated user",
         )
             .into_response();
+    }
+    // Only a trusted caller chooses a message's id (backlog 0d4851d1,
+    // 2026-12-01). An id anyone may choose tells its sender whether it
+    // is held, and the machine's are predictable: a session could take
+    // `notify:{step}:{recipient}` first and the notice would collapse
+    // into it. Refused before any read, so the answer is the same
+    // whether the id is held or free.
+    if !is_trusted(&user) && body.id.is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            "id may be supplied only by an operator-tier caller",
+        )
+            .into_response();
+    }
+    // A reply joins its parent's thread, so an untrusted sender must be
+    // party to that parent (0d4851d1). One answer for a foreign parent
+    // and a missing one, as at every door that acts on one message.
+    if let Some(parent) = body.reply_to.as_deref()
+        && let Err(refused) = owner_or_trusted(&state, &user, parent, sender_or_recipient).await
+    {
+        return match refused.status() {
+            StatusCode::FORBIDDEN => (
+                StatusCode::FORBIDDEN,
+                "reply_to names no message you sent or received",
+            )
+                .into_response(),
+            _ => refused,
+        };
     }
     // Class-registry gate: a *present* kind must be a registered Class
     // under (subject_kind='message'). An absent kind defaults to
@@ -559,11 +593,19 @@ async fn send_message<R: MessageRepository + 'static>(
     // this event alone) inside the domain transaction.
     let stamp = event_stamp(&state).await;
     match state.messages.send(&msg, &stamp).await {
-        Ok(()) => (
-            StatusCode::CREATED,
-            Json(serde_json::json!({"ok": true, "id": msg.id})),
-        )
-            .into_response(),
+        Ok(outcome) => {
+            // 201 says a message was created; an id already held created
+            // none (0d4851d1). That is a 200, not a 409: a redelivered
+            // notice must settle, and its senders read any 2xx as sent.
+            let inserted = outcome == SendOutcome::Inserted;
+            let status = if inserted {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            let said = serde_json::json!({"ok": true, "id": msg.id, "inserted": inserted});
+            (status, Json(said)).into_response()
+        }
         Err(e) => send_refused(e),
     }
 }
@@ -1274,6 +1316,230 @@ mod tests {
             let got = call(test_app(), method, uri, &caller(FOREIGN, AccessTier::User)).await;
             assert_eq!(got, StatusCode::FORBIDDEN, "{method} {uri}");
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Backlog 0d4851d1: the thread door gated on the root alone and
+    // returned every reply; send never asked whose message a reply_to
+    // named, and took a message id from anyone.
+    // -----------------------------------------------------------------
+
+    /// The root, and a reply to it that went from its sender to a third
+    /// person.
+    fn app_with_an_aside() -> (Router, Arc<InMemoryMessages>) {
+        let aside = Message {
+            reply_to: Some("msg-001".into()),
+            ..test_message("msg-aside", "emp-003", false)
+        };
+        let repo = Arc::new(InMemoryMessages::new(vec![
+            test_message("msg-001", "emp-001", false),
+            aside,
+        ]));
+        let app = router(MessageApiState {
+            messages: repo.clone(),
+            publisher: None,
+            clock: Arc::new(boss_clock_client::WallClockClient),
+            classes_client: None,
+        });
+        (app, repo)
+    }
+
+    /// POST `body` to the send door as `user`: the status and the text.
+    async fn send_as(app: &Router, user: &str, body: &serde_json::Value) -> (StatusCode, String) {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/messages/send")
+                    .header("content-type", "application/json")
+                    .header("x-boss-user", user)
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let text = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&text).into_owned())
+    }
+
+    /// The thread door answers the messages the caller sent or received;
+    /// a trusted caller reads the whole thread.
+    #[tokio::test]
+    async fn a_thread_shows_a_caller_only_the_messages_it_sent_or_received() {
+        for (who, tier, want) in [
+            ("emp-001", AccessTier::User, vec!["msg-001"]),
+            ("sender-001", AccessTier::User, vec!["msg-001", "msg-aside"]),
+            (
+                "automation:test",
+                AccessTier::Operator,
+                vec!["msg-001", "msg-aside"],
+            ),
+        ] {
+            let (app, _) = app_with_an_aside();
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/messages/msg-001/thread")
+                        .header("x-boss-user", caller(who, tier))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{who}");
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let mut got: Vec<String> = serde_json::from_slice::<Vec<Message>>(&body)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.id)
+                .collect();
+            got.sort();
+            assert_eq!(got, want, "{who}");
+        }
+        // The third person holds the reply, not the thread it answers.
+        let (app, _) = app_with_an_aside();
+        let third = caller("emp-003", AccessTier::User);
+        let got = call(app, "GET", "/api/messages/msg-001/thread", &third).await;
+        assert_eq!(got, StatusCode::FORBIDDEN);
+    }
+
+    /// A reply goes onto a message its sender sent or received. A foreign
+    /// one and a missing one get ONE answer, so the refusal tells no one
+    /// which ids exist; a trusted caller is not asked.
+    #[tokio::test]
+    async fn a_reply_is_refused_onto_a_message_its_sender_is_not_party_to() {
+        let reply = |from: &str, to: &str, parent: &str| {
+            serde_json::json!({
+                "sender_id": from, "recipient_id": to,
+                "subject": "re", "body": "b", "reply_to": parent,
+            })
+        };
+        let mut refusals = std::collections::BTreeSet::new();
+        for parent in ["msg-001", "msg-nobody", "", "msg-001\u{0}"] {
+            let (app, repo) = app_with_an_aside();
+            let body = reply(FOREIGN, "emp-001", parent);
+            let (status, text) = send_as(&app, &caller(FOREIGN, AccessTier::User), &body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{parent:?}");
+            assert!(text.contains("reply_to"), "{parent:?}: {text}");
+            assert!(repo.recorded_events().is_empty(), "{parent:?}");
+            refusals.insert(text);
+        }
+        assert_eq!(refusals.len(), 1, "one answer: {refusals:?}");
+
+        // Party to the reply is not party to the message it answers.
+        let (app, _) = app_with_an_aside();
+        let third = caller("emp-003", AccessTier::User);
+        let (status, _) = send_as(&app, &third, &reply("emp-003", "emp-001", "msg-001")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        for (who, to, parent) in [
+            ("emp-001", "sender-001", "msg-001"),
+            ("sender-001", "emp-001", "msg-001"),
+            ("emp-003", "sender-001", "msg-aside"),
+        ] {
+            let user = caller(who, AccessTier::User);
+            let (status, text) = send_as(&app, &user, &reply(who, to, parent)).await;
+            assert_eq!(status, StatusCode::CREATED, "{who} onto {parent}: {text}");
+        }
+        let machine = caller("automation:test", AccessTier::Operator);
+        let (status, _) = send_as(&app, &machine, &reply("emp-9", "emp-001", "msg-001")).await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+
+    /// Only a trusted caller chooses a message's id. Anyone else naming
+    /// one is refused the same whether it is held or free, and the id the
+    /// dispatcher will use stays free for its notice. An absent or null
+    /// id is minted, as ever.
+    #[tokio::test]
+    async fn only_a_trusted_caller_chooses_a_message_id() {
+        let notice = "notify:step-1:emp-001";
+        let body = |from: &str, id: serde_json::Value| {
+            serde_json::json!({
+                "id": id, "sender_id": from, "recipient_id": "emp-001",
+                "subject": "s", "body": "b",
+            })
+        };
+        let (app, repo) = app_with_an_aside();
+        let user = caller(FOREIGN, AccessTier::User);
+        let mut refusals = std::collections::BTreeSet::new();
+        for id in ["msg-001", notice, ""] {
+            let (status, text) = send_as(&app, &user, &body(FOREIGN, id.into())).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{id:?}: {text}");
+            refusals.insert(text);
+        }
+        assert_eq!(refusals.len(), 1, "one answer: {refusals:?}");
+        assert!(repo.recorded_events().is_empty());
+
+        let machine = caller("rule:notify-on-step-ready", AccessTier::Operator);
+        let sent = body("automation:dispatcher", notice.into());
+        assert_eq!(send_as(&app, &machine, &sent).await.0, StatusCode::CREATED);
+        let held = repo.message_by_id(notice).await.unwrap().expect("held");
+        assert_eq!(held.sender_id, "automation:dispatcher");
+
+        let minted = body(FOREIGN, serde_json::Value::Null);
+        assert_eq!(send_as(&app, &user, &minted).await.0, StatusCode::CREATED);
+    }
+
+    /// A send on an id already held answers 200 and says it inserted
+    /// nothing — it answered the 201 a new message gets. Still a 2xx: a
+    /// redelivered notice must settle, and every sender reads any 2xx as
+    /// sent.
+    #[tokio::test]
+    async fn a_send_on_a_held_id_is_not_answered_created() {
+        let (app, repo) = app_with_an_aside();
+        let machine = caller("rule:notify-on-step-ready", AccessTier::Operator);
+        let body = serde_json::json!({
+            "id": "notify:step-1:emp-001", "sender_id": "automation:dispatcher",
+            "recipient_id": "emp-001", "subject": "s", "body": "b",
+        });
+        for (status, inserted) in [
+            (StatusCode::CREATED, true),
+            (StatusCode::OK, false),
+            (StatusCode::OK, false),
+        ] {
+            let (got, text) = send_as(&app, &machine, &body).await;
+            assert_eq!(got, status, "{text}");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+                serde_json::json!({
+                    "ok": true, "id": "notify:step-1:emp-001", "inserted": inserted,
+                }),
+            );
+        }
+        assert_eq!(repo.recorded_events().len(), 1);
+    }
+
+    /// A batch counts the rows it inserted, not the ones it was handed.
+    #[tokio::test]
+    async fn a_batch_counts_the_messages_it_inserted() {
+        let machine = caller("automation:test", AccessTier::Operator);
+        let batch = vec![
+            test_message("msg-001", "emp-001", false),
+            test_message("msg-new", "emp-001", false),
+        ];
+        let resp = test_app()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/messages/batch")
+                    .header("content-type", "application/json")
+                    .header("x-boss-user", machine)
+                    .body(Body::from(serde_json::to_string(&batch).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let said: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(said["inserted"], 1);
     }
 
     /// The batch door writes messages as anybody to anybody — a bulk

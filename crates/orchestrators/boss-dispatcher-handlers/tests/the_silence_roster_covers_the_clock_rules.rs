@@ -36,7 +36,7 @@
 
 use std::collections::BTreeSet;
 
-use boss_dispatcher::rules::registry::{RawRegistry, parse_raw_path};
+use boss_dispatcher::rules::registry::{RawRegistry, authored_why, parse_raw_path};
 use boss_dispatcher_handlers::handlers::cadence_roster::{
     ClockCadence, Guard, NotACadence, clock_cadences, unreadable_guard_repair,
 };
@@ -53,6 +53,21 @@ fn shipped_raw() -> RawRegistry {
 
 /// The sweep whose roster this is.
 const SWEEP_RULE: &str = "cadence-silence-sweep-daily";
+
+#[test]
+fn the_silent_factory_rule_explains_the_recovery_window() {
+    let explanations = authored_why(&dispatcher_rules_dir()).unwrap();
+    let why = &explanations["a-silent-factory-holding-claimed-work-is-alarmed"];
+    let normalized = why.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        !normalized.contains("next write on the session withdraws"),
+        "a recovered alarm is still open for its relapse window: {why}"
+    );
+    assert!(
+        why.contains("RECOVERED") && why.contains("relapse") && why.contains("expires"),
+        "the explanation names recovery, relapse, and expiry: {why}"
+    );
+}
 
 /// A scheduled rule that spawns no packet, with the reason it is not a
 /// declared cadence. Adding a name here is a decision; the default is
@@ -300,8 +315,9 @@ const SPAWNS_NOTHING_ON_PURPOSE: &[(&str, &str)] = &[
         "a-silent-factory-holding-claimed-work-is-alarmed",
         "runs `jobs.silent_session_watch`, which files one urgent backlog-item alarm per agent \
          that holds claimed work while its open work-session has had no write of its own for \
-         its bound (backlog 628dc540), and withdraws it when the session is written again. On \
-         a tick with every busy factory writing it produces NOTHING, and that zero is the \
+         its bound (backlog 628dc540). A new session write records recovery, and the watch \
+         holds an eligible alarm open until its relapse window expires. On a tick with every \
+         busy factory writing it produces NOTHING, and that zero is the \
          healthy reading; what it files is an alarm keyed by actor, not a packet of a kind a \
          sweep could count. It is itself the watch on a factory stopped at a model limit, \
          which no event reports.",
@@ -342,6 +358,14 @@ const SPAWNS_NOTHING_ON_PURPOSE: &[(&str, &str)] = &[
          leaves the review, car and gate alone.",
     ),
     (
+        "an-urgent-item-nobody-starts-is-alarmed",
+        "runs `jobs.urgent_pin_watch`, which files one urgent backlog-item alarm for its station \
+         when urgent steps have stood ready on an agent past its bound with no run (backlog \
+         3eb1d84d). An hour with no such pin produces NOTHING, and that zero is the healthy \
+         reading; what it files is an alarm keyed by station, not a packet of a kind a sweep \
+         could count. It leaves the pinned steps alone.",
+    ),
+    (
         "a-factory-idle-past-an-hour-alarms-the-owner",
         "runs `jobs.factory_idle_watch`, which files one urgent backlog-item alarm per idle \
          episode when no car gate has launched for its bound while declared ready work waits, \
@@ -360,6 +384,13 @@ const SPAWNS_NOTHING_ON_PURPOSE: &[(&str, &str)] = &[
          `publish-to-github-daily` already declares as a cadence on the same mirror, so the \
          sweep already counts them there; a second declaration of that identity would be \
          the same cadence measured twice.",
+    ),
+    (
+        "a-qualification-ends-when-its-car-leaves-the-set",
+        "runs `jobs.end_qualification_with_its_car` over the open car-qualification packets \
+         (backlog d5676e2d): one nobody holds, whose car left the set, ends `refused`. It opens \
+         no packet, and an hour with none to end writes NOTHING, which is the healthy reading; \
+         a car that does not read is an error on the dispatcher's firing record.",
     ),
     (
         "an-earlier-retro-is-superseded-by-the-next-daily",

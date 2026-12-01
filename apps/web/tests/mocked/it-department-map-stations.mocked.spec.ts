@@ -17,7 +17,7 @@ import { expect, test, type Page, type Route } from './_test';
 import { RETIRED_ROUTES } from './_routes';
 import { YARD_REGIONS, YARD_STATUS, installSmokeMocks, signInWithPolicy } from './_smokeMocks';
 import { notFoundBack } from '../../src/router';
-import { HELD_CARS_HREF } from '../../src/it/yard/human-needs';
+import { HELD_CARS_HREF, needHref } from '../../src/it/yard/human-needs';
 
 const json = (r: Route, b: unknown, status = 200): Promise<void> =>
   r.fulfill({ status, contentType: 'application/json', body: JSON.stringify(b) });
@@ -262,6 +262,29 @@ test.describe('the boards that hold the release and cancel controls', () => {
     await expect(status.locator('.ys-section')).toHaveText(['STRANDED GREENS', 'HELD GREENS']);
     await expect(status).toContainText('fix/green-with-no-car');
     await expect(status).toContainText('waiting on the migration');
+  });
+
+  test('a held-car deep link focuses the exact row when the yard read arrives', async ({ page }) => {
+    await mocks(page);
+    const car = { ...STATUS.held_cars[0], id: 'car-10', title: 'Review the worker receipt', branch: 'fix/review-worker-receipt' };
+    let releaseYardRead!: () => void;
+    const read = new Promise<void>((resolve) => { releaseYardRead = resolve; });
+    await page.route(YARD_STATUS, async (r) => {
+      await read;
+      await json(r, { ...STATUS, held_cars: [...STATUS.held_cars, car] });
+    });
+    await page.goto(needHref(car, { id: 'review', act: 'release' }));
+    const status = board(page, 'yard-status');
+    try {
+      await expect(status.getByText('Reading the yard status…')).toBeVisible();
+    } finally {
+      releaseYardRead();
+    }
+    const row = status.getByRole('row').filter({ hasText: car.title });
+    await expect(row).toContainText(car.branch);
+    await expect(row).toBeFocused();
+    await expect(row).toBeInViewport();
+    await expect(status.getByRole('row').filter({ hasText: 'fix/held-for-reds' })).not.toBeFocused();
   });
 
   for (const station of ['gates', 'shed', 'arrivals', 'receiving', 'marshalling', 'shop-floor', 'sensors']) {

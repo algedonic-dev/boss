@@ -153,6 +153,12 @@ boss-break-glass-credentials.yaml pipeline
 cloudflared.yaml pipeline
 cloudflared-config.yaml pipeline
 
+# The public site's intake: its address and its fence on prod's gateway
+# pod (front door row A2, backlog 53486ae9). PIPELINE because the public
+# site is prod's alone (`site` in instances.toml): the playground has no
+# site pod to admit, and no intake for one to reach.
+boss-site-intake.yaml pipeline
+
 # Instance-shaped, held in prod for a reason each:
 #
 # boss-estate-observe: observes the ESTATE — every node, every

@@ -33,12 +33,16 @@ Three verbs make the contract usable:
   dispatcher's own `[[rule]]` parser + publish gate for `rules.toml` — and reports one
   line per file: **OK** / **MISSING** (a required file) / **INVALID**
   (with the loader's own error, never rephrased) / **UNKNOWN** (a file
-  the contract does not name). Exit 0 when nothing is MISSING or
-  INVALID; UNKNOWN is reported, not refused.
+  at the root the contract does not name). Exit 0 when nothing is MISSING
+  or INVALID; UNKNOWN is reported, not refused. A file under `seeds/` the
+  contract does not name is INVALID: the deployment stages every seed
+  file and publishes only the named ones, so until backlog `15d97715`
+  (2026-11-30) an unnamed one passed the check and its rows went nowhere.
 - `boss tenant publish <dir> [--gateway <url>] [--dry-run] [--take <registry>[,<registry>]]` publishes
   a directory into a running deployment through the **same shared
   doors the tenant engines' prepare compose** (backlog `ee7b62bb`):
-  classes → the chart of accounts → locations → business calendars →
+  classes → departments → stations → the chart of accounts → locations →
+  business calendars →
   the company Subject → policy grants → people (two passes) → agents →
   Workflows, after a barrier on the people projection → credentials →
   sensors → the
@@ -124,11 +128,12 @@ stating plainly:
 <!-- contract-table:begin -->
 | file | required | read by | shape | `init` writes it |
 |---|---|---|---|---|
-| `tenant.toml` or `seeds/tenant.toml` | yes | boss-gateway `/api/tenant/manifest` (+ inlined into index.html) via `boss_core::tenant_manifest::TenantToml`, path `BOSS_TENANT_MANIFEST_TOML`; boss-sim `TenantConfig` reads the same file with sim-only sections (`seed`, `start_date`, `[job_rates]`) for a tenant that has an engine | `[meta] tenant_id` (required by check: it is every workflow's `owning_team`), `display_name` (the tab title and wordmark), `edit_level` (how far into the tree this tenant's IT department may edit: a tier NAME from infra/platform/tiers.toml, judged by rank — `data` is data-only, `tenants` adds the tenant's crate and site, `modules` the company layer, `core` everything; read by `boss dispatch` for a packet declaring `metadata.paths` and by the gate for a car's diff, both through the jobs API's `/api/tenant/edit-level`; absent is NO level, nothing enforced — `boss tenant init` writes the hosted default `data` explicitly, and a name the map lacks is INVALID; a479faf7, design 01c3cc3f); `[modules] <module> = bool` — a module is ON only when listed true, a missing key is off (ce68f137); the SPA reads `commerce`, `equipment`, `exec`, `finance`, `marketing-assets`, `parts`, `qa`, `shipping`, `shop`, `sim`, `support`, `warehouse` — `commerce` (boss-commerce: /finance's AR aging, gross margin, Invoices) and `warehouse` (boss-inventory: its AP aging, PO Approvals) draw those sections, absent otherwise (backlog 801b6a7a, design c2820008 D1); `[labels] <dotted.key> = str`; `[gateway] public_reads = [path, ...]` — the API reads the instance answers WITHOUT a session, from the three the gateway can offer (`/api/workflows`, `/api/jobs/live`, `/api/events/public-tail`); absent is none (design 11e60367). A manifest that EXISTS but does not parse refuses the gateway's boot naming the file and toml's line (backlog 4f1ba1f9); only an absent file is an empty manifest | yes |
+| `tenant.toml` or `seeds/tenant.toml` | yes | boss-gateway `/api/tenant/manifest` (+ inlined into index.html) via `boss_core::tenant_manifest::TenantToml`, path `BOSS_TENANT_MANIFEST_TOML`; boss-sim `TenantConfig` reads the same file with sim-only sections (`seed`, `start_date`, `[job_rates]`) for a tenant that has an engine | `[meta] tenant_id` (required by check: it is every workflow's `owning_team`), `display_name` (the tab title and wordmark), `edit_level` (how far into the tree this tenant's IT department may edit: a tier NAME from infra/platform/tiers.toml, judged by rank — `data` is data-only, `tenants` adds the tenant's crate and site, `modules` the company layer, `core` everything; read by `boss dispatch` for a packet declaring `metadata.paths` and by the gate for a car's diff, both through the jobs API's `/api/tenant/edit-level`; absent is NO level, nothing enforced — `boss tenant init` writes the hosted default `data` explicitly, and a name the map lacks is INVALID; a479faf7, design 01c3cc3f); `[modules] <module> = bool` — a module is ON only when listed true, a missing key is off (ce68f137); the SPA reads `commerce`, `equipment`, `exec`, `finance`, `marketing-assets`, `parts`, `qa`, `shipping`, `shop`, `sim`, `support`, `warehouse` — `commerce` (boss-commerce: /finance's AR aging, gross margin, Invoices) and `warehouse` (boss-inventory: its AP aging, PO Approvals) draw those sections, absent otherwise (backlog 801b6a7a, design c2820008 D1); `[labels] <dotted.key> = str`; `[gateway] public_reads = [path, ...]` — the API reads the instance answers WITHOUT a session, from the three the gateway can offer (`/api/workflows`, `/api/jobs/live`, `/api/events/public-tail`); absent is none (design 11e60367). The stranger is signed `public:visitor`, role `public-window`, which core grants nothing: grant it Read on `workflow` for the first and on `job` for the second in seeds/policy_rules.toml, or that path answers 403 (design d9dd9123). A manifest that EXISTS but does not parse refuses the gateway's boot naming the file and toml's line (backlog 4f1ba1f9); only an absent file is an empty manifest | yes |
 | `seeds/workflows.toml` | yes | boss-jobs `seed_loader::load_workflows_with_owning_team` + the viability lint (the tenant prepare publishes each row); infra/lint/the-live-protocols-are-the-authored-protocols.sh; infra/gcp/publish-workflow.sh | `[[workflow]]` rows (kind, label, category, subject_kinds, description, metadata) each with flat `[[workflow.step]]` rows whose `ready_when` predicates imply the DAG; >= 1 trigger and >= 1 terminal per workflow | yes |
 | `seeds/policy_rules.toml` | no | boss-policy-bootstrap / `boss_policy::bootstrap::publish_policy_rules` via `boss_policy_client::seed_loader::load_policy_rules` (the tenant prepare, first boot) | `[[grants]]` rows: `role` or `roles`, `resource` or `resources`, `action` or `actions`, `scope` (all/self/team/territory/none/department:<name>); expanded to one rule per role x resource x action | yes |
 | `seeds/classes.json` or `seeds/classes.toml` | no | POST /api/classes/batch, one boss-classes `http::ClassInput` per row — sent by the tenant prepare (brewery: classes.json) and infra/postgres/reset-to-baseline.sh | JSON array (or TOML `[[class]]` rows) of {subject_kind, code, display_name, parent_code?, member_attribute?, metadata?, sort_order?}; an (invoice, revenue_category) Class names the revenue account its invoice lines post to as `metadata.gl_account` — a code `seeds/chart_of_accounts.toml` declares as revenue, when there is one (boss-ledger `revenue_accounts`, backlog aa860c6d) | yes |
 | `seeds/departments.toml` | no | POST /api/departments/batch (boss-jobs, insert-if-absent by code; one `department.declared` fact per inserted row) — sent by `boss tenant publish` AFTER the classes, because a row's `function` is a Class under (department, function); a held row that differs is kept and named — the instance is the truth; `--take departments` applies the declaration, `retired = true` included, one `department.updated` per changed row. GET /api/departments reads the live rows back: the chrome bar's tabs and the weekly retro rule (backlog 7edf0e97; until 2026-09-25 the roster was the 13 rows a migration seeded into every instance, and nothing could change them. Those 13 are the demo tenant's, declared in its seeds/departments.toml under examples/, so a company's instance evicts them at its first start and keeps only the roster its own file declares — infra/postgres/example-reference-rows.sh) | `[[department]]` rows: code (a lowercase slug — the department's URL root segment, never one of crates/core/boss-jobs/src/department/reserved-root-segments.txt), display_name, function (a Class code under (department, function)), sort_order? (0), retired? (false) — validated by `boss_jobs::department::declare::load_departments_toml`. The ONE list of departments: an employee's and an agent's `department` must name one of these rows (or the platform's `it`), and no `(employee, department)` Class is read any longer (backlog c87e3d6d) | yes |
+| `seeds/stations.toml` | no | POST /api/stations, then POST /api/stations/{name}/publish, per row the instance has never held (boss-jobs, the same door an operator authors at) — sent by `boss tenant publish` parents first, BEFORE the agents and the Workflows, because an agent's seat and a protocol's owner name a station; every row is judged against the live ones before the first write, a held row that differs is kept and named (no door overwrites a station), and a retired one is left retired. An owner or a station audience in seeds/workflows.toml is checked against these rows and the platform's together (backlog 15d97715; until 2026-11-30 a tenant could not declare a station at all) | `[[station]]` rows: name (a slug, never a platform station's), title, kind (`group`), id (stable for good: what `parent` and a workflow's `owner` name), parent (the id of a platform station or of a row here), mode (`standing`), predicate (a table of which packets it holds), discipline?, terminal_window_days?, line?, placement? ({x, y, w, h} on the parent's floor), lens?. NO CAPACITY: `allocation`, `borrow_limit`, `capacity`, `bays`, `feed_limit`, `feeds`, `automaton` and `capability` are refused by name. Validated by `boss_jobs::tenant_stations`, which runs the publish door's `gate_publish` and the platform seed's `validate_station_tree` | yes |
 | `seeds/chart_of_accounts.toml` | no | POST /api/ledger/accounts/batch, one boss-ledger `chart::AccountInput` per row (insert-if-absent by code) — sent by `boss tenant publish` AFTER the classes; a code the starter chart (40-ledger.sql, the OSS default) already holds is the SAME account, kept under its registered name, and the publish line names the field the declaration differs on — adopt the code or choose another (backlog 41af5195; design 18cf4272) | `[[account]]` rows: code, name, kind (asset|liability|equity|revenue|expense), normal_balance (debit|credit), parent? (a code declared earlier in the file) — the `gl_accounts` table's authorable columns; validated by `boss_ledger::chart::validate` | yes |
 | `seeds/tax.toml` | no | POST /api/ledger/tax/batch, one boss-ledger `tax_registry::TaxSeed` (insert-if-absent by kind and by state; a held row that differs is named) — sent by `boss tenant publish` AFTER the chart, because a kind names accounts of it; the accrual door (POST /api/ledger/tax-accruals) resolves a filing's accounts and amount derivation from the kinds it lands (backlog 7f163e58: until 2026-09-18 these rows were migration-seeded with the demo tenant's regime, pinning five of its accounts on every instance) | `[[tax_kind]]` rows: kind, liability_account, expense_account? (only a kind that accrues against an expense), derive_basis? (the accrual door's amount derivation; none = the caller's amount) — the `tax_kinds` columns; `[[sales_tax_rate]]` rows: state (two letters), jurisdiction (`US-CA`), rate_bps (0..=2000) — the `sales_tax_rate_by_state` columns. Either table may be empty, and an empty file is valid (a tenant with nothing sellable files no sales tax). Validated by `boss_ledger::tax_registry::validate`, and every account a kind names must be a code `seeds/chart_of_accounts.toml` declares (`validate_against_chart`) | yes |
 | `seeds/employees.json` | no | POST /api/people, one `boss_people::Employee` per row; a row already there is kept and the publish line names the declared fields that differ — the instance is the truth; `--take employees` PUTs the declared fields and keeps the rest (design e187198f) — sent by `boss tenant publish` (the brewery engine's prepare reads it at the FIXED path /opt/boss/examples/brewery/seeds/, not from the bundle) | JSON array of Employee rows: id, name, email, role, department, hire_date, location, manager_id, employment_type, status, skills[], certifications[], annual_salary_cents; role/department/location are validated against the registries at write time, not here — role against the (employee, role) Classes, department against the departments registry (seeds/departments.toml; backlog c87e3d6d), location against the locations registry | yes |
@@ -170,6 +175,34 @@ stating plainly:
   read-only mount cannot be created), so both spellings stay.
 - `seeds/classes.json` (brewery) or `seeds/classes.toml` (`[[class]]`
   rows): the same rows, two supported formats, one endpoint.
+
+## The public site — `site/`
+
+A tenant that publishes a website keeps it in `site/`, beside `seeds/`.
+The converge stages every file directly under it into the `boss-site`
+ConfigMap, and the gateway answers them to anyone, with no session. So
+`boss tenant check` judges the directory (design `8b43be21` row A5,
+backlog `1f156f3d`), and a refused file is INVALID like any other:
+
+- a regular file, never a link (the stage copies what a link points at);
+- a name of letters, digits, `.`, `_` and `-`, and no dotfile;
+- a type the gateway names: `html`, `js`, `mjs`, `css`, `json`, `svg`,
+  `png`, `ico`, `woff2`;
+- no draft: no part of the path starts with `_` or carries the word
+  `draft`, `drafts` or `wip`;
+- no source map, as a file or as a `sourceMappingURL` reference;
+- in a text file, no LAN address (a private range, or any address
+  `infra/estate/estate.toml` declares) and no internal host name (one
+  that file declares, or a name under `.svc`, `.local`, `.internal`,
+  `.lan` or `.home.arpa`). Loopback is not refused: it names the
+  reader's own machine.
+
+A finding names the file, the line and the rule, and never the text that
+matched. The converge holds the site, and keeps the one already
+published, when the check refused a `site/` row or gave no verdict; a
+refused seed alone does not hold it. A tenant with no `site/` has no row.
+What the check cannot see is an address spelled in pieces or encoded,
+and text inside an image.
 
 ## What is outside the contract
 
@@ -242,7 +275,7 @@ How it lands.
   shape: `kept: <id> differs on <fields> (the instance is the truth;
   --take <registry> overwrites)`. A registry no door overwrites
   (sensors, credentials, locations, the chart, the ledger's rules, the
-  reactors) says so instead of naming a flag. This line is the decision
+  reactors, the stations) says so instead of naming a flag. This line is the decision
   surface: the operator reads what the repo says differently and
   chooses to take it, to export the instance into the repo, or to leave
   both as they are.
@@ -296,9 +329,16 @@ the verb prints `added` / `changed` / `unchanged` / `skipped` per file
 and never deletes one. A registry that marks ownership is exported for
 the tenant only (Workflows by `owning_team`, dispatcher and posting
 rules by `source`, sensors by `tenant_id`); one that does not (classes,
-locations, the chart, tax, calendars, policy, credentials, projections)
-is exported whole, platform rows included. Two files are not rewritten
-wholesale because the instance does not hold everything they say:
+departments, locations, the chart, tax, calendars, policy, credentials,
+projections) is exported whole, platform rows included. Tenant export
+reads `GET /api/departments/export` with the same operator identity as
+tenant publish and includes retired departments and their sort order.
+A station row marks no owner, so the tenant's stations are the live
+rows of the tree the platform does not ship (backlog `15d97715`); a row
+or a field a tenant may not declare is left out and named in a comment
+in `seeds/stations.toml`.
+Two files are not rewritten wholesale because the instance does not
+hold everything they say:
 `tenant.toml` has only its `display_name` line set (to the company
 Subject's label), and a rule's `why` is kept from the `seeds/rules.toml`
 being overwritten — a rule with none gets a `why` saying so.

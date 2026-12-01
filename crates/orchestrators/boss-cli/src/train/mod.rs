@@ -89,7 +89,9 @@ mod carried_verdict;
 mod cars;
 mod conductor;
 #[cfg(test)]
-pub(crate) use conductor::{qualification_delta, qualification_launch, qualification_regate};
+pub(crate) use conductor::{
+    qualification_delta, qualification_launch, qualification_regate, qualification_relaunch,
+};
 mod consist;
 mod consist_job;
 mod diagnostic_adapter;

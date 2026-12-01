@@ -106,12 +106,24 @@ async fn main() -> Result<()> {
         )))
     });
 
+    // The policy client every gated write asks (backlogs bfc23f84, the
+    // vendor CRM; 134b88e6, the rest).
+    // Same wrapping as accounts, commerce and ledger: on a sim instance a
+    // sim caller is authorized at the boundary; everything else is
+    // enforced per-role (backlog 85e7f10f).
+    let policy = boss_policy_client::SimBypassPolicyClient::from_env(Arc::new(
+        boss_policy_client::ReqwestPolicyClient::new(
+            "inventory",
+            std::env::var("BOSS_POLICY_URL").unwrap_or_else(|_| boss_ports::url("policy")),
+        ),
+    ));
     let state = InventoryApiState {
         inventory,
         publisher,
         clients: Some(clients),
         classes_client,
         clock,
+        policy: policy.clone(),
     };
     // Merge the Vendor CRM sub-router (session 1 of procurement-
     // team-needs). Postgres-only: it reads/writes vendor_contacts,
@@ -127,6 +139,7 @@ async fn main() -> Result<()> {
             pool: pool.clone(),
             publisher: proc_pub,
             clock: proc_clock,
+            policy,
         }))
     };
     let roles = Arc::new(boss_policy_client::role_reader::SnapshotRoleReader::new(
@@ -233,6 +246,7 @@ mod role_inventory_tests {
                 clients: None,
                 classes_client: None,
                 clock: Arc::new(boss_clock_client::WallClockClient),
+                policy: Arc::new(FakePolicyClient::deny_all()),
             }),
             wiring.inventory,
         );

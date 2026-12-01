@@ -79,7 +79,7 @@ const WHY = 'handing over to the day shift';
 const released = (from: ReturnType<typeof step>) =>
   step('ready', null, { ...from.metadata, agent_run: undefined, released: { why: WHY } });
 
-test('an active held step is released from the page, with its reason, and read back', async ({ page }) => {
+test('an operator can explicitly release an agent-held step with a reason', async ({ page }) => {
   // The page is drawn from a snapshot with NO run edge — the dispatcher
   // wrote `agent_run` after it loaded. The release clears it anyway
   // (the review of car 675f1858, #1).
@@ -89,13 +89,18 @@ test('an active held step is released from the page, with its reason, and read b
 
   const surface = page.locator('.step-generic');
   await expect(surface).toBeVisible();
-  await expect(surface.getByText(/changes hands by release, then claim/)).toBeVisible();
+  await expect(surface.getByText('Held by agent-claude')).toBeVisible();
+  await expect(surface.getByRole('button', { name: 'Complete', exact: true })).toHaveCount(0);
+  await expect(surface.getByRole('button', { name: 'Release', exact: true })).toHaveCount(0);
+  const release = surface.getByRole('button', { name: 'Release this step' });
+  await expect(release).not.toBeVisible();
+  await surface.getByText('Operator actions', { exact: true }).click();
   let asked = '';
   page.once('dialog', (d) => {
     asked = d.message();
     void d.accept(WHY);
   });
-  await surface.getByRole('button', { name: 'Release' }).click();
+  await release.click();
 
   // The writes `boss step release` makes: the run edge cleared and the
   // `released` stamp recorded through the merge door (#2), then the
@@ -134,9 +139,11 @@ test('a cancelled reason releases nothing', async ({ page }) => {
 
   const surface = page.locator('.step-generic');
   await expect(surface).toBeVisible();
+  await surface.getByText('Operator actions', { exact: true }).click();
   page.once('dialog', (d) => void d.dismiss());
-  await surface.getByRole('button', { name: 'Release' }).click();
-  await expect(surface.getByRole('button', { name: 'Release' })).toBeEnabled();
+  const release = surface.getByRole('button', { name: 'Release this step' });
+  await release.click();
+  await expect(release).toBeEnabled();
   expect(writes).toEqual([]);
 });
 
@@ -152,14 +159,39 @@ test('a status write refused after the merge shows a partial release, loudly', a
 
   const surface = page.locator('.step-generic');
   await expect(surface).toBeVisible();
+  await surface.getByText('Operator actions', { exact: true }).click();
   page.once('dialog', (d) => void d.accept(WHY));
-  await surface.getByRole('button', { name: 'Release' }).click();
+  await surface.getByRole('button', { name: 'Release this step' }).click();
 
   const alert = surface.getByRole('alert');
   await expect(alert).toContainText('PARTIAL RELEASE');
   await expect(alert).toContainText('refused by the mock');
   await expect(alert).toContainText('reads back active');
   expect(writes.map((w) => w.method)).toEqual(['PATCH', 'PUT']);
+});
+
+test('an active human-held step keeps its usual actions', async ({ page }) => {
+  await mocks(page, step('active', OPERATOR.id, {}));
+  await page.goto(`/ux/jobs/${JOB_ID}`);
+
+  const surface = page.locator('.step-generic');
+  await expect(surface.getByRole('button', { name: 'Release', exact: true })).toBeVisible();
+  await expect(surface.getByRole('button', { name: 'Complete', exact: true })).toBeVisible();
+  await expect(surface.getByText('Operator actions', { exact: true })).toHaveCount(0);
+});
+
+test('an agent-held step with required fields offers no Complete action', async ({ page }) => {
+  const held = {
+    ...step('active', 'agent-claude', {}),
+    fields: [{ name: 'evidence', field_type: 'text', required: true }],
+  };
+  const writes = await mocks(page, held);
+  await page.goto(`/ux/jobs/${JOB_ID}`);
+
+  const surface = page.locator('.step-generic');
+  await expect(surface.locator('.step-ask')).toBeVisible();
+  await expect(surface.getByRole('button', { name: 'Complete', exact: true })).toHaveCount(0);
+  expect(writes).toEqual([]);
 });
 
 test('a step nobody holds offers no release', async ({ page }) => {
@@ -181,6 +213,9 @@ test('a Save sends no status and no holder the operator did not change', async (
   const surface = page.locator('.step-generic');
   await expect(surface).toBeVisible();
   await surface.locator('#due-s1').fill('2026-10-01');
+  // Edited, so the Save has a step PUT to make: untouched notes are not
+  // sent, and a due date alone is the merge door's (backlog 59b3de0b).
+  await surface.locator('#notes-s1').fill('moved to October');
   await surface.getByRole('button', { name: 'Save assignment' }).click();
 
   await expect.poll(() => writes.length).toBe(2);
@@ -190,6 +225,7 @@ test('a Save sends no status and no holder the operator did not change', async (
   expect(put!.body, 'an untouched picker is not a holder change').not.toHaveProperty(
     'assignee_id',
   );
+  expect(put!.body).toEqual({ notes: 'moved to October' });
   const patch = writes.find((w) => w.method === 'PATCH');
   expect(patch?.body).toEqual({ due_on: '2026-10-01' });
 });

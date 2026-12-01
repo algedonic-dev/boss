@@ -139,11 +139,12 @@ pub async fn rebuild(pool: &PgPool) -> Result<RebuildReport, LedgerError> {
 ///
 /// Full TRUNCATE + re-aggregate: cheap (one GROUP BY over the lines, then
 /// a cash-attribution pass) and always correct regardless of which periods
-/// were re-projected, so it runs at the end of every rebuild. The
+/// were re-projected, so it runs at the end of every rebuild, and after
+/// the facts rebuild's wipe, which may leave a locked period's entries. The
 /// cash-attribution pass mirrors the per-entry split the live path applies
 /// in `post_fact_in_tx`, using `trunc()` (truncate toward zero) so it
 /// matches the live path's i128 integer division to the cent.
-async fn rebuild_account_daily(
+pub(crate) async fn rebuild_account_daily(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<(), LedgerError> {
     // No log-complete check (design b046f510): this re-aggregates

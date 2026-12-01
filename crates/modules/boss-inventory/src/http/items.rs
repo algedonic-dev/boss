@@ -9,10 +9,11 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
-use boss_policy_client::CurrentUser;
+use boss_policy_client::{CurrentUser, controls};
 
 use super::InventoryApiState;
 use crate::port::{InventoryError, InventoryRepository};
+use crate::procurement::signer::{Claimed, signed_write};
 
 pub(super) async fn list_items<R: InventoryRepository + 'static>(
     State(state): State<Arc<InventoryApiState<R>>>,
@@ -99,8 +100,13 @@ pub(super) async fn consume_part<R: InventoryRepository + 'static>(
     State(state): State<Arc<InventoryApiState<R>>>,
     Path(part_sku): Path<String>,
     CurrentUser(user): CurrentUser,
-    Json(body): Json<ConsumeRequest>,
+    Claimed(body, claims): Claimed<ConsumeRequest>,
 ) -> Response {
+    let signer =
+        match signed_write(state.policy.as_ref(), &user, controls::UPDATE_PART, &claims).await {
+            Ok(signer) => signer,
+            Err(refused) => return refused,
+        };
     // `now` resolved by the Clock service. Production wires a
     // wall-mode clock; demo wires a sim-mode clock. The handler
     // never inspects the request to learn which.
@@ -122,7 +128,7 @@ pub(super) async fn consume_part<R: InventoryRepository + 'static>(
         .unwrap_or_else(|| format!("{}@{}", part_sku, uuid::Uuid::new_v4()));
     // Outbox phase 2: ITEM_CONSUMED + INVENTORY_TRANSFERRED record
     // inside the repository transaction via the stamp.
-    let stamp = super::event_stamp(&state, &user).await;
+    let stamp = super::event_stamp(&state, signer).await;
     let applied = match state
         .inventory
         .consume_part_at(&part_sku, body.qty, now, &consume_source_id, &stamp)
@@ -337,14 +343,19 @@ async fn send_low_stock_alert(part_sku: &str, body: &str) -> Result<(), String> 
 pub(super) async fn batch_upsert_items<R: InventoryRepository + 'static>(
     State(state): State<Arc<InventoryApiState<R>>>,
     CurrentUser(user): CurrentUser,
-    Json(body): Json<Vec<crate::types::InventoryItem>>,
+    Claimed(body, claims): Claimed<Vec<crate::types::InventoryItem>>,
 ) -> Response {
+    let signer =
+        match signed_write(state.policy.as_ref(), &user, controls::UPDATE_PART, &claims).await {
+            Ok(signer) => signer,
+            Err(refused) => return refused,
+        };
     let mut inserted = 0usize;
     let mut opening_jes = 0usize;
     let batch_now = boss_clock_client::now_from(&state.clock).await;
     // Outbox phase 2: one stamp for the whole batch; ITEM_UPSERTED and
     // the opening-JE event record inside each repository transaction.
-    let stamp = super::event_stamp(&state, &user).await;
+    let stamp = super::event_stamp(&state, signer).await;
     for item in &body {
         // Row-touch column binds the stamp's wall time; the opening-JE
         // happened_on below stays on the authoritative clock's date.
@@ -440,8 +451,13 @@ pub(super) async fn receive_part_handler<R: InventoryRepository + 'static>(
     State(state): State<Arc<InventoryApiState<R>>>,
     Path(part_sku): Path<String>,
     CurrentUser(user): CurrentUser,
-    Json(body): Json<ReceiveRequest>,
+    Claimed(body, claims): Claimed<ReceiveRequest>,
 ) -> Response {
+    let signer =
+        match signed_write(state.policy.as_ref(), &user, controls::UPDATE_PART, &claims).await {
+            Ok(signer) => signer,
+            Err(refused) => return refused,
+        };
     let now = boss_clock_client::now_from(&state.clock).await;
     // Prefer the caller's deterministic idempotency key
     // (`{step_id}:{part_sku}`) so a redelivered step-effect re-resolves
@@ -460,7 +476,7 @@ pub(super) async fn receive_part_handler<R: InventoryRepository + 'static>(
     // Outbox phase 2: ITEM_UPSERTED (post-receive row state) +
     // ITEM_RECEIVED (the exact proof-fact payload) record inside the
     // repository transaction; a redelivered receive records nothing.
-    let stamp = super::event_stamp(&state, &user).await;
+    let stamp = super::event_stamp(&state, signer).await;
     let applied = match state
         .inventory
         .receive_part_at(
@@ -540,8 +556,19 @@ pub(super) struct OverheadAbsorbedRequest {
 pub(super) async fn overhead_absorbed_handler<R: InventoryRepository + 'static>(
     State(state): State<Arc<InventoryApiState<R>>>,
     CurrentUser(user): CurrentUser,
-    Json(body): Json<OverheadAbsorbedRequest>,
+    Claimed(body, claims): Claimed<OverheadAbsorbedRequest>,
 ) -> Response {
+    let signer = match signed_write(
+        state.policy.as_ref(),
+        &user,
+        controls::CREATE_LEDGER,
+        &claims,
+    )
+    .await
+    {
+        Ok(signer) => signer,
+        Err(refused) => return refused,
+    };
     if body.total_cost_cents <= 0 {
         return (
             StatusCode::BAD_REQUEST,
@@ -589,7 +616,7 @@ pub(super) async fn overhead_absorbed_handler<R: InventoryRepository + 'static>(
     // payload field: it is already encoded in `source_id`) and records
     // `inventory.overhead.absorbed` gated on the fact being newly
     // inserted, so an idempotent replay records nothing.
-    let stamp = super::event_stamp(&state, &user).await;
+    let stamp = super::event_stamp(&state, signer).await;
     let canonical_fact_id = match state
         .inventory
         .record_overhead_absorbed(

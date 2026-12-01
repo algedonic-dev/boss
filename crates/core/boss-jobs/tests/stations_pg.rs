@@ -14,6 +14,8 @@
 //!   registered is rejected by the trigger at run time, which is the
 //!   expensive place to find out.
 
+mod unmarked_stations;
+
 use boss_core::actor::ActorId;
 use boss_jobs::agents::AgentsRegistry;
 use boss_jobs::events::{
@@ -24,6 +26,7 @@ use boss_jobs::station_queue::{StationPredicate, StepMatch};
 use boss_jobs::stations::StationError;
 use boss_jobs::{PgStations, StationKind, StationRegistry, StationSpec};
 use boss_testing::TestDb;
+use unmarked_stations::unmarked_stations;
 
 fn author() -> ActorId {
     ActorId::Human("emp-cto".into())
@@ -235,13 +238,7 @@ ready_when="steps.start.done"
 terminal={outcome="done"}
 "#,
     );
-    let stations = scratch.join("stations");
-    boss_testing::create_dir(&stations);
-    let real = std::path::Path::new(boss_jobs::station_seed::platform_stations_path());
-    for file in boss_jobs::seed_loader::bundle_files(real).expect("the real station bundle") {
-        let name = file.file_name().expect("a file name");
-        std::fs::copy(&file, stations.join(name)).expect("copy a real station row");
-    }
+    let stations = unmarked_stations(&scratch);
     let row = |edges: &str| {
         format!(
             "[[station]]\nname='edge-fixture'\nversion=1\nstatus='active'\n\
@@ -295,6 +292,40 @@ terminal={outcome="done"}
         "the refusal names the station and the repeated target: {stderr}"
     );
     assert!(!stderr.contains("connecting to Postgres"), "{stderr}");
+    // A feed is the same kind of name (backlog 277df300): one into a
+    // station that declares no limit refuses the run, naming both, before
+    // any connect; the control, into the gates, goes on to the connect.
+    for (feeds, refused) in [
+        ("converge", true),
+        ("no-such-station", true),
+        ("gates", false),
+    ] {
+        boss_testing::write_file(
+            &stations.join("edge-fixture.toml"),
+            &format!(
+                "[[station]]\nname='edge-fixture'\nversion=1\nstatus='active'\n\
+                 title='Feed fixture'\nkind='group'\nfeeds=['{feeds}']\n\
+                 id='00000000-0000-4000-8000-00000000feed'\n\
+                 parent='4c5ddf6c-b8ed-4776-98d9-2f99553317c5'\nmode='standing'\n\
+                 [station.predicate]\nkind='station-edge-seed-test'\n"
+            ),
+        );
+        let output = run();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{feeds}: {stderr}");
+        assert_eq!(
+            stderr.contains("station feed lint failed before any publish")
+                && stderr.contains("[edge-fixture]")
+                && stderr.contains(&format!("`{feeds}`")),
+            refused,
+            "{feeds}: {stderr}"
+        );
+        assert_eq!(
+            stderr.contains("connecting to Postgres"),
+            !refused,
+            "{feeds}: {stderr}"
+        );
+    }
     // The control: an edge to a declared station passes the lint and the
     // run goes on to the connect, which fails without naming an edge.
     boss_testing::write_file(&stations.join("edge-fixture.toml"), &row("'gates'"));
@@ -304,6 +335,112 @@ terminal={outcome="done"}
     assert!(!stderr.contains("no-such-station"), "{stderr}");
     assert!(!stderr.contains("station edge lint"), "{stderr}");
     assert!(stderr.contains("connecting to Postgres"), "{stderr}");
+}
+
+/// Backlog 11fb5155 (design 5704c7dc D6): the seed holds both bundles, and
+/// refuses the run over a crossing mark naming a kind, a step or a closing
+/// outcome its workflow bundle does not declare, before it opens a
+/// database connection. The stations are the real ones; the control, the
+/// two workflows the dock's marks name, goes on to the connect.
+#[tokio::test]
+async fn the_seed_refuses_a_mark_naming_what_its_workflows_do_not_declare() {
+    let scratch = boss_testing::scratch_dir("station-mark-seed-refusal");
+    let workflow = |kind: &str, step: &str, outcome: &str| {
+        format!(
+            "[[workflow]]\nkind='{kind}'\nlabel='{kind}'\ncategory='test'\n\
+             subject_kinds=['custom']\n\
+             [[workflow.step]]\ntitle='{step}'\nkind='trigger'\nready_when='true'\n\
+             [[workflow.step]]\ntitle='done'\nkind='outcome'\n\
+             ready_when='steps.{step}.done'\nterminal={{outcome='{outcome}'}}\n"
+        )
+    };
+    let car = workflow("ship-a-change", "gate", "merged");
+    let train = workflow("pr-train", "collect", "arrived");
+    let refused = "station crossing-mark lint failed before any publish";
+    for (bundle, says) in [
+        (car.clone(), Some("kind `pr-train`")),
+        (train.clone(), Some("kind `ship-a-change`")),
+        (
+            workflow("ship-a-change", "gated", "merged") + &train,
+            Some("step `gate`"),
+        ),
+        (
+            car.clone() + &workflow("pr-train", "collect", "landed"),
+            Some("outcome `arrived`"),
+        ),
+        (car + &train, None),
+    ] {
+        let file = scratch.join("workflow.toml");
+        boss_testing::write_file(&file, &bundle);
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_boss-platform-workflow-seed"))
+            .env(
+                "BOSS_POSTGRES_URL",
+                "postgres://boss@unreached.invalid/none",
+            )
+            .arg("--seed-path")
+            .arg(&file)
+            .arg("--stations-path")
+            .arg(boss_jobs::station_seed::platform_stations_path())
+            .arg("--pools-path")
+            .arg(boss_jobs::pools::platform_pools_path())
+            .output()
+            .expect("actual seed executable");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{says:?}: {stderr}");
+        match says {
+            Some(says) => assert!(
+                stderr.contains(refused)
+                    && stderr.contains("[loading-dock]")
+                    && stderr.contains(says)
+                    && !stderr.contains("connecting to Postgres"),
+                "{says}: {stderr}"
+            ),
+            None => assert!(
+                !stderr.contains(refused) && stderr.contains("connecting to Postgres"),
+                "{stderr}"
+            ),
+        }
+    }
+}
+
+/// And the same seed refuses a station standing in the one that declares
+/// marks, naming both, where no mark names anything missing.
+#[tokio::test]
+async fn the_seed_refuses_a_station_standing_in_one_with_marks() {
+    let scratch = boss_testing::scratch_dir("station-mark-group-seed-refusal");
+    let stations = scratch.join("stations");
+    boss_testing::create_dir(&stations);
+    let real = std::path::Path::new(boss_jobs::station_seed::platform_stations_path());
+    for file in boss_jobs::seed_loader::bundle_files(real).expect("the real station bundle") {
+        let name = file.file_name().expect("a file name");
+        std::fs::copy(&file, stations.join(name)).expect("copy a real station row");
+    }
+    boss_testing::write_file(
+        &stations.join("mark-fixture.toml"),
+        "[[station]]\nname='mark-fixture'\nversion=1\nstatus='active'\n\
+         title='Mark fixture'\nkind='group'\nid='00000000-0000-4000-8000-0000000f10e5'\n\
+         parent='22b829b6-30d0-42b4-acf4-85617326aa89'\nmode='standing'\n\
+         [station.predicate]\nkind='station-mark-seed-test'\n",
+    );
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_boss-platform-workflow-seed"))
+        .env(
+            "BOSS_POSTGRES_URL",
+            "postgres://boss@unreached.invalid/none",
+        )
+        .arg("--seed-path")
+        .arg(boss_testing::repo_root().join("infra/platform/workflows"))
+        .arg("--stations-path")
+        .arg(&stations)
+        .output()
+        .expect("actual seed executable");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("station crossing-mark lint failed before any publish")
+            && stderr.contains("`mark-fixture` stands in `loading-dock`")
+            && !stderr.contains("connecting to Postgres"),
+        "{stderr}"
+    );
 }
 
 /// Backlog d0cf2cdc: the seed asks the publish door's question of every
@@ -338,13 +475,7 @@ ready_when="steps.start.done"
 terminal={outcome="done"}
 "#,
     );
-    let stations = scratch.join("stations");
-    boss_testing::create_dir(&stations);
-    let real = std::path::Path::new(boss_jobs::station_seed::platform_stations_path());
-    for file in boss_jobs::seed_loader::bundle_files(real).expect("the real station bundle") {
-        let name = file.file_name().expect("a file name");
-        std::fs::copy(&file, stations.join(name)).expect("copy a real station row");
-    }
+    let stations = unmarked_stations(&scratch);
     let row = |automaton: &str| {
         format!(
             "[[station]]\nname='kettle'\nversion=1\nstatus='active'\n\

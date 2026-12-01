@@ -12,6 +12,11 @@ use serde_json::Value;
 pub const RECOVERED_AT: &str = "recovered_at";
 pub const HELD_DAYS: &str = "held_days";
 pub const HOLD_ENDED: &str = "hold_ended";
+pub(crate) const RESUME_RECOVERY_WIRE: &str = "resume_recovery";
+
+/// An explicit request uses a route old servers cannot mistake for an
+/// ordinary named claim, even when they ignore unknown query keys.
+pub const RESUME_RECOVERY_CLAIM_SUFFIX: &str = "claim/resume-recovery";
 
 /// Shared by the client guard and authoritative completion judgment.
 /// Choosing real work is distinct from deciding that a window elapsed.
@@ -32,8 +37,8 @@ pub enum State {
 
 /// Approved recovery work-taking choice (design 11c82c25). Station pulls
 /// and their claim revalidation judge `Ordinary` (car b44c0e94). The
-/// qualified named-claim transaction also takes this type. The HTTP door
-/// remains on the legacy path until separately wired and qualified.
+/// named HTTP door passes a typed choice to the qualified claim
+/// transaction. Omitting intent is an ordinary claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClaimIntent {
@@ -48,7 +53,9 @@ pub fn claim_intent(value: Option<&Value>) -> Result<ClaimIntent, crate::port::J
     match value {
         None => Ok(ClaimIntent::Ordinary),
         Some(Value::String(value)) if value == "ordinary" => Ok(ClaimIntent::Ordinary),
-        Some(Value::String(value)) if value == "resume_recovery" => Ok(ClaimIntent::ResumeRecovery),
+        Some(Value::String(value)) if value == RESUME_RECOVERY_WIRE => {
+            Ok(ClaimIntent::ResumeRecovery)
+        }
         Some(_) => Err(crate::port::JobsError::RecoveryHold(
             "recovery claim intent is unreadable; claim wrote nothing".into(),
         )),

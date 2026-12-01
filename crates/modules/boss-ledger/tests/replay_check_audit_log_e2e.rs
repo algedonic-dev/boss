@@ -162,6 +162,47 @@ async fn deep_check_passes_when_audit_event_carries_publisher_envelope() {
     );
 }
 
+/// Backlog e46bd3e4: the rebuild no longer aborts on a mistyped date, so
+/// this check is what stays red for it. It used to die there instead,
+/// having compared nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn deep_check_is_not_ok_while_an_event_holds_a_value_it_cannot_project() {
+    let db = TestDb::new().await;
+    db.declare_revenue_categories_of("brewery").await;
+    ensure_open_period(&db, 2026, 11).await;
+    for (id, issued_on) in [("inv-BAD", "11/10/2026"), ("inv-OK", "2026-11-10")] {
+        insert_audit_event(
+            &db,
+            "commerce.invoice.created",
+            "2026-11-10T12:00:00Z".parse().unwrap(),
+            "commerce",
+            &serde_json::json!({
+                "id": id,
+                "issued_on": issued_on,
+                "amount_cents": 100000,
+                "account_id": "acct-A",
+                "currency": "USD",
+                "line_items": [
+                    {"description": "Setup", "amount_cents": 100000, "category": "taproom"},
+                ],
+            }),
+        )
+        .await;
+    }
+    rebuild_facts(&db.pool).await.unwrap();
+    rebuild(&db.pool).await.unwrap();
+
+    let report = replay_check_from_audit_log(&db.pool).await.unwrap();
+
+    assert!(!report.is_ok(), "a fact the log owes and cannot give");
+    assert_eq!(report.rebuild_report.events_skipped_bad_value, 1);
+    assert!(
+        report.fact_divergences.is_empty() && report.entry_divergences.is_empty(),
+        "and the comparison still ran over the rest: {report:?}"
+    );
+    assert_eq!(report.facts_in_replay, 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn deep_check_does_not_mutate_live_state() {
     let db = TestDb::new().await;

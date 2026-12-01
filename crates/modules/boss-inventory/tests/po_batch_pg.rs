@@ -37,6 +37,7 @@ fn pg_router(pool: sqlx::PgPool) -> Router {
         clients: None,
         classes_client: None,
         clock: std::sync::Arc::new(boss_clock_client::WallClockClient),
+        policy: Arc::new(boss_policy_client::PermissivePolicyClient),
     };
     router(state)
 }
@@ -80,6 +81,7 @@ async fn batch_create_persists_backdated_pos_in_postgres() {
 
     let resp = TestRequest::post("/api/inventory/orders/batch")
         .json(&body)
+        .as_user("emp-buyer-pin", "platform-admin")
         .send(&app)
         .await;
     resp.assert_status(StatusCode::OK);
@@ -148,6 +150,7 @@ async fn batch_create_is_idempotent() {
 
     TestRequest::post("/api/inventory/orders/batch")
         .json(&body)
+        .as_user("emp-buyer-pin", "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::OK);
@@ -155,6 +158,7 @@ async fn batch_create_is_idempotent() {
     // Re-post the same payload: must not error, must not duplicate lines.
     TestRequest::post("/api/inventory/orders/batch")
         .json(&body)
+        .as_user("emp-buyer-pin", "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::OK);

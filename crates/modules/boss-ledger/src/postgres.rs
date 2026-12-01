@@ -299,11 +299,12 @@ fn period_bounds(kind: &str, posted_on: NaiveDate) -> (NaiveDate, NaiveDate) {
     }
     let starts_on = NaiveDate::from_ymd_opt(posted_on.year(), posted_on.month(), 1)
         .expect("first of month always valid");
+    // December's end is named rather than reached from the next January,
+    // which chrono's last year does not have.
     let ends_on = match posted_on.month() {
-        12 => NaiveDate::from_ymd_opt(posted_on.year() + 1, 1, 1),
-        m => NaiveDate::from_ymd_opt(posted_on.year(), m + 1, 1),
+        12 => NaiveDate::from_ymd_opt(posted_on.year(), 12, 31),
+        m => NaiveDate::from_ymd_opt(posted_on.year(), m + 1, 1).and_then(|next| next.pred_opt()),
     }
-    .and_then(|d| d.pred_opt())
     .expect("last of month always valid");
     (starts_on, ends_on)
 }

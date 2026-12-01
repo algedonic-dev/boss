@@ -8,6 +8,38 @@
 use boss_dispatcher::rules::handler::HandlerError;
 use boss_jobs::channels::{InputChannel, RECORDED_KEY};
 use serde_json::Value;
+use std::time::Duration;
+
+/// How long one call to a BOSS service may take, connect to last byte,
+/// when the call states no bound of its own. reqwest has none by default,
+/// so until backlog 2fee79e8 a service that took the connection and never
+/// answered held the handler, and one of the rules runner's twelve places,
+/// for as long as it chose.
+///
+/// MEASURED 2026-11-30 on `GET /api/sensors/request-latency?slow=true`,
+/// the slowest 32 requests of each of 72 hours: the longest answered call
+/// that states no bound is `PATCH /api/jobs/{id}/metadata` at 36.9 s (this
+/// module's `write_json`, the annotate every judging handler ends with),
+/// then `POST /api/jobs` at 27.5 s; no other passed 17 s. The listings the
+/// series does not time answered in at most 8.2 s the same day. Sixty is
+/// above all of them, and is what the lease sweep and the roster refresh
+/// already state.
+///
+/// `jobs.reconcile-readiness` is the one call that must outlive it (65.4 s
+/// in the same window): it states 120 s on its own request, and a
+/// request's own bound replaces this one. A new long call does the same.
+///
+/// A WRITE THAT REACHES IT IS AN UNKNOWN OUTCOME: the service may still
+/// commit. The helpers below answer it as the transport error any lost
+/// connection is, `HandlerError::Downstream`, so the firing is NAKed and
+/// the handler's own idempotence decides the redelivery; never as
+/// `Permanent`, never as `Ok`.
+pub const API_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a BOSS service may take to accept the connection. A dropped
+/// SYN is sent again after 1, 3 and 7 seconds, so this is three more
+/// chances for a listener whose backlog is full, inside [`API_TIMEOUT`].
+pub const API_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Step-event payload fields the handlers commonly read.
 ///
@@ -227,9 +259,15 @@ pub(crate) fn empty_roster_refusal(
 /// a compile error rather than a leak. It follows no redirect, so a 3xx
 /// from anything it reached comes back to the handler as a response
 /// instead of carrying the token to the host a `Location` names.
+///
+/// Bounded by [`API_TIMEOUT`] and [`API_CONNECT_TIMEOUT`].
 pub fn api_client() -> boss_core::machine_token::Client {
-    boss_core::machine_token::Client::build(reqwest::Client::builder())
-        .expect("reqwest client always builds")
+    boss_core::machine_token::Client::build(
+        reqwest::Client::builder()
+            .connect_timeout(API_CONNECT_TIMEOUT)
+            .timeout(API_TIMEOUT),
+    )
+    .expect("reqwest client always builds")
 }
 
 /// The owner a handler files a packet with: the platform owner as the
@@ -408,7 +446,10 @@ pub(crate) async fn post_json_minted_id(
 /// [`tell_owner`]; the factory-idle watch, whose one open alarm carries
 /// several episodes (`factory_idle_since`, appended by `alarm_item`),
 /// passes its episode stamp, so each new episode tells the owner once
-/// (backlog f53b2df3). The shape is car f94d6d92's factory-idle message.
+/// (backlog f53b2df3); and the silent-session watch, whose one open
+/// alarm takes relapses, passes `alarm_item::message_key`, so each
+/// relapse tells the owner once (backlog 0aadb486). The shape is car
+/// f94d6d92's factory-idle message.
 pub(crate) fn owner_message(
     scope: &str,
     key: &str,
@@ -491,6 +532,56 @@ pub(crate) async fn tell_owner_keyed(
         rule_name,
     )
     .await
+}
+
+/// What failed in one pass over INDEPENDENT subjects (stations, actors,
+/// alarms): each failure is kept, the pass goes on to the next subject,
+/// and the tick ends in all of them, so it is retried (backlog
+/// 7805b035). A watch that returned on its first failed owner message
+/// filed nothing for the subjects behind it, which made an alarm depend
+/// on the messages service.
+#[derive(Default)]
+pub(crate) struct Failures(Vec<(String, HandlerError)>);
+
+/// How many failures [`Failures::into_result`] names. The rest are
+/// counted: every open alarm of a watch can fail at once, and the error
+/// is stored on the event it dead-letters.
+const FAILURES_NAMED: usize = 8;
+
+impl Failures {
+    /// Keep `outcome`'s failure, if it is one, under what it was about.
+    pub(crate) fn note(&mut self, what: impl Into<String>, outcome: Result<(), HandlerError>) {
+        if let Err(error) = outcome {
+            self.0.push((what.into(), error));
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The pass's answer: permanent only when every failure is, because
+    /// one that a retry can cure is owed the retry.
+    pub(crate) fn into_result(self) -> Result<(), HandlerError> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let mut said: Vec<String> = self
+            .0
+            .iter()
+            .take(FAILURES_NAMED)
+            .map(|(what, error)| format!("{what}: {error}"))
+            .collect();
+        if self.0.len() > FAILURES_NAMED {
+            said.push(format!("and {} more", self.0.len() - FAILURES_NAMED));
+        }
+        let said = said.join("; ");
+        Err(if self.0.iter().all(|(_, error)| error.is_permanent()) {
+            HandlerError::Permanent(said)
+        } else {
+            HandlerError::Downstream(said)
+        })
+    }
 }
 
 /// GET a JSON document from a downstream service, stamping the same
@@ -1609,6 +1700,39 @@ mod tests {
     /// The owner's message is a `direct` one, addressed to the owner,
     /// pointing at the alarm, under an id fixed by (scope, alarm,
     /// recipient) so a re-send collapses (backlog 35dabc3d).
+    /// One failure a retry can cure keeps the pass retryable; only a
+    /// pass whose every failure is permanent ends permanently. The error
+    /// names a bounded number of them and counts the rest (7805b035).
+    #[test]
+    fn a_passs_failures_are_all_kept_named_to_a_bound_and_retried_if_any_can_be() {
+        let failed = |errors: Vec<HandlerError>| {
+            let mut failures = Failures::default();
+            failures.note("fine", Ok(()));
+            for (i, error) in errors.into_iter().enumerate() {
+                failures.note(format!("subject {i}"), Err(error));
+            }
+            failures.into_result()
+        };
+        let down = || HandlerError::Downstream("dark".into());
+        let bad = || HandlerError::Permanent("422".into());
+        assert!(failed(vec![]).is_ok());
+        assert!(matches!(
+            failed(vec![bad(), bad()]),
+            Err(HandlerError::Permanent(_))
+        ));
+        let Err(HandlerError::Downstream(said)) = failed(vec![bad(), down()]) else {
+            panic!("a curable failure is retried");
+        };
+        assert!(
+            said.contains("subject 0") && said.contains("subject 1"),
+            "{said}"
+        );
+        let said = failed((0..20).map(|_| down()).collect())
+            .unwrap_err()
+            .to_string();
+        assert!(said.ends_with("and 12 more"), "{said}");
+    }
+
     #[test]
     fn an_alarm_reaches_its_owner_as_a_direct_message_with_a_collapsing_id() {
         let alarm = json!({"title": "SILENT SESSION: agent-claude",
@@ -1644,6 +1768,86 @@ mod tests {
             )["id"],
             m["id"],
             "the id is the episode and the recipient, never the text"
+        );
+    }
+
+    /// Backlog 2fee79e8: a BOSS service that takes the request and never
+    /// answers is abandoned at the bound, and a WRITE abandoned there is
+    /// neither a success nor a refusal: `Downstream` is what the runner
+    /// NAKs. The production client is what is judged. Sent once: a client
+    /// that re-sent a write of unknown outcome would be the second one.
+    #[tokio::test]
+    async fn a_boss_service_that_never_answers_is_abandoned_at_the_bound() {
+        use crate::handlers::listing_stub::{Silent, silent};
+        fn judged<T: std::fmt::Debug>(
+            service: &Silent,
+            (out, waited): (Option<Result<T, HandlerError>>, Duration),
+        ) {
+            assert!(
+                matches!(out, Some(Err(HandlerError::Downstream(_)))),
+                "after {waited:?} on a silent service: {out:?}"
+            );
+            assert!(
+                waited.abs_diff(API_TIMEOUT) < Duration::from_secs(5),
+                "the call is cut at the bound, not at {waited:?}"
+            );
+            assert_eq!(service.asked().len(), 1, "{:?}", service.asked());
+        }
+        let client = api_client();
+        let body = json!({ "k": "v" });
+        let s = silent().await;
+        let url = format!("{}/api/things", s.base);
+        judged(&s, s.waited_out(get_json(&client, &url, "r")).await);
+        let s = silent().await;
+        let url = format!("{}/api/things", s.base);
+        judged(&s, s.waited_out(post_json(&client, &url, &body, "r")).await);
+        let s = silent().await;
+        let url = format!("{}/api/things", s.base);
+        let call = post_json_or_held(&client, &url, &body, "r");
+        judged(&s, s.waited_out(call).await);
+        let s = silent().await;
+        let url = format!("{}/api/things", s.base);
+        let call = post_json_minted_id(&client, &url, &body, "r");
+        judged(&s, s.waited_out(call).await);
+        let s = silent().await;
+        let url = format!("{}/api/things", s.base);
+        let call = write_json(&client, reqwest::Method::PATCH, &url, &body, "r");
+        judged(&s, s.waited_out(call).await);
+    }
+
+    /// The connect bound, on a listener whose backlog is full: the SYN is
+    /// dropped, so nothing is ever accepted. The clock stands still while
+    /// the kernel decides, and the only timer due first is the one judged.
+    #[tokio::test]
+    async fn a_connection_nobody_accepts_is_abandoned_at_the_connect_bound() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Take every place in the backlog, until one connect is left hanging.
+        let mut held = Vec::new();
+        loop {
+            let connect = tokio::net::TcpStream::connect(addr);
+            match tokio::time::timeout(Duration::from_millis(500), connect).await {
+                Ok(stream) => held.push(stream.unwrap()),
+                Err(_) => break,
+            }
+            assert!(held.len() < 64, "the backlog never filled");
+        }
+        let client = api_client();
+        let send = client.get(format!("http://{addr}/api/things")).send();
+        tokio::time::pause();
+        let began = tokio::time::Instant::now();
+        let out = tokio::time::timeout(API_TIMEOUT - Duration::from_secs(1), send).await;
+        let waited = began.elapsed();
+        drop((held, listener));
+        let Ok(Err(e)) = out else {
+            panic!("after {waited:?} on a connection nobody accepts: {out:?}");
+        };
+        assert!(e.is_connect() && e.is_timeout(), "{e:?}");
+        assert!(
+            waited >= API_CONNECT_TIMEOUT && waited < API_CONNECT_TIMEOUT + Duration::from_secs(5),
+            "the connect is abandoned at its bound, not at {waited:?}"
         );
     }
 
@@ -2541,9 +2745,12 @@ mod lane_pin {
         // agents-registry row may review, stamped `Telemetry` like the
         // held-review age watch beside it. Back to thirty when
         // 47c74967 D2 moved the urgent-item watch's rescope ask onto
-        // the item being watched.
+        // the item being watched; thirty-one again since
+        // `jobs.urgent_pin_watch` (backlog 3eb1d84d), urgent work standing
+        // ready on an agent past its bound with no run, stamped
+        // `Telemetry` like the held-review age watch beside it.
         assert_eq!(
-            filings, 30,
+            filings, 31,
             "the number of machine filing sites changed. That is fine — but check the new \
              one stamps a lane, then update this count, which exists so a filing that \
              DISAPPEARS from the scan (a renamed key, a reshaped body) cannot read as \

@@ -16,12 +16,15 @@ use axum::{Json, Router};
 use boss_classes_client::ClassesClient;
 use boss_core::primitives::ClassRef;
 use boss_core::publisher::DomainPublisher;
+use boss_policy_client::{CurrentUser, PolicyClient, controls};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::events::{ACCOUNT_NOTE_DELETED, ACCOUNT_NOTE_POSTED};
+use crate::gate::read_accounts;
+use crate::signer::{Claimed, Claims, signed_write};
 
 /// Payload for `ACCOUNT_NOTE_POSTED`. Pinned by the rebuilder.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,11 +132,8 @@ impl<'q> sqlx::Encode<'q, sqlx::Postgres> for AccountNoteKind {
     }
 }
 
-/// Request body for `POST /api/people/accounts/{id}/notes`.
-///
-/// `actor_id` will eventually come from the session. Until session
-/// auth lands, the frontend passes it explicitly — same pattern as
-/// `AssetEvent.actor_id` and the account team handlers.
+/// Request body for `POST /api/people/accounts/{id}/notes`. The author
+/// is not in it: a note is its signer's (`crate::signer`).
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateAccountNoteRequest {
     /// Caller-supplied id for the event-sourced note. The simulator
@@ -145,19 +145,11 @@ pub struct CreateAccountNoteRequest {
     pub id: Option<String>,
     pub kind: AccountNoteKind,
     pub body: String,
-    pub actor_id: String,
     /// Optional explicit time of the underlying interaction
     /// (defaults to NOW() at the database). Use this when
     /// back-filling a meeting that happened earlier in the day.
     #[serde(default)]
     pub occurred_at: Option<DateTime<Utc>>,
-}
-
-/// Query string for `DELETE /api/people/accounts/{id}/notes/{note_id}`.
-/// Same `actor_id`-via-query pattern as account team unassign.
-#[derive(Debug, Clone, Deserialize)]
-pub struct DeleteNoteQuery {
-    pub actor_id: String,
 }
 
 /// Query string for `GET /api/people/accounts/{id}/notes`.
@@ -187,6 +179,10 @@ pub struct AccountNotesState {
     /// + the in-memory adapter path). The binary always wires `Some`,
     /// so production fails loud.
     pub classes: Option<Arc<dyn ClassesClient>>,
+    /// What every door asks (the reads, backlog cda177ef; the writes,
+    /// 00c4d687). Not optional: a door that runs without a policy client
+    /// answers its caller unasked, which is the defect this field closes.
+    pub policy: Arc<dyn PolicyClient>,
 }
 
 pub fn account_notes_router(
@@ -194,12 +190,14 @@ pub fn account_notes_router(
     publisher: Option<DomainPublisher>,
     clock: std::sync::Arc<dyn boss_clock_client::ClockClient>,
     classes: Option<Arc<dyn ClassesClient>>,
+    policy: Arc<dyn PolicyClient>,
 ) -> Router {
     let state = AccountNotesState {
         pool: Arc::new(pool),
         publisher,
         clock,
         classes,
+        policy,
     };
     Router::new()
         .route(
@@ -285,9 +283,13 @@ where
 
 async fn list_notes(
     State(state): State<AccountNotesState>,
+    CurrentUser(user): CurrentUser,
     Path(account_id): Path<String>,
     Query(q): Query<ListNotesQuery>,
 ) -> Response {
+    if let Err(refused) = read_accounts(state.policy.as_ref(), &user).await {
+        return refused;
+    }
     let limit = q.limit.clamp(1, 200);
     let rows: Result<Vec<AccountNote>, _> = sqlx::query_as(
         "SELECT id, account_id, actor_id, kind, body, occurred_at, \
@@ -310,10 +312,21 @@ async fn list_notes(
 
 async fn create_note(
     State(state): State<AccountNotesState>,
+    CurrentUser(user): CurrentUser,
     Path(account_id): Path<String>,
-    _headers: axum::http::HeaderMap,
-    Json(req): Json<CreateAccountNoteRequest>,
+    Claimed(req, claims): Claimed<CreateAccountNoteRequest>,
 ) -> Response {
+    let signer = match signed_write(
+        state.policy.as_ref(),
+        &user,
+        controls::UPDATE_ACCOUNT,
+        &claims,
+    )
+    .await
+    {
+        Ok(signer) => signer,
+        Err(refused) => return refused,
+    };
     if let Err(resp) = check_note_kind(state.classes.as_ref(), &req.kind).await {
         return resp;
     }
@@ -325,7 +338,7 @@ async fn create_note(
     let evt = AccountNotePostedEvent {
         id: id.clone(),
         account_id,
-        actor_id: req.actor_id,
+        actor_id: signer.to_string(),
         kind: req.kind,
         body: req.body,
         occurred_at: req.occurred_at.unwrap_or(now),
@@ -336,7 +349,7 @@ async fn create_note(
     };
     // Stamp minted before the row write: the row's created_at and
     // the event's timestamp must be ONE instant or replay diverges.
-    let stamp = crate::events::event_stamp(&state.publisher).await;
+    let stamp = crate::events::event_stamp(&state.publisher, &signer).await;
     let inserted = match upsert_note(&mut *tx, &evt, stamp.timestamp).await {
         Ok(n) => n > 0,
         Err(e) => return (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response(),
@@ -366,14 +379,25 @@ async fn create_note(
 
 async fn delete_note(
     State(state): State<AccountNotesState>,
+    CurrentUser(user): CurrentUser,
     Path((_account_id, note_id)): Path<(String, String)>,
-    _headers: axum::http::HeaderMap,
-    Query(query): Query<DeleteNoteQuery>,
+    claims: Claims,
 ) -> Response {
+    let signer = match signed_write(
+        state.policy.as_ref(),
+        &user,
+        controls::UPDATE_ACCOUNT,
+        &claims,
+    )
+    .await
+    {
+        Ok(signer) => signer,
+        Err(refused) => return refused,
+    };
     let now = boss_clock_client::now_from(&state.clock).await;
     let evt = AccountNoteDeletedEvent {
         note_id: note_id.clone(),
-        deleted_by: query.actor_id.clone(),
+        deleted_by: signer.to_string(),
         deleted_at: now,
     };
     let mut tx = match state.pool.begin().await {
@@ -390,7 +414,7 @@ async fn delete_note(
     // OUTBOX (phase 2): the deleted event records with the flip (the
     // NotFound above returns pre-recording; an already-deleted note
     // matches 0 rows and records nothing).
-    let stamp = crate::events::event_stamp(&state.publisher).await;
+    let stamp = crate::events::event_stamp(&state.publisher, &signer).await;
     let event = stamp.event(
         ACCOUNT_NOTE_DELETED,
         serde_json::to_value(&evt).unwrap_or_default(),
@@ -460,13 +484,11 @@ mod tests {
     fn create_request_minimal_deserializes() {
         let json = r#"{
             "kind":"note",
-            "body":"Talked to Dr. Lee about the LUM-3D",
-            "actor_id":"emp-007"
+            "body":"Talked to Dr. Lee about the LUM-3D"
         }"#;
         let req: CreateAccountNoteRequest = serde_json::from_str(json).unwrap();
         assert_eq!(req.kind, AccountNoteKind::new("note"));
         assert_eq!(req.body, "Talked to Dr. Lee about the LUM-3D");
-        assert_eq!(req.actor_id, "emp-007");
         assert!(req.occurred_at.is_none());
     }
 
@@ -475,7 +497,6 @@ mod tests {
         let json = r#"{
             "kind":"call",
             "body":"Quarterly review call",
-            "actor_id":"emp-007",
             "occurred_at":"2026-04-10T14:30:00Z"
         }"#;
         let req: CreateAccountNoteRequest = serde_json::from_str(json).unwrap();
@@ -486,21 +507,11 @@ mod tests {
     #[test]
     fn create_request_missing_kind_rejected() {
         // `kind` stays REQUIRED — a note must declare what it is.
-        let json = r#"{"body":"hi","actor_id":"emp-007"}"#;
+        let json = r#"{"body":"hi"}"#;
         let result: Result<CreateAccountNoteRequest, _> = serde_json::from_str(json);
         assert!(
             result.is_err(),
             "missing kind must be rejected — a note always has a kind"
-        );
-    }
-
-    #[test]
-    fn missing_author_id_rejected() {
-        let json = r#"{"kind":"note","body":"hi"}"#;
-        let result: Result<CreateAccountNoteRequest, _> = serde_json::from_str(json);
-        assert!(
-            result.is_err(),
-            "actor_id is required so every note has an identifiable origin"
         );
     }
 }

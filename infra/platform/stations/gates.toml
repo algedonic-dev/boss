@@ -90,11 +90,26 @@
 # goes. A station's machines are the automation rows whose station is
 # this row's id, read from them (station_tree::machines_at). Nothing else
 # changed.
+#
+# Version 10 (backlog 277df300, design 09bf454d R1 as David amended it on
+# 2026-12-01 ~04:50Z; bumped from the LIVE newest, v9, read 2026-12-01
+# 04:49Z on GET /api/stations): `feed_limit`, the most work the gates' feed
+# may hold at once. The feed is the runs in progress at every station that
+# declares it feeds the gates (build does), plus this row's own depth,
+# waiting and being gated. SIX is the gates' rate times a build's time, plus
+# a small buffer, as David measured it: 78 car gates in the 24 h to
+# 04:40Z, about 3.2 an hour, times a median build of 75 min (40 runs since
+# 11-29) is 4 building, and 2 waiting. A plain limit of 3 on the depth alone
+# starved the gates: three cars last them under an hour, less than one
+# build. Re-check it 2026-12-15 against the gates' rate, a build's time and
+# the gates' idle time. It is data: another limit is another number here
+# and a version. Nothing counts the feed yet (f8ae2894) and no claim is
+# refused by it (22d20e93). Nothing else changed.
 # ---------------------------------------------------------------------------
 
 [[station]]
 name = "gates"
-version = 9
+version = 10
 id = "a426acd5-4c77-4ec9-9686-c96cd59b53d7"
 parent = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
 mode = "standing"
@@ -106,6 +121,7 @@ title = "Gates — branches waiting for a bay or in one"
 kind = "equipment"
 automaton = "automation:gate-runner"
 bays = 3
+feed_limit = 6
 discipline = ["age"]
 edges = ["loading-dock"]
 

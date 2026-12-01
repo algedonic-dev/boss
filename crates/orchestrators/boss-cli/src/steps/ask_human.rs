@@ -289,6 +289,27 @@ pub(crate) async fn ask_human(wire: &Wire, args: &AskHumanArgs) -> Result<()> {
     let agents = super::agents_registry(wire).await?;
     not_an_agent(&agents, &who).map_err(|e| anyhow!("{e}"))?;
 
+    // A retry can follow a lost reply. Keep the first receipt when the
+    // current assignment, ask, and caller's nomination all match.
+    let metadata = &step["metadata"];
+    if let (Some(caller), Some(nomination)) = (wire.caller_id(), metadata.get(NOMINATION_KEY))
+        && step["assignee_id"].as_str() == Some(who.as_str())
+        && metadata.get(PRESENTATION_KEY) == Some(&presentation)
+        && nomination.get("assignee_id").and_then(Value::as_str) == Some(who.as_str())
+        && nomination.get("by").and_then(Value::as_str) == Some(caller)
+        && nomination.get("why").and_then(Value::as_str) == Some(ask.why_person.trim())
+        && nomination
+            .get("at")
+            .and_then(Value::as_str)
+            .is_some_and(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok())
+    {
+        println!(
+            "boss step ask-human: an identical ask is already recorded for {who}\n  {}",
+            standing(&packet)
+        );
+        return Ok(());
+    }
+
     let jid = crate::envelope::job_id(&packet).context("the packet has no id")?;
     let sid = step_id(step)?;
     let requested = json!({

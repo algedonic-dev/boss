@@ -768,6 +768,38 @@ async fn a_step_is_not_born_holding_a_blank() {
     assert_eq!(status, StatusCode::CREATED, "{body}");
 }
 
+/// Backlog 439ad3ed (1): the two refusals above ran before the packet was
+/// read, so a step posted to a packet that does not exist was answered 422
+/// about its own body, and one posted to a packet whose protocol fixes its
+/// steps was told to send another status. What the caller has wrong first
+/// is the packet, and the door says that first.
+#[tokio::test]
+async fn a_posted_step_is_judged_on_its_packet_before_its_own_shape() {
+    let (app, jobs, _) = build_app();
+    let (specd, _) = scheduled(&jobs, None, serde_json::json!({})).await;
+    let stored = jobs.list_steps(&specd.id).await.unwrap();
+    let (_, posted) = unpinned_job_and_step(&jobs).await;
+    let missing = Job {
+        id: JobId::from_uuid(Uuid::new_v4()),
+        ..specd.clone()
+    };
+
+    let mut active = posted.clone();
+    active.status = StepStatus::Active;
+    let mut blank = posted;
+    blank.status = StepStatus::Ready;
+    blank.assignee_id = Some(" ".into());
+    for (shape, step) in [("active", active), ("blank holder", blank)] {
+        let who = user(TECH, "technician");
+        let (status, body) = post_step(&app, &missing, &step, &who).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{shape}: {body}");
+        let (status, body) = post_step(&app, &specd, &step, &who).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{shape}: {body}");
+        assert!(body.contains("fixed at admission"), "{shape}: {body}");
+    }
+    assert_eq!(jobs.list_steps(&specd.id).await.unwrap(), stored);
+}
+
 #[tokio::test]
 async fn a_claim_for_someone_else_is_refused_to_anyone_without_the_authority() {
     let (app, jobs, calendar) = build_app();
@@ -1460,12 +1492,6 @@ fn every_individual_executor_in_the_platform_bundle_is_an_automation() {
     );
 }
 
-/// BOTH DOORS START A STEP THROUGH ONE FUNCTION (design 611fbffd). The
-/// reservation moved out of `update_step` so the claim could make it;
-/// a later edit that inlined it back into one door would leave the other
-/// starting steps with no hold, which is the defect this pins. Read from
-/// the handler source, because "calls the same function" is a property
-/// of the code, not of any one request.
 /// ONE DOOR STARTS A STEP, AND IT RESERVES (backlog e639899a (2)). This
 /// pin held BOTH the step PUT and the claim door to `start_hold` while
 /// both could start a step. The PUT's move to Active from Ready or
@@ -1473,7 +1499,8 @@ fn every_individual_executor_in_the_platform_bundle_is_an_automation() {
 /// so its `start_hold` could reserve nothing — dead code the old pin
 /// kept alive. The claim door calls the start and settles it; the PUT
 /// calls neither, and settles only the release a skip owes
-/// (`after_step_written`).
+/// (`after_step_written`). Read from the handler source, because "calls
+/// the one start" is a property of the code, not of any one request.
 #[test]
 fn only_the_claim_door_starts_a_step_and_reserves() {
     let src = include_str!("../src/http/steps.rs");

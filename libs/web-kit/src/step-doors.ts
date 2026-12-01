@@ -5,13 +5,14 @@
 // of it, so the chrome in this kit (FeedbackControl's auto-triage) writes
 // a step through the same door the step surfaces do rather than a copy.
 // `a-step-put-carries-no-metadata.test.ts` in apps/web pins it: no other
-// file under apps/web/src or libs/web-kit/src may spell a step's URL.
+// file under apps/web/src, apps/simulator/src or libs/web-kit/src may
+// spell a step's URL.
 //
 // Two rules live here and nowhere else:
 //   * metadata goes to the step MERGE door (`PATCH …/steps/{id}/metadata`),
 //     which changes only the keys it is sent, against the row as it
-//     stands — never to the step PUT, which replaces metadata wholesale
-//     and so drops whatever was written since the page read the step;
+//     stands — never to the step PUT, which refuses any body that
+//     carries metadata;
 //   * every write comes back as a discriminated result the caller must
 //     branch on (packet cc9d7fc6), retried across a deploy roll only
 //     where resending is safe (packet 04cc82ab).

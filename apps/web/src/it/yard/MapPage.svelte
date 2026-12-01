@@ -37,8 +37,9 @@
     /** The station whose boards open below — `/alarms?at=<name>`. Absent,
      *  none opens. */
     at?: string;
+    heldCar?: string;
   }>;
-  let { at = undefined }: Props = $props();
+  let { at = undefined, heldCar = undefined }: Props = $props();
 
   let regions = $state<Remote<Regions>>({ kind: 'loading' });
   let successfulReads = $state(0);
@@ -147,7 +148,7 @@
         {#if board === 'deck'}
           <FloorDeck focus={region} />
         {:else}
-          <YardStatusPanel part={region === 'track' ? 'track' : region === 'dock' ? 'dock' : 'garage'} />
+          <YardStatusPanel part={region === 'track' ? 'track' : region === 'dock' ? 'dock' : 'garage'} {heldCar} />
         {/if}
       </div>
     {/each}

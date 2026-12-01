@@ -351,8 +351,8 @@ impl AuthAudit {
     /// recorder is configured or the outbox insert fails, and the caller
     /// refuses the elevation (review of car 0bde9b99, L2 — no silent
     /// grant). Names who, when the assertion was verified, when the
-    /// elevation ends (the session's own expiry — never extended), and
-    /// which key: its label and registration time, neither secret. Both
+    /// elevation ends (an hour on, or the session's own expiry if that is
+    /// sooner — `session_claims::elevation_ends_at`), and which key: its label and registration time, neither secret. Both
     /// instants are RFC 3339 UTC. Never a credential id or any assertion
     /// material.
     pub async fn session_elevated(&self, elevation: Elevation<'_>) -> Result<(), String> {
@@ -397,6 +397,7 @@ impl AuthAudit {
         session: &crate::session::Session,
         client: &str,
         version: u32,
+        at: u64,
     ) -> Result<(), String> {
         let recorder = self
             .recorder
@@ -407,7 +408,7 @@ impl AuthAudit {
             "auth.native.session_redeemed",
             json!({
                 "employee_id":session.employee_id,"client":client,"client_version":version,
-                "access_tier":session.access_tier(),"elevated_at":session.elevated_at(),"expires_at":session.expiry,
+                "access_tier":session.access_tier(at),"elevated_at":session.elevated_at(),"expires_at":session.expiry,
             }),
             boss_clock_client::wall_now(),
         );

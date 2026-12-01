@@ -1,13 +1,14 @@
 //! Exercise the actual candidate executable, without contacting the estate.
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[test]
 fn a_candidate_prove_recheck_without_a_credential_sends_no_request() {
     for token in [None, Some(""), Some("invalid\nheader")] {
-        let (output, requests) = candidate(token);
+        let (output, requests) = candidate(token, &PROVE, Stdio::piped());
         assert!(!output.status.success());
         assert!(
             requests.is_empty(),
@@ -20,7 +21,8 @@ fn a_candidate_prove_recheck_without_a_credential_sends_no_request() {
 
 #[test]
 fn the_same_candidate_command_with_a_synthetic_credential_reaches_the_fixture_once() {
-    let (output, requests) = candidate(Some("synthetic-fixture-credential"));
+    let (output, requests) =
+        candidate(Some("synthetic-fixture-credential"), &PROVE, Stdio::piped());
     // The stub intentionally supplies no car record; this checks transport,
     // not whether a nonexistent car can be proven.
     assert!(!output.status.success());
@@ -30,7 +32,38 @@ fn the_same_candidate_command_with_a_synthetic_credential_reaches_the_fixture_on
     assert!(head.contains("x-boss-machine-token: synthetic-fixture-credential"));
 }
 
-fn candidate(token: Option<&str>) -> (std::process::Output, Vec<String>) {
+const PROVE: [&str; 3] = ["prove", "98361745-4a33-46a0-9c4d-0e396d4a8ea6", "--recheck"];
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_station_pull_with_discarded_stdout_sends_no_request() {
+    let token = Some("synthetic-fixture-credential");
+    for args in [["dispatch", "--next"], ["station", "pull"]] {
+        let (output, requests) = candidate(token, &args, Stdio::null());
+        assert!(!output.status.success());
+        let paths: Vec<_> = requests
+            .iter()
+            .filter_map(|request| request.lines().next())
+            .collect();
+        assert!(paths.is_empty(), "{args:?} sent {paths:?}");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains("stdout is /dev/null"), "{said}");
+
+        let (_, requests) = candidate(token, &args, Stdio::piped());
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.starts_with("GET /api/agents ")),
+            "{args:?} did not ask the fixture for the agents registry"
+        );
+    }
+}
+
+fn candidate(
+    token: Option<&str>,
+    args: &[&str],
+    stdout: Stdio,
+) -> (std::process::Output, Vec<String>) {
     let root = boss_testing::scratch_dir("candidate-machine-refusal");
     let token_dir = root.join("fixture-token");
     if let Some(token) = token {
@@ -73,10 +106,12 @@ fn candidate(token: Option<&str>) -> (std::process::Output, Vec<String>) {
         .env("HOME", &root)
         .env("BOSS_ACTOR", "fixture-builder")
         .env("BOSS_JOBS_URL", format!("http://{address}"))
+        .env("BOSS_PEOPLE_URL", format!("http://{address}"))
         .env("BOSS_MACHINE_TOKEN_DIR", token_dir)
         .env("BOSS_MACHINE_TOKEN_HOSTS", "127.0.0.1")
         .env("BOSS_SOR_ENV", root.join("absent-sor.env"))
-        .args(["prove", "98361745-4a33-46a0-9c4d-0e396d4a8ea6", "--recheck"])
+        .args(args)
+        .stdout(stdout)
         .output()
         .unwrap();
     stopped.store(true, Ordering::SeqCst);

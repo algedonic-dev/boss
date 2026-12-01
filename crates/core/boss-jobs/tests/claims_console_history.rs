@@ -417,6 +417,7 @@ boss_testing::adapters_agree! {
         open_claim_station_is_bound_to_its_original_claim_transaction,
         a_per_step_claim_reads_the_station_its_own_fact_recorded,
         an_unbilled_per_step_claim_reads_its_station_and_a_reclaim_never_inherits_it,
+        the_fold_reads_exactly_the_station_names_the_publish_gate_admits,
         open_claim_packet_opening_is_not_its_activation_time,
         open_claim_legacy_packet_opening_is_explicitly_null,
         open_claim_missing_run_and_station_are_named_not_inferred,
@@ -2411,6 +2412,121 @@ async fn unobserved_history_is_unavailable_not_a_successful_zero<H: ClaimsHistor
     assert_eq!(measured.as_of, 1);
     assert!(measured.claims.is_empty());
     assert!(measured.binding.is_none());
+}
+
+/// THE PUBLISH GATE AND THE FOLD JUDGE A STATION NAME THE SAME WAY (backlog
+/// 6cd25f86). The fold refused a name past 256 bytes, and a blank one, while
+/// the publish gate admitted both, so a claim at a published station could
+/// record a fact that stopped the projection. Every name here is put to the
+/// gate and to both of the fold's readers, the per-step claim's own fact and
+/// the claim-next receipt: what the gate admits both read back whole, and
+/// what it refuses both refuse, materializing nothing. The sizes are
+/// literals so the bound itself is held, in bytes and not characters.
+async fn the_fold_reads_exactly_the_station_names_the_publish_gate_admits<H: ClaimsHistory>(
+    history: &H,
+    _: &str,
+) {
+    use boss_events::original_group::{GroupReference, OriginalGroup};
+    let grouped = |mut fact: SequencedFact| {
+        let ids = vec![fact.event_id];
+        fact.original_group = Some(OriginalGroup {
+            reference: GroupReference {
+                id: uuid::Uuid::from_u128(6_250_000 + fact.seq as u128),
+                schema_version: 1,
+                event_count: 1,
+                member_hash: OriginalGroup::roster_hash(&ids),
+            },
+            event_ids: ids,
+            audit_sequences: vec![Some(fact.seq)],
+            complete: true,
+        });
+        fact
+    };
+    let step = |id: &str| {
+        json!({"id":id,"job_id":"name-job","status":"active",
+            "assignee_id":"agent-one","metadata":{}})
+    };
+    let per_step = |seq: i64, id: &str, name: &str| {
+        let mut body = step(id);
+        body[boss_jobs::events::CLAIM_STATION_KEY] = json!(name);
+        grouped(fact(seq, boss_jobs::events::STEP_UPDATED, body))
+    };
+    let receipt = |seq: i64, id: &str, name: &str| {
+        let mut claimed = fact(seq, boss_jobs::events::STATION_CLAIMED, json!({}));
+        let receipt = json!({"version":2,"event_id":claimed.event_id,"station":{"name":name},
+            "selected":{"job_id":"name-job","step_id":id},"claimed_step":step(id),
+            "selected_at":claimed.event_at});
+        claimed.payload = json!({"receipt_json":receipt.to_string()}).to_string();
+        grouped(claimed)
+    };
+    let mut seq = 1;
+    history
+        .materialize(&HistoryBatch {
+            through: seq,
+            through_at: fact(seq, "ignored", json!({})).recorded_at,
+            facts: vec![fact(
+                seq,
+                "jobs.job.created",
+                json!({"id":"name-job","status":"open"}),
+            )],
+        })
+        .await
+        .unwrap();
+    for (case, name, admits) in [
+        ("256 bytes", "x".repeat(256), true),
+        ("256 bytes in 128 characters", "\u{e9}".repeat(128), true),
+        ("257 bytes", "x".repeat(257), false),
+        ("258 bytes in 129 characters", "\u{e9}".repeat(129), false),
+        ("blank", " ".to_string(), false),
+        ("empty", String::new(), false),
+    ] {
+        let gate = boss_jobs::station_lint::gate_active(&boss_jobs::StationSpec::draft(
+            name.as_str(),
+            "A station",
+            boss_jobs::StationKind::Group,
+            boss_jobs::StationPredicate {
+                kind: Some("door-kind".into()),
+                ..Default::default()
+            },
+            fact(seq, "ignored", json!({})).recorded_at,
+        ));
+        assert_eq!(gate.is_ok(), admits, "the gate on {case}: {gate:?}");
+        if let Err(problems) = gate {
+            let fields: Vec<_> = problems.iter().map(|p| p.field.as_str()).collect();
+            assert_eq!(fields, ["name"], "{case}: one refusal, naming the field");
+        }
+        for arm in ["claim", "receipt"] {
+            let id = format!("{case} by its {arm}");
+            let next = match arm {
+                "claim" => per_step(seq + 1, &id, &name),
+                _ => receipt(seq + 1, &id, &name),
+            };
+            let at = next.recorded_at;
+            let before = history.cursor().await.unwrap();
+            let folded = history
+                .materialize(&HistoryBatch {
+                    through: seq + 1,
+                    through_at: at,
+                    facts: vec![next],
+                })
+                .await;
+            assert_eq!(folded.is_ok(), admits, "the fold on {id}: {folded:?}");
+            if !admits {
+                assert_eq!(history.cursor().await.unwrap(), before, "{id}");
+                continue;
+            }
+            seq += 1;
+            let wire = serde_json::to_value(history.read(24, at).await.unwrap()).unwrap();
+            let read = wire["claims"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["step_id"] == id.as_str())
+                .unwrap_or_else(|| panic!("no open claim for {id}: {wire:#}"));
+            assert_eq!(read["station"], name.as_str(), "{id}");
+            assert_eq!(read["station_unavailable"], serde_json::Value::Null, "{id}");
+        }
+    }
 }
 
 /// Retention reclaims an original transaction's group once every fact up to

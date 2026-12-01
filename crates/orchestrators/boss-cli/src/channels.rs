@@ -343,11 +343,14 @@ where
 /// input-channel mix with the proactive-vs-reactive reading, the
 /// delivery mix over the dock, and the per-tier mix (ba429e7f) over the
 /// dock and over the trains landed since `since` (default: the last
-/// [`TIER_WINDOW_DAYS`]).
+/// [`TIER_WINDOW_DAYS`]) and through `until` (default: today). The
+/// window is the landed trains' alone: the dock is what stands now.
 pub async fn run(
     since: Option<chrono::NaiveDate>,
+    until: Option<chrono::NaiveDate>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
+    let (since, until) = window(since, until, now.date_naive())?;
     let http = crate::sor_client::machine_client()?;
 
     let get = |path: String| {
@@ -508,10 +511,29 @@ pub async fn run(
     println!("  headline tier (lowest rank wins) — {dtotal} car(s)");
     print_tier_mix(&dock_headlines, dtotal);
 
-    let since =
-        since.unwrap_or_else(|| (now - chrono::Duration::days(TIER_WINDOW_DAYS)).date_naive());
-    print_landed(since, &landed_tier_reading(&http, since).await?);
+    print_landed(
+        since,
+        until,
+        &landed_tier_reading(&http, since, until).await?,
+    );
     Ok(())
+}
+
+/// The days a reading covers, both included: `--until` (default today,
+/// and never past it) and `--since` (default [`TIER_WINDOW_DAYS`]
+/// before that). Without an end, a retro collected late read the days
+/// after its week too, and re-derived the week from rows (dd4d5f51).
+pub(crate) fn window(
+    since: Option<chrono::NaiveDate>,
+    until: Option<chrono::NaiveDate>,
+    today: chrono::NaiveDate,
+) -> Result<(chrono::NaiveDate, chrono::NaiveDate)> {
+    let until = until.map_or(today, |u| u.min(today));
+    let since = since.unwrap_or(until - chrono::Duration::days(TIER_WINDOW_DAYS));
+    if since > until {
+        anyhow::bail!("--since {since} is after {until}: an empty window reads nothing");
+    }
+    Ok((since, until))
 }
 
 /// The default window for the landed-trains tier mix. Consolidation's
@@ -877,11 +899,12 @@ const DIRECTION_LINE: &str = "  direction: OUTWARD — work moving from core to 
      no target ratio, by decision (design 32f18167): read the change, not a gap to a number";
 
 /// The landed trains in a window, read from the system of record: every
-/// closed train that merged and closed on or after `since`. Paged on
-/// `total`, because a limit is a page and not a filter.
+/// closed train that merged and closed in it. Paged on `total`, because
+/// a limit is a page and not a filter.
 async fn landed_tier_reading(
     http: &crate::machine_http::MachineClient,
     since: chrono::NaiveDate,
+    until: chrono::NaiveDate,
 ) -> Result<TierReading> {
     let trains = crate::train::list_all_pages(|offset| {
         let http = http.clone();
@@ -900,21 +923,23 @@ async fn landed_tier_reading(
     })
     .await?;
     Ok(TierReading::of(
-        trains
-            .iter()
-            .filter(|t| merge_ref_of(t).is_some())
-            .filter(|t| {
-                t.get("closed_on")
-                    .and_then(Value::as_str)
-                    .and_then(|d| d.parse::<chrono::NaiveDate>().ok())
-                    .is_some_and(|closed| closed >= since)
-            }),
+        trains.iter().filter(|t| landed_in(t, since, until)),
     ))
 }
 
-fn print_landed(since: chrono::NaiveDate, reading: &TierReading) {
+/// Did this train merge, and close on a day of the window?
+fn landed_in(train: &Value, since: chrono::NaiveDate, until: chrono::NaiveDate) -> bool {
+    merge_ref_of(train).is_some()
+        && train
+            .get("closed_on")
+            .and_then(Value::as_str)
+            .and_then(|d| d.parse::<chrono::NaiveDate>().ok())
+            .is_some_and(|closed| closed >= since && closed <= until)
+}
+
+fn print_landed(since: chrono::NaiveDate, until: chrono::NaiveDate, reading: &TierReading) {
     println!(
-        "\n  TIERS over landed trains since {since} — {} train(s) (a train counts once per tier)",
+        "\n  TIERS over landed trains since {since}, through {until} — {} train(s) (a train counts once per tier)",
         reading.window
     );
     for line in reading.lines() {
@@ -922,19 +947,19 @@ fn print_landed(since: chrono::NaiveDate, reading: &TierReading) {
     }
 }
 
-/// `boss channels --tiers [--since <date>]` — the landed-train tier
+/// `boss channels --tiers [--since <date>] [--until <date>]` — the landed-train tier
 /// reading alone, the form the platform retro's `collect` step quotes
 /// into its `tier_mix` field every week (79fdc808). Reads only the
 /// system of record: no git, no dock.
 pub async fn tiers(
     since: Option<chrono::NaiveDate>,
+    until: Option<chrono::NaiveDate>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
-    let since =
-        since.unwrap_or_else(|| (now - chrono::Duration::days(TIER_WINDOW_DAYS)).date_naive());
-    let reading = landed_tier_reading(&crate::sor_client::machine_client()?, since).await?;
+    let (since, until) = window(since, until, now.date_naive())?;
+    let reading = landed_tier_reading(&crate::sor_client::machine_client()?, since, until).await?;
     println!("boss channels --tiers — is the core settling while work moves outward");
-    print_landed(since, &reading);
+    print_landed(since, until, &reading);
     Ok(())
 }
 
@@ -1147,6 +1172,44 @@ pub(crate) fn changed_paths_for(branch: &str) -> Option<Vec<String>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A window has an end (backlog dd4d5f51): the W41 retro, collected
+    /// two days late, could not print its own week. Both days are
+    /// included, and an end past today is today.
+    #[test]
+    fn a_window_ends_where_until_says_and_both_days_are_in_it() {
+        let d = |s: &str| s.parse::<chrono::NaiveDate>().unwrap();
+        let today = d("2026-10-21");
+        let week = (d("2026-10-12"), d("2026-10-18"));
+        assert_eq!(window(Some(week.0), Some(week.1), today).unwrap(), week);
+        assert_eq!(window(Some(week.0), None, today).unwrap(), (week.0, today));
+        assert_eq!(
+            window(None, Some(week.1), today).unwrap(),
+            (d("2026-09-18"), week.1),
+            "the default reaches back from the end, not from today"
+        );
+        assert_eq!(window(None, None, today).unwrap(), (d("2026-09-21"), today));
+        assert_eq!(
+            window(Some(week.0), Some(d("2026-12-01")), today)
+                .unwrap()
+                .1,
+            today
+        );
+        assert!(window(Some(week.1), Some(week.0), today).is_err());
+        let closed = |on: &str| json!({"closed_on": on, "metadata": {"arrival_report": {"merged_sha": "a1"}}});
+        for (on, held) in [
+            ("2026-10-11", false),
+            ("2026-10-12", true),
+            ("2026-10-18", true),
+            ("2026-10-19", false),
+        ] {
+            assert_eq!(landed_in(&closed(on), week.0, week.1), held, "{on}");
+        }
+        assert!(
+            !landed_in(&json!({"closed_on": "2026-10-13"}), week.0, week.1),
+            "a train that never merged did not land"
+        );
+    }
 
     /// NOTHING READ IS NOT ZERO (backlog 7b7e0529). The backlog read
     /// defaulted both `data` and `total`, so a body carrying neither

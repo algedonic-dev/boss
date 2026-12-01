@@ -168,6 +168,11 @@ impl PgProcurement {
         Ok(rows.iter().map(row_to_interaction).collect())
     }
 
+    /// The author is the stamp's actor, so the row and the fact's
+    /// `_actor` are one value. A second write of one interaction replaces
+    /// what it says while its author stands, so only the author makes it:
+    /// from anyone else it would put words under a name that did not sign
+    /// them (backlog bfc23f84), and is a conflict that writes nothing.
     pub async fn insert_interaction(
         &self,
         new: NewVendorInteraction,
@@ -186,13 +191,14 @@ impl PgProcurement {
                 linked_po_id = EXCLUDED.linked_po_id, \
                 linked_part_sku = EXCLUDED.linked_part_sku, \
                 linked_job_id = EXCLUDED.linked_job_id \
+             WHERE vendor_interactions.actor_id = EXCLUDED.actor_id \
              RETURNING id, vendor_id, vendor_contact_id, actor_id, kind, body, commitments, \
                        linked_po_id, linked_part_sku, linked_job_id, occurred_at, created_at",
         )
         .bind(&new.id)
         .bind(&new.vendor_id)
         .bind(new.vendor_contact_id.as_deref())
-        .bind(&new.actor_id)
+        .bind(stamp.actor().to_string())
         .bind(&new.kind)
         .bind(&new.body)
         .bind(&commitments)
@@ -200,9 +206,15 @@ impl PgProcurement {
         .bind(new.linked_part_sku.as_deref())
         .bind(new.linked_job_id.as_deref())
         .bind(new.occurred_at)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(store)?;
+        .map_err(store)?
+        .ok_or_else(|| {
+            InventoryError::Conflict(format!(
+                "interaction {} was recorded by another actor, and only its author rewrites it",
+                new.id
+            ))
+        })?;
         let interaction = row_to_interaction(&row);
         record(
             &mut tx,
@@ -218,9 +230,9 @@ impl PgProcurement {
     pub async fn soft_delete_interaction(
         &self,
         id: &str,
-        by_employee_id: &str,
         stamp: &boss_core::publisher::EventStamp,
     ) -> Result<(), InventoryError> {
+        let deleted_by = stamp.actor().to_string();
         let mut tx = begin(&self.pool).await?;
         // deleted_at binds the SAME instant the event payload carries
         // (stamp.timestamp) — NOW() minted a second wall reading, so
@@ -232,7 +244,7 @@ impl PgProcurement {
               WHERE id = $1 AND deleted_at IS NULL",
         )
         .bind(id)
-        .bind(by_employee_id)
+        .bind(&deleted_by)
         .bind(stamp.timestamp)
         .execute(&mut *tx)
         .await
@@ -246,7 +258,7 @@ impl PgProcurement {
                 crate::events::VENDOR_INTERACTION_DELETED,
                 serde_json::json!({
                     "id": id,
-                    "deleted_by": by_employee_id,
+                    "deleted_by": deleted_by,
                     "deleted_at": stamp.timestamp,
                 }),
             )

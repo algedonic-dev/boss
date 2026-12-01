@@ -8,12 +8,14 @@
   import {
     formatUsd,
     loadDeferredRevenueRunoff,
+    whyFailed,
     type DeferredRevenueRunoff,
   } from './ledger';
 
   let { asOf }: { asOf: string } = $props();
 
   let data = $state<DeferredRevenueRunoff | null>(null);
+  let failure = $state('');
   let loading = $state(true);
 
   $effect(() => {
@@ -23,7 +25,8 @@
     (async () => {
       const d = await loadDeferredRevenueRunoff(anchor || null, 12);
       if (!cancelled) {
-        data = d;
+        data = d?.kind === 'ready' ? d.data : null;
+        failure = whyFailed(d);
         loading = false;
       }
     })();
@@ -46,7 +49,7 @@
     {#if loading && !data}
       <p class="empty">Loading runoff projection…</p>
     {:else if !data}
-      <p class="empty load-failed" role="alert">Runoff projection unavailable.</p>
+      <p class="empty load-failed" role="alert">Runoff projection unavailable. {failure}</p>
     {:else}
       {@const d = data}
       <p class="muted" style="margin:0 0 12px; font-size:13px">

@@ -67,6 +67,12 @@
 # already published). When the review-time rule has already completed
 # the packet's step, the handler's second guard finds it completed and
 # this rule writes nothing — no second `step.done`, no noop note.
+#
+# v3 (backlog 541db596): it judges the answers as the review-time rule
+# does, and is the second chance of an item that rule could not make to
+# wait because it already waited on something else. The fold is done by
+# the time a design publishes, so nothing is held here; only the record
+# differs.
 [[rule]]
 name = "complete-feedback-design-review-on-design-doc-published"
 why = """
@@ -84,9 +90,9 @@ review-time rule says it at the review, and this one is the backstop
 for a design decided before that rule was live: idempotent, silent
 when the step is already complete.
 """
-version = 2
+version = 3
 on_event = "jobs.job.closed"
 when = "kind = \"design-doc\" AND outcome = \"published\""
 [[rule.do]]
 handler = "jobs.complete_linked_step"
-args = { link = "\"answers\"", steps = "\"design-review\"", done_metadata = '"{\"verdict\": \"approved\", \"answer\": \"design decided: {title} ({car}) — every question resolved and the design published; the build goes ahead as it proposes\"}"', evidence_key = "\"decided_by\"" }
+args = { link = "\"answers\"", steps = "\"design-review\"", done_metadata = '"{\"verdict\": \"approved\", \"answer\": \"design decided: {title} ({car}) — every question resolved and the design published; the build goes ahead as it proposes\"}"', judged_step = "\"review\"", held_until = "\"fold\"", otherwise_metadata = '"{\"verdict\": \"approved\", \"answer\": \"design answered otherwise than it proposed: {title} ({car}) — {otherwise}. The verdict is the route to the build and approves no proposal: what is built is what the fold of the design states\"}"', evidence_key = "\"decided_by\"" }

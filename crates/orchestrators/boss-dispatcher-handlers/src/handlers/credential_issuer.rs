@@ -1162,6 +1162,13 @@ pub struct AccessPolicySpec {
     pub precedence: u32,
 }
 
+/// Whether a policy's decision lets its members past Access unasked.
+/// Case and spacing are not a way round the rule that nothing here
+/// creates one (design 8b43be21 A6, backlog bf4aad3a).
+pub fn is_bypass(decision: &str) -> bool {
+    decision.trim().eq_ignore_ascii_case("bypass")
+}
+
 /// The Access surface `dns.observe` reads and applies (198c5fe9),
 /// measured from the Cloudflare v4 API (Access: Apps and Policies: Edit,
 /// added to the root token 2026-09-16):
@@ -1176,7 +1183,9 @@ pub struct AccessPolicySpec {
 /// There is deliberately no update and no delete: a DRIFT application
 /// is corrected FROM THE READ (fix the declaration or the dashboard),
 /// and an UNDECLARED one is reported — the observer creates what is
-/// declared and absent, and nothing else.
+/// declared, closed and absent, and nothing else. A policy whose
+/// decision is bypass is refused by the create itself, for any caller:
+/// opening a front door is a person's act in the dashboard.
 #[async_trait]
 pub trait AccessApps: Send + Sync {
     async fn access_apps(&self, account_id: &str) -> Result<Vec<AccessApp>, String>;
@@ -1704,6 +1713,12 @@ impl AccessApps for CloudflareApi {
         app_id: &str,
         spec: &AccessPolicySpec,
     ) -> Result<(), String> {
+        if is_bypass(&spec.decision) {
+            return Err(format!(
+                "refused before any request: a bypass policy ({:?}) is never created from here",
+                spec.name
+            ));
+        }
         let url = self.url(&format!(
             "/accounts/{account_id}/access/apps/{app_id}/policies"
         ));
@@ -3182,5 +3197,48 @@ mod cloudflare_tests {
         let api = CloudflareApi::new(ca_stub(json!({"surprise": 1})).await, "token");
         let err = api.short_lived_ca("acct", "app-dev").await.unwrap_err();
         assert!(err.contains(r#"{"surprise":1}"#), "{err}");
+    }
+
+    /// No caller makes a bypass through this broker (design 8b43be21
+    /// A6): the adapter refuses it before a request exists, whatever
+    /// the case it is spelled in. The control is the same call with
+    /// `allow`, which is sent.
+    #[tokio::test]
+    async fn a_bypass_policy_is_never_sent() {
+        use axum::{Json as AxJson, Router, routing::post};
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<JsonValue>::new()));
+        let seen = sent.clone();
+        let app = Router::new().route(
+            "/accounts/{a}/access/apps/{id}/policies",
+            post(move |AxJson(body): AxJson<JsonValue>| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().unwrap().push(body);
+                    AxJson(json!({"success": true, "errors": [], "result": {"id": "pol"}}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api = CloudflareApi::new(format!("http://{addr}"), "token");
+        let spec = |decision: &str| AccessPolicySpec {
+            name: "p".into(),
+            decision: decision.into(),
+            include: vec![json!({"everyone": {}})],
+            precedence: 2,
+        };
+        for decision in ["bypass", "Bypass", " BYPASS\n"] {
+            let answer = api
+                .create_access_policy("acct", "app", &spec(decision))
+                .await;
+            let err = answer.expect_err("a bypass is refused");
+            assert!(err.contains("bypass"), "{err}");
+        }
+        assert!(sent.lock().unwrap().is_empty(), "{sent:?}");
+        api.create_access_policy("acct", "app", &spec("allow"))
+            .await
+            .unwrap();
+        assert_eq!(sent.lock().unwrap().len(), 1, "the control is sent");
     }
 }

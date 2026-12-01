@@ -37,6 +37,24 @@ async fn gateway_verifier_refuses_tampered_and_expired_sessions() {
     );
 }
 
+/// The jobs API reads the tier here and nowhere else, so the hour bounds
+/// its answer too (design 2cb6256f Q3): still a verified session, at user.
+#[tokio::test]
+async fn gateway_verifier_answers_user_past_the_elevations_hour() {
+    let now = boss_core::presence::now_epoch();
+    for (elevated_at, tier) in [(now - 60, "operator"), (now - 3601, "user")] {
+        let mut session = Session::new("owner", 24 * 3600);
+        session.employee_id = Some("emp-owner".into());
+        session.role = Some("platform-admin".into());
+        let session = crate::elevation::elevate(&session, "emp-owner", elevated_at).unwrap();
+        let reply = post("session", &session.encode(KEY)).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let body = reply.into_body().collect().await.unwrap().to_bytes();
+        let claims: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(claims["access_tier"], tier, "elevated at {elevated_at}");
+    }
+}
+
 #[tokio::test]
 async fn gateway_verifier_returns_ticket_claims_and_refuses_cross_kind_inputs() {
     let ticket = PresenceTicket {

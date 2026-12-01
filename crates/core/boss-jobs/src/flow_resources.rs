@@ -1436,6 +1436,17 @@ impl std::fmt::Display for Refusal {
 }
 
 impl Refusal {
+    /// The station whose share had no room for this claim: the level of
+    /// its line that may borrow no further, else the one share a
+    /// version-2 decision recorded. `None` where no tree stood.
+    pub fn refusing_station(&self) -> Option<&str> {
+        let demand = self.observed.iter().find(|d| d.pool == self.pool)?;
+        match walk(&demand.levels, &demand.amount) {
+            Err(Some(at)) => demand.levels.get(at).map(|level| level.station.as_str()),
+            _ => demand.share.as_ref().map(|share| share.station.as_str()),
+        }
+    }
+
     /// The numbers behind an exhausted station share, as one sentence a
     /// dispatcher reads instead of a worker's scheduling timeout (backlog
     /// 5608c1a2): what the station holds of the box, what each child

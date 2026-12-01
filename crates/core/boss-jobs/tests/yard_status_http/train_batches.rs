@@ -231,16 +231,24 @@ impl JobsRepository for CountedJobs {
             .record_step_metadata_if_unchanged_at(id, key, value, read, stamp)
             .await
     }
-    async fn claim_step_displacing_at(
+    async fn claim_step_displacing_with_intent_at(
         &self,
         step_id: &StepId,
         actor: &str,
         displaceable: &[String],
+        intent: Option<boss_jobs::recovery_hold::ClaimIntent>,
         stamp: &boss_core::publisher::EventStamp,
         events: &[boss_core::event::Event],
     ) -> Result<Step, JobsError> {
         self.inner
-            .claim_step_displacing_at(step_id, actor, displaceable, stamp, events)
+            .claim_step_displacing_with_intent_at(
+                step_id,
+                actor,
+                displaceable,
+                intent,
+                stamp,
+                events,
+            )
             .await
     }
     async fn append_sign_off(

@@ -37,7 +37,7 @@ fn job(kind: &str, subject: Subject) -> Job {
     packet
 }
 
-async fn plant(repo: &PgJobs) -> Fixture {
+async fn plant(repo: &PgJobs, opened_by: &str) -> Fixture {
     let car = job("ship-a-change", Subject::new("custom", "source"));
     let car_id = car.id.to_string();
     let run = job("agent-run", Subject::new("custom", &car_id)).with_metadata(json!({
@@ -48,7 +48,7 @@ async fn plant(repo: &PgJobs) -> Fixture {
     }));
     let alarm = job("backlog-item", Subject::new("custom", &car_id)).with_metadata(json!({
         "scope": SCOPE, (CAR_KEY): car_id, "car": car_id, "review_run": run.id,
-        "reviewed_sha": REVIEWED, "verdict_at": VERDICT_AT,
+        "reviewed_sha": REVIEWED, "verdict_at": VERDICT_AT, "opened_by": opened_by,
     }));
     for packet in [&car, &run, &alarm] {
         repo.create_job(packet).await.unwrap();
@@ -66,11 +66,13 @@ async fn plant(repo: &PgJobs) -> Fixture {
     }
 }
 
+const RAISER: &str = "automation:rule:a-changes-held-car-is-returned-and-alarmed-until-repaired";
+
 #[tokio::test]
 async fn a_locked_guard_keeps_the_review_head_stable_until_the_transaction_ends() {
     let db = TestDb::new().await;
     let repo = PgJobs::new(db.pool.clone());
-    let fixture = plant(&repo).await;
+    let fixture = plant(&repo, RAISER).await;
     let mut tx = db.pool.begin().await.unwrap();
     let actual =
         lock_stale_changes_alarm_in_tx(&mut tx, &fixture.alarm, &fixture.car, &fixture.run)
@@ -128,7 +130,7 @@ async fn a_locked_guard_keeps_the_review_head_stable_until_the_transaction_ends(
 async fn a_different_review_row_cannot_qualify_the_alarm() {
     let db = TestDb::new().await;
     let repo = PgJobs::new(db.pool.clone());
-    let fixture = plant(&repo).await;
+    let fixture = plant(&repo, RAISER).await;
     let mut foreign_run = repo.get_job(&fixture.run).await.unwrap().unwrap();
     foreign_run.id = JobId::new();
     repo.create_job(&foreign_run).await.unwrap();
@@ -136,6 +138,20 @@ async fn a_different_review_row_cannot_qualify_the_alarm() {
 
     let actual =
         lock_stale_changes_alarm_in_tx(&mut tx, &fixture.alarm, &fixture.car, &foreign_run.id)
+            .await
+            .unwrap();
+    assert_eq!(actual, None);
+}
+
+#[tokio::test]
+async fn identical_alarm_metadata_cannot_substitute_for_the_admitted_raiser() {
+    let db = TestDb::new().await;
+    let repo = PgJobs::new(db.pool.clone());
+    let fixture = plant(&repo, "agent-codex").await;
+    let mut tx = db.pool.begin().await.unwrap();
+
+    let actual =
+        lock_stale_changes_alarm_in_tx(&mut tx, &fixture.alarm, &fixture.car, &fixture.run)
             .await
             .unwrap();
     assert_eq!(actual, None);

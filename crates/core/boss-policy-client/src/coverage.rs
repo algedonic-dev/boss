@@ -902,7 +902,7 @@ mod tests {
     /// Held only at `all` now — and still held there.
     #[test]
     fn a_scope_all_door_is_held_only_at_scope_all() {
-        use crate::controls::{READ_ACCOUNT, READ_ESTATE};
+        use crate::controls::{READ_EMPLOYEE, READ_ESTATE};
         let roster = vec![person("emp-a", "site-lead")];
         let keys = vec![key("emp-a", AccessTier::User)];
         let c = [declared(READ_ESTATE)];
@@ -919,8 +919,8 @@ mod tests {
         assert!(coverage(&c, &wide, &[], &roster, &keys).is_empty());
 
         // A pair whose door admits any scope keeps decision 2.
-        let accounts = vec![rule("site-lead", "account", Action::Read, Scope::Territory)];
-        assert!(coverage(&[declared(READ_ACCOUNT)], &accounts, &[], &roster, &keys).is_empty());
+        let people = vec![rule("site-lead", "employee", Action::Read, Scope::Team)];
+        assert!(coverage(&[declared(READ_EMPLOYEE)], &people, &[], &roster, &keys).is_empty());
     }
 
     /// Every scope-all const reaches coverage as scope-all.

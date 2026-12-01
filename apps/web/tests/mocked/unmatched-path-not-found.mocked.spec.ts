@@ -49,6 +49,28 @@ test.describe('an unmatched path renders a not-found that names it', () => {
   });
 });
 
+// Under a station's address the door leads back to that station, and the
+// bar stands there (backlog 3998026a): /finance/<x> offered My Day,
+// because the only prefix the door ever knew was /it. The label is the
+// station's title, the fixture's spelling here.
+test.describe('an unmatched path under a station leads back to that station', () => {
+  for (const [path, href, name] of [
+    ['/finance/no-such', '/finance', 'finance'],
+    ['/engineering/design/no-such', '/engineering/design', 'design'],
+  ] as const) {
+    test(`${path} offers Back to ${name}`, async ({ page }) => {
+      await installSmokeMocks(page);
+      await mountPage(page, path, { titleMatch: new RegExp(TITLE) });
+
+      await expect(page.locator('.app-shell')).toContainText(`Nothing in this app answers ${path}`);
+      expect(new URL(page.url()).pathname).toBe(path);
+      await expect(page.getByRole('link', { name: `← Back to ${name}` })).toHaveAttribute('href', href);
+      await expect(page.getByRole('link', { name: /Back to My Day/ })).toHaveCount(0);
+      await expect(page.locator('.perspective-tabs [aria-current="page"]')).toHaveAttribute('data-trail-stop', name);
+    });
+  }
+});
+
 test.describe('the landing page keeps a door of its own', () => {
   test('/ux/system-model renders the landing page the catch-all used to serve', async ({ page }) => {
     await installSmokeMocks(page);

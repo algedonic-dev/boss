@@ -32,7 +32,8 @@ test.describe('Finance renders at /finance', () => {
       await signInWithPolicy(page);
       // The invoice read answers 404, so the invoice page renders its own
       // not-found state: the floor's `[]` is no invoice, and the page
-      // reads one without parsing it.
+      // says so as a failed read (backlog 3998026a,
+      // invoice-not-an-invoice.mocked.spec.ts).
       await page.route(/\/api\/commerce\/invoices\/inv-review$/, (r) => r.fulfill({ status: 404, body: '' }));
       await mountPage(page, path);
       expect(new URL(page.url()).pathname).toBe(path);

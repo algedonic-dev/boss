@@ -6,23 +6,10 @@
   import Section from '@boss/web-kit/ui/Section.svelte';
   import { formatMoney } from '@boss/web-kit/ui/money';
   import { failedWithReason } from '../data/readState';
+  import { loadPurchaseOrders } from '../po/api';
+  import type { PurchaseOrder } from '../po/types';
 
-  type PurchaseOrderLine = {
-    part_sku: string;
-    qty: number;
-    unit_cost_cents: number;
-    currency: string;
-  };
-  type PurchaseOrder = {
-    id: string;
-    vendor: string;
-    status: string;
-    placed_on: string;
-    expected_on: string;
-    lines: ReadonlyArray<PurchaseOrderLine>;
-  };
-
-  let orders = $state<PurchaseOrder[]>([]);
+  let orders = $state<ReadonlyArray<PurchaseOrder>>([]);
   /// Non-null when the load failed — rendered instead of the empty
   /// state, so an outage never reads as "nothing awaiting approval"
   /// (packet 3fba9c35, the false-empty sweep).
@@ -43,21 +30,11 @@
     let cancelled = false;
     loading = true;
     (async () => {
-      try {
-        const r = await fetch('/api/inventory/orders');
-        if (r.ok) {
-          const all = (await r.json()) as PurchaseOrder[];
-          if (!cancelled) {
-            orders = all;
-            loadFailed = null;
-          }
-        } else {
-          if (!cancelled) loadFailed = `HTTP ${r.status}`;
-        }
-      } catch (e) {
-        if (!cancelled) loadFailed = e instanceof Error ? e.message : String(e);
-      }
-      if (!cancelled) loading = false;
+      const read = await loadPurchaseOrders();
+      if (cancelled) return;
+      if (read.kind === 'ready') orders = read.data;
+      loadFailed = read.kind === 'failed' ? read.error : null;
+      loading = false;
     })();
     return () => {
       cancelled = true;
@@ -134,14 +111,14 @@
                 {@const status = actionStatus[po.id]}
                 <tr>
                   <td class="mono"><EntityLink kind="po" id={po.id} /></td>
-                  <td><EntityLink kind="vendor" id={po.vendor} /></td>
+                  <td>{#if po.vendor}<EntityLink kind="vendor" id={po.vendor} />{:else}—{/if}</td>
                   <td class="prose-cell">
                     {po.lines.map((l) => `${l.part_sku} x${l.qty}`).join(', ')}
                   </td>
                   <td class="num">
                     {formatMoney({ amount_cents: totalCents, currency: poCurrency })}
                   </td>
-                  <td>{po.placed_on}</td>
+                  <td>{po.placed_on ?? '—'}</td>
                   <td>
                     {#if status?.kind === 'approved'}
                       <span style="color:var(--ok); font-size:12px">Approved</span>
@@ -182,7 +159,7 @@
               {#each recentApproved as po (po.id)}
                 <tr>
                   <td class="mono"><EntityLink kind="po" id={po.id} /></td>
-                  <td><EntityLink kind="vendor" id={po.vendor} /></td>
+                  <td>{#if po.vendor}<EntityLink kind="vendor" id={po.vendor} />{:else}—{/if}</td>
                   <td class="prose-cell">
                     {po.lines.map((l) => `${l.part_sku} x${l.qty}`).join(', ')}
                   </td>

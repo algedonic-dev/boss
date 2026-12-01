@@ -122,6 +122,7 @@ fn build_app(pool: PgPool) -> Router {
         pool,
         publisher: None,
         clock: Arc::new(boss_clock_client::WallClockClient),
+        policy: Arc::new(boss_policy_client::PermissivePolicyClient),
     })
 }
 
@@ -133,6 +134,7 @@ async fn vendor_crm_writes_survive_rebuild() {
 
     // Exercise one write per surface.
     TestRequest::post("/api/inventory/vendors/vnd-acme/contacts")
+        .as_user("emp-buyer-1", "parts-buyer")
         .json(&json!({
             "id": "vc-1", "vendor_id": "vnd-acme",
             "name": "Pat Acme", "role": "sales-rep",
@@ -146,10 +148,10 @@ async fn vendor_crm_writes_survive_rebuild() {
         .assert_status(StatusCode::OK);
 
     TestRequest::post("/api/inventory/vendors/vnd-acme/interactions")
+        .as_user("emp-buyer-1", "parts-buyer")
         .json(&json!({
             "id": "vi-1", "vendor_id": "vnd-acme",
             "vendor_contact_id": "vc-1",
-            "actor_id": "emp-buyer-1",
             "kind": "call",
             "body": "Q3 hop allocations confirmed",
             "commitments": [],
@@ -162,6 +164,7 @@ async fn vendor_crm_writes_survive_rebuild() {
         .assert_status(StatusCode::OK);
 
     TestRequest::post("/api/inventory/vendors/vnd-acme/account-team")
+        .as_user("emp-buyer-1", "parts-buyer")
         .json(&json!({
             "id": "vat-1", "vendor_id": "vnd-acme",
             "employee_id": "emp-buyer-1",
@@ -174,6 +177,7 @@ async fn vendor_crm_writes_survive_rebuild() {
         .assert_status(StatusCode::OK);
 
     TestRequest::post("/api/inventory/vendors/vnd-acme/contracts")
+        .as_user("emp-buyer-1", "parts-buyer")
         .json(&json!({
             "id": "vk-1", "vendor_id": "vnd-acme",
             "kind": "master-supply", "title": "FY26 Master Supply",
@@ -293,10 +297,10 @@ async fn soft_deleted_interaction_replays_byte_identical() {
 
     for id in ["vi-keep", "vi-gone"] {
         TestRequest::post("/api/inventory/vendors/vnd-acme/interactions")
+            .as_user("emp-buyer-1", "parts-buyer")
             .json(&json!({
                 "id": id, "vendor_id": "vnd-acme",
                 "vendor_contact_id": null,
-                "actor_id": "emp-buyer-1",
                 "kind": "email",
                 "body": "Delivery window confirmed",
                 "commitments": [],
@@ -310,7 +314,7 @@ async fn soft_deleted_interaction_replays_byte_identical() {
     }
 
     TestRequest::delete("/api/inventory/vendors/vnd-acme/interactions/vi-gone")
-        .json(&json!({"deleted_by": "emp-buyer-1"}))
+        .as_user("agent-claude-b", "parts-buyer")
         .send(&app)
         .await
         .assert_status(StatusCode::NO_CONTENT);

@@ -859,3 +859,24 @@ roles = [
 resource = "schedule"
 action = "read"
 scope = "team"
+
+# ------------------------------------------------------------------
+# The public window — a stranger on the landing page.
+#
+# tenant.toml's `[gateway] public_reads` opens three paths to a caller
+# with no session; the gateway signs it as `public:visitor`, role
+# `public-window`, on those paths and no other (design d9dd9123, backlog
+# 9274e151, 2026-11-30). Core grants that role nothing, so these two rows
+# are what the landing renders from: the operating model, and the open
+# counts with the newest packets. `all` is the narrowest scope that shows
+# either: no packet here is the stranger's own, and the vocabulary has no
+# word for "the simulated partition only". Every row in this block is
+# readable by anyone on the internet. Pinned by boss-brewery-engine
+# tests/the_public_visitor_reads_the_landing_and_no_more.rs.
+# ------------------------------------------------------------------
+
+[[grants]]
+role = "public-window"
+resources = ["job", "workflow"]
+action = "read"
+scope = "all"

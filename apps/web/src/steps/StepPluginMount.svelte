@@ -29,10 +29,14 @@
     type PluginCleanup,
   } from './pluginHost';
   import GenericSurface from './GenericSurface.svelte';
+  import { stepRefusals, type StepRefusals } from './refusals.svelte';
   import type { StepStatus } from '../jobs/types';
 
-  type Props = StepPluginProps & { kind: string };
-  let { kind, step, jobId, onUpdate, currentUser }: Props = $props();
+  /// `refusals` is the host's when it keeps them (StepSurface), and this
+  /// mount's own when it does not (the step's full page).
+  type Props = StepPluginProps & { kind: string; refusals?: StepRefusals };
+  let { kind, step, jobId, onUpdate, currentUser, refusals }: Props = $props();
+  const ownRefusals = stepRefusals();
 
   type LoadState =
     | { kind: 'loading' }
@@ -120,6 +124,9 @@
       </span>
       <button class="btn" onclick={() => (retryNonce += 1)}>Retry</button>
     </div>
-    <GenericSurface step={genericStep} {jobId} {onUpdate} />
+    <!-- One instance per step, as StepSurface mounts it (59b3de0b). -->
+    {#key step.id}
+      <GenericSurface step={genericStep} {jobId} {onUpdate} refusals={refusals ?? ownRefusals} />
+    {/key}
   {/if}
 </div>

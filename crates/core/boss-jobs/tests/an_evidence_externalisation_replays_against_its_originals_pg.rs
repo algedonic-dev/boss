@@ -191,3 +191,27 @@ async fn an_externalisation_that_lost_its_original_is_counted_by_name() {
     );
     assert_eq!(stored(&jobs, &other).await.metadata, smuggled.metadata);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_externalisation_that_changes_the_job_owner_is_unverified() {
+    let db = boss_testing::TestDb::new().await;
+    let jobs = PgJobs::new(db.pool.clone());
+    let job = open(&jobs, json!({"receipt": "r".repeat(80_000)})).await;
+    drain(&db.pool).await;
+    let live = stored(&jobs, &job).await;
+
+    let mut changed = live.clone();
+    changed.metadata["receipt"] = reference_to(&live.metadata["receipt"]);
+    changed.owner_id = "agent-other".into();
+    record_externalisation(&db.pool, &changed, &["receipt"]).await;
+
+    let report = boss_jobs::rebuild_jobs_and_steps(&db.pool)
+        .await
+        .expect("rebuild");
+    assert_eq!(report.externalisations_unverified, 1, "{report}");
+    assert_eq!(
+        stored(&jobs, &job).await,
+        changed,
+        "the immutable event is still replayed and its disagreement is counted"
+    );
+}

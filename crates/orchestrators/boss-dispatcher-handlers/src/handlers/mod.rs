@@ -14,6 +14,7 @@
 //! crate has been retired.
 
 pub mod alarm_item;
+mod answer_hold;
 mod backstop_read;
 pub mod bill_payment_batch;
 pub mod board_lock_alarm;
@@ -59,6 +60,7 @@ pub mod jobs_complete_step_from_record;
 pub mod jobs_complete_step_matching;
 pub mod jobs_converge_trains_on_rolled;
 pub mod jobs_dock_red_returns_the_build;
+pub mod jobs_end_qualification_with_its_car;
 pub mod jobs_end_unlaunched_car;
 pub mod jobs_factory_idle_watch;
 pub mod jobs_flight_overdue;
@@ -84,6 +86,7 @@ pub mod jobs_supersede_stale_unsigned;
 pub mod jobs_sweep_resource_leases;
 pub mod jobs_unheld_review_watch;
 pub mod jobs_urgent_item_watch;
+pub mod jobs_urgent_pin_watch;
 pub mod ledger_bill_approve;
 pub mod ledger_keg_deposit_settle;
 pub mod ledger_payroll_run_submit;

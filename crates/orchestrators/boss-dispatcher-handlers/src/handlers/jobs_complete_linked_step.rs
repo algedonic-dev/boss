@@ -202,6 +202,22 @@
 //!   (`boss_jobs::gate_handoff::EVIDENCE_ID`, the key `boss gate`'s
 //!   hand-off writes). Guard 3 reads the same key.
 //!
+//! ## A design answered otherwise (backlog 541db596)
+//!
+//! - `judged_step = "<slug>"` — that step of the closing packet, a
+//!   `review-design` step, is judged before anything is completed
+//!   (`boss_jobs::design_answer`). Every answer the proposal itself, or
+//!   no question asked, is every rule as it was. Any other answer, or one
+//!   that cannot be read, is not an approval: the linked packet is made
+//!   to wait on the closing packet's step `held_until = "<slug>"`
+//!   (`answer_hold`) BEFORE the step completes, and the step completes
+//!   with `otherwise_metadata` in place of `done_metadata`, its
+//!   `{otherwise}` the words the answers carry, and the key
+//!   `answered_otherwise` beside it. All three args or none: a rule that
+//!   judges and could not hold is refused as authoring. A packet already
+//!   waiting on something else is left at its open step with the note on
+//!   both ends, for the published-time rule to complete.
+//!
 //! ## Idempotence
 //!
 //! JetStream is at-least-once and the close marker is emitted from
@@ -218,11 +234,13 @@
 //!    stamp that makes the write self-describing about which delivery
 //!    wrote it.
 
+use super::answer_hold::{self, Hold};
 use super::common::{dispatcher_actor_header, dispatcher_reader_header, sim_origin_value};
 use async_trait::async_trait;
 use boss_dispatcher::rules::expr::Value;
 use boss_dispatcher::rules::handler::{Handler, HandlerError, InvocationContext, arg, arg_string};
 use boss_jobs::channels::InputChannel;
+use boss_jobs::design_answer::{self, Answer, Otherwise};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -667,6 +685,7 @@ impl Handler for JobsCompleteLinkedStep {
         // a `link_from` nobody spells.
         let answer = AnswerSpec::from_args(args)?;
         let link_from = LinkFrom::from_args(args)?;
+        let judged = JudgedStep::from_args(args)?;
 
         // The `jobs.job.closed` payload carries the closing Job's id;
         // a `step.done.<kind>` marker carries the same Job under
@@ -792,6 +811,7 @@ impl Handler for JobsCompleteLinkedStep {
             evidence_key,
             evidence_id,
             answer,
+            judged,
             args,
         };
         // EVERY ITEM THE CLOSE ANSWERS (v8, a994f533). The primary
@@ -818,6 +838,7 @@ struct Close<'a> {
     evidence_key: &'a str,
     evidence_id: &'a str,
     answer: AnswerSpec,
+    judged: Option<JudgedStep>,
     args: &'a [(String, Value)],
 }
 
@@ -1074,9 +1095,63 @@ impl JobsCompleteLinkedStep {
             return Ok(());
         }
 
-        let facts = match shipped {
+        // ANSWERED OTHERWISE (backlog 541db596): the closing packet's
+        // answers are judged before its step is completed, and an answer
+        // that is not the proposal opens nothing it proposes. The wait is
+        // recorded FIRST, so there is no moment in which the step this
+        // completes has opened work a pull could take.
+        let otherwise = close.judged.as_ref().and_then(|judged| {
+            match design_answer::judge(closing, &judged.step) {
+                Answer::AsProposed => None,
+                Answer::Otherwise(o) => Some((judged, o)),
+            }
+        });
+        if let Some((judged, o)) = &otherwise {
+            let why = judged.why(closing_id, o);
+            let base = self.jobs_base.trim_end_matches('/');
+            match answer_hold::hold(
+                &self.client,
+                base,
+                closing,
+                &judged.held_until,
+                &target,
+                &why,
+                ctx,
+            )
+            .await?
+            {
+                Hold::Settled => {}
+                Hold::Refused(cannot) => {
+                    let why = format!(
+                        "the design was answered otherwise than it proposed and the packet cannot \
+                         be made to wait for its {}: {cannot}. The step stays open until the \
+                         design publishes",
+                        judged.held_until
+                    );
+                    tracing::warn!(rule = %ctx.rule_name, car = %closing_id,
+                        packet = %target_id, "obligation completed nothing — {why}");
+                    for (on, key, counterpart) in [
+                        (closing_id, "packet", target_id),
+                        (target_id, "car", closing_id),
+                    ] {
+                        self.note_noop(on, key, counterpart, &why, &ctx.rule_name)
+                            .await?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
+        let mut facts = match shipped {
             Some(f) => f,
             None => self.shipped(close, &answer_groups, ctx).await,
+        };
+        let done_metadata = match &otherwise {
+            Some((judged, o)) => {
+                facts.answer.insert("otherwise".into(), json!(o.said()));
+                Some(judged.done_metadata(closing_id, o))
+            }
+            None => done_metadata,
         };
         self.complete_step(
             target_id,
@@ -1101,6 +1176,86 @@ struct Shipped {
     /// The named groups of the closing packet's answer line (v5) —
     /// empty when the rule asked for none.
     answer: serde_json::Map<String, serde_json::Value>,
+}
+
+/// What a rule asked the obligation to JUDGE before it completes
+/// anything (backlog 541db596): which step of the closing packet carries
+/// the answers, which one states what they mean for the linked packet,
+/// and what is written when they are not the proposals.
+struct JudgedStep {
+    step: String,
+    held_until: String,
+    otherwise: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The key an otherwise-answered completion records beside its answer.
+const ANSWERED_OTHERWISE: &str = "answered_otherwise";
+
+impl JudgedStep {
+    /// All three args or none. Rule authoring, identical on every
+    /// redelivery, so a partial or malformed set is `Permanent`: run
+    /// without it, the rule would write the approval it exists to refuse.
+    fn from_args(args: &[(String, Value)]) -> Result<Option<Self>, HandlerError> {
+        let named = |name: &str| match arg(args, name) {
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            _ => None,
+        };
+        let spelled = ["judged_step", "held_until", "otherwise_metadata"]
+            .iter()
+            .any(|name| arg(args, name).is_some());
+        if !spelled {
+            return Ok(None);
+        }
+        match (
+            named("judged_step"),
+            named("held_until"),
+            named("otherwise_metadata").and_then(|src| serde_json::from_str(&src).ok()),
+        ) {
+            (Some(step), Some(held_until), Some(otherwise)) => Ok(Some(Self {
+                step,
+                held_until,
+                otherwise,
+            })),
+            _ => Err(HandlerError::Permanent(
+                "a rule that judges a closing packet's answers names judged_step, held_until and \
+                 otherwise_metadata (a JSON object) together"
+                    .into(),
+            )),
+        }
+    }
+
+    /// The reason the wait carries.
+    fn why(&self, closing_id: &str, o: &Otherwise) -> String {
+        let id8 = closing_id.get(..8).unwrap_or(closing_id);
+        format!(
+            "design {id8} was answered otherwise than it proposed ({} of {} in the decider's own \
+             words, {} not readable), so what is built here is what its {} states (backlog \
+             541db596)",
+            o.own_words.len(),
+            o.asked,
+            o.unreadable.len(),
+            self.held_until
+        )
+    }
+
+    fn done_metadata(
+        &self,
+        closing_id: &str,
+        o: &Otherwise,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        let mut fields = self.otherwise.clone();
+        fields.insert(
+            ANSWERED_OTHERWISE.into(),
+            json!({
+                "design": closing_id,
+                "asked": o.asked,
+                "own_words": o.own_words.len(),
+                "unreadable": o.unreadable.len(),
+                "stated_by": self.held_until,
+            }),
+        );
+        fields
+    }
 }
 
 /// What a rule asked the obligation to READ off the closing packet

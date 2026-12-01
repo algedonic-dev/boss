@@ -47,6 +47,10 @@ test-support = ["boss-events/test-support", "boss-core/test-support"]
 # The declared-writer controls share the actual router between memory
 # and isolated Postgres race fixtures; both are required for this port.
 [[test]]
+name = "a_claim_ends_held_for_resources"
+required-features = ["postgres"]
+
+[[test]]
 name = "a_recovery_hold_fences_completion"
 required-features = ["postgres"]
 
@@ -60,6 +64,10 @@ required-features = ["postgres"]
 
 [[test]]
 name = "the_ops_runner_is_the_only_writer_of_the_plan_a_human_signs"
+required-features = ["postgres"]
+
+[[test]]
+name = "the_readiness_sweep_judges_as_the_engine_does_pg"
 required-features = ["postgres"]
 
 [[test]]
@@ -101,6 +109,10 @@ required-features = ["postgres"]
 
 [[test]]
 name = "a_packet_keeps_a_reserve_under_its_event_bound_pg"
+required-features = ["postgres"]
+
+[[test]]
+name = "a_packet_over_its_budget_externalises_its_large_values_pg"
 required-features = ["postgres"]
 
 [[test]]

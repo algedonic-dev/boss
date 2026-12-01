@@ -80,10 +80,10 @@ use serde_json::{Value as Json, json};
 
 use super::alarm_item::{self, Occurrence, Raised};
 use super::common::{
-    Hold, Retraction, api_client, complete_step, dispatcher_actor_header, empty_roster_refusal,
-    get_json, held_evidence, hold, hold_end_note, hold_note, hold_priority, hold_window,
-    jobs_where_slim, owner_for_filing, recovery_note, retraction, rows_or_refuse, tell_owner,
-    told_recovered, with_lane, with_note, withdrawal_fields, write_json,
+    Failures, Hold, Retraction, api_client, complete_step, dispatcher_actor_header,
+    empty_roster_refusal, get_json, held_evidence, hold, hold_end_note, hold_note, hold_priority,
+    hold_window, jobs_where_slim, owner_for_filing, recovery_note, retraction, rows_or_refuse,
+    tell_owner, told_recovered, with_lane, with_note, withdrawal_fields, write_json,
 };
 use super::jobs_age_out_step::last_moved;
 
@@ -1098,12 +1098,12 @@ impl Handler for JobsIdleActorWatch {
         // An open alarm is assigned to nobody, so its owner is told
         // directly; the re-send collapses on its id, and repairs a send
         // that failed after the filing (backlog 35dabc3d).
-        let mut recovery_errors = Vec::new();
+        let mut failures = Failures::default();
         for alarm in open_alarms
             .iter()
             .filter(|alarm| own_alarm_ids.contains(text(alarm, "id")))
         {
-            tell_owner(
+            let told = tell_owner(
                 &self.client,
                 &self.messages_base,
                 SCOPE,
@@ -1112,7 +1112,24 @@ impl Handler for JobsIdleActorWatch {
                 text(alarm, "owner_id"),
                 rule,
             )
-            .await?;
+            .await;
+            failures.note(
+                format!("the owner's message about {}", text(alarm, "id")),
+                told,
+            );
+            // A live alarm is owed its priority on EVERY pass: the filing
+            // loop skips one that records its condition, and recovery
+            // returns early while its actor is still idle, so a restore
+            // that failed beside the relapse's note was never retried
+            // and the alarm sat at scheduled, out of the pull (backlog
+            // 394ad4b9). One told it recovered owes its priority to the
+            // hold, or to the relapse that ends it, below.
+            if !told_recovered(alarm) {
+                failures.note(
+                    format!("the priority of {}", text(alarm, "id")),
+                    hold_priority(&self.client, self.base(), alarm, rule).await,
+                );
+            }
         }
 
         for alarm in open_alarms
@@ -1122,11 +1139,12 @@ impl Handler for JobsIdleActorWatch {
             if let Some(actor) = actors.iter().find(|actor| {
                 alarm.pointer("/metadata/idle_actor").and_then(Json::as_str)
                     == Some(actor.id.as_str())
-            }) && let Err(error) = self
-                .recover_open(alarm, actor, &b, now, busy.contains(&actor.id), rule)
-                .await
-            {
-                recovery_errors.push(format!("recovery of {}: {error}", actor.id));
+            }) {
+                failures.note(
+                    format!("recovery of {}", actor.id),
+                    self.recover_open(alarm, actor, &b, now, busy.contains(&actor.id), rule)
+                        .await,
+                );
             }
         }
 
@@ -1145,68 +1163,75 @@ impl Handler for JobsIdleActorWatch {
             if busy.contains(&actor.id) || alarm_item::already_recorded(open, None) {
                 continue;
             }
-            let mut held = Vec::new();
-            let (queue, _) = self.queue(actor, rule).await?;
-            for nomination in nominations(&queue, actor, &b)
-                .into_iter()
-                .filter(|nomination| !own_alarm_ids.contains(nomination.packet.as_str()))
-            {
-                if self.is_waiting(&nomination, &b, now, rule).await {
-                    if let Some(wait) = &nomination.waiting_on {
-                        tracing::info!(rule, actor = %actor.id, packet = %nomination.packet,
+            // One actor's failed read, filing or message ends that actor's
+            // judgement and no other's (backlog 7805b035).
+            let judged: Result<(), HandlerError> = async {
+                let mut held = Vec::new();
+                let (queue, _) = self.queue(actor, rule).await?;
+                for nomination in nominations(&queue, actor, &b)
+                    .into_iter()
+                    .filter(|nomination| !own_alarm_ids.contains(nomination.packet.as_str()))
+                {
+                    if self.is_waiting(&nomination, &b, now, rule).await {
+                        if let Some(wait) = &nomination.waiting_on {
+                            tracing::info!(rule, actor = %actor.id, packet = %nomination.packet,
                             step = %nomination.step_id, target_on = ?wait.on, target_id = %wait.id,
                             since = %wait.since, person_wait_minutes = ?b.person_wait_minutes,
                             "idle nomination honors its declared wait");
+                        }
+                    } else {
+                        held.push(nomination);
                     }
-                } else {
-                    held.push(nomination);
                 }
-            }
-            if held.is_empty() || self.moved_since(actor, cutoff, rule).await? {
-                continue;
-            }
-            let idle = Idle {
-                actor: actor.id.clone(),
-                nominations: held,
-                last_run: self.newest_run(actor, rule).await?,
-                session: self.session(actor, rule).await?,
-                bound_minutes: b.idle_minutes,
-            };
-            let occ = Occurrence::new(
-                now.to_rfc3339(),
-                format!(
-                    "{} holds {} ready nomination(s) with no run for {} minutes",
-                    actor.id,
-                    idle.nominations.len(),
-                    idle.bound_minutes
-                ),
-            );
-            let alarm = alarm_body(&idle, &owner, now, rule);
-            let raised = alarm_item::raise_minted(
-                &self.client,
-                self.base(),
-                open,
-                alarm.clone(),
-                &occ,
-                Default::default(),
-                rule,
-            )
-            .await?;
-            // A new alarm tells its owner (35dabc3d); an open one was told
-            // above, under its collapsing id.
-            if let Raised::Filed(Some(id)) = &raised {
-                tell_owner(
+                if held.is_empty() || self.moved_since(actor, cutoff, rule).await? {
+                    return Ok(());
+                }
+                let idle = Idle {
+                    actor: actor.id.clone(),
+                    nominations: held,
+                    last_run: self.newest_run(actor, rule).await?,
+                    session: self.session(actor, rule).await?,
+                    bound_minutes: b.idle_minutes,
+                };
+                let occ = Occurrence::new(
+                    now.to_rfc3339(),
+                    format!(
+                        "{} holds {} ready nomination(s) with no run for {} minutes",
+                        actor.id,
+                        idle.nominations.len(),
+                        idle.bound_minutes
+                    ),
+                );
+                let alarm = alarm_body(&idle, &owner, now, rule);
+                let raised = alarm_item::raise_minted(
                     &self.client,
-                    &self.messages_base,
-                    SCOPE,
-                    id,
-                    &alarm,
-                    &owner,
+                    self.base(),
+                    open,
+                    alarm.clone(),
+                    &occ,
+                    Default::default(),
                     rule,
                 )
                 .await?;
-                filed += 1;
+                // A new alarm tells its owner (35dabc3d); an open one was told
+                // above, under its collapsing id.
+                if let Raised::Filed(Some(id)) = &raised {
+                    filed += 1;
+                    tell_owner(
+                        &self.client,
+                        &self.messages_base,
+                        SCOPE,
+                        id,
+                        &alarm,
+                        &owner,
+                        rule,
+                    )
+                    .await?;
+                }
+                Ok(())
             }
+            .await;
+            failures.note(format!("the alarm for {}", actor.id), judged);
         }
         tracing::info!(
             rule,
@@ -1214,15 +1239,11 @@ impl Handler for JobsIdleActorWatch {
             running = busy.len(),
             already_alarmed,
             filed,
-            recovery_unread = recovery_errors.len(),
+            failed = failures.len(),
             "{HANDLER}: read {} actor(s)",
             actors.len()
         );
-        if recovery_errors.is_empty() {
-            Ok(())
-        } else {
-            Err(HandlerError::Downstream(recovery_errors.join("; ")))
-        }
+        failures.into_result()
     }
 }
 
@@ -1907,6 +1928,120 @@ mod tests {
         assert_eq!(restored.1["priority"], "urgent");
         assert_eq!(restored.1["expected"]["priority"], "scheduled");
         assert!(sent.iter().all(|(p, _)| p != "POST /api/jobs"));
+    }
+
+    /// The whole tick, message and failure included.
+    async fn dark_tick(
+        record: &Record,
+        now: &str,
+        dark: &str,
+    ) -> (listing_stub::Stub, HandlerError) {
+        let stub = record.serve(at(now)).await;
+        stub.refuse(dark);
+        let err = handler(&stub)
+            .invoke(&args(), &ctx(now))
+            .await
+            .expect_err("a refused write is the tick's failure");
+        (stub, err)
+    }
+
+    /// agent-claude holds a late urgent nomination of its own.
+    fn claude_is_idle_too(record: &mut Record) {
+        let mut other = queue_row(
+            "other-urgent",
+            "urgent",
+            "build",
+            "ready",
+            Some("2026-10-18T12:00:00Z"),
+        );
+        other["step"]["assignee_id"] = json!("agent-claude");
+        other["step"]["metadata"][NOMINATION]["assignee_id"] = json!("agent-claude");
+        record.queue.push(other);
+    }
+
+    fn filed_for(stub: &listing_stub::Stub, actor: &str) -> bool {
+        stub.sent()
+            .iter()
+            .any(|(p, b)| p == "POST /api/jobs" && b["metadata"][ACTOR_KEY] == actor)
+    }
+
+    /// EVERY PASS OWES THE PRIORITY (backlog 394ad4b9): a relapse whose
+    /// note write landed and whose restore failed leaves a live alarm at
+    /// scheduled, out of the pull. The raise is skipped from then on
+    /// (the alarm records the condition) and the actor is still idle, so
+    /// the next tick restores it on its own — and one actor's failed
+    /// restore stops no other actor's alarm.
+    #[tokio::test]
+    async fn a_failed_restore_is_retried_while_the_actor_stays_idle() {
+        let mut record = Record::measured();
+        record.queue.clear();
+        record.alarms = vec![idle_alarm()];
+        let sent = tick(&record, "2026-10-19T15:00:00Z").await;
+        landed(&mut record.alarms[0], &sent);
+        assert_eq!(record.alarms[0]["priority"], "scheduled");
+
+        record.queue = measured_queue();
+        claude_is_idle_too(&mut record);
+        let priority = "PUT /api/jobs/idle-alarm/priority";
+        let (stub, err) = dark_tick(&record, "2026-10-20T16:00:00Z", priority).await;
+        assert!(err.to_string().contains("/priority"), "{err}");
+        assert!(filed_for(&stub, "agent-claude"), "{:?}", stub.sent());
+        landed(&mut record.alarms[0], &stub.sent());
+        assert!(record.alarms[0]["metadata"].get("recovered_at").is_none());
+        assert_eq!(record.alarms[0]["priority"], "scheduled");
+
+        let sent = tick(&record, "2026-10-20T16:05:00Z").await;
+        let restored = sent
+            .iter()
+            .find(|(p, _)| p == priority)
+            .unwrap_or_else(|| panic!("the next pass restores the priority: {sent:?}"));
+        assert_eq!(restored.1["priority"], "urgent");
+        assert!(
+            sent.iter()
+                .all(|(p, _)| p != "PATCH /api/jobs/idle-alarm/metadata"),
+            "{sent:?}"
+        );
+        landed(&mut record.alarms[0], &sent);
+        let sent = tick(&record, "2026-10-20T16:10:00Z").await;
+        assert!(sent.iter().all(|(p, _)| p != priority), "{sent:?}");
+    }
+
+    /// FILING OWES NOTHING TO THE MESSAGES SERVICE (backlog 7805b035): an
+    /// open alarm's failed message stops neither another actor's filing
+    /// nor the open alarm's own recovery, and the failure is returned.
+    #[tokio::test]
+    async fn a_failed_message_stops_no_filing_and_no_recovery() {
+        let mut record = Record::measured();
+        record.queue.clear();
+        record.alarms = vec![idle_alarm()];
+        claude_is_idle_too(&mut record);
+        let (stub, err) = dark_tick(&record, "2026-10-19T15:00:00Z", MESSAGE_SEND).await;
+        assert!(
+            matches!(err, HandlerError::Downstream(ref m) if m.contains("/api/messages/send")),
+            "{err}"
+        );
+        assert!(filed_for(&stub, "agent-claude"), "{:?}", stub.writes());
+        assert!(
+            stub.sent()
+                .iter()
+                .any(|(p, b)| p == "PATCH /api/jobs/idle-alarm/metadata"
+                    && b["recovered_at"].is_string()),
+            "{:?}",
+            stub.sent()
+        );
+    }
+
+    /// A new alarm's own failed message stops no later actor's filing.
+    #[tokio::test]
+    async fn a_new_alarms_failed_message_stops_no_later_filing() {
+        let mut record = Record::measured();
+        claude_is_idle_too(&mut record);
+        let (stub, _) = dark_tick(&record, "2026-10-19T13:40:00Z", MESSAGE_SEND).await;
+        assert!(
+            filed_for(&stub, B) && filed_for(&stub, "agent-claude"),
+            "{:?}",
+            stub.writes()
+        );
     }
 
     /// An alarm held before this car landed was never lowered: the next

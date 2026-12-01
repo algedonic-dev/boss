@@ -87,7 +87,9 @@ fn constraint_station() -> StationSpec {
 }
 
 /// A queue whose membership turns on Job metadata — the loading dock's
-/// shape. Countable depth, uncountable flow.
+/// shape. Countable depth, uncountable flow unless the row declares the
+/// steps that record its crossings (backlog 11fb5155, at the end of this
+/// file); this one declares none.
 fn dock_station() -> StationSpec {
     let mut s = StationSpec::draft(
         "test-dock",
@@ -641,14 +643,18 @@ async fn a_group_whose_own_predicate_matches_nothing_counts_its_childs_steps() {
     let engineering = row(&body, "engineering");
     assert_eq!(engineering["basis"], "step-window-v1", "{engineering}");
     assert!(engineering["unavailable_reason"].is_null());
-    // gates' two steps, and the item's step addressed `at: gates`.
+    // gates' two steps, and the item's step addressed `at: gates`: a
+    // group's row may EXCEED the sum of its parts' rows, because work
+    // addressed into the subtree is in no part's own count (84dea947).
     assert_eq!(moved(engineering), (3, 3), "{engineering}");
+    assert!(moved(engineering).0 > moved(gates).0, "{body}");
     assert_eq!(engineering["served"], 3);
     assert_eq!(engineering["net"], 0);
 }
 
-/// A step two children both admit crossed the group once. A client sum
-/// of the children's rows would read four; the record says three.
+/// A step two children both admit crossed the group once, which is why
+/// the group is no sum of its children's rows either: here they come to
+/// three as it does, by one step counted twice and one counted nowhere.
 #[tokio::test]
 async fn a_step_matched_by_two_children_is_counted_once_at_the_group() {
     let app = tree_app(true).await;
@@ -657,4 +663,329 @@ async fn a_step_matched_by_two_children_is_counted_once_at_the_group() {
     assert_eq!(moved(row(&body, "verdicts")), (1, 1));
     let engineering = row(&body, "engineering");
     assert_eq!(moved(engineering), (3, 3), "{engineering}");
+}
+
+// ONE COUNT RULE (backlog 1d5a01be). On 2026-12-01 the gates read 191
+// arrived and 287 departed in a day: a gate-run's trigger step is created
+// completed, so it has a completion and no ready flip, and each run
+// departed three steps for the two that arrived.
+
+/// A step as it stands in the record after `history`: created in its
+/// first status at that hour ago, then moved through the rest.
+async fn lived(jobs: &InMemoryJobs, job: &JobId, slug: &str, history: &[(StepStatus, i64)]) {
+    let now = Utc::now();
+    let (first, rest) = history.split_first().expect("a step is created");
+    let as_of = |status: StepStatus, ago: i64, step: &Step| Step {
+        status,
+        completed_at: (status == StepStatus::Completed).then(|| now - Duration::hours(ago)),
+        ..step.clone()
+    };
+    let mut step = as_of(
+        first.0,
+        first.1,
+        &Step {
+            spec_slug: Some(slug.into()),
+            ..Step::new(*job, "task", slug, 0)
+        },
+    );
+    jobs.add_step_at(&step, now - Duration::hours(first.1), &[])
+        .await
+        .expect("step lands");
+    for (status, ago) in rest {
+        step = as_of(*status, *ago, &step);
+        jobs.update_step_at(&step, now - Duration::hours(*ago), &[])
+            .await
+            .expect("the step moves");
+    }
+}
+
+fn packet_of(kind: &str, status: JobStatus, metadata: serde_json::Value) -> Job {
+    Job {
+        status,
+        metadata,
+        ..Job::new(
+            kind,
+            Subject::new("custom", "a-packet"),
+            kind,
+            "emp-david",
+            Priority::Standard,
+            NaiveDate::from_ymd_opt(2026, 11, 30).unwrap(),
+        )
+    }
+}
+
+fn app_of(jobs: Arc<InMemoryJobs>, rows: Vec<StationSpec>) -> axum::Router {
+    let stations = Arc::new(InMemoryStations::new());
+    for spec in rows {
+        stations.seed(spec).expect("station row lands");
+    }
+    let policy: Arc<dyn PolicyClient> = Arc::new(
+        FakePolicyClient::builder()
+            .allow("operator", Action::Read, Resource::job(), Scope::All)
+            .allow("narrow", Action::Read, Resource::job(), Scope::Self_)
+            .build(),
+    );
+    let bus = RecordingEventBus::new();
+    let bus_dyn: Arc<dyn EventBus> = bus.clone();
+    router(JobsApiState {
+        stations: Some(stations),
+        ..JobsApiState::minimal(
+            jobs,
+            bus,
+            DomainPublisher::new(bus_dyn, "jobs"),
+            policy,
+            Arc::new(boss_clock_client::FixedClockClient::new(
+                boss_clock_client::ClockNow {
+                    now: Utc::now(),
+                    simulated: false,
+                    epoch_start: None,
+                    epoch_end: None,
+                    paused: false,
+                    restart_in_progress: false,
+                    warp_factor: None,
+                },
+            )),
+        )
+    })
+}
+
+/// What arrived less what departed is the change in the steps standing
+/// there, over the whole of a packet's life: created, worked, skipped and
+/// closed. Three runs of the gates' shape, all of it inside the day.
+#[tokio::test]
+async fn what_arrives_less_what_departs_is_the_change_in_the_steps_standing_there() {
+    use StepStatus::{Completed, Pending, Ready, Skipped};
+    let jobs = Arc::new(InMemoryJobs::new());
+    for (status, verdict) in [
+        (JobStatus::Open, vec![(Ready, 5)]),
+        (JobStatus::Closed, vec![(Ready, 5), (Completed, 4)]),
+        (JobStatus::Closed, vec![(Ready, 5), (Skipped, 4)]),
+    ] {
+        let run = packet_of("gate-run", status, serde_json::json!({}));
+        jobs.create_job_at(&run, Utc::now() - Duration::hours(6), &[])
+            .await
+            .expect("packet lands");
+        lived(&jobs, &run.id, "launched", &[(Completed, 5)]).await;
+        lived(&jobs, &run.id, "record-verdict", &verdict).await;
+        // Never opened: the protocol skipped it, or it waits.
+        lived(&jobs, &run.id, "lost", &[(Pending, 5), (Skipped, 4)]).await;
+    }
+    let app = app_of(
+        jobs,
+        vec![tree_station(
+            "gates",
+            GATES,
+            None,
+            StationPredicate {
+                kind: Some("gate-run".into()),
+                status: Some(JobStatus::Open),
+                ..Default::default()
+            },
+        )],
+    );
+    let body = counted(&app, "?window_hours=24").await;
+    let gates = row(&body, "gates");
+    // One verdict stands there now; nothing did a day ago.
+    assert_eq!(moved(gates), (2, 1), "{gates}");
+    assert_eq!(gates["net"], 1, "{gates}");
+    assert_eq!(gates["served"], 1, "{gates}");
+    // What the record holds one end of is said, never counted as a move:
+    // three triggers created completed, and the verdict that was skipped.
+    assert_eq!(gates["unrecorded"], 4, "{gates}");
+}
+
+// A STATION MAY DECLARE THE STEPS THAT RECORD ITS CROSSINGS (backlog
+// 11fb5155, design 5704c7dc). The dock's predicate asks the car for no
+// train, and boarding writes one, so every boarded car was counted
+// nowhere: on 2026-11-30 the dock read 2 in and 0 out while the yard's
+// border, counting the gate and collect steps, read 50 and 49.
+
+/// The dock as the platform row declares it: its predicate, and its marks
+/// as the wire carries them.
+fn marked_dock(marks: serde_json::Value) -> StationSpec {
+    let mut wire = serde_json::to_value(dock_station()).expect("a station serializes");
+    wire["flow"] = marks;
+    serde_json::from_value(wire).expect("a station with marks reads")
+}
+
+fn dock_marks() -> serde_json::Value {
+    serde_json::json!({
+        "arrived": {"kind": "car-kind", "step": "gate"},
+        "departed": {
+            "kind": "train-kind",
+            "step": "collect",
+            "each": "aboard",
+            "closed_outcome_in": ["arrived"],
+        },
+    })
+}
+
+/// A packet of `kind` whose one step `slug` completed `ago` hours ago.
+async fn crossed(
+    jobs: &InMemoryJobs,
+    kind: &str,
+    slug: &str,
+    status: JobStatus,
+    metadata: serde_json::Value,
+    ago: i64,
+) -> JobId {
+    let packet = packet_of(kind, status, metadata);
+    jobs.create_job_at(&packet, Utc::now() - Duration::hours(90), &[])
+        .await
+        .expect("packet lands");
+    lived(
+        jobs,
+        &packet.id,
+        slug,
+        &[(StepStatus::Ready, 80), (StepStatus::Completed, ago)],
+    )
+    .await;
+    packet.id
+}
+
+/// Cars that parked and trains that collected, inside the day and before
+/// it, on every end a train has.
+async fn crossings() -> Arc<InMemoryJobs> {
+    use serde_json::json;
+    let jobs = Arc::new(InMemoryJobs::new());
+    let open = JobStatus::Open;
+    let closed = JobStatus::Closed;
+    // Three cars parked today, one of them boarded and one held; one
+    // parked two days ago.
+    for (metadata, ago) in [
+        (json!({"branch": "a", "train": "t"}), 3),
+        (json!({"branch": "b"}), 4),
+        (json!({"branch": "c", "hold": "a review"}), 5),
+        (json!({"branch": "d", "train": "t"}), 48),
+    ] {
+        crossed(&jobs, "car-kind", "gate", open, metadata, ago).await;
+    }
+    for (status, metadata, ago) in [
+        // In transit, and arrived: two cars and one.
+        (open, json!({"aboard": ["a", "d"]}), 2),
+        (closed, json!({"aboard": ["e"], "outcome": "arrived"}), 6),
+        // Cancelled, merge-lost, and an outcome unsaid: the cars came back
+        // or the record does not say.
+        (
+            closed,
+            json!({"aboard": ["f", "g"], "outcome": "cancelled"}),
+            5,
+        ),
+        (closed, json!({"aboard": ["f"], "outcome": "merge-lost"}), 5),
+        (closed, json!({"aboard": ["f"]}), 5),
+        // A board in progress has no list yet; one before the window.
+        (open, json!({}), 1),
+        (closed, json!({"aboard": ["h"], "outcome": "arrived"}), 49),
+    ] {
+        crossed(&jobs, "train-kind", "collect", status, metadata, ago).await;
+    }
+    // Another kind's step of the same name, and another step of the kind.
+    crossed(&jobs, "other", "gate", open, json!({}), 2).await;
+    crossed(&jobs, "car-kind", "review", open, json!({"branch": "x"}), 2).await;
+    jobs
+}
+
+#[tokio::test]
+async fn a_station_with_marks_counts_the_steps_that_record_its_crossings() {
+    let app = app_of(crossings().await, vec![marked_dock(dock_marks())]);
+    let body = counted(&app, "?window_hours=24").await;
+    let dock = row(&body, "test-dock");
+    assert_eq!(moved(dock), (3, 3), "{dock}");
+    assert_eq!(dock["served"], 3, "{dock}");
+    assert_eq!(dock["net"], 0, "{dock}");
+    assert_eq!(dock["basis"], "step-window-v1", "{dock}");
+    assert!(dock["unavailable_reason"].is_null(), "{dock}");
+    // The row says what it counted, and that its stays are not judged.
+    assert_eq!(
+        dock["counted_from"],
+        "arrived: each car-kind whose `gate` completed; departed: each `aboard` entry of a \
+         train-kind whose `collect` completed, on an open packet or one closed arrived",
+    );
+    assert!(dock["unrecorded"].is_null(), "{dock}");
+
+    // The window is the same filter: three days admits both older moves.
+    let wide = counted(&app, "?window_hours=72").await;
+    assert_eq!(moved(row(&wide, "test-dock")), (4, 4), "{wide}");
+}
+
+/// A group is counted over its subtree whatever its row says: marks on one
+/// are refused where a row is published (design 5704c7dc D7), and a row
+/// that reached the registry another way is still counted in steps.
+#[tokio::test]
+async fn a_group_with_marks_is_counted_over_its_subtree() {
+    let jobs = crossings().await;
+    let mut dock = marked_dock(dock_marks());
+    dock.id = Some(ENGINEERING.into());
+    let child = tree_station(
+        "gates",
+        GATES,
+        Some(ENGINEERING),
+        StationPredicate {
+            kind: Some("other".into()),
+            ..Default::default()
+        },
+    );
+    let body = counted(&app_of(jobs, vec![dock, child]), "?window_hours=24").await;
+    let group = row(&body, "test-dock");
+    // The `other` packet's step through the child, and car x's review.
+    assert_eq!(moved(group), (0, 2), "{group}");
+    assert!(group["counted_from"].is_null(), "{group}");
+}
+
+/// A row with no marks is counted exactly as it was, and says nothing of
+/// marks: the dock's defect, kept where nothing declares the answer.
+#[tokio::test]
+async fn a_station_without_marks_is_counted_by_its_predicate() {
+    let app = app_of(crossings().await, vec![dock_station()]);
+    let body = counted(&app, "?window_hours=24").await;
+    let dock = row(&body, "test-dock");
+    // `review` of car x alone, ready before the window and completed in
+    // it; every other step fails the clause.
+    assert_eq!(moved(dock), (0, 1), "{dock}");
+    assert!(dock["counted_from"].is_null(), "{dock}");
+}
+
+/// Unknown is never 0: a caller who may not read every packet is told so,
+/// and a list that is not one names the packet that holds it.
+#[tokio::test]
+async fn a_mark_that_cannot_be_read_is_unavailable_and_never_zero() {
+    let app = app_of(crossings().await, vec![marked_dock(dock_marks())]);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/stations/flow?window_hours=24")
+                .header("x-boss-user", user_header("emp-david", "narrow"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let unread = |body: &serde_json::Value, says: &str| {
+        let dock = row(body, "test-dock");
+        assert_eq!(dock["basis"], "unavailable", "{dock}");
+        for figure in ["arrived", "departed", "served", "net", "unrecorded"] {
+            assert!(dock[figure].is_null(), "{figure}: {dock}");
+        }
+        let why = dock["unavailable_reason"].as_str().expect("a reason");
+        assert!(why.contains(says), "{why}");
+    };
+    unread(&body, "may not read every packet");
+
+    let jobs = crossings().await;
+    let misshapen = crossed(
+        &jobs,
+        "train-kind",
+        "collect",
+        JobStatus::Open,
+        serde_json::json!({"aboard": "a, d"}),
+        2,
+    )
+    .await;
+    let app = app_of(jobs, vec![marked_dock(dock_marks())]);
+    let body = counted(&app, "?window_hours=24").await;
+    unread(&body, &misshapen.to_string());
+    unread(&body, "`aboard`");
 }

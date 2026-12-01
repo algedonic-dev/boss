@@ -9,7 +9,8 @@
   import { href, notFoundBack, parseRoute, type Route } from './router';
   import NotFound from '@boss/web-kit/ui/NotFound.svelte';
   import { guardFetch } from '@boss/web-kit/session/deadSession';
-  import { loadSession } from '@boss/web-kit/session/session.svelte';
+  import { loadSession, session } from '@boss/web-kit/session/session.svelte';
+  import { READ_ONLY_GUEST_ROLES } from '@boss/web-kit/session/classify';
   import { loadManifest, manifest, reflectTenantOnDocument } from '@boss/web-kit/session/manifest.svelte';
   import { loadStepTypeRegistry } from './steps/surfaceRegistry.svelte';
   import { loadClasses } from '@boss/web-kit/session/classes.svelte';
@@ -119,7 +120,12 @@
   // signed by the gateway from the session. Debounced against the same
   // pattern, silent on failure — a measurement must never get in the
   // way of the thing it measures. The initial route counts as an open.
-  const recordSurfaceOpen = makeSurfaceOpenRecorder(postSurfaceOpen);
+  // Surface usage is a write too. The gateway's effective identity,
+  // including an employee's audit role, decides whether to send it.
+  const recordSurfaceOpen = makeSurfaceOpenRecorder(postSurfaceOpen, undefined, () => {
+    const role = session.policyUser?.role;
+    return !!role?.trim() && !READ_ONLY_GUEST_ROLES.includes(role);
+  });
   // The route AS PARSED: the pattern is the address asked for, which
   // the registry check does not change.
   // A path the tree has not placed yet opened no surface: it is counted
@@ -298,11 +304,11 @@
     {:else if route.kind === 'notFound'}
       <!-- An unmatched path says so, and names the path (design
            ee3a3a2f). Rendered in place, inside the chrome of the
-           department it was under, with one door back into it. It
+           station it was under, with one door back into it. It
            rendered the landing page (or, under /it, the yard) until
            then, so a dead link looked like a working one that went
            elsewhere (backlog c4f2ae24). -->
-      {@const back = notFoundBack(route.path, route.department)}
+      {@const back = notFoundBack(route.path, route.department, stationAddresses())}
       <div class="theme-exec">
         <NotFound eyebrow="Not found" title="No page at this address" backHref={href(back.href)} backLabel={back.label}>
           {#if route.department !== undefined}
@@ -374,7 +380,7 @@
            01fa5bdf: the alarms board, and the board holding the release
            and cancel controls under a selection, until the station page
            takes them (that design's step 4). -->
-      <MapPage at={route.at} />
+      <MapPage at={route.at} heldCar={route.heldCar} />
     {:else if route.kind === 'systemTree'}
       <TreeFloor under={route.under ?? null} depth={route.depth ?? DEFAULT_DEPTH} />
     {:else if route.kind === 'systemStation'}

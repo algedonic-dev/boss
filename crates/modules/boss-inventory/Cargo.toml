@@ -67,6 +67,10 @@ name = "consume_idempotency_pg"
 required-features = ["postgres"]
 
 [[test]]
+name = "every_procurement_write_asks_policy"
+required-features = ["postgres"]
+
+[[test]]
 name = "financial_facts_e2e"
 required-features = ["postgres"]
 

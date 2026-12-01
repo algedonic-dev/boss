@@ -11,6 +11,7 @@ pub mod types;
 
 #[cfg(feature = "postgres")]
 pub mod postgres;
+pub(crate) mod signer;
 
 pub use types::{
     NewVendorAccountTeamMember, NewVendorContact, NewVendorContract, NewVendorInteraction,

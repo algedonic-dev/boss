@@ -45,8 +45,11 @@ use serde_json::{Map, Value, json};
 
 use crate::session_window::KIND;
 
-/// The one key a session's handoff lives under (design e17c81c9).
-pub(crate) const KEY: &str = "handoff";
+/// The one key a session's handoff lives under (design e17c81c9), and
+/// the family of dated keys before it: defined where the repair door that
+/// must never move either can read them (backlog 4f8783fb, review
+/// 384cd606), so this reader and that door cannot come to differ.
+pub(crate) use boss_jobs::read_in_place::{HANDOFF as KEY, handoff_stamp as key_stamp};
 
 /// A handoff over this many bytes is refused before the write. A
 /// handoff is a summary and the packet it names is the state (drain.md
@@ -138,32 +141,6 @@ pub(crate) fn handoff_value(
         );
     }
     Ok(value)
-}
-
-/// The time a `handoff_*` key's name carries, at the precision it
-/// carries it: `YYYYMMDD`, `YYYYMMDDHHMM` or `YYYYMMDDHHMMSS` — the
-/// first eight digits in it, then six or four after a `T` or `_`. The
-/// record holds `handoff_20261118`, `handoff_20261116_1338Z`,
-/// `handoff_20261123T1405Z`, `handoff_20261122T160647Z` and prefixed
-/// spellings such as `handoff_90b6_FULL_accepted_20261030T2300Z`.
-/// Seconds are kept, not cut to the minute: review 7f9ecf05 found a
-/// key 46 s newer than a `handoff`'s `at` read as the same minute and
-/// hidden behind the older entry.
-fn key_stamp(key: &str) -> Option<String> {
-    let rest = key.strip_prefix(KEY)?.strip_prefix('_')?;
-    let start = (0..rest.len()).find(|&i| {
-        rest.get(i..i + 8)
-            .is_some_and(|w| w.bytes().all(|b| b.is_ascii_digit()))
-    })?;
-    let after = &rest[start + 8..];
-    let after = after.strip_prefix(['T', '_']).unwrap_or(after);
-    let digits = after.bytes().take_while(u8::is_ascii_digit).count();
-    let time = match digits {
-        6.. => &after[..6],
-        4 | 5 => &after[..4],
-        _ => "",
-    };
-    Some(format!("{}{time}", &rest[start..start + 8]))
 }
 
 /// A replaced `handoff`'s own `at`, as `YYYYMMDDHHMMSS` — cut to a

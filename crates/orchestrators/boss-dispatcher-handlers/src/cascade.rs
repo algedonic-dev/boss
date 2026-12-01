@@ -368,6 +368,20 @@ pub fn handler_emits() -> BTreeMap<&'static str, Vec<&'static str>> {
                 "jobs.step.completed",
             ],
         ),
+        // The urgent-pin watch (3eb1d84d): an hourly clock rule that files
+        // (`jobs.job.created`) one telemetry item naming the urgent steps
+        // standing unstarted on an agent past its bound, appends a newer
+        // one or holds it RECOVERED (`jobs.job.updated`), and withdraws
+        // it at its triage (`jobs.step.completed`). Every write is to its
+        // OWN alarm, which it never reads as a pin.
+        (
+            "jobs.urgent_pin_watch",
+            vec![
+                "jobs.job.created",
+                "jobs.job.updated",
+                "jobs.step.completed",
+            ],
+        ),
         // The factory-idle watch (5627a4e1): a fifteen-minute clock rule
         // that files (`jobs.job.created`) one alarm per idle episode and
         // sends the platform owner a direct message, a sink. It writes
@@ -387,6 +401,14 @@ pub fn handler_emits() -> BTreeMap<&'static str, Vec<&'static str>> {
         // onto the older packet (`jobs.job.updated`); the row's own
         // `superseded` terminal closes it.
         ("jobs.supersede_by_next", vec!["jobs.job.updated"]),
+        // The qualification whose car left the set (d5676e2d): an hourly
+        // clock rule whose only write is the packet's own `qualify` step,
+        // completed through the conditional door; the row's own `refused`
+        // terminal closes it.
+        (
+            "jobs.end_qualification_with_its_car",
+            vec!["jobs.step.updated", "jobs.step.completed"],
+        ),
         // The stale-flight watch (design c4c2a607, 73c31776): an hourly
         // clock rule that files (`jobs.job.created`) one backlog-item
         // alarm per flight past its observe period or decided and not

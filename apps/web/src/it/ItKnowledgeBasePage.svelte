@@ -173,8 +173,8 @@
             <strong>The network is the substrate</strong>
             <p>
               Packets (a Job is an immutable envelope plus a protocol set fixed at
-              admission), stations (data-defined priority queues that route or hold),
-              routes, the log, and the one admission edge. This layer is physics — it
+              admission), stations (each defined by what its parent allocates to it, with a
+              queue that routes or holds packets), routes, the log, and the one admission edge. This layer is physics — it
               has no opinion about what the work means.
             </p>
           </div>
@@ -205,14 +205,15 @@
     <section id="it-primitives" class="tab-section tab-section-wide" style="scroll-margin-top:16px">
       <h3 style="margin-top:0">2. Primitives &amp; cross-cutting abstractions</h3>
       <p class="prose" style="margin-bottom:16px">
-        Four foundational primitives — <strong>Subject</strong> (the identity-bearing
-        thing work is about), <strong>Job</strong> (a bounded unit of coordinated
-        work), <strong>Step</strong> (a typed transition inside a Job), and
-        <strong>Event</strong> (the immutable record of a state change, and the system
-        of record) — cover every business entity worth modeling.
+        Eight primitives model everything: resource pools, job packets, job steps,
+        stations, executors, machines, protocols and the audit record. The code stores
+        a packet and its record under four names — <strong>Job</strong> (a job packet),
+        <strong>Step</strong> (a job step), <strong>Event</strong> (one entry in the
+        audit record, the system of record) and <strong>Subject</strong> (the
+        identity-bearing thing a packet is about) — and the diagram draws those four.
       </p>
       <p class="prose" style="margin-bottom:16px">
-        Three <em>supporting</em> concepts hang off those four — load-bearing
+        Three <em>supporting</em> concepts hang off them — load-bearing
         infrastructure, not foundational vocabulary. The <strong>Class registry</strong>
         is the reference data each Subject kind owns: one table carries every taxonomy
         (roles, account types, asset models), so a tenant extends one without forking

@@ -89,13 +89,12 @@ pub struct RebuildReport {
     /// log cannot change, so failing here would make every later rebuild
     /// impossible over one packet.
     pub bounded_closes_unreproduced: u64,
-    /// `jobs.job.evidence_externalised` events whose row does not prove
-    /// it kept the originals it moved (backlog 4f8783fb, design 6ab85352
-    /// point 5): a moved key's reference does not name exactly the bytes
-    /// of the value it replaced, or another key moved unlisted
-    /// ([`crate::externalise::judge`]). Applied, warned per event and
-    /// counted, as an unreproduced bounded close is: the log cannot
-    /// change, and the originals stay in the earlier state events.
+    /// `jobs.job.evidence_externalised` events whose row changes more
+    /// than the listed replacements, or whose references disagree with
+    /// their original bytes (backlog 4f8783fb, design 6ab85352 point 5).
+    /// Applied, warned per event and counted, as an unreproduced
+    /// bounded close is: the log cannot change, and the originals stay
+    /// in the earlier state events.
     pub externalisations_unverified: u64,
 }
 
@@ -595,9 +594,9 @@ async fn apply_bounded_close(
 
 /// Replay a [`crate::events::JOB_EVIDENCE_EXTERNALISED`] (backlog
 /// 4f8783fb, design 6ab85352 point 5): its row upserted as a
-/// `jobs.job.updated` row is, after [`crate::externalise::judge`] has
-/// held it against the row the earlier state events built. Answers
-/// whether the event proved it kept its originals.
+/// `jobs.job.updated` row is, after the replay judge has compared it
+/// with the row the earlier state events built. Answers whether the
+/// event kept its originals and changed only the named metadata keys.
 ///
 /// A payload that is not a Job, or an externalisation of a row no
 /// earlier event built, is an `Err`: there is nothing to judge it
@@ -622,13 +621,13 @@ async fn apply_externalisation(
             )
         })?;
     let judged = crate::externalise::moved_keys(&ev.payload)
-        .and_then(|moved| crate::externalise::judge(&before.metadata, &job.metadata, &moved));
+        .and_then(|moved| crate::externalise::judge_replayed_job(before, &job, &moved));
     if let Err(disagreement) = &judged {
         warn!(
             event_id = ev.audit_id,
             job_id = %job.id,
             error = %disagreement,
-            "an evidence externalisation that does not prove it kept its originals"
+            "an evidence externalisation that did not verify against the previous Job row"
         );
     }
     let partition = Partition::from_event_payload(&ev.payload);

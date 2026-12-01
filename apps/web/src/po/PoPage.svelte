@@ -6,72 +6,57 @@
   import Meta from '@boss/web-kit/ui/Meta.svelte';
   import Section from '@boss/web-kit/ui/Section.svelte';
   import { formatMoney } from '@boss/web-kit/ui/money';
-  import type { PurchaseOrder } from '../parts/types';
+  import type { Remote } from '../data/remote';
+  import { loadVendorInvoices } from '../vendors/api';
   import type { VendorInvoice } from '../vendors/types';
+  import { loadPurchaseOrders } from './api';
+  import type { PurchaseOrder } from './types';
   import { href } from '../router';
 
   type Props = { poId: string };
   let { poId }: Props = $props();
 
-  let pos = $state<PurchaseOrder[]>([]);
-  let vendorInvoices = $state<VendorInvoice[]>([]);
-  /// Non-null when the PO list fetch FAILED — rendered instead of
-  /// "Purchase order not found", which is a claim only a successful
-  /// lookup gets to make (packet 3fba9c35). A failed invoice fetch
-  /// degrades that section the same way.
-  let loadFailed = $state<string | null>(null);
-  let invoicesFailed = $state<string | null>(null);
-  let loading = $state(true);
+  /// Each read settles on its own. A FAILED orders read is rendered
+  /// instead of "Purchase order not found", which is a claim only a
+  /// successful lookup gets to make (packet 3fba9c35). A failed invoices
+  /// read leaves the order standing and its bills unknown: the two shared
+  /// one catch until backlog d0900959, so a dead invoices read was
+  /// reported as the order failing to load.
+  let orders = $state<Remote<ReadonlyArray<PurchaseOrder>>>({ kind: 'loading' });
+  let invoices = $state<Remote<ReadonlyArray<VendorInvoice>>>({ kind: 'loading' });
 
   $effect(() => {
     let cancelled = false;
-    loading = true;
-    (async () => {
-      try {
-        const [pResp, vResp] = await Promise.all([
-          fetch('/api/inventory/orders'),
-          fetch('/api/inventory/vendor-invoices'),
-        ]);
-        if (pResp.ok) {
-          const body = await pResp.json();
-          if (!cancelled) {
-            pos = Array.isArray(body) ? body : (body.data ?? []);
-            loadFailed = null;
-          }
-        } else {
-          if (!cancelled) loadFailed = `HTTP ${pResp.status}`;
-        }
-        if (vResp.ok) {
-          const body = await vResp.json();
-          if (!cancelled) {
-            vendorInvoices = Array.isArray(body) ? body : (body.data ?? []);
-            invoicesFailed = null;
-          }
-        } else {
-          if (!cancelled) invoicesFailed = `HTTP ${vResp.status}`;
-        }
-      } catch (e) {
-        if (!cancelled) loadFailed = e instanceof Error ? e.message : String(e);
-      }
-      if (!cancelled) loading = false;
-    })();
+    void loadPurchaseOrders().then((read) => {
+      if (!cancelled) orders = read;
+    });
+    void loadVendorInvoices().then((read) => {
+      if (!cancelled) invoices = read;
+    });
     return () => {
       cancelled = true;
     };
   });
 
   let id = $derived(decodeURIComponent(poId));
-  let po = $derived<PurchaseOrder | undefined>(pos.find((p) => p.id === id));
+  let po = $derived<PurchaseOrder | undefined>(
+    orders.kind === 'ready' ? orders.data.find((p) => p.id === id) : undefined,
+  );
+  let billsUnknown = $derived(invoices.kind !== 'ready');
+  /// A figure built from a read that has not answered is not a figure.
+  function billed(figure: string | number): string | number {
+    return billsUnknown ? '?' : figure;
+  }
 </script>
 
-{#if loading && pos.length === 0}
+{#if orders.kind === 'loading'}
   <div class="catalog theme-exec">
     <p class="empty">Loading PO…</p>
   </div>
-{:else if loadFailed}
+{:else if orders.kind === 'failed'}
   <div class="catalog theme-exec">
     <p class="empty load-failed" role="alert">
-      Couldn't load this purchase order — {loadFailed}
+      Couldn't load this purchase order — {orders.error}
     </p>
   </div>
 {:else if !po}
@@ -83,15 +68,10 @@
     <p class="empty">No PO record for <code>{id}</code>.</p>
   </div>
 {:else}
-  {@const lines = po.lines as ReadonlyArray<{
-    part_sku: string;
-    qty: number;
-    unit_cost_cents: number;
-    currency: string;
-  }>}
+  {@const lines = po.lines}
   {@const totalCents = lines.reduce((s, l) => s + l.qty * l.unit_cost_cents, 0)}
   {@const currency = lines[0]?.currency ?? 'USD'}
-  {@const bills = vendorInvoices.filter((vi) => vi.po_id === po.id)}
+  {@const bills = invoices.kind === 'ready' ? invoices.data.filter((vi) => vi.po_id === po.id) : []}
   {@const billedCents = bills.reduce((s, vi) => s + vi.amount_cents, 0)}
 
   <div class="detail-page theme-exec">
@@ -104,9 +84,11 @@
         <div class="detail-eyebrow">
           <EntityLink kind="po" id={po.id} /> · {po.status.replace(/-/g, ' ')}
         </div>
-        <h1 class="detail-title"><EntityLink kind="vendor" id={po.vendor} /></h1>
+        <h1 class="detail-title">
+          {#if po.vendor}<EntityLink kind="vendor" id={po.vendor} />{:else}No vendor yet{/if}
+        </h1>
         <div class="detail-tagline">
-          Placed {po.placed_on} · expected {po.expected_on}
+          Placed {po.placed_on ?? '—'} · expected {po.expected_on ?? '—'}
           {#if po.received_on} · received {po.received_on}{/if}
         </div>
         <div class="detail-meta">
@@ -114,9 +96,9 @@
           <Meta label="Total">
             {formatMoney({ amount_cents: totalCents, currency })}
           </Meta>
-          <Meta label="Bills">{bills.length}</Meta>
+          <Meta label="Bills">{billed(bills.length)}</Meta>
           <Meta label="Billed">
-            {formatMoney({ amount_cents: billedCents, currency })}
+            {billed(formatMoney({ amount_cents: billedCents, currency }))}
           </Meta>
         </div>
       </div>
@@ -126,10 +108,10 @@
       <Section title="Summary">
           <dl class="kv">
             <dt>PO</dt><dd><EntityLink kind="po" id={po.id} /></dd>
-            <dt>Vendor</dt><dd><EntityLink kind="vendor" id={po.vendor} /></dd>
+            <dt>Vendor</dt><dd>{#if po.vendor}<EntityLink kind="vendor" id={po.vendor} />{:else}—{/if}</dd>
             <dt>Status</dt><dd>{po.status.replace(/-/g, ' ')}</dd>
-            <dt>Placed</dt><dd>{po.placed_on}</dd>
-            <dt>Expected</dt><dd>{po.expected_on}</dd>
+            <dt>Placed</dt><dd>{po.placed_on ?? '—'}</dd>
+            <dt>Expected</dt><dd>{po.expected_on ?? '—'}</dd>
             <dt>Received</dt><dd>{po.received_on ?? '—'}</dd>
           </dl>
       </Section>
@@ -148,7 +130,8 @@
                 </tr>
               </thead>
               <tbody>
-                {#each lines as l (l.part_sku)}
+                <!-- By position: an order may buy one part on two lines. -->
+                {#each lines as l, at (at)}
                   <tr>
                     <td class="mono"><EntityLink kind="part" id={l.part_sku} /></td>
                     <td class="num">{l.qty}</td>
@@ -161,11 +144,13 @@
           {/if}
       </Section>
 
-      <Section title={`Vendor invoices (${bills.length})`} wide>
-          {#if invoicesFailed}
+      <Section title={`Vendor invoices (${billed(bills.length)})`} wide>
+          {#if invoices.kind === 'failed'}
             <p class="empty load-failed" role="alert">
-              Couldn't load vendor invoices — {invoicesFailed}
+              Couldn't load vendor invoices — {invoices.error}
             </p>
+          {:else if invoices.kind === 'loading'}
+            <p class="empty">Loading vendor invoices…</p>
           {:else if bills.length === 0}
             <p class="empty">No invoices received against this PO.</p>
           {:else}

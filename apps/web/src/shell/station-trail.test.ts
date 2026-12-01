@@ -12,11 +12,10 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { PHONE_QUERY } from '@boss/web-kit/ui/phone';
 import { ROUTE_CATALOG, STATION, type NavItem } from './nav-catalog';
-import { ADDRESSES_LOADING, addressesOf, pagePath, type StationAddresses } from './page-address';
+import { ADDRESSES_LOADING, addressesOf, pagePath, stationLabel, type StationAddresses } from './page-address';
 import {
   MAX_FULL_TRAIL,
   sidebarOf,
-  stationLabel,
   trailOf,
   trailView,
   viewedBy,
@@ -55,6 +54,20 @@ describe('what a route views', () => {
     expect(viewedBy({ kind: 'systemStationResources', station: 'forge' }, ADDRESSES)).toEqual({ kind: 'station', id: idOf('forge') });
     // At its address, as the router places it.
     expect(viewedBy(parseRoute('/engineering/gates', '', ADDRESSES), ADDRESSES)).toEqual({ kind: 'station', id: idOf('gates') });
+  });
+
+  // The bar stands where the not-found page's one door leads (design
+  // ee3a3a2f Q4; backlog 3998026a).
+  test('an unmatched path views the station it was under, and the root when there is none', () => {
+    const view = (path: string) => viewedBy(parseRoute(path, '', ADDRESSES), ADDRESSES);
+    expect(view('/finance/no-such')).toEqual({ kind: 'station', id: STATION.finance });
+    expect(view('/engineering/gates/no-such')).toEqual({ kind: 'station', id: idOf('gates') });
+    for (const path of ['/no/such', '/me/no-such', '/it/no-such', '/ux/finance']) {
+      expect({ path, view: view(path) }).toEqual({ path, view: { kind: 'root' } });
+    }
+    // A department this instance does not have is never its own chrome.
+    expect(viewedBy({ kind: 'notFound', path: '/finance/no-such', department: 'sales' }, ADDRESSES)).toEqual({ kind: 'root' });
+    expect(viewedBy({ kind: 'notFound', path: '/finance/no-such' }, ADDRESSES_LOADING)).toEqual({ kind: 'root' });
   });
 
   test('a record view belongs to no one station, so it views the company root', () => {

@@ -68,6 +68,7 @@ async fn build_app(pool: PgPool) -> Router {
         Arc::new(FakeAssetsClient::with_count(0)),
         std::sync::Arc::new(boss_clock_client::WallClockClient),
         None,
+        std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     )
 }
 
@@ -143,6 +144,7 @@ async fn rebuild_reproduces_accounts_and_contacts() {
                 contact("contact-002", "acc-001", "accounts-payable", false),
             ]),
         ))
+        .as_user("emp-rep-001", "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::CREATED);
@@ -154,6 +156,7 @@ async fn rebuild_reproduces_accounts_and_contacts() {
             "bar-restaurant",
             serde_json::json!([contact("contact-003", "acc-002", "buyer", true)]),
         ))
+        .as_user("emp-rep-001", "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::CREATED);
@@ -166,6 +169,7 @@ async fn rebuild_reproduces_accounts_and_contacts() {
             "wholesale-distributor",
             serde_json::json!([contact("contact-099", "acc-001", "buyer", true)]),
         ))
+        .as_user("emp-rep-001", "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::NO_CONTENT);
@@ -226,11 +230,13 @@ async fn rebuild_handles_account_delete() {
             "unspecified",
             serde_json::json!([]),
         ))
+        .as_user("emp-rep-001", "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::CREATED);
 
     TestRequest::delete("/api/people/accounts/acc-doomed")
+        .as_user("emp-rep-001", "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::NO_CONTENT);
@@ -301,21 +307,27 @@ async fn build_full_app(pool: PgPool) -> Router {
         Arc::new(FakeAssetsClient::with_count(0)),
         clock.clone(),
         None,
+        std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     )
     .merge(boss_accounts::account_notes::account_notes_router(
         pool.clone(),
         None,
         clock.clone(),
         None,
+        std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     ))
     .merge(boss_accounts::account_team_members::account_team_router(
         pool.clone(),
         None,
         clock.clone(),
         None,
+        std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     ))
     .merge(boss_accounts::support_cases::support_cases_router(
-        pool, None, clock,
+        pool,
+        None,
+        clock,
+        std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
     ))
 }
 
@@ -332,6 +344,7 @@ async fn rebuild_reproduces_account_children_byte_identical() {
             "wholesale-distributor",
             serde_json::json!([contact("ct-kid-1", "acc-kids", "buyer", true)]),
         ))
+        .as_user("emp-rep-001", "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::CREATED);
@@ -342,6 +355,7 @@ async fn rebuild_reproduces_account_children_byte_identical() {
             "body": "Quarterly pricing call",
             "actor_id": "emp-rep-001",
         }))
+        .as_user("emp-rep-001", "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::CREATED);
@@ -352,6 +366,7 @@ async fn rebuild_reproduces_account_children_byte_identical() {
             "role": "customer-success",
             "actor_id": "emp-rep-001",
         }))
+        .as_user("emp-rep-001", "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::CREATED);
@@ -368,6 +383,7 @@ async fn rebuild_reproduces_account_children_byte_identical() {
             "assignee_id": null,
             "status": "open",
         }))
+        .as_user("emp-rep-001", "platform-admin")
         .send(&app)
         .await
         .assert_status(StatusCode::CREATED);

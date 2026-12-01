@@ -25,11 +25,10 @@ use boss_jobs::{car, car_release, channels::InputChannel};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Map, Value as Json, json};
 
-use super::alarm_item::{self, Occurrence};
+use super::alarm_item::{self, Occurrence, Recovery};
 use super::common::{
-    Hold, api_client, complete_step, get_json, held_evidence, hold, hold_end_note, hold_note,
-    hold_priority, hold_window, jobs_where_slim, open_jobs_of_kind, owner_for_filing,
-    recovery_note, retraction, rows_or_refuse, with_lane, with_note, withdrawal_fields, write_json,
+    api_client, get_json, hold_window, jobs_where_slim, open_jobs_of_kind, owner_for_filing,
+    rows_or_refuse, with_lane,
 };
 use super::jobs_changes_return_the_build::{read_job, text};
 use super::jobs_release_on_review::held_review;
@@ -46,6 +45,7 @@ fn parse_time(value: &str) -> Option<DateTime<Utc>> {
 
 #[derive(Debug)]
 struct WaitingReview<'a> {
+    packet: &'a Json,
     car: &'a str,
     step: &'a str,
     status: &'a str,
@@ -114,6 +114,7 @@ fn waiting_reviews<'a>(
             })?;
         if now - since > bound {
             waiting.push(WaitingReview {
+                packet,
                 car,
                 step: step_id,
                 status,
@@ -129,6 +130,8 @@ fn waiting_reviews<'a>(
 
 /// A decision on this car at this held head leaves the review queue.
 /// Repairs and releasing an already-reviewed car have their own paths.
+/// Whose decision still stands is the dispatch door's own predicate, so a
+/// freed RELEASE counts here as it is admitted there (backlog 1f3f000d).
 fn has_verdict(wait: &WaitingReview<'_>, run: &Json) -> bool {
     let Some(review) = run
         .get("metadata")
@@ -136,11 +139,12 @@ fn has_verdict(wait: &WaitingReview<'_>, run: &Json) -> bool {
     else {
         return false;
     };
+    let verdict = text(review, "/verdict");
     text(run, "/kind") == "agent-run"
-        && Some(text(run, "/id")) == wait.reviewer
+        && car_release::verdict_stands(wait.packet, text(run, "/id"), verdict)
         && text(review, "/car") == wait.car
         && text(review, "/reviewed_sha") == wait.head
-        && matches!(text(review, "/verdict"), "release" | "changes")
+        && matches!(verdict, "release" | "changes")
 }
 
 /// The episode a wait names: one car at one held head. A newer oldest
@@ -192,71 +196,6 @@ impl JobsHeldReviewAgeWatch {
             return Ok(Some(wait));
         }
         Ok(None)
-    }
-
-    /// The open alarm read clear this tick: THE HOLD (backlog f4b0ad41,
-    /// `common::hold`), as the silent-session watch's `withdraw`. The
-    /// alarm is read whole first, because the slim listing carries no
-    /// step metadata and the retraction reads the triage's route.
-    async fn recover(
-        &self,
-        base: &str,
-        listed: &Json,
-        evidence: &str,
-        now: DateTime<Utc>,
-        window: TimeDelta,
-        rule: &str,
-    ) -> Result<(), HandlerError> {
-        let id = text(listed, "/id");
-        let alarm = get_json(&self.client, &format!("{base}/api/jobs/{id}"), rule).await?;
-        // A close or a change of subject since the listing is not ours.
-        if !alarm_item::is_open(&alarm)
-            || text(&alarm, "/id") != id
-            || text(&alarm, &format!("/metadata/{STATION_KEY}"))
-                != text(listed, &format!("/metadata/{STATION_KEY}"))
-        {
-            return Ok(());
-        }
-        let Some(retraction) = retraction(&alarm) else {
-            tracing::warn!(rule, packet = %id, "{HANDLER}: the open alarm has no triage step to close");
-            return Ok(());
-        };
-        let note = match hold(&alarm, retraction, Some(now), window) {
-            // A hold already running still owes its priority (595e32f6).
-            Hold::Holding => return hold_priority(&self.client, base, &alarm, rule).await,
-            Hold::Withdraw {
-                step_id,
-                recovered_at,
-                ..
-            } => {
-                let said = format!("{} {evidence}", held_evidence(&alarm, HANDLER, window, now));
-                return complete_step(
-                    &self.client,
-                    base,
-                    id,
-                    &step_id,
-                    withdrawal_fields(&said, HANDLER, &recovered_at),
-                    rule,
-                )
-                .await;
-            }
-            Hold::Note => hold_note(evidence, HANDLER, &now.to_rfc3339(), window),
-            Hold::End { why_open } => hold_end_note(evidence, &why_open),
-            Hold::Annotate { why_open } => {
-                recovery_note(evidence, HANDLER, &now.to_rfc3339(), &why_open)
-            }
-        };
-        let note = Json::Object(note);
-        write_json(
-            &self.client,
-            reqwest::Method::PATCH,
-            &format!("{base}/api/jobs/{id}/metadata"),
-            &note,
-            rule,
-        )
-        .await?;
-        // The note first: the lowering is guarded on the hold it lowers for.
-        hold_priority(&self.client, base, &with_note(&alarm, &note), rule).await
     }
 }
 
@@ -333,9 +272,15 @@ impl Handler for JobsHeldReviewAgeWatch {
                 bound = bound.num_seconds(),
                 cars = packets.len(),
             );
-            return self
-                .recover(base, alarm, &evidence, now, window, rule)
-                .await;
+            return Recovery {
+                client: &self.client,
+                base,
+                handler: HANDLER,
+                key: STATION_KEY,
+                rule,
+            }
+            .note(alarm, &evidence, now, window)
+            .await;
         };
         let age = (now - wait.since).num_seconds();
         let detail = format!(
@@ -478,6 +423,38 @@ mod tests {
         assert_eq!(metadata["age_seconds"], 51 * 3600);
         assert_eq!(metadata[STATION_KEY], "algedonic");
         assert_eq!(metadata["input_channel"], "telemetry/monitoring");
+    }
+
+    /// A FREED RELEASE WAITS FOR A REVIEWER (backlog 1f3f000d): `boss
+    /// dispatch` admits its fresh review, so this watch counts it. A
+    /// RELEASE whose run the step still names, and a freed CHANGES, have
+    /// left the review queue: what is owed there is a release or a repair.
+    #[tokio::test]
+    async fn a_freed_release_is_counted_as_a_review_still_waiting() {
+        let reviewed = |run: &str, car: &str, verdict: &str| {
+            json!({"id":run, "kind":"agent-run", "metadata":{
+                "review":{"car":car, "reviewed_sha":"h", "verdict":verdict}}})
+        };
+        let stub = listing_stub::serve(vec![
+            (OPEN, listing(vec![
+                packet("named", "active", json!({"hold":true,"hold_sha":"h","agent_run":"named-run"})),
+                packet("changes", "ready", json!({"hold":true,"hold_sha":"h","released":{"from_run":"changes-run"}})),
+                packet("freed", "ready", json!({"hold":true,"hold_sha":"h","agent_run":null,"released":{"from_run":"freed-run"}})),
+            ])),
+            (QUEUE_AGE, listing(vec![
+                age("named", "active", "2026-11-21T06:00:00Z"),
+                age("changes", "ready", "2026-11-22T06:00:00Z"),
+                age("freed", "ready", "2026-11-23T06:00:00Z"),
+            ])),
+            ("/api/jobs/named-run", reviewed("named-run", "named", "release")),
+            ("/api/jobs/changes-run", reviewed("changes-run", "changes", "changes")),
+            ("/api/jobs/freed-run", reviewed("freed-run", "freed", "release")),
+            (ALARMS, listing(vec![])),
+        ]).await;
+        handler(&stub).invoke(&args(), &ctx()).await.unwrap();
+        let sent = stub.sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].1["metadata"]["car"], "freed");
     }
 
     #[tokio::test]

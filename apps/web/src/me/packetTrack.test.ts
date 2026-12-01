@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  FEEDBACK_WINDOW,
   PACKET_STOPS,
   NO_TRACK,
   placeOnTrack,
@@ -127,6 +128,18 @@ describe('placeOnTrack', () => {
     const t = placeOnTrack(many, 2);
     expect(cardsAt(t, 'received')).toEqual(['f6', 'f5']);
     expect(t.received).toBe(7);
+  });
+
+  test('a full window says its counts cover only the newest packets', () => {
+    // 421437e5: past 100 packets the page counted the newest 100 and
+    // said it had counted them all. One simulated row: the window is
+    // full by what was read, not by what was counted.
+    const rows = (n: number) =>
+      Array.from({ length: n }, (_, i) => packet({ id: `f${i}`, simulated: i === 0 }));
+    expect(placeOnTrack(rows(FEEDBACK_WINDOW - 1)).windowed).toBe(false);
+    const full = placeOnTrack(rows(FEEDBACK_WINDOW));
+    expect(full.windowed).toBe(true);
+    expect(full.received).toBe(FEEDBACK_WINDOW - 1);
   });
 
   test('a packet with no subject still reads as being about something', () => {

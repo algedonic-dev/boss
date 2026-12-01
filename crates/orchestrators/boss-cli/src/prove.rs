@@ -3598,6 +3598,9 @@ pub(crate) struct Recorded {
     /// unattended re-run — says so instead of reporting a clean HOLDS
     /// on a probe somebody had to argue past.
     pub overridden: Option<Value>,
+    /// The qualification this proof was recorded from (design 4943a537);
+    /// absent on every other proof.
+    pub qualified: Option<Value>,
     pub source: Source,
 }
 
@@ -3712,6 +3715,7 @@ fn read_proof(raw: &Value) -> Result<Recorded> {
         host: text("host"),
         cwd: text("cwd"),
         overridden: v.get("overridden").cloned(),
+        qualified: v.get(crate::qualification::PROOF_KEY).cloned(),
         source: Source::Proof,
     })
 }
@@ -3755,8 +3759,9 @@ pub(crate) fn car_probe(car: &Value) -> Result<(String, String)> {
         bail!(
             "this car is EVENT-BOUND, not probed: {event}\n\n\
              Its builder recorded the event that proves it instead of a command, so there \
-             is nothing for --from-car to run. Prove it by hand when the event fires: \
-             {}.",
+             is nothing for --from-car to run. When the event fires an agent that did not \
+             build it qualifies it (`boss dispatch <car> --qualify`, design 4943a537), and from \
+             that run: {}.",
             boss_jobs::probe::hand_proof_command("<car>")
         );
     }
@@ -4754,8 +4759,102 @@ pub(crate) async fn run_unattended(car_id: &str, now: chrono::DateTime<chrono::U
     std::process::exit(unattended_exit(&verdict))
 }
 
+/// What the worker that would run this probe says of its own tree, asked
+/// through the shell the probe runs in (design 4943a537 D4). A read that
+/// fails is kept as the reason, never as an empty answer.
+fn worker_tree(shell: &Shell, observed: &ProbeObservation) -> crate::qualification::Tree {
+    let mut tree = crate::qualification::Tree {
+        head: observed.tree.head.clone(),
+        unreadable: observed.unreadable.clone(),
+        ..Default::default()
+    };
+    let no_token = match crate::door_env::NoTokenInReach::new() {
+        Ok(no_token) => no_token,
+        Err(e) => {
+            tree.unreadable.push(format!("{e:#}"));
+            return tree;
+        }
+    };
+    let mut ask = |program: &str, args: &[&str]| {
+        let said = shell.read(program, args, &no_token).and_then(|out| {
+            if out.status.success() {
+                Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            } else {
+                Err(format!(
+                    "{program} {} exited {:?}: {}",
+                    args.join(" "),
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ))
+            }
+        });
+        said.unwrap_or_else(|why| {
+            tree.unreadable.push(why);
+            String::new()
+        })
+    };
+    let pod = ask("hostname", &[]);
+    let changed = ask(
+        "git",
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+        ],
+    );
+    tree.pod = pod;
+    tree.changed = changed;
+    tree
+}
+
+/// The proof with the qualification it was recorded from, when it was
+/// recorded from one; otherwise the proof, byte for byte as it was.
+fn qualified_proof(mut proof: Value, qualified: Option<&Value>) -> Value {
+    if let Some(record) = qualified {
+        proof[crate::qualification::PROOF_KEY] = record.clone();
+    }
+    proof
+}
+
 /// Run a probe against production and record it on the car — or refuse.
 pub(crate) async fn run(
+    car_ref: &str,
+    probe: Option<String>,
+    expect: Option<String>,
+    exit_only: bool,
+    verified: Option<String>,
+    method: Option<String>,
+    recheck: bool,
+    replace: bool,
+    dry: bool,
+    from_car: bool,
+    probe_anyway: Option<String>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    let door = crate::qualification::Door::here(crate::sor_client::resolve_jobs_base(None)?)?;
+    run_at(
+        &door,
+        car_ref,
+        probe,
+        expect,
+        exit_only,
+        verified,
+        method,
+        recheck,
+        replace,
+        dry,
+        from_car,
+        probe_anyway,
+        now,
+    )
+    .await
+}
+
+/// [`run`], at a stated door: where the record is, whose shell this is and
+/// where the probe runs.
+pub(crate) async fn run_at(
+    door: &crate::qualification::Door,
     car_ref: &str,
     probe: Option<String>,
     expect: Option<String>,
@@ -4775,7 +4874,7 @@ pub(crate) async fn run(
 ) -> Result<()> {
     let overriding = override_reason(probe_anyway.as_deref())?;
     let http = crate::sor_client::machine_client()?;
-    let base = crate::sor_client::resolve_jobs_base(None)?;
+    let base = door.base.clone();
     let cars = crate::sor_client::all_cars_at(&http, &base).await?;
     // THE TREE THE PROBE'S READER COMES OUT OF (backlog 18fee481): the
     // worktree the operator is standing in, which carries
@@ -4823,6 +4922,19 @@ pub(crate) async fn run(
             .find(|s| s.get("title").and_then(Value::as_str) == Some(PROVEN))
             .ok_or_else(|| anyhow::anyhow!("the car has no step titled {PROVEN:?}"))?;
         let rec = recorded_probe_for(car, step)?;
+        // A QUALIFICATION'S PROOF IS NOT RE-RUN (design 4943a537 D4): it
+        // was judged in a worker that is gone, at a commit and over
+        // handed-in files no other place holds, so an answer from here
+        // would be about something else.
+        if let Some(q) = rec.qualified {
+            bail!(
+                "CANNOT RE-CHECK — {short}'s proof was recorded from qualification run {} in a \
+                 worker that is gone, at {}. Whether the claim still holds needs a new \
+                 qualification; nothing ran and nothing is recorded.",
+                q.get("run").and_then(Value::as_str).unwrap_or("?"),
+                q.get("commit").and_then(Value::as_str).unwrap_or("?"),
+            );
+        }
         let (probe, expect) = (rec.probe, rec.expect);
         let here = host();
         let dir_exists = rec.cwd.as_deref().is_none_or(|d| Path::new(d).is_dir());
@@ -5008,6 +5120,10 @@ pub(crate) async fn run(
     if let Some(m) = method.as_deref() {
         check_enum_field(target, "method", m)?;
     }
+    // WHO MAY RECORD THIS CAR'S PROOF (design 4943a537, D4 and D5): only
+    // an event-bound car with no registered probe is asked, and it is
+    // asked before anything runs.
+    let candidate = crate::qualification::admit(door, car, dry).await?;
 
     // A bare number is legal but weak, so say so BEFORE the probe runs
     // — the reader is looking at the output right then, which is the
@@ -5056,7 +5172,7 @@ pub(crate) async fn run(
     // forge's reading. A hand-written `--probe` is the operator's own
     // text about their own tree, and refusing it would be this verb
     // deciding what their probe meant.
-    let shell = Shell::here(None)
+    let shell = Shell::here(door.cwd.as_deref())
         .with_probe_reader(tree.as_deref(), &base)
         .with_car_instant(car_merge_ref(car));
     // A record read on a host with no reader credential is refused before
@@ -5088,6 +5204,13 @@ pub(crate) async fn run(
         }
     }
 
+    // The last of the qualification's requirements, judged on the tree
+    // this probe is about to read and before it is launched.
+    let qualified = match candidate {
+        Some(candidate) => Some(candidate.stands_at(door.forwards, &worker_tree(&shell, &obs))?),
+        None => None,
+    };
+
     println!("boss prove: {short}  $ {probe}");
     let at = now.to_rfc3339();
     let actor = shell.probe_actor();
@@ -5100,13 +5223,13 @@ pub(crate) async fn run(
         Err(e) => {
             let cause = environment_refusal(e)?;
             let path = format!("/api/jobs/{car_id}/metadata");
-            let http = &http;
+            let (http, sor) = (&http, base.as_str());
             let wrote = record_refusal(
                 Door::Hand,
                 dry,
                 &refusal_patch(car, &probe, expect.as_deref(), &host(), &actor, &at, &cause),
                 |patch| async move {
-                    crate::sor_client::api(http, reqwest::Method::PATCH, &path, Some(patch))
+                    crate::sor_client::api_at(http, sor, reqwest::Method::PATCH, &path, Some(patch))
                         .await
                         .map(|_| ())
                 },
@@ -5153,8 +5276,9 @@ pub(crate) async fn run(
                 &why,
                 prior,
             );
-            crate::sor_client::api(
+            crate::sor_client::api_at(
                 &http,
+                &base,
                 reqwest::Method::PATCH,
                 &format!("/api/jobs/{car_id}/metadata"),
                 Some(json!({ boss_jobs::car::PROOF_ATTEMPT: attempt })),
@@ -5197,8 +5321,9 @@ pub(crate) async fn run(
                 prior,
             );
             let attempt = with_wait_observed(attempt, car, &shell, prior, &at);
-            crate::sor_client::api(
+            crate::sor_client::api_at(
                 &http,
+                &base,
                 reqwest::Method::PATCH,
                 &format!("/api/jobs/{car_id}/metadata"),
                 Some(json!({ boss_jobs::car::PROOF_ATTEMPT: attempt })),
@@ -5211,14 +5336,17 @@ pub(crate) async fn run(
         }
     }
 
-    let proof = proof_json(
-        &probe,
-        expect.as_deref(),
-        &o,
-        &host(),
-        &at,
-        &obs,
-        overridden.as_ref(),
+    let proof = qualified_proof(
+        proof_json(
+            &probe,
+            expect.as_deref(),
+            &o,
+            &host(),
+            &at,
+            &obs,
+            overridden.as_ref(),
+        ),
+        qualified.as_ref(),
     );
     let shown = o.stdout.trim();
     println!(
@@ -5272,8 +5400,9 @@ pub(crate) async fn run(
             "verified": verified,
             "recorded_at": crate::sor_client::stamp(now),
         }));
-        crate::sor_client::api(
+        crate::sor_client::api_at(
             &http,
+            &base,
             reqwest::Method::PATCH,
             &format!("/api/jobs/{car_id}/metadata"),
             Some(json!({"reproof": history})),
@@ -5289,7 +5418,7 @@ pub(crate) async fn run(
     }
 
     for (method, path, body) in proven_writes(&car_id, &sid, &md) {
-        crate::sor_client::api(&http, method, &path, Some(body)).await?;
+        crate::sor_client::api_at(&http, &base, method, &path, Some(body)).await?;
     }
 
     println!("boss prove: {short} proven — the probe is recorded and re-runnable");
@@ -5598,6 +5727,44 @@ mod tests {
         assert!(
             probe_registration_patch(&unlanded, "true", "token", "meaning", "actor", "time", "id")
                 .is_err()
+        );
+    }
+
+    /// Every proof that no qualification recorded is the proof it was,
+    /// byte for byte, and one that a qualification recorded gains that
+    /// one key and loses none (design 4943a537 D4).
+    #[test]
+    fn a_proof_gains_the_qualification_and_nothing_else_changes() {
+        let o = execute("echo OK").unwrap();
+        let plain = proof_json(
+            "echo OK",
+            Some("OK"),
+            &o,
+            "host",
+            "2026-11-30T23:50:00+00:00",
+            &ProbeObservation::default(),
+            None,
+        );
+        assert_eq!(
+            serde_json::to_string(&qualified_proof(plain.clone(), None)).unwrap(),
+            serde_json::to_string(&plain).unwrap()
+        );
+        let record = json!({"packet": "p", "run": "r", "commit": "c"});
+        let mut qualified = qualified_proof(plain.clone(), Some(&record));
+        let kept = qualified
+            .as_object_mut()
+            .unwrap()
+            .remove(crate::qualification::PROOF_KEY);
+        assert_eq!(kept, Some(record.clone()));
+        assert_eq!(qualified, plain);
+
+        // `--recheck` reads it back off the stored string; no other proof
+        // has one to read.
+        let stored = |p: &Value| read_proof(&json!(p.to_string())).unwrap().qualified;
+        assert_eq!(stored(&plain), None);
+        assert_eq!(
+            stored(&qualified_proof(plain.clone(), Some(&record))),
+            Some(record)
         );
     }
 
@@ -11578,13 +11745,13 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
     /// `boss prove --from-car` (or `--probe`) by hand: exit 2, recorded.
     #[test]
     fn the_from_car_door_routes_an_environment_refusal_to_exit_2() {
-        the_door_routes_a_refusal_to_exit_2(Door::Hand, "run", true);
+        the_door_routes_a_refusal_to_exit_2(Door::Hand, "run_at", true);
     }
 
     /// `boss prove --recheck`: exit 2, nothing written.
     #[test]
     fn the_recheck_door_routes_an_environment_refusal_to_exit_2() {
-        the_door_routes_a_refusal_to_exit_2(Door::Recheck, "run", false);
+        the_door_routes_a_refusal_to_exit_2(Door::Recheck, "run_at", false);
     }
 
     /// `boss prove --disproved`: exit 2, no disproof.

@@ -1,4 +1,5 @@
 import { expect, test, type Page, type Route } from './_test';
+import { openedRequests, readsSettled, recordPageRequests } from './_helpers';
 import { servePeopleRows } from './_smokeMocks';
 import { assignmentPage } from './_assignmentPage';
 
@@ -18,6 +19,7 @@ async function mocks(page: Page, presented: boolean, assigned: boolean, refuse =
   const step = () => ({ id: STEP, job_id: JOB, kind: decides ? 'sign-off' : 'task', title: 'Authorize receiver',
     status: 'ready', assignee_id: seen.assigned ? EMP.id : null, completion: 'human',
     decision_shaped: decides, agent_takes: false, metadata, sort_order: 0, blocked_by: [], fields: [] });
+  await recordPageRequests(page);
   await page.route('**/api/**', r => json(r, { data: [], total: 0 }));
   await page.route(/\/api\/people$/, r => json(r, [EMP]));
   await servePeopleRows(page, [EMP]);
@@ -47,6 +49,23 @@ async function mocks(page: Page, presented: boolean, assigned: boolean, refuse =
   return seen;
 }
 
+/// Exactly `n` claims, counted once the page is done asking. `click()`
+/// returns when the press is dispatched, not when the POST it opens has
+/// reached the mock, so a bare count on the next line raced the request
+/// and read 0 on a loaded gate (backlogs 3bf4787c and fd60fd3a: two car
+/// gates, trains 59dec13a and dce02bc9). So wait for the claims this
+/// asks for to ARRIVE, then for the page to have every request it opened
+/// answered, and only then hold the count at n: in the mock, and in the
+/// page's own record, which has an extra POST the moment it is opened.
+async function expectClaims(page: Page, seen: Readonly<{ claims: number }>, n: number): Promise<void> {
+  await expect.poll(() => seen.claims, { message: `waiting for ${n} claim(s) to reach the mock` })
+    .toBeGreaterThanOrEqual(n);
+  await readsSettled(page);
+  const opened = (await openedRequests(page)).filter(e => e.method === 'POST' && e.path.endsWith('/claim'));
+  expect(opened.map(e => e.path)).toEqual(Array.from({ length: n }, () => `/api/jobs/${JOB}/steps/${STEP}/claim`));
+  expect(seen.claims).toBe(n);
+}
+
 for (const presented of [true, false]) {
   test(`Legacy missing observation retains ${presented ? 'presented' : 'legacy'} Claim`, async ({ page }) => {
     const seen = await mocks(page, presented, false, false, 'unavailable');
@@ -55,7 +74,8 @@ for (const presented of [true, false]) {
     await expect(grab).toContainText('Recovery observation unavailable from this server');
     await expect(grab.getByRole('button', { name: 'Claim', exact: true })).toBeEnabled();
     await grab.getByRole('button', { name: 'Claim', exact: true }).click();
-    expect(seen.claims).toBe(1);
+    await expect(page.getByRole('button', { name: 'Claim', exact: true })).toHaveCount(0);
+    await expectClaims(page, seen, 1);
   });
 
   test(`Recovery observation explains ${presented ? 'presented' : 'legacy'} work while Claim remains available`, async ({ page }) => {
@@ -66,7 +86,8 @@ for (const presented of [true, false]) {
     await expect(grab).toContainText('work-taking may end it');
     await expect(grab.getByRole('button', { name: 'Claim', exact: true })).toBeEnabled();
     await grab.getByRole('button', { name: 'Claim', exact: true }).click();
-    expect(seen.claims).toBe(1);
+    await expect(page.getByRole('button', { name: 'Claim', exact: true })).toHaveCount(0);
+    await expectClaims(page, seen, 1);
     const mine = page.getByRole('heading', { name: 'My queue', exact: true }).locator('..');
     await expect(mine).toContainText('Receiver delivery');
     await expect(mine).toContainText('work-taking may end it');
@@ -104,7 +125,7 @@ for (const presented of [true, false]) {
     await grab.getByRole('button', { name: 'Claim', exact: true }).click();
     await expect(page.getByRole('button', { name: 'Claim', exact: true })).toHaveCount(0);
     await expect(page.getByText('Receiver delivery', { exact: true })).toBeVisible();
-    expect(seen.claims).toBe(1);
+    await expectClaims(page, seen, 1);
     expect(seen.reads).toBeGreaterThan(reads);
   });
 }
@@ -117,7 +138,7 @@ test('Recovery observation keeps the existing Decide surface available', async (
   await expect(verdict.getByRole('button', { name: 'Decide', exact: true })).toBeEnabled();
   await verdict.getByRole('button', { name: 'Decide', exact: true }).click();
   await expect(page.locator('.dm')).toContainText('Receiver delivery');
-  expect(seen.claims).toBe(0);
+  await expectClaims(page, seen, 0);
 });
 
 test('a refused human claim retains the readable request and names the refusal', async ({ page }) => {
@@ -128,5 +149,5 @@ test('a refused human claim retains the readable request and names the refusal',
   await expect(page.getByText('Receiver delivery', { exact: true })).toBeVisible();
   await expect(page.getByRole('heading', { name: presentation.ask })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Claim', exact: true })).toBeVisible();
-  expect(seen.claims).toBe(1);
+  await expectClaims(page, seen, 1);
 });

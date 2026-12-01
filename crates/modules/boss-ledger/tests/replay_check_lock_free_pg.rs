@@ -13,9 +13,8 @@
 //! 2. End-to-end: the real deep check runs WHILE a concurrent writer
 //!    inserts, and the writer never times out — the lock-freedom
 //!    race, against the actual check. (Divergence semantics under
-//!    load are covered by the e2e suite with real periods; this DB
-//!    has no open periods, so the diff scope here is empty by
-//!    construction.)
+//!    load are covered by the e2e suite with real events; the rows here
+//!    have none, so each is named as only-in-live and nothing else is.)
 
 use boss_ledger::{FactWrite, record_fact_in_tx};
 use boss_testing::TestDb;
@@ -102,7 +101,7 @@ async fn shadowed_truncate_never_locks_the_live_table() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn deep_check_runs_clean_while_a_writer_writes() {
+async fn deep_check_runs_while_a_writer_writes() {
     let db = TestDb::new().await;
     insert_live_fact(&db.pool, "baseline").await;
 
@@ -122,11 +121,17 @@ async fn deep_check_runs_clean_while_a_writer_writes() {
     writer.await.unwrap();
 
     // The writer finishing without a statement timeout IS the
-    // assertion that matters; the clean report confirms the check
-    // completed normally alongside it.
+    // assertion that matters; the report confirms the check completed
+    // normally alongside it. Its snapshot holds the baseline row and any
+    // written before it began, all without an event.
     assert!(
-        report.fact_divergences.is_empty() && report.entry_divergences.is_empty(),
-        "check must complete clean alongside concurrent writes: {:?} {:?}",
+        !report.fact_divergences.is_empty()
+            && report.fact_divergences.iter().all(|d| matches!(
+                d,
+                boss_ledger::FactDivergence::OnlyInLive { key, .. } if key.1 == "lock_free_test"
+            ))
+            && report.entry_divergences.is_empty(),
+        "check must complete alongside concurrent writes: {:?} {:?}",
         report.fact_divergences,
         report.entry_divergences
     );

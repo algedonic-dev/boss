@@ -150,7 +150,8 @@ pub fn disprove_writes(car: &Value, d: &Disproof) -> Result<RetireWrites, String
             "car {id} is pinned to ship-a-change v{}, which has no `{DISPROVED_SLUG}` \
              terminal. An in-flight packet keeps the version it was admitted under; `boss \
              job convert {id}` moves it to the active version, and if that version has no \
-             `{DISPROVED_SLUG}` either, `boss workflow publish ship-a-change` is owed first.",
+             `{DISPROVED_SLUG}` either, `boss workflow publish ship-a-change \
+             infra/platform/workflows/ship-a-change.toml` is owed first.",
             car.get("workflow_version")
                 .map(Value::to_string)
                 .unwrap_or_else(|| "?".into())
@@ -181,7 +182,9 @@ pub fn disprove_writes(car: &Value, d: &Disproof) -> Result<RetireWrites, String
             }),
             status_body: json!({"status": "completed"}),
         },
-        // A landed car's review step is done; there is no hold to lift.
+        // A landed car's review step is done; there is no hold to lift,
+        // and no fold either: a fold names a car still at the dock.
+        unfold: None,
         held_review: None,
         marker: json!({
             (DISPROVED_MARKER): "true",
@@ -303,6 +306,8 @@ mod tests {
         assert_eq!(w.outcome.metadata["completed_at"], "2026-09-24T20:30:00Z");
         assert_eq!(w.outcome.status_body, json!({"status": "completed"}));
         assert_eq!(w.held_review, None);
+        // A landed car ends no fold (review 64fabfc9 finding 1).
+        assert!(w.unfold.is_none(), "{:?}", w.unfold);
         assert_eq!(w.marker["disproved"], "true");
         assert_eq!(
             w.marker["superseded_by"],

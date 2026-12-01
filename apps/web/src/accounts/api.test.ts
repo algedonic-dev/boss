@@ -1,5 +1,5 @@
 import { afterEach, describe, it, expect } from 'bun:test';
-import { ACCOUNTS_LIST_URL, fetchAccountsPage, loadAccountBundle } from './api';
+import { ACCOUNTS_LIST_URL, fetchAccountsPage } from './api';
 
 // Backlog 2d1d298e (2026-09-23): GET /api/people/accounts answered an
 // unbounded bare array, so every page that read it had to special-case
@@ -47,26 +47,5 @@ describe('fetchAccountsPage', () => {
     stubFetch(async () => new Response('down', { status: 503 }));
     const res = await fetchAccountsPage();
     expect(res.kind).toBe('failed');
-  });
-});
-
-describe('loadAccountBundle', () => {
-  it('reads the one account by id rather than scanning the directory', async () => {
-    const seen: string[] = [];
-    stubFetch(async (url) => {
-      seen.push(url);
-      if (url === '/api/people/accounts/acct-1') {
-        return new Response(JSON.stringify({ ...ACCT, contacts: [] }), { status: 200 });
-      }
-      return new Response('nope', { status: 404 });
-    });
-    await loadAccountBundle('acct-1').catch(() => undefined);
-    expect(seen[0]).toBe('/api/people/accounts/acct-1');
-    expect(seen).not.toContain('/api/people/accounts');
-  });
-
-  it('an account the service does not hold is not-found', async () => {
-    stubFetch(async () => new Response('nope', { status: 404 }));
-    expect(await loadAccountBundle('acct-missing')).toBe('not-found');
   });
 });
