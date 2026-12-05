@@ -131,6 +131,10 @@ impl GateResolve {
             .json()
             .await
             .map_err(|e| HandlerError::Downstream(format!("decode job {job_id}: {e}")))?;
+        // A body that is not a job is a bad answer, not a job with no
+        // kind (backlog 602640e1).
+        let v = super::common::row_or_refuse(v, &format!("GET {url}"))
+            .map_err(HandlerError::Downstream)?;
         Ok(v.get("kind")
             .and_then(|x| x.as_str())
             .map(|s| s.to_string()))

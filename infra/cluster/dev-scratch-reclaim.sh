@@ -3358,6 +3358,14 @@ reclaim_launch_refs() {
 WORKERS_RETIRED=0; WORKERS_KEPT_OPEN=0; WORKERS_KEPT_UNREAD=0; WORKER_PUBLICATIONS=0
 WORKERS_OBSERVED=0; WORKER_RETIREMENT_FAILED=0; WORKER_PUBLICATION_PENDING=0
 WORKERS_HOST_GONE=0
+# The agent-run terminals a closed run's worker is retired on. Any other
+# outcome keeps the worker as worker-terminal-invalid, which is right for
+# a record this pass cannot judge and a leak for a terminal the protocol
+# merely added. `evidence-recorded` is the evidence-only terminal design
+# a0951d90 decided (backlog dd49f300), known here before an agent-run
+# version writes it. Held to infra/platform/workflows/agent-run.toml by
+# the_worker_reclaim_knows_every_run_terminal (CLAUDE.md 9a).
+RUN_TERMINALS='["landed","unreported","died","refused","evidence-recorded"]'
 DEV_POD_NAME="${HOSTNAME:-}"
 # 0 when $1 names another pod of the Deployment this pod belongs to: a
 # Deployment's pod is <deployment>-<template hash>-<5-character suffix>.
@@ -3413,7 +3421,7 @@ reclaim_terminal_workers() {
                 WORKERS_KEPT_OPEN=$((WORKERS_KEPT_OPEN + 1)); continue
             fi
             WORKERS_HOST_GONE=$((WORKERS_HOST_GONE + 1))
-        elif ! jq_doc_text "$reply" || ! jq -e '.metadata | (.outcome as $o | ["landed","unreported","died","refused"] | index($o) != null) and (.closed_at | type == "string" and length > 0)' <<<"$reply" >/dev/null 2>&1; then
+        elif ! jq_doc_text "$reply" || ! jq -e --argjson terminals "$RUN_TERMINALS" '.metadata | (.outcome as $o | $terminals | index($o) != null) and (.closed_at | type == "string" and length > 0)' <<<"$reply" >/dev/null 2>&1; then
             WORKERS_KEPT_UNREAD=$((WORKERS_KEPT_UNREAD + 1))
             worker_problem worker-terminal-invalid "run $run kept: closure lacks a known terminal outcome and stamp"; continue
         fi

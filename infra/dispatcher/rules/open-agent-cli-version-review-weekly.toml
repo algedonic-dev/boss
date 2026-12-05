@@ -1,0 +1,29 @@
+# Backlog be33c405, part (d). Weekly, beside the capacity review (design
+# 27c94d85), in normal backlog order. The first anchor is the next Monday
+# after authoring; the clock fires at its existing UTC day boundary.
+#
+# One identity: agent-cli-version-review about custom:agent-cli-versions.
+# An open review suppresses its twin. Keep the guard exactly on the
+# literal identity jobs.spawn files below: cadence_roster::clock_cadences
+# derives the weekly expectation and OpenPacket guard from this shape, so
+# the silence sweep reports a held week as SUPPRESSED and the next week
+# still fires once that review closes.
+
+[[rule]]
+name = "open-agent-cli-version-review-weekly"
+version = 1
+why = """
+A TIMER, the standing exemption: a week passing is not a packet event.
+On 2026-11-10 the dev pod's Codex stopped mid-session because its CLI had
+fallen behind a model cutoff, and nothing compared the pin with a release.
+This rule only files the agent-cli-version-review protocol, whose one
+agent step reads the image's pin row, the published release and the
+installed CLI and daemon, and files a backlog item when the pin is
+behind. It installs nothing and raises no priority.
+"""
+schedule = { cadence = "weekly", anchor_date = "2026-12-07" }
+when = 'NOT open_job_exists("agent-cli-version-review", "agent-cli-versions")'
+
+[[rule.do]]
+handler = "jobs.spawn"
+args = { kind = '"agent-cli-version-review"', subject_kind = '"custom"', subject = '"agent-cli-versions"', title = '"Weekly agent CLI version review"', "metadata.trigger" = '"weekly"', "metadata.area" = '"infra/dev"' }

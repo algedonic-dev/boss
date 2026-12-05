@@ -330,6 +330,22 @@ pub(crate) fn load_bundle_dir<T>(
     load_file: impl Fn(&Path) -> Result<Vec<T>, SeedLoaderError>,
     key_of: fn(&T) -> &str,
 ) -> Result<Vec<T>, SeedLoaderError> {
+    load_bundle_dir_spelled(dir, header, key, load_file, key_of, str::to_owned)
+}
+
+/// [`load_bundle_dir`] for a registry whose key may carry a character a
+/// file name cannot: `spell` turns the key into the stem its file must
+/// have, one spelling per key, so the stem still answers "which row".
+/// The pool bundle is the one caller (`:` spelled `+`, backlog
+/// c3f7f0e4); every other bundle's key is its stem as written.
+pub(crate) fn load_bundle_dir_spelled<T>(
+    dir: &Path,
+    header: &str,
+    key: &str,
+    load_file: impl Fn(&Path) -> Result<Vec<T>, SeedLoaderError>,
+    key_of: fn(&T) -> &str,
+    spell: fn(&str) -> String,
+) -> Result<Vec<T>, SeedLoaderError> {
     let mut specs = Vec::new();
     for file in bundle_files(dir)? {
         let stem = file
@@ -339,12 +355,20 @@ pub(crate) fn load_bundle_dir<T>(
             .to_string();
         let loaded = load_file(&file)?;
         let keys: Vec<&str> = loaded.iter().map(key_of).collect();
-        if keys != [stem.as_str()] {
+        let spelled: Vec<String> = keys.iter().copied().map(spell).collect();
+        if spelled != [stem.as_str()] {
+            // Name the file spelling too when it differs from the key, so
+            // a refusal says which stem would have loaded.
+            let found = if spelled.iter().eq(keys.iter()) {
+                format!("{keys:?}")
+            } else {
+                format!("{keys:?}, spelled {spelled:?} in a file name")
+            };
             return Err(SeedLoaderError::Parse(
                 file.display().to_string(),
                 format!(
                     "a {header} file holds exactly one [[{header}]] named after the file \
-                     (expected {key} `{stem}`, found {keys:?})"
+                     (expected {key} `{stem}`, found {found})"
                 ),
             ));
         }
@@ -645,6 +669,8 @@ struct StationToml {
     #[serde(default)]
     mode: Option<crate::stations::StationMode>,
     #[serde(default)]
+    admits_with: Option<String>,
+    #[serde(default)]
     capacity: Option<i32>,
     #[serde(default)]
     allocation: std::collections::BTreeMap<String, crate::resources::Quantity>,
@@ -665,6 +691,10 @@ struct StationToml {
     /// ([`crate::stations::validate_flow_mark_steps`]).
     #[serde(default)]
     flow: Option<crate::stations::StationFlowMarks>,
+    /// How long work may stand still here before its floor says so
+    /// (backlog f54fa212).
+    #[serde(default)]
+    still_bound: Option<crate::stations::StillBound>,
     /// The Design token code the station's rail draws, declared on the
     /// root and its departments and inherited below (design c4854fd4).
     #[serde(default)]
@@ -828,12 +858,14 @@ fn station_toml_to_spec(toml: StationToml, source: &str) -> Result<StationSpec, 
         id: toml.id,
         parent: toml.parent,
         mode: toml.mode,
+        admits_with: toml.admits_with,
         capacity: toml.capacity,
         allocation: toml.allocation,
         borrow_limit: toml.borrow_limit,
         feed_limit: toml.feed_limit,
         feeds: toml.feeds,
         flow: toml.flow,
+        still_bound: toml.still_bound,
         line: toml.line,
         placement: toml.placement,
         lens: toml.lens,
@@ -1137,6 +1169,8 @@ struct DeliveryPolicyToml {
     car_gate_age_bound_mins: i32,
     #[serde(default = "crate::delivery::default_held_review_bound")]
     held_review_bound: i32,
+    #[serde(default = "crate::delivery::default_gate_queue_floor")]
+    gate_queue_floor: i32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1236,6 +1270,7 @@ fn delivery_policy_toml_to_spec(
             channels: toml.channels,
             car_gate_age_bound_mins: toml.car_gate_age_bound_mins,
             held_review_bound: toml.held_review_bound,
+            gate_queue_floor: toml.gate_queue_floor,
         },
         // Not a declaration — see `station_toml_to_spec`.
         created_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,

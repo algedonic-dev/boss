@@ -103,6 +103,49 @@ async fn each_score_carries_its_prediction_time_and_the_list_its_newest() {
     assert_eq!(list["stale_after_hours"], 26);
 }
 
+/// Backlog 3a418696: `accounts.name` is nullable (an account can be
+/// opened from an id alone, 22-accounts.sql), and the read decoded it as
+/// a `String`, so ONE unnamed account failed the row decode and the
+/// whole watchlist answered 500. The unnamed account is listed under its
+/// id, and every other account is still read.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unnamed_account_is_listed_under_its_id() {
+    let db = TestDb::new().await;
+    sqlx::query(
+        "INSERT INTO ml_models (id, name, kind, version, status) \
+         VALUES ('mdl-account-churn-risk-v1', 'account-churn-risk', 'heuristic-formula', 'v1', 'active') \
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO accounts (id, name) VALUES ('acct-named', 'Named Taproom')")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO accounts (id) VALUES ('acct-unnamed')")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let now = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
+    predict(&db, "p-named", "acct-named", 40, now).await;
+    predict(&db, "p-unnamed", "acct-unnamed", 60, now).await;
+
+    let app = risk_scores_router(db.pool.clone());
+    let resp = TestRequest::get(PATH).as_smoke().send(&app).await;
+    resp.assert_status(StatusCode::OK);
+    let list: serde_json::Value = serde_json::from_slice(&resp.body_bytes).unwrap();
+    let rows = list["accounts"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{list}");
+    let name = |id: &str| {
+        let row = rows.iter().find(|r| r["account_id"] == id).unwrap();
+        row["account_name"].clone()
+    };
+    assert_eq!(name("acct-unnamed"), "acct-unnamed");
+    assert_eq!(name("acct-named"), "Named Taproom");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_scored_has_no_as_of_time() {
     let db = TestDb::new().await;

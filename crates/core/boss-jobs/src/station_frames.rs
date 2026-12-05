@@ -1,0 +1,571 @@
+//! Station protocol frames on one packet (ac03ddee, migration position 1).
+//!
+//! The push event ID identifies the frame. Audit order gives the stack
+//! order even when wall times tie. The steps themselves stay on the
+//! same job and are rebuilt from their ordinary step events.
+
+use std::collections::HashSet;
+
+use boss_core::event::Event;
+use boss_core::job::{Job, JobId, JobStatus, Step, StepId};
+use boss_core::publisher::EventStamp;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::events::{STATION_FRAME_POPPED, STATION_FRAME_PUSHED};
+use crate::registry::{WorkflowSpec, WorkflowStatus, materialize_steps_at, missing_filer_fields};
+use crate::station_tree::protocol_owner;
+use crate::stations::{StationSpec, validate_admission_protocol};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FramePushed {
+    pub job_id: JobId,
+    pub station: String,
+    pub workflow_kind: String,
+    pub workflow_version: i32,
+    pub step_ids: Vec<StepId>,
+}
+
+impl FramePushed {
+    pub fn event(&self, stamp: &EventStamp) -> serde_json::Result<Event> {
+        Ok(stamp.event(STATION_FRAME_PUSHED, serde_json::to_value(self)?))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AdmissionPlan {
+    pub frame: FramePushed,
+    pub steps: Vec<Step>,
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum AdmissionError {
+    #[error("station admission requires an open packet")]
+    ClosedPacket,
+    #[error("station admission requires an active station")]
+    InactiveStation,
+    #[error("station admission has no stable station id")]
+    MissingStationId,
+    #[error("no active version of the declared admission workflow `{0}`")]
+    NoActiveWorkflow(String),
+    #[error("{0}")]
+    Declaration(crate::station_lint::StationLintError),
+    #[error("the admission workflow does not handle subject kind `{0}`")]
+    SubjectKind(String),
+    #[error("the admission workflow has no frame steps")]
+    EmptyFrame,
+    #[error("the supplied step rows do not all belong to this packet")]
+    ForeignStep,
+    #[error("a frame step id is empty or already in use: {0}")]
+    StepId(StepId),
+    #[error("frame steps do not fit after the packet's existing step order")]
+    StepOrder,
+    #[error("the frame is missing filer fields: {0:?}")]
+    MissingFilerFields(Vec<(String, String)>),
+}
+
+/// Prepare one frame and its new rows from an acceptance snapshot.
+///
+/// A station with no declaration keeps its existing handling. For a
+/// declared protocol, the future writer must re-read the station,
+/// active workflow and packet in its transaction, then record the rows
+/// with the push. These rows are evaluated as a frame against its own
+/// version and step IDs. The packet's flat workflow can still own steps
+/// with the same slugs, so it must not evaluate the appended rows.
+pub fn plan_admission(
+    station: &StationSpec,
+    active_workflow: Option<&WorkflowSpec>,
+    job: &Job,
+    existing_steps: &[Step],
+    admitted_at: DateTime<Utc>,
+    next_step_id: impl FnMut() -> StepId,
+) -> Result<Option<AdmissionPlan>, AdmissionError> {
+    let Some(kind) = station.admits_with.as_deref() else {
+        return Ok(None);
+    };
+    if job.status != JobStatus::Open {
+        return Err(AdmissionError::ClosedPacket);
+    }
+    if station.status != WorkflowStatus::Active {
+        return Err(AdmissionError::InactiveStation);
+    }
+    let station_id = station
+        .id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or(AdmissionError::MissingStationId)?;
+    let workflow = active_workflow
+        .filter(|row| row.kind == kind && row.status == WorkflowStatus::Active && row.version > 0)
+        .ok_or_else(|| AdmissionError::NoActiveWorkflow(kind.to_owned()))?;
+    validate_admission_protocol(station, protocol_owner(workflow))
+        .map_err(AdmissionError::Declaration)?;
+    if !workflow.subject_kinds.contains(&job.subject.kind) {
+        return Err(AdmissionError::SubjectKind(job.subject.kind.clone()));
+    }
+    if workflow.steps.is_empty() {
+        return Err(AdmissionError::EmptyFrame);
+    }
+    if existing_steps.iter().any(|step| step.job_id != job.id) {
+        return Err(AdmissionError::ForeignStep);
+    }
+    let last_order = existing_steps
+        .iter()
+        .map(|step| step.sort_order)
+        .fold(-1, i32::max);
+    let count = i32::try_from(workflow.steps.len()).map_err(|_| AdmissionError::StepOrder)?;
+    last_order
+        .checked_add(count)
+        .ok_or(AdmissionError::StepOrder)?;
+
+    let mut steps = materialize_steps_at(
+        workflow,
+        &job.subject,
+        job.id,
+        &job.metadata,
+        next_step_id,
+        Some(admitted_at.date_naive()),
+        None,
+    );
+    let mut ids: HashSet<_> = existing_steps.iter().map(|step| step.id).collect();
+    for step in &mut steps {
+        if step.id.inner().as_uuid().is_nil() || !ids.insert(step.id) {
+            return Err(AdmissionError::StepId(step.id));
+        }
+        step.sort_order += last_order + 1;
+    }
+    let missing = missing_filer_fields(&steps);
+    if !missing.is_empty() {
+        return Err(AdmissionError::MissingFilerFields(missing));
+    }
+    let frame = FramePushed {
+        job_id: job.id,
+        station: station_id.to_owned(),
+        workflow_kind: workflow.kind.clone(),
+        workflow_version: workflow.version,
+        step_ids: steps.iter().map(|step| step.id).collect(),
+    };
+    Ok(Some(AdmissionPlan { frame, steps }))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FramePopped {
+    pub job_id: JobId,
+    pub frame_id: Uuid,
+    pub terminal_step_id: StepId,
+    pub outcome: String,
+}
+
+impl FramePopped {
+    pub fn event(&self, stamp: &EventStamp) -> serde_json::Result<Event> {
+        Ok(stamp.event(STATION_FRAME_POPPED, serde_json::to_value(self)?))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedReturn {
+    pub event_id: Uuid,
+    pub at: DateTime<Utc>,
+    pub returned: FramePopped,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StationFrame {
+    pub id: Uuid,
+    pub pushed_at: DateTime<Utc>,
+    pub admitted: FramePushed,
+    pub returned: Option<RecordedReturn>,
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ReplayError {
+    #[error("invalid push event {0}")]
+    InvalidPush(Uuid),
+    #[error("invalid pop event {0}")]
+    InvalidPop(Uuid),
+    #[error("duplicate frame event {0}")]
+    DuplicateEvent(Uuid),
+}
+
+/// Rebuild one packet's frames from its complete event history, in
+/// increasing audit ID order. A bounded events tail cannot prove the
+/// stack: it may lack both the push and pop of an earlier frame.
+/// Returned frames remain in admission order alongside active frames.
+pub fn replay(job_id: JobId, events: &[Event]) -> Result<Vec<StationFrame>, ReplayError> {
+    let mut history = Vec::<StationFrame>::new();
+    let mut stack = Vec::<usize>::new();
+    let mut event_ids = HashSet::new();
+    let mut admitted_steps = HashSet::new();
+
+    for event in events {
+        let bad_event = match event.kind.as_str() {
+            STATION_FRAME_PUSHED => ReplayError::InvalidPush(event.id),
+            STATION_FRAME_POPPED => ReplayError::InvalidPop(event.id),
+            _ => continue,
+        };
+        let packet = event
+            .payload
+            .get("job_id")
+            .and_then(|id| JobId::deserialize(id).ok());
+        match packet {
+            Some(id) if id != job_id => continue,
+            None => return Err(bad_event),
+            _ => {}
+        }
+        if event.source != "jobs" {
+            return Err(bad_event);
+        }
+        if !event_ids.insert(event.id) {
+            return Err(ReplayError::DuplicateEvent(event.id));
+        }
+
+        if event.kind == STATION_FRAME_PUSHED {
+            let pushed = FramePushed::deserialize(&event.payload).map_err(|_| bad_event)?;
+            if pushed.station.trim().is_empty()
+                || pushed.workflow_kind.trim().is_empty()
+                || pushed.workflow_version < 1
+                || pushed.step_ids.is_empty()
+                || !pushed.step_ids.iter().all(|id| admitted_steps.insert(*id))
+            {
+                return Err(ReplayError::InvalidPush(event.id));
+            }
+            stack.push(history.len());
+            history.push(StationFrame {
+                id: event.id,
+                pushed_at: event.timestamp,
+                admitted: pushed,
+                returned: None,
+            });
+        } else {
+            let popped = FramePopped::deserialize(&event.payload).map_err(|_| bad_event)?;
+            let frame = stack
+                .pop()
+                .and_then(|index| history.get_mut(index))
+                .filter(|frame| {
+                    frame.id == popped.frame_id
+                        && frame.admitted.step_ids.contains(&popped.terminal_step_id)
+                })
+                .ok_or(ReplayError::InvalidPop(event.id))?;
+            if popped.outcome.trim().is_empty() {
+                return Err(ReplayError::InvalidPop(event.id));
+            }
+            frame.returned = Some(RecordedReturn {
+                event_id: event.id,
+                at: event.timestamp,
+                returned: popped,
+            });
+        }
+    }
+    Ok(history)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boss_core::actor::ActorId;
+    use boss_core::job::{Job, JobStatus, Priority, Step, StepStatus, Subject};
+    use serde_json::json;
+
+    use crate::registry::{
+        InMemoryWorkflows, StepSpec, Terminal, WorkflowRegistry, WorkflowSpec, WorkflowStatus,
+    };
+    use crate::station_queue::StationPredicate;
+    use crate::stations::{StationKind, StationMode, StationSpec};
+
+    fn admission_fixture() -> (StationSpec, WorkflowSpec, Job) {
+        let at = DateTime::UNIX_EPOCH;
+        let station = StationSpec {
+            status: WorkflowStatus::Active,
+            id: Some("marshalling-id".into()),
+            admits_with: Some("marshal-a-car".into()),
+            mode: Some(StationMode::Standing),
+            ..StationSpec::draft(
+                "marshalling-renamed",
+                "Marshalling",
+                StationKind::Group,
+                StationPredicate::default(),
+                at,
+            )
+        };
+        let mut protocol = WorkflowSpec::platform_seed(
+            "marshal-a-car",
+            "Marshal",
+            "test",
+            vec!["custom".into()],
+            vec![
+                StepSpec {
+                    title: "inspect".into(),
+                    kind: "task".into(),
+                    ready_when: "true".into(),
+                    ..StepSpec::default()
+                },
+                StepSpec {
+                    title: "assemble".into(),
+                    kind: "task".into(),
+                    ready_when: "steps.inspect.done".into(),
+                    metadata_defaults: json!({ "day": "{day}" }),
+                    terminal: Some(Terminal {
+                        outcome: "assembled".into(),
+                    }),
+                    ..StepSpec::default()
+                },
+            ],
+        );
+        protocol.metadata = json!({ "owner": "marshalling-id" });
+        let job = Job {
+            id: JobId::new(),
+            kind: "car".into(),
+            workflow_version: 4,
+            subject: Subject::new("custom", "a-car"),
+            title: "Build a car".into(),
+            owner_id: "emp-reviewer".into(),
+            status: JobStatus::Open,
+            priority: Priority::Standard,
+            opened_on: at.date_naive(),
+            opened_at: Some(at),
+            due_on: None,
+            closed_on: None,
+            metadata: json!({}),
+            tags: vec![],
+            partition: boss_core::partition::Partition::Real,
+        };
+        (station, protocol, job)
+    }
+
+    #[tokio::test]
+    async fn station_admission_pins_the_active_version_and_projects_frame_local_steps() {
+        let (station, mut protocol, job) = admission_fixture();
+        let registry = InMemoryWorkflows::for_fixture();
+        registry.seed(protocol.clone()).unwrap();
+        let actor = ActorId::Human("emp-reviewer".into());
+        let mut parent = Step::new(job.id, "task", "Inspect parent", 7);
+        parent.spec_slug = Some("inspect".into());
+        parent.status = StepStatus::Completed;
+        let at = DateTime::UNIX_EPOCH + chrono::Duration::days(1);
+        let selected = registry.get_active(&protocol.kind).await.unwrap();
+        let first = plan_admission(
+            &station,
+            Some(&selected),
+            &job,
+            std::slice::from_ref(&parent),
+            at,
+            StepId::new,
+        )
+        .unwrap()
+        .unwrap();
+
+        protocol.steps[1].title_template = "Assemble at marshalling".into();
+        registry
+            .create_draft(protocol.clone(), &actor, at)
+            .await
+            .unwrap();
+        registry.publish(&protocol.kind, &actor, at).await.unwrap();
+        let later = Job {
+            id: JobId::new(),
+            ..job.clone()
+        };
+        let selected = registry.get_active(&protocol.kind).await.unwrap();
+        let second = plan_admission(&station, Some(&selected), &later, &[], at, StepId::new)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(first.frame.job_id, job.id);
+        assert_eq!(first.frame.station, "marshalling-id");
+        assert_eq!(first.frame.workflow_kind, "marshal-a-car");
+        assert_eq!(first.frame.workflow_version, 1);
+        assert_eq!(second.frame.job_id, later.id);
+        assert_eq!(second.frame.workflow_version, 2);
+        assert_eq!(job.workflow_version, 4);
+        assert_eq!(parent.status, StepStatus::Completed);
+        let [inspect, assemble] = first.steps.as_slice() else {
+            panic!("expected two frame steps");
+        };
+        assert_eq!(inspect.job_id, job.id);
+        assert_eq!(assemble.job_id, job.id);
+        assert!(inspect.embedded_job.is_none() && assemble.embedded_job.is_none());
+        assert_eq!((inspect.sort_order, assemble.sort_order), (8, 9));
+        assert_eq!(first.frame.step_ids, [inspect.id, assemble.id]);
+        assert_eq!(inspect.status, StepStatus::Ready);
+        assert_eq!(assemble.status, StepStatus::Pending);
+        assert_eq!(assemble.blocked_by, [inspect.id]);
+        assert_eq!(assemble.metadata["day"], "1970-01-02");
+        assert_ne!(assemble.title, second.steps[1].title);
+        let stamp = EventStamp::new("jobs", actor).with_timestamp(at);
+        let events = [
+            first.frame.event(&stamp).unwrap(),
+            second.frame.event(&stamp).unwrap(),
+        ];
+        assert_eq!(replay(job.id, &events).unwrap()[0].admitted, first.frame);
+        assert_eq!(replay(later.id, &events).unwrap()[0].admitted, second.frame);
+    }
+
+    #[test]
+    fn station_admission_refuses_wrong_inputs_without_returning_a_plan() {
+        let (station, protocol, job) = admission_fixture();
+        let at = DateTime::UNIX_EPOCH;
+        let mut foreign = protocol.clone();
+        foreign.metadata = json!({ "owner": station.name });
+        let mut draft = protocol.clone();
+        draft.status = WorkflowStatus::Draft;
+        let mut wrong_kind = protocol.clone();
+        wrong_kind.kind = "other".into();
+        let mut wrong_subject = protocol.clone();
+        wrong_subject.subject_kinds = vec!["account".into()];
+        let mut empty = protocol.clone();
+        empty.steps.clear();
+        for mismatched in [
+            None,
+            Some(&foreign),
+            Some(&draft),
+            Some(&wrong_kind),
+            Some(&wrong_subject),
+            Some(&empty),
+        ] {
+            assert!(plan_admission(&station, mismatched, &job, &[], at, StepId::new).is_err());
+        }
+        let parent = Step::new(job.id, "task", "Unchanged parent", 0);
+        assert!(
+            plan_admission(
+                &station,
+                Some(&protocol),
+                &job,
+                std::slice::from_ref(&parent),
+                at,
+                || parent.id
+            )
+            .is_err()
+        );
+
+        let mut legacy = station.clone();
+        legacy.admits_with = None;
+        assert!(
+            plan_admission(&legacy, None, &job, &[], at, StepId::new)
+                .unwrap()
+                .is_none()
+        );
+        legacy = station;
+        legacy.status = WorkflowStatus::Retired;
+        assert!(plan_admission(&legacy, Some(&protocol), &job, &[], at, StepId::new).is_err());
+    }
+
+    fn push(job: JobId, version: i32, step: StepId) -> Event {
+        Event::new(
+            "jobs",
+            STATION_FRAME_PUSHED,
+            json!({
+                "job_id": job,
+                "station": "marshalling",
+                "workflow_kind": "marshal-a-car",
+                "workflow_version": version,
+                "step_ids": [step],
+            }),
+            DateTime::UNIX_EPOCH,
+        )
+    }
+
+    fn pop(job: JobId, frame: &Event, terminal: StepId) -> Event {
+        Event::new(
+            "jobs",
+            STATION_FRAME_POPPED,
+            json!({
+                "job_id": job,
+                "frame_id": frame.id,
+                "terminal_step_id": terminal,
+                "outcome": "refused",
+            }),
+            DateTime::UNIX_EPOCH,
+        )
+    }
+
+    #[test]
+    fn same_packet_frames_replay_in_log_order_with_pinned_versions_and_return_history() {
+        let first_job = JobId::new();
+        let second_job = JobId::new();
+        let first_step = StepId::new();
+        let nested_step = StepId::new();
+        let first_push = push(first_job, 1, first_step);
+        let second_push = push(second_job, 2, StepId::new());
+        let nested_push = push(first_job, 2, nested_step);
+        let nested_pop = pop(first_job, &nested_push, nested_step);
+        let events = [first_push, second_push, nested_push, nested_pop];
+
+        let first = replay(first_job, &events).unwrap();
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].id, events[0].id);
+        assert_eq!(first[0].pushed_at, events[0].timestamp);
+        assert_eq!(first[0].admitted.workflow_version, 1);
+        assert_eq!(first[0].admitted.step_ids, vec![first_step]);
+        assert!(first[0].returned.is_none());
+        let returned = first[1].returned.as_ref().unwrap();
+        assert_eq!(returned.event_id, events[3].id);
+        assert_eq!(returned.at, events[3].timestamp);
+        assert_eq!(returned.returned.outcome, "refused");
+        assert_eq!(returned.returned.terminal_step_id, nested_step);
+        assert_eq!(first, replay(first_job, &events).unwrap());
+        let second = replay(second_job, &events).unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].admitted.workflow_version, 2);
+    }
+
+    #[test]
+    fn same_packet_frames_refuse_a_pop_of_the_wrong_frame_or_step() {
+        let job = JobId::new();
+        let outer_step = StepId::new();
+        let outer = push(job, 1, outer_step);
+        let inner = push(job, 2, StepId::new());
+        for invalid in [pop(job, &outer, outer_step), pop(job, &inner, outer_step)] {
+            let id = invalid.id;
+            assert_eq!(
+                replay(job, &[outer.clone(), inner.clone(), invalid]),
+                Err(ReplayError::InvalidPop(id))
+            );
+        }
+    }
+
+    #[test]
+    fn same_packet_frames_keep_legacy_events_and_use_the_stamped_event_identity() {
+        let job = JobId::new();
+        let step = StepId::new();
+        let admitted = FramePushed {
+            job_id: job,
+            station: "marshalling".into(),
+            workflow_kind: "marshal-a-car".into(),
+            workflow_version: 2,
+            step_ids: vec![step],
+        };
+        let stamp = EventStamp::new("jobs", ActorId::Automation("station".into()))
+            .with_timestamp(DateTime::UNIX_EPOCH);
+        let ordinary = stamp.event(crate::events::JOB_UPDATED, json!({ "id": job }));
+        assert!(
+            replay(job, std::slice::from_ref(&ordinary))
+                .unwrap()
+                .is_empty()
+        );
+
+        let pushed = admitted.event(&stamp).unwrap();
+        assert_eq!(pushed.payload["_actor"], "automation:station");
+        let popped = FramePopped {
+            job_id: job,
+            frame_id: pushed.id,
+            terminal_step_id: step,
+            outcome: "marshalled".into(),
+        }
+        .event(&stamp)
+        .unwrap();
+        let repeated_step = push(job, 3, step);
+        assert_eq!(
+            replay(
+                job,
+                &[pushed.clone(), popped.clone(), repeated_step.clone()]
+            ),
+            Err(ReplayError::InvalidPush(repeated_step.id))
+        );
+        let frames = replay(job, &[ordinary, pushed.clone(), popped]).unwrap();
+        assert_eq!(frames[0].id, pushed.id);
+        assert_eq!(frames[0].admitted, admitted);
+        assert_eq!(
+            frames[0].returned.as_ref().unwrap().returned.outcome,
+            "marshalled"
+        );
+    }
+}

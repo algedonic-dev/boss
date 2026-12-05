@@ -184,6 +184,12 @@ fn the_steps_agents_execute_today_declare_their_agent_block() {
         "capacity-review/propose analyst $2.00 high",
         "capacity-review/place-and-bring-up analyst $2.00 high",
         "capacity-review/prove analyst $2.00 high",
+        // The weekly agent CLI version review (backlog be33c405): reads
+        // one pin, one release and the installed versions, and files an
+        // item when the pin is behind, no car, so the analyst setting at
+        // the lowest budget; medium, because "behind" is a judgement on
+        // what the pod and the image each run.
+        "agent-cli-version-review/compare analyst $1.00 medium",
     ]
     .into_iter()
     .map(str::to_string)

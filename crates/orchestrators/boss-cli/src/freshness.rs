@@ -727,7 +727,7 @@ pub(crate) struct ReplayConflict {
 }
 
 impl ReplayConflict {
-    fn new(main: String, head: String, message: String) -> Self {
+    pub(crate) fn new(main: String, head: String, message: String) -> Self {
         Self {
             heads: ReplayConflictHeads { main, head },
             message,

@@ -79,6 +79,14 @@ pub struct Claim {
     pub workflow_kind: String,
     pub workflow_version: i32,
     pub bill: crate::resources::ResourceBill,
+    /// The capacity slot's exact account pool, frozen at acquisition for
+    /// version 4. It belongs to the server-owned token, not an authored bill.
+    #[serde(
+        default,
+        deserialize_with = "read_account_pool",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub account_pool: Option<String>,
     pub allocations: Vec<Allocation>,
     pub observed: Vec<Demand>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -91,9 +99,35 @@ pub struct Claim {
 
 /// The acquisition version every claim door writes: 3 records where each
 /// allocation was drawn — the claim station's line, and of each amount
-/// the part its own reservation held and the part borrowed above it
-/// (backlog 30c1efe8). Versions 1 and 2 still replay and validate.
+/// the reserved and borrowed parts (backlog 30c1efe8). Versions 1 and 2
+/// still replay and validate.
 pub const CLAIM_VERSION: u32 = 3;
+
+// Reader first (e97cb864): current writers emit version 3. A later writer
+// can emit version 4 once strict readers and rollback builds understand it
+// and the claim transaction can verify the registered account binding.
+const ACCOUNT_CLAIM_VERSION: u32 = 4;
+const ACCOUNT_POOL_PREFIX: &str = "account:";
+
+fn read_account_pool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+fn is_account_slot(pool: &str) -> bool {
+    let Some((provider, account)) = pool
+        .strip_prefix(ACCOUNT_POOL_PREFIX)
+        .and_then(|suffix| suffix.split_once(':'))
+    else {
+        return false;
+    };
+    pool.len() <= 128
+        && [provider, account].into_iter().all(|part| {
+            !part.is_empty()
+                && part.bytes().all(|byte| {
+                    byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_".contains(&byte)
+                })
+        })
+}
 
 impl Claim {
     /// The name of the station whose line this claim's draw on `pool`
@@ -110,7 +144,7 @@ impl Claim {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if !matches!(self.version, 1..=CLAIM_VERSION)
+        if !matches!(self.version, 1..=ACCOUNT_CLAIM_VERSION)
             || self.id.is_nil()
             || self.generation < 1
             || self.holder.is_empty()
@@ -161,6 +195,18 @@ impl Claim {
             .into_iter()
             .map(|(pool, quantity)| quantity.amount().map(|amount| (pool, amount)))
             .collect::<Result<Vec<_>, _>>()?;
+        match (self.version, self.account_pool.as_deref()) {
+            (ACCOUNT_CLAIM_VERSION, Some(pool))
+                if self.bill.model.is_none() && is_account_slot(pool) =>
+            {
+                if self.observed.iter().any(|d| d.pool == pool && d.stock) {
+                    return Err("account slot cannot be a stock draw".into());
+                }
+                asked.push((pool.into(), Amount(Decimal::ONE)));
+            }
+            (version, None) if version < ACCOUNT_CLAIM_VERSION => {}
+            _ => return Err("resource acquisition has an invalid account slot edge".into()),
+        }
         asked.sort_by(|a, b| a.0.cmp(&b.0));
         let observed: Vec<_> = self
             .observed
@@ -1176,20 +1222,20 @@ fn witness(level: Level, next: Option<&str>) -> Result<Level, String> {
     Ok(Level { reserved, ..level })
 }
 
-/// THE ONE ADMISSION RULE. A claim of `amount` standing at the first of
-/// `levels` draws on that station's floating share first; what does not
-/// fit rises to its parent as borrowing, and so on up the line. `Ok` with
-/// the part the claim station's own reservation held (none at the root,
-/// which reserves nothing from anyone); `Err(Some(i))` when level `i`
-/// would borrow past its limit — the root's is zero; `Err(None)` when an
-/// amount is unrepresentable. A level whose borrowing the claim does not
-/// raise is not judged, so a limit lowered under running claims refuses
-/// only the claims that would borrow more.
-fn walk(levels: &[Level], amount: &Amount) -> Result<Amount, Option<usize>> {
-    let last = levels.len().checked_sub(1).ok_or(None)?;
-    let mut rising = amount.clone();
+/// A claim draws on its station's floating share first. Any remainder
+/// rises to its parent, within each level's borrowing limit. Return the
+/// amount consumed from reservations. For account pools that includes
+/// nonroot ancestors, because a desk serves work below its reservation
+/// (e97cb864). Other pools retain the claim station's split so existing
+/// claim records replay unchanged. Root slack always counts as borrowed.
+/// `Err(Some(i))` names the exceeded limit and `Err(None)` means a bad
+/// line or amount. A lower limit affects only new borrowing.
+fn walk(demand: &Demand) -> Result<Amount, Option<usize>> {
+    let last = demand.levels.len().checked_sub(1).ok_or(None)?;
+    let mut rising = demand.amount.clone();
     let mut reserved = Amount::zero();
-    for (i, level) in levels.iter().enumerate() {
+    let account_draw = demand.pool.starts_with(ACCOUNT_POOL_PREFIX);
+    for (i, level) in demand.levels.iter().enumerate() {
         let before = level.borrowed().map_err(|_| None)?;
         let after = Level {
             drawn: level.drawn.checked_add(&rising).map_err(|_| None)?,
@@ -1198,8 +1244,9 @@ fn walk(levels: &[Level], amount: &Amount) -> Result<Amount, Option<usize>> {
         .borrowed()
         .map_err(|_| None)?;
         let passed = after.checked_sub(&before).map_err(|_| None)?;
-        if i == 0 && i != last {
-            reserved = rising.checked_sub(&passed).map_err(|_| None)?;
+        if i != last && (i == 0 || account_draw) {
+            let consumed_here = rising.checked_sub(&passed).map_err(|_| None)?;
+            reserved = reserved.checked_add(&consumed_here).map_err(|_| None)?;
         }
         if passed.is_zero() {
             return Ok(reserved);
@@ -1441,7 +1488,7 @@ impl Refusal {
     /// version-2 decision recorded. `None` where no tree stood.
     pub fn refusing_station(&self) -> Option<&str> {
         let demand = self.observed.iter().find(|d| d.pool == self.pool)?;
-        match walk(&demand.levels, &demand.amount) {
+        match walk(demand) {
             Err(Some(at)) => demand.levels.get(at).map(|level| level.station.as_str()),
             _ => demand.share.as_ref().map(|share| share.station.as_str()),
         }
@@ -1468,7 +1515,7 @@ impl Refusal {
                 .collect()
         };
         if !demand.levels.is_empty() {
-            let Err(Some(at)) = walk(&demand.levels, &demand.amount) else {
+            let Err(Some(at)) = walk(demand) else {
                 return None;
             };
             let level = &demand.levels[at];
@@ -1519,8 +1566,8 @@ pub fn plan(demands: &[Demand]) -> Result<Vec<Allocation>, Refusal> {
     let mut result = Vec::new();
     let mut previous = None;
     for demand in ordered {
-        // What the claim station's own reservation holds of this draw,
-        // when the draw stands on a line (backlog 30c1efe8).
+        // The share held by reservations along the draw's station line,
+        // as attributed by that pool's accounting rule.
         let mut reserved = None;
         let reason = if previous == Some(&demand.pool) {
             Some("duplicate-pool")
@@ -1546,7 +1593,7 @@ pub fn plan(demands: &[Demand]) -> Result<Vec<Allocation>, Refusal> {
                         if demand.levels.is_empty() {
                             None
                         } else {
-                            match walk(&demand.levels, &demand.amount) {
+                            match walk(demand) {
                                 Ok(part) => {
                                     reserved = Some(part);
                                     None
@@ -1886,6 +1933,44 @@ mod host_tests {
             let refused =
                 plan(&[demand(&tree, station, "robots:opus", "6", &six, "1")]).unwrap_err();
             assert_eq!(refused.reason, CAPACITY_EXHAUSTED, "{station:?}");
+        }
+    }
+
+    #[test]
+    fn account_draws_record_reservations_along_their_station_line() {
+        let codex = "account:openai:codex-1";
+        let claude_b = "account:anthropic:claude-b";
+        let host = "host:w-1";
+        let tree = [
+            row("algedonic", "root", None, json!({}), json!({})),
+            row(
+                "engineering",
+                "eng",
+                Some("root"),
+                json!({(codex):"4",(host):"23"}),
+                json!({}),
+            ),
+            row("build", "bld", Some("eng"), json!({}), json!({})),
+            row("review", "rev", Some("eng"), json!({}), json!({})),
+            row("operations", "ops", Some("root"), json!({}), json!({})),
+        ];
+        for station in ["bld", "rev"] {
+            let allocated = plan(&[demand(&tree, Some(station), codex, "4", &[], "1")]).unwrap();
+            assert_eq!(allocated[0].reserved, Some(a("1")));
+            assert_eq!(allocated[0].borrowed, Some(a("0")));
+        }
+        let reserved_elsewhere = demand(&tree, Some("ops"), codex, "4", &[], "1");
+        assert_eq!(
+            plan(&[reserved_elsewhere]).unwrap_err().reason,
+            CAPACITY_EXHAUSTED
+        );
+
+        // Root slack remains borrowed. Existing host decisions continue to
+        // record an ancestor's share as borrowing at the claim station.
+        for (pool, capacity) in [(claude_b, "3"), (host, "32")] {
+            let allocated = plan(&[demand(&tree, Some("bld"), pool, capacity, &[], "1")]).unwrap();
+            assert_eq!(allocated[0].reserved, Some(a("0")));
+            assert_eq!(allocated[0].borrowed, Some(a("1")));
         }
     }
 
@@ -2359,6 +2444,7 @@ mod host_tests {
             workflow_kind: "agent-run".into(),
             workflow_version: 1,
             bill: serde_json::from_value(json!({"model":"opus"})).unwrap(),
+            account_pool: None,
             allocations: plan(&observed).unwrap(),
             observed,
             claimed_at: Some(at),

@@ -1454,7 +1454,7 @@ async fn the_terminal_a_request_closes_on_is_how_its_verb_ended() {
             "failed",
         ),
         (
-            json!({"disposition": "refused", "output": "outside the allowlist"}),
+            json!({"disposition": "refused", "reason": "fixture approval expired; allowlist admitted", "output": "fixture approval expired; allowlist admitted"}),
             "refused",
         ),
         // A refusal says nothing ran; one carrying an exit contradicts
@@ -1528,6 +1528,13 @@ async fn the_terminal_a_request_closes_on_is_how_its_verb_ended() {
         );
         let terminal = ready[0];
         assert_eq!(terminal["spec_slug"], want, "{record}: {terminal}");
+        // 50a1578f: the materialized terminal is what the generic job
+        // reader draws. A non-allowlist refusal must not invent one.
+        if want == "refused" {
+            assert_eq!(terminal["title"], "Refused — the request was not executed");
+            assert_eq!(execute["metadata"]["reason"], record["reason"]);
+            assert!(execute["metadata"]["exit_code"].is_null());
+        }
         let reading = classify(&execute["metadata"]);
         assert_eq!(
             terminal["metadata"]["outcome_kind"],

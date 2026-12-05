@@ -358,8 +358,9 @@ async fn the_cuts_route_is_retired() {
 
 /// A history whose head answers a fixed set of open claims, each at the
 /// station it records (or none), so the route's narrowing is what is
-/// judged and not the fold.
-struct FixedClaims(Vec<Option<&'static str>>);
+/// judged and not the fold. The second list is the run each claim names,
+/// by position (none past its end).
+struct FixedClaims(Vec<Option<&'static str>>, Vec<Option<String>>);
 #[async_trait::async_trait]
 impl boss_jobs::claims_console::ClaimsHistory for FixedClaims {
     async fn read(
@@ -396,8 +397,11 @@ impl boss_jobs::claims_console::ClaimsHistory for FixedClaims {
                     holder: Some("agent-claude".into()),
                     executor_kind: None,
                     executor_kind_basis: None,
-                    run: None,
+                    run: self.1.get(i).cloned().flatten(),
                     run_unavailable: None,
+                    run_open: None,
+                    runless_claim_timing: None,
+                    runless_claim_expiry: None,
                     station: station.map(str::to_owned),
                     station_id: None,
                     station_resolution: None,
@@ -429,6 +433,28 @@ fn tree_rows() -> Vec<boss_jobs::StationSpec> {
 }
 
 fn claims_app(with_stations: bool) -> axum::Router {
+    claims_app_over(
+        FixedClaims(
+            vec![
+                Some("gates"),
+                Some("forge-ci"),
+                Some("deploy"),
+                None,
+                Some("engineering"),
+                Some("a-station-outside-the-tree"),
+            ],
+            vec![],
+        ),
+        Arc::new(InMemoryJobs::new()),
+        with_stations,
+    )
+}
+
+fn claims_app_over(
+    history: FixedClaims,
+    jobs: Arc<InMemoryJobs>,
+    with_stations: bool,
+) -> axum::Router {
     let registry = Arc::new(boss_jobs::InMemoryStations::new());
     for row in tree_rows() {
         registry.seed(row).expect("seed a station");
@@ -442,23 +468,78 @@ fn claims_app(with_stations: bool) -> axum::Router {
             .build(),
     );
     router(JobsApiState {
-        claims_history: Some(Arc::new(FixedClaims(vec![
-            Some("gates"),
-            Some("forge-ci"),
-            Some("deploy"),
-            None,
-            Some("engineering"),
-            Some("a-station-outside-the-tree"),
-        ]))),
+        claims_history: Some(Arc::new(history)),
         stations: with_stations.then_some(registry as Arc<dyn boss_jobs::StationRegistry>),
         ..JobsApiState::minimal(
-            Arc::new(InMemoryJobs::new()),
+            jobs,
             bus,
             DomainPublisher::new(events, "jobs"),
             policy,
             Arc::new(boss_clock_client::WallClockClient),
         )
     })
+}
+
+/// A CLAIM SAYS WHETHER ITS RUN IS OPEN (design 834c9d5e D3, item
+/// 740b25b2). Read 2026-12-01 23:46Z: 56 open claims against 4 open runs,
+/// and no field told work from leftovers, so every reader drew all 56 as
+/// work. Each claim now says it, read from the run packets: `true` for a
+/// run still open, `false` for one that closed, and `null` — never a
+/// guess — for a claim naming no run, a run id that does not parse, or
+/// one the jobs API holds no packet for.
+#[tokio::test]
+async fn each_claim_says_whether_the_run_it_names_is_open() {
+    use boss_core::job::{Job, JobStatus, Priority, Subject};
+    use boss_jobs::port::JobsRepository;
+    let jobs = Arc::new(InMemoryJobs::new());
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 2).expect("a day");
+    let run = |status| {
+        let mut job = Job::new(
+            "agent-run",
+            Subject::new("custom", "bosspipeline"),
+            "builder run",
+            "emp-david",
+            Priority::Standard,
+            day,
+        );
+        job.status = status;
+        job
+    };
+    let (open, closed) = (run(JobStatus::Open), run(JobStatus::Closed));
+    jobs.create_job(&open).await.expect("the open run");
+    jobs.create_job(&closed).await.expect("the closed run");
+    let app = claims_app_over(
+        FixedClaims(
+            vec![Some("engineering"); 5],
+            vec![
+                Some(open.id.to_string()),
+                Some(closed.id.to_string()),
+                Some(uuid::Uuid::new_v4().to_string()),
+                None,
+                Some("not-a-run".into()),
+            ],
+        ),
+        jobs,
+        false,
+    );
+    let body = claims_at(&app, "/api/claims").await;
+    let run_open: Vec<serde_json::Value> = body["claims"]
+        .as_array()
+        .expect("claims")
+        .iter()
+        .map(|claim| claim["run_open"].clone())
+        .collect();
+    assert_eq!(
+        run_open,
+        vec![
+            serde_json::json!(true),
+            serde_json::json!(false),
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+        ],
+        "{body}"
+    );
 }
 
 async fn claims_at(app: &axum::Router, uri: &str) -> serde_json::Value {

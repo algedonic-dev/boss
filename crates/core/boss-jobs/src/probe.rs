@@ -50,7 +50,11 @@
 use serde_json::Value;
 
 mod git_objects;
+mod key_samples;
 pub use git_objects::{Refused, git_objects_only, reads_only_git_objects};
+pub use key_samples::{
+    KEY_SAMPLE_ROWS, KeySampleFinding, key_sample_stamp, record_kinds_read, unproduced_keys,
+};
 
 /// WHERE A RECORDED PROBE RUNS — the forge host's absence manifest.
 ///
@@ -2987,6 +2991,59 @@ pub fn override_record(rule: &str, reason: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sampled_probe_keys_name_the_missing_converge_field() {
+        let probe = r#"body=$(boss-sor-read '/api/jobs?kind=maintenance-forge-converge&limit=40')
+runs=$(printf '%s' "$body" | jq -c --argjson s "$since" '[.data[] | select(.opened_at > $s) | ([.steps[] | select(.spec_slug == "run") | .metadata][0] // {})]')
+green=$(printf '%s' "$runs" | jq '[.[] | select(.exit_status == "0")] | length')
+absent=$(printf '%s' "$runs" | jq '[.[] | select(has("deposit_secret")) | select(."exit_status" != "0")] | length')"#;
+        let rows = serde_json::json!({"data": [{
+        "opened_at": 1, "steps": [{"spec_slug": "run", "metadata": {
+            "result": "ok", "deposit_secret": null
+        }}]}]});
+        let kind = "maintenance-forge-converge";
+        assert_eq!(super::record_kinds_read(probe), [kind]);
+        let findings = super::unproduced_keys(probe, &[(kind, &rows)]);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].key.as_deref(), Some("exit_status"));
+        assert_eq!(findings[0].sampled, 1);
+        assert!(
+            super::unproduced_keys(&probe.replace("exit_status", "result"), &[(kind, &rows)])
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn empty_or_missing_probe_samples_are_unread() {
+        let probe = "boss-api GET '/api/jobs?kind=backlog-item' | jq '.data[].never'";
+        let empty = serde_json::json!({"data": []});
+        for samples in [vec![], vec![("backlog-item", &empty)]] {
+            let findings = super::unproduced_keys(probe, &samples);
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].key, None);
+            assert_eq!(findings[0].sampled, 0);
+        }
+    }
+
+    #[test]
+    fn probe_key_sampling_ignores_command_mentions_and_jq_string_literals() {
+        let probe = "# boss-sor-read '/api/jobs?kind=other'\necho '/api/jobs?kind=other'\nboss-sor-read '/api/jobs?kind=backlog-item' | jq '.data[] | select(.title == \".ignored\")'";
+        let rows = serde_json::json!({"data": [{"title": ".ignored"}]});
+        assert_eq!(super::record_kinds_read(probe), ["backlog-item"]);
+        assert!(super::unproduced_keys(probe, &[("backlog-item", &rows)]).is_empty());
+        assert!(super::record_kinds_read("boss-sor-read /api/jobs/specific-id").is_empty());
+    }
+
+    #[test]
+    fn repeated_probe_keys_do_not_spend_the_distinct_key_limit() {
+        let repeats = ".result | ".repeat(30);
+        let probe = format!("boss-sor-read '/api/jobs?kind=backlog-item' | jq '{repeats}.unknown'");
+        let rows = serde_json::json!({"data": [{"result": null}]});
+        let findings = super::unproduced_keys(&probe, &[("backlog-item", &rows)]);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].key.as_deref(), Some("unknown"));
+    }
+
     use super::*;
 
     /// The manifest is DATA, and the measured absence is in it. A list

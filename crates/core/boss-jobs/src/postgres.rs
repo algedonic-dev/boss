@@ -783,6 +783,33 @@ fn kind_prefix_pattern(prefix: &str) -> String {
         .collect()
 }
 
+/// `JobScope::admits` in SQL, spelled once (backlog de6ad265).
+///
+/// A scope reaches SQL as three binds at consecutive parameters from
+/// `first` — the owner, the owner set, the account set — each NULL where
+/// the scope's shape does not use it, so all three NULL is
+/// `JobScope::All`. `alias` qualifies the jobs table's columns (`""` or
+/// `"j."`). `AccountIn` reaches packets ABOUT an account or an employee:
+/// a packet about an asset whose id happens to equal an account id stays
+/// out, as it does in memory.
+///
+/// Until 2026-12-02 this clause was typed into nine statements (list,
+/// count, census, daily flow, queue age, station window, counts by kind,
+/// and the kind ledger twice), each a copy whose `subject_kind` guard
+/// could be dropped without any test noticing
+/// (`the_kind_ledger_is_the_lists_fold_under_every_scope_pg` now plants
+/// the row that notices).
+fn job_scope_sql(alias: &str, first: u8) -> String {
+    let (owner, owners, accounts) = (first, first + 1, first + 2);
+    format!(
+        "(${owner}::text IS NULL OR {alias}owner_id = ${owner}) \
+         AND (${owners}::text[] IS NULL OR {alias}owner_id = ANY(${owners})) \
+         AND (${accounts}::text[] IS NULL \
+              OR ({alias}subject_kind IN ('account', 'employee') \
+                  AND {alias}subject_id = ANY(${accounts})))"
+    )
+}
+
 /// Strict inverse of [`step_status_str`] — for DB round-trips, where
 /// the value was written by it and the schema CHECK pins the column
 /// to exactly these five. `None` means storage corruption (or a
@@ -842,14 +869,13 @@ async fn active_plugin_version<'e>(
 /// `create_job_with_steps_at` both write a step row through this, so
 /// the column list, the born-ready CASE and the replay guard cannot
 /// drift between the single-step and the whole-packet path. Runs
-/// inside the caller's transaction and reports whether the row was
-/// inserted (0 on the ON CONFLICT replay guard) so the caller gates
-/// the step's events on it.
+/// inside the caller's transaction and returns the stored plugin pin,
+/// or None on replay, so a caller can record the same version as the row.
 async fn insert_step_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     step: &Step,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<u64, JobsError> {
+) -> Result<Option<i32>, JobsError> {
     if let Err(refused) = crate::qualified_slice::admit_creation(&step.metadata) {
         // An existing id is the original no-op replay, not a new writer.
         // Keep it standing until the caller commits that answer.
@@ -860,7 +886,7 @@ async fn insert_step_in_tx(
                 .await
                 .map_err(|e| JobsError::Storage(e.to_string()))?;
         return if existing.is_some() {
-            Ok(0)
+            Ok(None)
         } else {
             Err(refused)
         };
@@ -935,7 +961,7 @@ async fn insert_step_in_tx(
     .execute(&mut **tx)
     .await
     .map_err(|e| JobsError::Storage(e.to_string()))?;
-    Ok(result.rows_affected())
+    Ok((result.rows_affected() > 0).then_some(version))
 }
 
 /// What admission refuses before it opens a transaction: the first-write
@@ -1160,7 +1186,7 @@ async fn admit_graph_in_tx(
     // dropping the handler) drops the transaction, and sqlx rolls it
     // back when the connection returns to the pool.
     for (step, event) in steps.iter().zip(step_events) {
-        if insert_step_in_tx(tx, step, now).await? > 0 {
+        if insert_step_in_tx(tx, step, now).await?.is_some() {
             boss_events::outbox::record_event_in_tx(tx, event)
                 .await
                 .map_err(JobsError::Storage)?;
@@ -1217,6 +1243,86 @@ async fn all_steps_locked(
     .await
     .map_err(|error| JobsError::Storage(error.to_string()))?;
     rows.into_iter().map(|row| row_to_step(row.step)).collect()
+}
+
+/// Read the audited frame prefix and remaining staged suffix in one
+/// snapshot under the packet lock. The ordered relay can leave its
+/// identical outbox copies behind after audit has accepted them.
+async fn validate_station_frame_history_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    job: JobId,
+    steps: &[Step],
+) -> Result<(), JobsError> {
+    // At least one distinct step per push and at most one pop per push.
+    // Read one extra row to detect a violated bound before replay.
+    let max_events = steps.len().saturating_mul(2);
+    let limit = i64::try_from(max_events.saturating_add(1))
+        .map_err(|_| JobsError::Storage("station frame history bound exceeds bigint".into()))?;
+    type Row = (
+        uuid::Uuid,
+        DateTime<Utc>,
+        String,
+        String,
+        serde_json::Value,
+        bool,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT event_id, timestamp, source, kind, payload, inconsistent
+         FROM (
+             SELECT 0 AS ledger, a.id, a.event_id, a.timestamp, a.source, a.kind, a.payload,
+                    o.event_id IS NOT NULL AND (a.timestamp, a.source, a.kind, a.payload)
+                    IS DISTINCT FROM (o.timestamp, o.source, o.kind, o.payload) AS inconsistent
+             FROM audit_log a LEFT JOIN event_outbox o USING (event_id)
+             WHERE a.payload->>'job_id' = $1
+               AND a.kind IN ('jobs.job.station_frame_pushed', 'jobs.job.station_frame_popped')
+             UNION ALL
+             SELECT 1 AS ledger, o.id, o.event_id, o.timestamp, o.source, o.kind, o.payload,
+                    a.event_id IS NOT NULL OR o.dead_lettered_at IS NOT NULL
+                    OR o.delivered_at IS NOT NULL AS inconsistent
+             FROM event_outbox o LEFT JOIN audit_log a USING (event_id)
+             WHERE o.payload->>'job_id' = $1
+               AND o.kind IN ('jobs.job.station_frame_pushed', 'jobs.job.station_frame_popped')
+               AND (a.event_id IS NULL OR a.payload->>'job_id' IS DISTINCT FROM $1
+                    OR a.kind NOT IN ('jobs.job.station_frame_pushed', 'jobs.job.station_frame_popped'))
+         ) AS frames
+         ORDER BY ledger, id LIMIT $2",
+    )
+    .bind(job.to_string())
+    .bind(limit)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|error| JobsError::Storage(error.to_string()))?;
+    if rows.len() > max_events {
+        return Err(JobsError::Storage(format!(
+            "station frame history exceeds the step bound for packet {job}"
+        )));
+    }
+    let mut events = Vec::with_capacity(rows.len());
+    for (id, timestamp, source, kind, payload, inconsistent) in rows {
+        if inconsistent {
+            return Err(JobsError::Storage(format!(
+                "station frame event {id} has conflicting or undeliverable evidence"
+            )));
+        }
+        events.push(boss_core::event::Event {
+            id,
+            timestamp,
+            source,
+            kind,
+            payload,
+        });
+    }
+    let frames = crate::station_frames::replay(job, &events)
+        .map_err(|error| JobsError::Storage(format!("station frame history for {job}: {error}")))?;
+    let step_ids: std::collections::HashSet<_> = steps.iter().map(|step| step.id).collect();
+    for id in frames.iter().flat_map(|frame| &frame.admitted.step_ids) {
+        if !step_ids.contains(id) {
+            return Err(JobsError::Storage(format!(
+                "station frame history for {job} names missing step {id}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 const CHANGES_WATCH_FILER: &str =
@@ -1483,6 +1589,140 @@ fn flow_cells(
 
 #[async_trait]
 impl JobsRepository for PgJobs {
+    async fn admit_station_frame_at(
+        &self,
+        job_id: &JobId,
+        station_id: &str,
+        push_id: uuid::Uuid,
+        stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<Option<crate::station_frames::FramePushed>, JobsError> {
+        use crate::events::{STATION_FRAME_PUSHED, STEP_CREATED, step_state_payload};
+        use crate::station_frames::{FramePushed, plan_admission};
+        use crate::step_registry::{Completion, StepRegistry};
+
+        if push_id.is_nil() {
+            return Err(JobsError::SelectionConflict(
+                "a station frame requires a nonempty push id".into(),
+            ));
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| JobsError::Storage(error.to_string()))?;
+        // The job lock serializes this job's admissions and fences step
+        // INSERTs through their job foreign key. Look for a prior receipt
+        // before reading today's declaration, in one snapshot spanning
+        // the outbox (pending delivery) and audit (after outbox cleanup).
+        let job = job_locked(&mut tx, job_id, "FOR UPDATE")
+            .await?
+            .ok_or(JobsError::NotFound(*job_id))?;
+        let records: Vec<(DateTime<Utc>, String, String, serde_json::Value)> = sqlx::query_as(
+            "SELECT timestamp, source, kind, payload FROM audit_log WHERE event_id = $1
+             UNION
+             SELECT timestamp, source, kind, payload FROM event_outbox WHERE event_id = $1",
+        )
+        .bind(push_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|error| JobsError::Storage(error.to_string()))?;
+        if !records.is_empty() {
+            let [(_, source, kind, payload)] = records.as_slice() else {
+                return Err(JobsError::Storage(format!(
+                    "conflicting station frame push records for {push_id}"
+                )));
+            };
+            if source == "jobs" && kind == STATION_FRAME_PUSHED {
+                let frame: FramePushed = serde_json::from_value(payload.clone())
+                    .map_err(|error| JobsError::Storage(error.to_string()))?;
+                if frame.job_id == *job_id && frame.station == station_id {
+                    return Ok(Some(frame));
+                }
+            }
+            return Err(JobsError::SelectionConflict(
+                "the station frame push id already names another acceptance".into(),
+            ));
+        }
+
+        let station = crate::stations::lock_active_by_id(&mut tx, station_id)
+            .await
+            .map_err(|error| match error {
+                crate::stations::StationError::Storage(message) => JobsError::Storage(message),
+                other => JobsError::SelectionConflict(other.to_string()),
+            })?;
+        let Some(kind) = station.admits_with.as_deref() else {
+            return Ok(None);
+        };
+        let workflow = crate::registry::active_workflow_in(&mut *tx, kind, true)
+            .await
+            .map_err(|error| JobsError::Storage(error.to_string()))?;
+        let types = StepRegistry::v1();
+        for step in workflow.iter().flat_map(|workflow| &workflow.steps) {
+            if types
+                .get(&step.kind)
+                .is_some_and(|kind| kind.completion == Completion::AutoOnMaterialize)
+            {
+                // The outer packet's creation trigger cannot serve as
+                // evidence of this station's acceptance (074cb7c8).
+                return Err(JobsError::SelectionConflict(format!(
+                    "station admission workflow {kind} has trigger {}; a frame trigger needs admission provenance",
+                    step.title,
+                )));
+            }
+        }
+        let existing = all_steps_locked(&mut tx, job_id, "FOR SHARE").await?;
+        validate_station_frame_history_in(&mut tx, *job_id, &existing).await?;
+        let mut index = 0_u32;
+        let Some(plan) = plan_admission(
+            &station,
+            workflow.as_ref(),
+            &job,
+            &existing,
+            stamp.timestamp,
+            || {
+                let id = uuid::Uuid::new_v5(&push_id, &index.to_be_bytes());
+                index += 1;
+                StepId::from_uuid(id)
+            },
+        )
+        .map_err(|error| JobsError::SelectionConflict(error.to_string()))?
+        else {
+            return Ok(None);
+        };
+
+        let stamp = stamp.clone().with_partition(job.partition);
+        let mut push = plan
+            .frame
+            .event(&stamp)
+            .map_err(|error| JobsError::Storage(error.to_string()))?;
+        if push.source != "jobs" {
+            return Err(JobsError::SelectionConflict(
+                "a station frame push must be recorded by the jobs service".into(),
+            ));
+        }
+        push.id = push_id;
+        crate::packet_budget::admit(&push, true).map_err(JobsError::OverBudget)?;
+        for mut step in plan.steps {
+            step.step_plugin_version = insert_step_in_tx(&mut tx, &step, stamp.timestamp)
+                .await?
+                .ok_or_else(|| {
+                    JobsError::Storage(format!("frame step {} already exists", step.id))
+                })?;
+            let event = stamp.event(STEP_CREATED, step_state_payload(&step));
+            crate::packet_budget::admit(&event, true).map_err(JobsError::OverBudget)?;
+            boss_events::outbox::record_event_in_tx(&mut tx, &event)
+                .await
+                .map_err(JobsError::Storage)?;
+        }
+        boss_events::outbox::record_event_in_tx(&mut tx, &push)
+            .await
+            .map_err(JobsError::Storage)?;
+        tx.commit()
+            .await
+            .map_err(|error| JobsError::Storage(error.to_string()))?;
+        Ok(Some(plan.frame))
+    }
+
     async fn operating_rule_lineage(
         &self,
         name: &str,
@@ -3028,14 +3268,12 @@ impl JobsRepository for PgJobs {
         if !(1..=1_000_000).contains(&limit) {
             return Err(JobsError::Storage("invalid scope census bound".into()));
         }
-        let ids: Vec<String> = sqlx::query_scalar(
-            "SELECT id::text FROM jobs \
-             WHERE ($1::text IS NOT NULL AND owner_id = $1) \
-                OR ($2::text[] IS NOT NULL AND owner_id = ANY($2)) \
-                OR ($3::text[] IS NOT NULL AND subject_kind IN ('account','employee') \
-                    AND subject_id = ANY($3)) \
-             ORDER BY id LIMIT $4",
-        )
+        // `All` returned above, so exactly one bind is non-NULL and the
+        // shared AND-of-NULLables clause is this scope's predicate.
+        let ids: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT id::text FROM jobs WHERE {} ORDER BY id LIMIT $4",
+            job_scope_sql("", 1)
+        ))
         .bind(owner)
         .bind(owners)
         .bind(accounts)
@@ -3289,7 +3527,10 @@ impl JobsRepository for PgJobs {
             if s.step_plugin_version == 0 {
                 s.step_plugin_version = active_plugin_version(&mut *tx, &s.kind).await?;
             }
-            if insert_step_in_tx(&mut tx, &s, stamp.timestamp).await? > 0 {
+            if insert_step_in_tx(&mut tx, &s, stamp.timestamp)
+                .await?
+                .is_some()
+            {
                 events.push(stamp.event(
                     crate::events::STEP_CREATED,
                     crate::events::step_state_payload(&s),
@@ -3372,7 +3613,8 @@ impl JobsRepository for PgJobs {
         // existed, the SQL ignored `filter.subject_id` entirely
         // and returned the full policy-scoped set — which is why
         // /api/jobs?account_id=foo looked empty on every detail page.
-        let list_sql = r#"
+        let list_sql = format!(
+            r#"
             SELECT id, kind, workflow_version, subject_kind, subject_id, title, owner_id, status,
                    priority, opened_on, opened_at, due_on, closed_on, metadata, tags, partition
             FROM jobs
@@ -3391,13 +3633,7 @@ impl JobsRepository for PgJobs {
               )
               AND ($3::text IS NULL OR owner_id = $3)
               AND ($4::text IS NULL OR kind LIKE $4)
-              AND ($7::text IS NULL OR owner_id = $7)
-              AND ($8::text[] IS NULL OR owner_id = ANY($8))
-              AND (
-                $9::text[] IS NULL
-                OR (subject_kind IN ('account', 'employee')
-                    AND subject_id = ANY($9))
-              )
+              AND {scope}
               AND ($10::text IS NULL OR subject_id = $10)
               -- $11 is the BLOCKER's full id: a waiter matches on the
               -- full id or a >= 8-char prefix of it, mirroring
@@ -3481,9 +3717,11 @@ impl JobsRepository for PgJobs {
                      CASE WHEN NOT $22::bool THEN created_at END DESC,
                      id
             LIMIT $5 OFFSET $6
-        "#;
+        "#,
+            scope = job_scope_sql("", 7)
+        );
 
-        let page = sqlx::query_as::<_, JobRow>(list_sql)
+        let page = sqlx::query_as::<_, JobRow>(&list_sql)
             .bind(filter.kind.as_deref())
             .bind(filter.status.map(job_status_str))
             .bind(filter.owner_id.as_deref())
@@ -3515,7 +3753,7 @@ impl JobsRepository for PgJobs {
         }
         .map_err(|e| JobsError::Storage(e.to_string()))?;
 
-        let count = sqlx::query_scalar(
+        let count_sql = format!(
             r#"
             SELECT COUNT(*) FROM jobs
             WHERE ($1::text IS NULL OR kind = $1)
@@ -3528,13 +3766,7 @@ impl JobsRepository for PgJobs {
               )
               AND ($3::text IS NULL OR owner_id = $3)
               AND ($4::text IS NULL OR kind LIKE $4)
-              AND ($5::text IS NULL OR owner_id = $5)
-              AND ($6::text[] IS NULL OR owner_id = ANY($6))
-              AND (
-                $7::text[] IS NULL
-                OR (subject_kind IN ('account', 'employee')
-                    AND subject_id = ANY($7))
-              )
+              AND {scope}
               AND ($8::text IS NULL OR subject_id = $8)
               AND (
                 $9::text IS NULL
@@ -3585,29 +3817,31 @@ impl JobsRepository for PgJobs {
                                         THEN metadata->>'company_outcome' END, ''), 'upkeep') = $22
               ))
             "#,
-        )
-        .bind(filter.kind.as_deref())
-        .bind(filter.status.map(job_status_str))
-        .bind(filter.owner_id.as_deref())
-        .bind(prefix_pattern.as_deref())
-        .bind(scope_owner)
-        .bind(scope_owners.as_deref())
-        .bind(scope_accounts.as_deref())
-        .bind(filter.subject_id.as_deref())
-        .bind(filter.waiting_on.as_deref())
-        .bind(filter.metadata_contains.as_ref())
-        .bind(filter.closed_since)
-        .bind(filter.partition.map(Partition::as_str))
-        .bind(filter.metadata_has.as_deref())
-        .bind(filter.kinds.as_deref())
-        .bind(department_code)
-        .bind(department_kinds)
-        .bind(filter.priority.map(priority_str))
-        .bind(filter.terminal)
-        .bind(filter.excluded_kinds.as_deref())
-        .bind(filter.step_completed_since)
-        .bind(filter.unassigned_ready_step.as_deref())
-        .bind(filter.company_outcome.as_deref());
+            scope = job_scope_sql("", 5)
+        );
+        let count = sqlx::query_scalar(&count_sql)
+            .bind(filter.kind.as_deref())
+            .bind(filter.status.map(job_status_str))
+            .bind(filter.owner_id.as_deref())
+            .bind(prefix_pattern.as_deref())
+            .bind(scope_owner)
+            .bind(scope_owners.as_deref())
+            .bind(scope_accounts.as_deref())
+            .bind(filter.subject_id.as_deref())
+            .bind(filter.waiting_on.as_deref())
+            .bind(filter.metadata_contains.as_ref())
+            .bind(filter.closed_since)
+            .bind(filter.partition.map(Partition::as_str))
+            .bind(filter.metadata_has.as_deref())
+            .bind(filter.kinds.as_deref())
+            .bind(department_code)
+            .bind(department_kinds)
+            .bind(filter.priority.map(priority_str))
+            .bind(filter.terminal)
+            .bind(filter.excluded_kinds.as_deref())
+            .bind(filter.step_completed_since)
+            .bind(filter.unassigned_ready_step.as_deref())
+            .bind(filter.company_outcome.as_deref());
         let total: i64 = match snapshot.as_mut() {
             Some(transaction) => count.fetch_one(&mut **transaction).await,
             None => count.fetch_one(&self.pool).await,
@@ -3639,7 +3873,7 @@ impl JobsRepository for PgJobs {
         // OUTBOX (phase 2): the caller's events (STEP_CREATED) record
         // with the row — only when the INSERT actually inserted (the
         // replay guard doubles as the event gate).
-        if inserted > 0 {
+        if inserted.is_some() {
             for event in events {
                 boss_events::outbox::record_event_in_tx(&mut tx, event)
                     .await
@@ -4581,7 +4815,8 @@ impl JobsRepository for PgJobs {
         limit: i64,
     ) -> Result<Vec<AssignmentRow>, JobsError> {
         // One indexed JOIN: open Jobs × their workable steps, filtered
-        // to (assigned-to-me) OR (unassigned with a role I hold). The
+        // to assigned-to-me or role-matched and either unassigned or
+        // active. A ready step assigned to a peer is excluded. The
         // `authority_role` lives in step metadata JSONB. Ordered by
         // (opened_on, created_at, id, sort_order) for a stable
         // executor queue: opened_on is a DATE, so without the
@@ -4920,7 +5155,7 @@ impl JobsRepository for PgJobs {
             JobScope::OwnerIn(ids) => (None, Some(ids.as_slice()), None),
             JobScope::AccountIn(ids) => (None, None, Some(ids.as_slice())),
         };
-        let rows: Vec<(chrono::NaiveDate, i64, i64)> = sqlx::query_as(
+        let rows: Vec<(chrono::NaiveDate, i64, i64)> = sqlx::query_as(&format!(
             r#"
             WITH scoped AS (
                 SELECT COALESCE((opened_at AT TIME ZONE 'UTC')::date, opened_on) AS filed,
@@ -4928,10 +5163,7 @@ impl JobsRepository for PgJobs {
                 FROM jobs
                 WHERE kind = $1
                   AND ($2::text IS NULL OR partition = $2)
-                  AND ($3::text IS NULL OR owner_id = $3)
-                  AND ($4::text[] IS NULL OR owner_id = ANY($4))
-                  AND ($5::text[] IS NULL OR
-                       (subject_kind IN ('account', 'employee') AND subject_id = ANY($5)))
+                  AND {scope}
             ),
             filings AS (
                 SELECT filed AS day, COUNT(*) AS n FROM scoped
@@ -4948,7 +5180,8 @@ impl JobsRepository for PgJobs {
             LEFT JOIN closures ON closures.day = series.day::date
             ORDER BY series.day
             "#,
-        )
+            scope = job_scope_sql("", 3)
+        ))
         .bind(kind)
         .bind(partition.map(|p| p.as_str()))
         .bind(owner)
@@ -5004,7 +5237,7 @@ impl JobsRepository for PgJobs {
             chrono::DateTime<chrono::Utc>,
             bool,
         );
-        let rows: Vec<Row> = sqlx::query_as(
+        let rows: Vec<Row> = sqlx::query_as(&format!(
             r#"
             SELECT j.id, j.kind, j.title, j.partition,
                    s.id, s.spec_slug, s.title, s.status, s.assignee_id,
@@ -5014,16 +5247,11 @@ impl JobsRepository for PgJobs {
             JOIN jobs j ON j.id = s.job_id
             WHERE s.status IN ('ready', 'active')
               AND j.status = 'open'
-              AND ($1::text IS NULL OR j.owner_id = $1)
-              AND ($2::text[] IS NULL OR j.owner_id = ANY($2))
-              AND (
-                $3::text[] IS NULL
-                OR (j.subject_kind IN ('account', 'employee')
-                    AND j.subject_id = ANY($3))
-              )
+              AND {scope}
             ORDER BY since ASC, s.id ASC
             "#,
-        )
+            scope = job_scope_sql("j.", 1)
+        ))
         .bind(scope_owner)
         .bind(scope_owners.as_deref())
         .bind(scope_accounts.as_deref())
@@ -5087,26 +5315,21 @@ impl JobsRepository for PgJobs {
             JobScope::OwnerIn(us) => (None, Some(us.clone()), None),
             JobScope::AccountIn(ps) => (None, None, Some(ps.clone())),
         };
-        let stamps: Vec<(uuid::Uuid, Option<DateTime<Utc>>)> = sqlx::query_as(
+        let stamps: Vec<(uuid::Uuid, Option<DateTime<Utc>>)> = sqlx::query_as(&format!(
             r#"
             WITH touched AS (
                 SELECT DISTINCT s.job_id
                 FROM steps s
                 JOIN jobs j ON j.id = s.job_id
                 WHERE (s.became_ready_at >= $1 OR s.completed_at >= $1)
-                  AND ($2::text IS NULL OR j.owner_id = $2)
-                  AND ($3::text[] IS NULL OR j.owner_id = ANY($3))
-                  AND (
-                    $4::text[] IS NULL
-                    OR (j.subject_kind IN ('account', 'employee')
-                        AND j.subject_id = ANY($4))
-                  )
+                  AND {scope}
             )
             SELECT s.id, s.became_ready_at
             FROM steps s
             JOIN touched t ON t.job_id = s.job_id
             "#,
-        )
+            scope = job_scope_sql("j.", 2)
+        ))
         .bind(since)
         .bind(scope_owner)
         .bind(scope_owners.as_deref())
@@ -5167,20 +5390,15 @@ impl JobsRepository for PgJobs {
             JobScope::OwnerIn(us) => (None, Some(us.clone()), None),
             JobScope::AccountIn(ps) => (None, None, Some(ps.clone())),
         };
-        let rows: Vec<(String, i64)> = sqlx::query_as(
+        let rows: Vec<(String, i64)> = sqlx::query_as(&format!(
             r#"
             SELECT kind, COUNT(*)::BIGINT FROM jobs
             WHERE ($1::text IS NULL OR status = $1)
-              AND ($2::text IS NULL OR owner_id = $2)
-              AND ($3::text[] IS NULL OR owner_id = ANY($3))
-              AND (
-                $4::text[] IS NULL
-                OR (subject_kind IN ('account', 'employee')
-                    AND subject_id = ANY($4))
-              )
+              AND {scope}
             GROUP BY kind ORDER BY kind
             "#,
-        )
+            scope = job_scope_sql("", 2)
+        ))
         .bind(status.map(job_status_str))
         .bind(scope_owner)
         .bind(scope_owners.as_deref())
@@ -5213,19 +5431,14 @@ impl JobsRepository for PgJobs {
             JobScope::OwnerIn(us) => (None, Some(us.clone()), None),
             JobScope::AccountIn(ps) => (None, None, Some(ps.clone())),
         };
-        let counts: Vec<(String, i32, bool, i64)> = sqlx::query_as(
+        let counts: Vec<(String, i32, bool, i64)> = sqlx::query_as(&format!(
             r#"
             SELECT kind, workflow_version, status = 'open', COUNT(*)::BIGINT FROM jobs
-            WHERE ($1::text IS NULL OR owner_id = $1)
-              AND ($2::text[] IS NULL OR owner_id = ANY($2))
-              AND (
-                $3::text[] IS NULL
-                OR (subject_kind IN ('account', 'employee')
-                    AND subject_id = ANY($3))
-              )
+            WHERE {scope}
             GROUP BY kind, workflow_version, status = 'open'
             "#,
-        )
+            scope = job_scope_sql("", 1)
+        ))
         .bind(scope_owner)
         .bind(scope_owners.as_deref())
         .bind(scope_accounts.as_deref())
@@ -5234,7 +5447,7 @@ impl JobsRepository for PgJobs {
         .map_err(|e| JobsError::Storage(e.to_string()))?;
         // The newest closed packet of each kind, in `newest_closed_job`'s
         // order — one row per kind, not every closed packet.
-        let newest = sqlx::query_as::<_, JobRow>(
+        let newest = sqlx::query_as::<_, JobRow>(&format!(
             r#"
             SELECT DISTINCT ON (kind)
                    id, kind, workflow_version, subject_kind, subject_id, title, owner_id,
@@ -5242,16 +5455,11 @@ impl JobsRepository for PgJobs {
                    tags, partition
             FROM jobs
             WHERE status = 'closed'
-              AND ($1::text IS NULL OR owner_id = $1)
-              AND ($2::text[] IS NULL OR owner_id = ANY($2))
-              AND (
-                $3::text[] IS NULL
-                OR (subject_kind IN ('account', 'employee')
-                    AND subject_id = ANY($3))
-              )
+              AND {scope}
             ORDER BY kind, closed_on DESC NULLS LAST, opened_on DESC, created_at DESC, id
             "#,
-        )
+            scope = job_scope_sql("", 1)
+        ))
         .bind(scope_owner)
         .bind(scope_owners.as_deref())
         .bind(scope_accounts.as_deref())

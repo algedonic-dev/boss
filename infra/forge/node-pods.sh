@@ -20,7 +20,7 @@
 # then each counted pod's request and, beside it, what the kubelet says
 # it uses (both blocks are described below), a typed allocation record
 # with a forge wall-clock window, and a closing count by phase. The list
-# uses the API server's filter (`--field-selector spec.nodeName=<node>`).
+# uses the API server's filter (`fieldSelector=spec.nodeName=<node>`).
 #
 # A WRONG TARGET ANSWERS INSTEAD OF ERRORING (CLAUDE.md §Doors): a field
 # selector on a node the cluster does not hold answers an empty list. So
@@ -61,13 +61,36 @@ allocation_from="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || allocation_clock=unknown
 node_get "$NODE"
 
 echo "node-pods: $NODE — READ-ONLY; nothing is written"
+# Read the native list: ordinary kubectl get assembles a generic List
+# without the API server's revision or continuation witness (2b7c78f8).
 # shellcheck disable=SC2086 # K is one line the door prints to be word-split
-if ! $K get pods -A --field-selector "spec.nodeName=$NODE" -o json --request-timeout=30s \
+if ! $K get --raw "/api/v1/pods?fieldSelector=spec.nodeName%3D$NODE" --request-timeout=30s \
         > "$WORK/pods.json" 2> "$WORK/pods.err"; then
     echo "CANNOT ANSWER — kubectl get pods on $NODE: $(tr '\n' ' ' < "$WORK/pods.err")"
     node_fail "the pods on $NODE could not be read, and an unread node is not an empty one"
 fi
 allocation_to="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || allocation_clock=unknown
+if ! pod_resource_version=$(
+    {
+        jq_doc_file "$WORK/pods.json" && jq -ers '
+            if length != 1 then error("expected one PodList") else .[0] end
+            | if .apiVersion != "v1" or .kind != "PodList" or (.items | type) != "array"
+              then error("expected a native core/v1 PodList") else .metadata end
+            | if type != "object" then error("PodList metadata is unreadable") else . end
+            | if ((has("continue") and .continue != "")
+                  or (has("remainingItemCount") and .remainingItemCount != 0))
+              then error("PodList is incomplete or has malformed pagination metadata") else . end
+            | .resourceVersion
+            | if type == "string" and length > 0 and length <= 253 and test("^[A-Za-z0-9._-]+$")
+              then . else error("PodList resourceVersion is unreadable") end
+            ' "$WORK/pods.json"
+    } 2> "$WORK/pods.jq"
+); then
+    reason="$(tr '\n' ' ' < "$WORK/pods.jq")"
+    jq -nr --arg node "$NODE" --arg reason "${reason:-PodList could not be read}" \
+        '"pod-allocation-v1 " + ({status: "unknown", node: $node, reason: $reason} | tojson)'
+    node_fail "the pods on $NODE could not be qualified: ${reason:-PodList could not be read}"
+fi
 if ! jq -r '[.items[]
         | ([.metadata.ownerReferences[]? | select(.controller != false)] | .[0] // null) as $o
         | { ref: "\(.metadata.namespace)/\(.metadata.name)",
@@ -168,7 +191,6 @@ echo
 # same-window join (2b7c78f8). The timestamps bound sequential reads
 # to UTC seconds. These are the Pod's own controller
 # references. An independent Job read must still confirm its identity.
-# kubectl's assembled Pod list has no usable server revision here.
 # shellcheck disable=SC2016 # jq's $vars, not the shell's
 ALLOCATION_JQ="$DEFS_JQ"'
 def need($condition; $reason):
@@ -206,9 +228,6 @@ def allocation_evidence:
   need(clock_read; "forge sample clock is unreadable")
   | need(($node | length) == 1 and $node[0].kind == "Node" and $node[0].metadata.name == $name
          and ($node[0].metadata.uid | identity); "Node identity is unreadable")
-  | need((.kind == "List" or .kind == "PodList") and (.items | type == "array")
-         and (.metadata.continue == null or .metadata.continue == "");
-         "assigned pod list is incomplete or unreadable")
   | [.items[] | select((.status.phase // "Unknown") as $p | $p != "Succeeded" and $p != "Failed")] as $counted
   | need(($counted | length) <= 128; "allocation evidence exceeds 128 pods")
   | ($counted | map(allocation_pod) | sort_by([.namespace, .name])) as $pods
@@ -216,7 +235,7 @@ def allocation_evidence:
          and ($pods | unique_by([.namespace, .name]) | length) == ($pods | length);
          "duplicate pod UID or namespace/name")
   | $node[0].status.allocatable as $allocatable
-  | {status: "read", node_uid: $node[0].metadata.uid, pods: $pods,
+  | {status: "read", node_uid: $node[0].metadata.uid, pod_resource_version: $version, pods: $pods,
      allocatable: request(($allocatable.cpu | qty); ($allocatable.memory | qty)),
      allocated: request(($pods | map(.request.cpu_cores) | add // 0);
                         ($pods | map(.request.memory_bytes) | add // 0))};
@@ -227,6 +246,7 @@ def allocation_evidence:
      observed_to: (if clock_read then $to else null end)}
 '
 if jq -c --slurpfile node "$WORK/node.json" --arg name "$NODE" \
+        --arg version "$pod_resource_version" \
         --arg clock "$allocation_clock" --arg from "$allocation_from" \
         --arg to "$allocation_to" "$ALLOCATION_JQ" \
         "$WORK/pods.json" > "$WORK/allocation.json" 2> "$WORK/allocation.jq" \

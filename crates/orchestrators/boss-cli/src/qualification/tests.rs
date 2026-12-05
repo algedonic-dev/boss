@@ -989,7 +989,7 @@ async fn the_record_names_the_run_the_commit_and_both_installed_readings() {
 #[tokio::test]
 async fn a_qualifications_start_says_nothing_written_for_a_review() {
     let packet = world(ELSEWHERE)["packet"].clone();
-    let said = crate::brief::review_evidence_sections(
+    let said = crate::brief::packet_evidence_sections(
         Some(&packet),
         "reviewer",
         true,

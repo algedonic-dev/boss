@@ -638,6 +638,13 @@ async fn a_resource_backed_legacy_claim_keeps_its_root_fallback_for_counting() {
     let recorded_claim = claim_of(&console, &steps["note"]);
     assert_eq!(recorded_claim["station_id"], COMPANY);
     assert_eq!(recorded_claim["station_resolution"], "root-fallback");
+    let lease_until = &recorded_claim["resource_acquisition"]["lease_until"];
+    assert!(lease_until.is_string(), "{recorded_claim}");
+    assert_eq!(
+        recorded_claim["runless_claim_timing"],
+        serde_json::json!({"basis":"resource-lease", "deadline_at":lease_until}),
+        "{recorded_claim}"
+    );
     assert_eq!(console["root_fallback_claims"], 1);
     assert_eq!(console["station_resolution_unrecorded_claims"], 0);
 }
@@ -815,6 +822,16 @@ async fn an_unbilled_per_step_claim_reads_its_station(ledger: Ledger) {
     assert_eq!(read["resource_acquisition"], serde_json::Value::Null);
     assert_eq!(read["station"], "build", "{read}");
     assert_eq!(read["station_unavailable"], serde_json::Value::Null);
+    let since: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(read["since"].clone()).unwrap();
+    assert_eq!(
+        read["runless_claim_timing"],
+        serde_json::json!({
+            "basis":"claim-age-fallback",
+            "deadline_at": since + chrono::TimeDelta::hours(24)
+        }),
+        "{read}"
+    );
     let read = claim_of(&console, &steps["file"]);
     assert_eq!(read["station"], "review", "{read}");
     let read = claim_of(&console, &steps["note"]);
@@ -831,6 +848,78 @@ async fn an_unbilled_per_step_claim_reads_its_station_from_the_in_memory_history
 async fn an_unbilled_per_step_claim_reads_its_station_through_the_native_source() {
     an_unbilled_per_step_claim_reads_its_station(Ledger::Native(boss_testing::TestDb::new().await))
         .await;
+}
+
+/// A CLAIM SAYS WHETHER ITS RUN IS OPEN, ON BOTH HISTORIES (design
+/// 834c9d5e D3, item 740b25b2). Each claim made through the door names
+/// the run its step's edge carried, and `GET /api/claims` answers
+/// `run_open` from that run's packet: `true` while it is open, `false`
+/// once it has closed, `null` for a claim naming no run. Read
+/// 2026-12-01 23:46Z: about 50 of 56 claims named a closed run and no
+/// field said so.
+async fn a_claim_says_whether_its_run_is_open(ledger: Ledger) {
+    use boss_core::job::{Job, JobStatus, Priority, Subject};
+    use boss_jobs::JobsRepository;
+    let history: Arc<dyn ClaimsHistory> = match &ledger {
+        Ledger::Memory => Arc::new(InMemoryClaimsHistory::default()),
+        Ledger::Native(db) => {
+            Arc::new(boss_jobs::claims_console::PgClaimsHistory::for_fold_fixture(db.pool.clone()))
+        }
+    };
+    let mut f = fixture_with(history);
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+    let run = |status| {
+        let mut job = Job::new(
+            "agent-run",
+            Subject::new("custom", "bosspipeline"),
+            "builder run",
+            ROBOT,
+            Priority::Standard,
+            day,
+        );
+        job.status = status;
+        job
+    };
+    let (open, closed) = (run(JobStatus::Open), run(JobStatus::Closed));
+    f.jobs.create_job(&open).await.unwrap();
+    f.jobs.create_job(&closed).await.unwrap();
+    let (job, steps) = packet(&f, "run-open").await;
+    // Claimed first and the edge written after, as `boss dispatch` does:
+    // a claim that changes the holder clears the edge (9562f6df).
+    for step in ["build", "file", "note"] {
+        claim(&mut f, &job, &steps[step], "").await;
+    }
+    for (step, edge) in [("build", &open), ("file", &closed)] {
+        let (status, body) = send(
+            &f.app,
+            "PATCH",
+            &format!("/api/jobs/{job}/steps/{}/metadata", steps[step]),
+            Some(serde_json::json!({ "agent_run": edge.id.to_string() })),
+        )
+        .await;
+        assert!(status.is_success(), "{status} {body}");
+    }
+
+    let console = claims_console_as_recorded(&f, &ledger).await;
+    let build = claim_of(&console, &steps["build"]);
+    assert_eq!(build["run"], open.id.to_string(), "{build}");
+    assert_eq!(build["run_open"], true, "{build}");
+    assert_eq!(build["runless_claim_timing"], serde_json::Value::Null);
+    let file = claim_of(&console, &steps["file"]);
+    assert_eq!(file["run"], closed.id.to_string(), "{file}");
+    assert_eq!(file["run_open"], false, "{file}");
+    let note = claim_of(&console, &steps["note"]);
+    assert_eq!(note["run_open"], serde_json::Value::Null, "{note}");
+}
+
+#[tokio::test]
+async fn a_claim_says_whether_its_run_is_open_from_the_in_memory_history() {
+    a_claim_says_whether_its_run_is_open(Ledger::Memory).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_says_whether_its_run_is_open_through_the_native_source() {
+    a_claim_says_whether_its_run_is_open(Ledger::Native(boss_testing::TestDb::new().await)).await;
 }
 
 /// A CLAIM NEVER RECORDS A STATION THE CLAIMS HISTORY REFUSES (backlog

@@ -2108,6 +2108,121 @@ class MainTests(unittest.TestCase):
         self.assertIn("latest.json", said)
 
 
+HOUR = 3600
+
+
+def ring_sample(at, families, complete=True, policy="a" * 64):
+    """One ring line as ring_line writes it; complete=None is a line
+    written before the ring carried its accounting flag."""
+    line = {"observed_at": inv.iso(at), "policy_sha256": policy, "files": 1,
+            "allocated_bytes": sum(families.values()), "free_bytes": 1 << 30,
+            "liveness_unknown_files": 0, "candidate_bytes": 0, "archived_files": 0,
+            "saved_allocated_bytes": 0, "families": families}
+    if complete is not None:
+        line["accounting_complete"] = complete
+    return json.dumps(line, sort_keys=True)
+
+
+class GrowthTests(unittest.TestCase):
+    """The growth reading over the ring (backlog 25022367: "measure growth
+    over a defined window"; design 195276f0: "with censored/unknown
+    samples explicit"). Measured 2026-12-03 on the live ring: 720 samples
+    over 36.9 days, none carrying whether its accounting was complete
+    while the latest report said it was not, four policy shas, a 36.3 h
+    gap, and two families present in only 118 of the samples."""
+
+    def test_the_ring_line_records_whether_its_accounting_was_complete(self):
+        root = fixture_root()
+        work = root / "work"
+        plant(work / "home/agent/scratch/run-a/a.json", b"a" * 10, 9 * DAY)
+        report = inv.run_inventory(inv.load_policy(write_policy(root)), work, fake_proc(root), NOW, 0)
+        self.assertTrue(json.loads(inv.ring_line(report))["accounting_complete"])
+        report["accounting_complete"] = False
+        self.assertIs(json.loads(inv.ring_line(report))["accounting_complete"], False)
+
+    def test_each_family_grows_between_its_first_and_last_sample_inside_the_window(self):
+        lines = [ring_sample(NOW - 30 * HOUR, {"evidence": 1}),  # before the window
+                 ring_sample(NOW - 20 * HOUR, {"evidence": 1000}),
+                 ring_sample(NOW - 10 * HOUR, {"evidence": 4000}),
+                 ring_sample(NOW - 8 * HOUR, {"evidence": 6000}),
+                 ring_sample(NOW + HOUR, {"evidence": 9})]  # after the window's end
+        g = inv.growth(lines, 24, NOW)
+        self.assertEqual(g["samples"], 3)
+        self.assertEqual(g["complete_samples"], 3)
+        self.assertEqual(g["censored"], {})
+        e = g["families"]["evidence"]
+        self.assertEqual((e["from_allocated_bytes"], e["to_allocated_bytes"]), (1000, 6000))
+        self.assertEqual(e["growth_allocated_bytes"], 5000)
+        self.assertEqual(e["per_day_allocated_bytes"], 10000)
+        self.assertEqual(e["basis"], "complete")
+        self.assertEqual(e["censored_by"], [])
+        self.assertEqual(g["largest_gap_hours"], 10.0)
+        self.assertEqual(g["window"], {"hours": 24, "from": inv.iso(NOW - 24 * HOUR), "to": inv.iso(NOW)})
+
+    def test_a_sample_whose_accounting_is_incomplete_or_unrecorded_censors_the_reading(self):
+        lines = [ring_sample(NOW - 5 * HOUR, {"evidence": 100}, complete=None),
+                 ring_sample(NOW - 3 * HOUR, {"evidence": 150}),
+                 ring_sample(NOW - HOUR, {"evidence": 200}, complete=False)]
+        g = inv.growth(lines, 24, NOW)
+        self.assertEqual(g["complete_samples"], 1)
+        self.assertEqual(g["censored"], {"accounting-unrecorded": 1, "accounting-incomplete": 1})
+        e = g["families"]["evidence"]
+        self.assertEqual(e["growth_allocated_bytes"], 100)
+        self.assertEqual(e["basis"], "censored")
+        self.assertEqual(e["censored_by"], ["from: accounting-unrecorded", "to: accounting-incomplete"])
+        self.assertIn("censored", g["says"])
+
+    def test_a_policy_change_and_a_family_absent_from_samples_are_named(self):
+        lines = [ring_sample(NOW - 6 * HOUR, {"evidence": 10}, policy="a" * 64),
+                 ring_sample(NOW - 4 * HOUR, {"evidence": 20, "receipts": 500}, policy="b" * 64),
+                 ring_sample(NOW - 2 * HOUR, {"evidence": 30, "receipts": 700}, policy="b" * 64)]
+        g = inv.growth(lines, 24, NOW)
+        self.assertEqual(g["policies"], [{"sha256": "a" * 64, "first_at": inv.iso(NOW - 6 * HOUR)},
+                                         {"sha256": "b" * 64, "first_at": inv.iso(NOW - 4 * HOUR)}])
+        self.assertEqual(g["families"]["evidence"]["censored_by"], ["policy-changed"])
+        self.assertEqual(g["families"]["evidence"]["basis"], "censored")
+        r = g["families"]["receipts"]
+        self.assertEqual((r["samples"], r["absent_from"], r["growth_allocated_bytes"]), (2, 1, 200))
+        self.assertEqual(r["basis"], "complete")
+
+    def test_fewer_than_two_samples_is_unknown_never_zero(self):
+        g = inv.growth([ring_sample(NOW - HOUR, {"evidence": 10})], 24, NOW)
+        e = g["families"]["evidence"]
+        self.assertIsNone(e["growth_allocated_bytes"])
+        self.assertIn("fewer than two samples", e["unknown"])
+        self.assertIsNone(g["largest_gap_hours"])
+        empty = inv.growth([], 24, NOW)
+        self.assertEqual((empty["samples"], empty["families"]), (0, {}))
+        self.assertIn("no samples", empty["says"])
+
+    def test_an_unreadable_line_is_counted_not_skipped(self):
+        lines = ["{not json", json.dumps({"observed_at": "yesterday"}), "[]",
+                 ring_sample(NOW - 2 * HOUR, {"evidence": 1}), ring_sample(NOW - HOUR, {"evidence": 3})]
+        g = inv.growth(lines, 24, NOW)
+        self.assertEqual(g["unreadable_lines"], 3)
+        self.assertEqual(g["families"]["evidence"]["growth_allocated_bytes"], 2)
+        self.assertIn("3 unreadable", g["says"])
+
+    def test_main_reads_the_ring_and_writes_nothing(self):
+        root = fixture_root()
+        ring = root / "growth.jsonl"
+        ring.write_text("\n".join([ring_sample(NOW - 2 * HOUR, {"evidence": 1}),
+                                   ring_sample(NOW - HOUR, {"evidence": 3})]) + "\n")
+        before = tree_state(root)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = inv.main(["--growth", "24", "--ring", str(ring), "--now", str(int(NOW))])
+        self.assertEqual(code, 0, buf.getvalue())
+        self.assertEqual(json.loads(buf.getvalue())["families"]["evidence"]["growth_allocated_bytes"], 2)
+        self.assertEqual(before, tree_state(root))
+        for argv, want in ((["--growth", "24"], 64), (["--growth", "0", "--ring", str(ring)], 64),
+                           (["--growth", "24", "--ring", str(root / "absent.jsonl")], 66)):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(inv.main(argv), want, buf.getvalue())
+        self.assertEqual(before, tree_state(root))
+
+
 class ControllerReceiptInventoryTests(unittest.TestCase):
     def setUp(self):
         self.root = fixture_root()
@@ -2375,6 +2490,43 @@ class ControllerReceiptInventoryTests(unittest.TestCase):
             report = self.execute()
         self.assertFalse(report["accounting_complete"])
         self.assertFalse(family(report, "controller-receipts")["scan_complete"])
+
+    def test_an_observation_in_its_sessions_shard_joins_exactly_like_a_flat_one(self):
+        # Backlog ca0349c1: the controller now writes each session's
+        # observation receipts under observations/<session>/ rather than into
+        # the flat store. The shard is taken from the WRITER's own helper, so
+        # the layout it writes and the layout this join reads cannot drift
+        # (CLAUDE.md 9a). Only an observation whose file names its shard's
+        # session is interpreted; anything else nested stays unknown.
+        spec = importlib.util.spec_from_file_location("dev_build", HERE.parent / "dev" / "dev-build.py")
+        dev = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(dev)
+        binding = self.seed_run()
+        native = binding["native"]
+        payload = json.dumps({"kind": "Job", "metadata": {"name": native["job"], "uid": native["job_uid"]}})
+        body = {"completion": "observed", "exit": 0, "argv": ["get", "job", native["job"], "-o", "json"],
+                "stdout_base64": base64.b64encode(payload.encode()).decode(), "stderr_base64": ""}
+        name = binding["session"] + ".observation-" + "c" * 32 + ".json"
+        shard = dev.observation_shard(self.store, binding["session"])
+        self.assertEqual(shard.parent.parent, self.store)
+        self.put(str(shard.relative_to(self.store) / name), body)
+        before = tree_state(self.work)
+        report = self.execute(self.records(binding), act=True)
+        unit = self.joined(report, binding["run"])
+        self.assertEqual(unit["files"], 3, "binding, owner and the sharded observation join one run")
+        self.assertEqual(unit["record_kinds"].get("observation"), 1)
+        self.assertEqual(report["candidate_bytes"], 0)
+        self.assertFalse(report["mutated"])
+        self.assertEqual(before, tree_state(self.work))
+        other = dev.observation_shard(self.store, "dev-build-" + "f" * 16)
+        strays = [other / name, shard / (binding["session"] + ".exec-" + "b" * 32 + ".json")]
+        for stray in strays:
+            self.put(str(stray.relative_to(self.store)), body)
+        report = self.execute(self.records(binding))
+        self.assertEqual(self.joined(report, binding["run"])["files"], 3,
+                         "a file in another session's shard, or a non-observation in a shard, is not affiliated")
+        unknown = next(u for u in family(report, "controller-receipts")["units"] if u["unit"] == "unknown")
+        self.assertEqual(unknown["files"], len(strays))
 
     def test_observation_decode_is_strict_and_valid_native_identity_still_joins(self):
         binding = self.seed_run()

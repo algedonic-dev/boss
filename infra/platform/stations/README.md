@@ -199,3 +199,14 @@ a blank mark and marks on a per-actor row; the seed and the live publish
 door refuse them on a station with stations in it
 (`validate_station_flow_marks`), and the seed refuses a kind, step or
 outcome no bundled workflow declares (`validate_flow_mark_steps`).
+
+**`still_bound`** is how long work may stand still at a station before its
+floor draws it past its bound (backlog f54fa212):
+`still_bound = { waiting_hours = 72, held_hours = 8, quiet_hours = 24 }`,
+for a packet waiting, a claim held, and the station itself quiet while it
+holds work. Each key is optional. One a row does not declare is the
+nearest station's up its parents, and where none declares it the floor
+uses its own default and its legend says so. It colours a floor and moves
+nothing, so it is not a capacity field and no row need declare it. The
+viability lint refuses a bound under an hour or over a year (8760 hours),
+a declaration that names none, and one on a row with no `id`.

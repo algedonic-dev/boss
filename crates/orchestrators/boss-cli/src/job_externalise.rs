@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail};
-use boss_core::evidence::{EvidenceError, EvidenceRef, externalise_json};
+use boss_core::evidence::{EvidenceError, EvidenceRef, externalise_json, sha256_hex};
 use boss_jobs::externalise::{Movable, Survey};
 use serde_json::Value;
 
@@ -192,6 +192,14 @@ impl Door<'_> {
         // Named keys all move; otherwise the largest one-off value, until
         // the packet is back under half the bound.
         let stop = keys.is_empty();
+        if !stop || survey.event_bytes >= survey.warn_at {
+            surveyed(&wanted, &row).with_context(|| {
+                format!(
+                    "packet {}: nothing was stored or written. Run it again",
+                    self.id
+                )
+            })?;
+        }
         if dry_run {
             let mut saves = 0;
             for m in &wanted {
@@ -249,9 +257,9 @@ impl Door<'_> {
             if stop && survey.event_bytes - out.saves < survey.warn_at {
                 break;
             }
-            // The survey and this row are two reads. A value that moved
-            // between them is judged where every other is, by the jobs
-            // API under the row's lock; one that is gone is named here.
+            // [`surveyed`] has held every wanted value to the survey's
+            // hash, so a key is here; one that moves from now on is the
+            // jobs API's to refuse, under the row's lock.
             let Some(value) = row.get(&m.key) else {
                 bail!(
                     "metadata key {:?} left packet {} between two reads; the packet was not \
@@ -387,6 +395,32 @@ impl Door<'_> {
     }
 }
 
+/// The survey and the packet read are two reads, and the store uploads
+/// the second while the plan is the first's. A value that moved between
+/// them refuses the run before anything is planned or stored: a dry run
+/// would name a hash the packet no longer holds, and a real one would
+/// store a value no survey judged, for the jobs API to judge alone. The
+/// hash is the one the reference would name ([`EvidenceRef`]'s json-v1
+/// bytes), so the check is the one every later reader makes. A move
+/// after this read is the jobs API's to refuse, under the row's lock.
+fn surveyed(wanted: &[Movable], row: &serde_json::Map<String, Value>) -> Result<()> {
+    for m in wanted {
+        let now = row
+            .get(&m.key)
+            .map(serde_json::to_vec)
+            .transpose()?
+            .map(|bytes| sha256_hex(&bytes));
+        if now.as_deref() != Some(m.sha256.as_str()) {
+            bail!(
+                "metadata key {:?} changed on the packet since the survey, so the survey no \
+                 longer describes it",
+                m.key
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The values this run was asked to move: the named ones, each of which
 /// the door must be able to move or already hold by reference, or every
 /// movable one whose name is a one-off's, largest first. A fixed name is
@@ -452,11 +486,22 @@ mod tests {
         base
     }
 
-    /// The real jobs router over a packet, with `before_post` run on the
-    /// store as the externalise POST arrives.
+    /// Which request a concurrent writer races, changing the stored row
+    /// once, just before the jobs API answers it.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Race {
+        /// The externalise POST: after every original was stored.
+        Swap,
+        /// The first packet read: after the survey has answered.
+        PacketRead,
+    }
+
+    /// The real jobs router over a packet, with `change` run once on the
+    /// store as the request `race` names arrives.
     async fn jobs_api(
         metadata: Value,
-        before_post: impl Fn(&mut Job) + Send + Sync + Clone + 'static,
+        race: Race,
+        change: impl Fn(&mut Job) + Send + Sync + Clone + 'static,
     ) -> (String, Arc<InMemoryJobs>, String) {
         let kinds = Arc::new(InMemoryWorkflows::for_fixture());
         kinds
@@ -502,13 +547,21 @@ mod tests {
             )
         });
         let (store, id) = (jobs.clone(), job.id);
+        let raced = Arc::new(AtomicBool::new(false));
         let router = router.layer(axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| {
-                let (store, before_post) = (store.clone(), before_post.clone());
+                let (store, change, raced) = (store.clone(), change.clone(), raced.clone());
+                let this = match race {
+                    Race::Swap => req.method() == axum::http::Method::POST,
+                    Race::PacketRead => {
+                        req.method() == axum::http::Method::GET
+                            && req.uri().path() == format!("/api/jobs/{id}")
+                    }
+                };
                 async move {
-                    if req.method() == axum::http::Method::POST {
+                    if this && !raced.swap(true, Ordering::SeqCst) {
                         let mut job = store.get_job(&id).await.unwrap().unwrap();
-                        before_post(&mut job);
+                        change(&mut job);
                         store
                             .update_job_at(&job, JobStatus::Open, chrono::Utc::now(), &[])
                             .await
@@ -575,14 +628,15 @@ mod tests {
 
     impl World {
         async fn new(metadata: Value) -> Self {
-            Self::racing(metadata, |_| {}).await
+            Self::racing(metadata, Race::Swap, |_| {}).await
         }
 
         async fn racing(
             metadata: Value,
-            before_post: impl Fn(&mut Job) + Send + Sync + Clone + 'static,
+            race: Race,
+            change: impl Fn(&mut Job) + Send + Sync + Clone + 'static,
         ) -> Self {
-            let (jobs_base, jobs, id) = jobs_api(metadata, before_post).await;
+            let (jobs_base, jobs, id) = jobs_api(metadata, race, change).await;
             let corrupt = Arc::new(AtomicBool::new(false));
             let pins = Arc::new(AtomicBool::new(false));
             Self {
@@ -742,7 +796,7 @@ mod tests {
     /// the stored originals.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_value_that_moved_before_the_swap_is_kept_and_the_stored_files_are_named() {
-        let world = World::racing(heavy(), |job| {
+        let world = World::racing(heavy(), Race::Swap, |job| {
             job.metadata["big_20261005"] = json!("a concurrent writer's value".repeat(100));
         })
         .await;
@@ -758,6 +812,41 @@ mod tests {
         let left = world.metadata().await;
         assert_eq!(left["bigger_20261005"], heavy()["bigger_20261005"]);
         assert_eq!(world.events().await, 0);
+    }
+
+    /// The value moves after the survey and before the packet read the
+    /// run stores from. The survey judged bytes the packet no longer
+    /// holds, so neither the plan nor the store may run on it: a dry run
+    /// would name a hash that is not on the packet, and a real one would
+    /// store a value no survey judged. The same length, so the size alone
+    /// cannot vouch for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_value_that_moved_after_the_survey_stores_and_plans_nothing() {
+        let mut changed = heavy();
+        changed["big_20261005"] = json!("\u{f1}\r\n".repeat(BOUND / 13));
+        assert_eq!(
+            serde_json::to_vec(&changed["big_20261005"]).unwrap().len(),
+            serde_json::to_vec(&heavy()["big_20261005"]).unwrap().len(),
+        );
+        for dry_run in [true, false] {
+            let next = changed.clone();
+            let world = World::racing(heavy(), Race::PacketRead, move |job| {
+                job.metadata = next.clone();
+            })
+            .await;
+            let err = world
+                .run(&[], dry_run)
+                .await
+                .expect_err("the survey is stale");
+            let said = format!("{err:#}");
+            assert!(
+                said.contains("\"big_20261005\"") && said.contains("since the survey"),
+                "{said}"
+            );
+            assert!(said.contains("nothing was stored or written"), "{said}");
+            assert_eq!(world.metadata().await, changed, "the other writer's");
+            assert_eq!((world.files().await.len(), world.events().await), (0, 0));
+        }
     }
 
     /// The pin door is dark after the swap committed: the error says what

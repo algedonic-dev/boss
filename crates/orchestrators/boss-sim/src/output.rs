@@ -119,28 +119,13 @@ pub trait SimOutput {
         Ok(())
     }
 
-    /// Seed a system's initial software configuration.
-    /// `LiveApiOutput` POSTs to `/api/assets/{id}/software-config`.
-    /// Default no-op for non-live outputs. Body shape mirrors the
-    /// assets endpoint's UpsertSoftwareConfigRequest.
-    fn emit_system_software_config(
-        &mut self,
-        _asset_id: &str,
-        _body: &serde_json::Value,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    /// Record an accessory installation.
-    /// `LiveApiOutput` POSTs to `/api/assets/{id}/accessories`.
-    /// Default no-op. Body shape mirrors AppendAccessoryRequest.
-    fn emit_system_accessory(
-        &mut self,
-        _asset_id: &str,
-        _body: &serde_json::Value,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
+    // (No asset Parts emitters. `emit_system_software_config` and
+    // `emit_system_accessory` buffered POSTs to
+    // `/api/assets/{id}/software-config` and `/accessories`, a path the
+    // assets router never served (it routes `/api/assets/assets/{id}/…`),
+    // and nothing in the tree has called either since the initial
+    // commit, so not one of those POSTs was ever sent. Deleted rather
+    // than re-pointed (backlog bf2ca00a, 2026-12-02).)
 
     /// Schedule a tech onto a Job. `LiveApiOutput` POSTs one row per
     /// snapshot to `/api/scheduling/assignments`; other outputs default
@@ -675,12 +660,6 @@ pub mod live {
         day_hr_actions: Vec<(String, serde_json::Value)>,
         day_hr_updates: Vec<(String, serde_json::Value)>,
         day_account_contact_updates: Vec<(String, serde_json::Value)>,
-        // Per-system software-config upserts (1 per system, at
-        // intake) and accessory installations (1..n per system).
-        // Buffered + flushed per-day like the other individual-POST
-        // streams above. Keyed by (asset_id, body).
-        day_software_configs: Vec<(String, serde_json::Value)>,
-        day_accessories: Vec<(String, serde_json::Value)>,
         day_step_creates: Vec<(String, serde_json::Value)>, // (job_id, step_body)
         day_scheduled_assignments: Vec<ScheduledAssignmentSnapshot>,
         day_revenue_schedules: Vec<serde_json::Value>,
@@ -802,8 +781,6 @@ pub mod live {
                 day_hr_actions: Vec::new(),
                 day_hr_updates: Vec::new(),
                 day_account_contact_updates: Vec::new(),
-                day_software_configs: Vec::new(),
-                day_accessories: Vec::new(),
                 day_step_creates: Vec::new(),
                 day_scheduled_assignments: Vec::new(),
                 day_revenue_schedules: Vec::new(),
@@ -1005,8 +982,15 @@ pub mod live {
             // hold a `ClockClient` and call `/api/clock/now` rather
             // than reading anything off this request.
             let req = self.client.post(&url).json(body);
+            // Only a 2xx is a write. A 409 used to count as one too, but
+            // every service this posts to answers 409 for a write it
+            // DECLINED — a cash floor, a locked period, short stock, a
+            // restated requisition, an occupied subject — while the
+            // creates written to be replayed (revenue schedules, bank
+            // settlements) answer 2xx on a replay, so a refusal left no
+            // trace (backlog 33a49168, measured 2026-12-02).
             let ok = match req.send() {
-                Ok(r) if r.status().is_success() || r.status().as_u16() == 409 => true,
+                Ok(r) if r.status().is_success() => true,
                 Ok(r) => {
                     let status = r.status();
                     let resp = r.text().unwrap_or_default();
@@ -1246,26 +1230,6 @@ pub mod live {
 
         fn emit_hr_action(&mut self, path: &str, body: serde_json::Value) -> anyhow::Result<()> {
             self.day_hr_actions.push((path.to_string(), body));
-            Ok(())
-        }
-
-        fn emit_system_software_config(
-            &mut self,
-            asset_id: &str,
-            body: &serde_json::Value,
-        ) -> anyhow::Result<()> {
-            self.day_software_configs
-                .push((asset_id.to_string(), body.clone()));
-            Ok(())
-        }
-
-        fn emit_system_accessory(
-            &mut self,
-            asset_id: &str,
-            body: &serde_json::Value,
-        ) -> anyhow::Result<()> {
-            self.day_accessories
-                .push((asset_id.to_string(), body.clone()));
             Ok(())
         }
 
@@ -1760,27 +1724,6 @@ pub mod live {
                 let actions: Vec<_> = self.day_hr_actions.drain(..).collect();
                 for (path, body) in &actions {
                     self.post_individual(path, body);
-                }
-            }
-
-            // --- Per-system software configs (upsert) ---
-            // MUST run after day_events above: the software_configs
-            // table FKs to systems(asset_id), and the Received event
-            // is what creates that row server-side.
-            if !self.day_software_configs.is_empty() {
-                let rows: Vec<_> = self.day_software_configs.drain(..).collect();
-                for (asset_id, body) in &rows {
-                    let path = format!("/api/assets/{asset_id}/software-config");
-                    self.post_individual(&path, body);
-                }
-            }
-
-            // --- Per-system accessory installs (append) ---
-            if !self.day_accessories.is_empty() {
-                let rows: Vec<_> = self.day_accessories.drain(..).collect();
-                for (asset_id, body) in &rows {
-                    let path = format!("/api/assets/{asset_id}/accessories");
-                    self.post_individual(&path, body);
                 }
             }
 
@@ -2284,5 +2227,62 @@ mod emit_event_tests {
         assert_eq!(user["role"], "system-sim");
         assert_eq!(body.get("actor_id"), None, "{body}");
         assert_eq!(out.stats.account_notes, 1);
+    }
+
+    /// A 409 is a refusal, never a write: every service the sim posts to
+    /// answers 409 for a write it declined (a cash floor, a locked
+    /// period, short stock, a restated requisition), and the idempotent
+    /// creates answer 2xx on a replay. Until backlog 33a49168 the sim
+    /// counted a 409 as success, so a refused bill payment or consume
+    /// left no trace in its error count.
+    #[cfg(feature = "http")]
+    #[test]
+    fn a_refused_write_is_counted_as_an_error_not_a_success() {
+        use super::live::{EventHttpMethod, LiveApiOutput};
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let mut len = 0usize;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                let Some((name, value)) = header.trim().split_once(':') else {
+                    break;
+                };
+                if name.eq_ignore_ascii_case("content-length") {
+                    len = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0u8; len];
+            reader.read_exact(&mut body).unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 409 Conflict\r\ncontent-length: 13\r\nconnection: close\r\n\r\nperiod locked",
+                )
+                .unwrap();
+            request
+        });
+        let mut out = LiveApiOutput::new(
+            &base,
+            std::sync::Arc::new(boss_core::machine_token::Source::fixed(None)),
+        );
+        out.register_event_route(
+            "ledger.bill_payment",
+            "/api/ledger/bill-payments",
+            EventHttpMethod::Post,
+        );
+        out.emit_event("ledger.bill_payment", &json!({"amount_cents": 100}), None)
+            .unwrap();
+        let request = served.join().unwrap();
+        assert!(
+            request.starts_with("POST /api/ledger/bill-payments "),
+            "{request}"
+        );
+        assert_eq!(out.stats.errors, 1, "a 409 refusal is an error");
     }
 }

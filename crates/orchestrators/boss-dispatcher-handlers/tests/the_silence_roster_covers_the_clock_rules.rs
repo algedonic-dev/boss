@@ -278,6 +278,13 @@ const SPAWNS_NOTHING_ON_PURPOSE: &[(&str, &str)] = &[
          NOTHING, and that zero is the healthy reading.",
     ),
     (
+        "a-closed-runs-leftover-claims-are-released-every-fifteen-minutes",
+        "runs `jobs.reclaim_abandoned_step` in its closed mode (design 834c9d5e D1/D4): it \
+         puts a step a closed run still claims back at its station and files nothing, so on a \
+         tick where every closed run's claims are already released it produces NOTHING, and \
+         that zero is the healthy reading.",
+    ),
+    (
         "an-urgent-item-is-released-when-unrun-and-rescoped-when-long",
         "runs `jobs.urgent_item_watch`, which releases an urgent item's build claimed with no \
          open agent-run and no car in flight past its bound (backlog 9788e22d), and records a \

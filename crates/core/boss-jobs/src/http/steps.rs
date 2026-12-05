@@ -5,7 +5,7 @@ use super::*;
 
 use crate::conditional_completion::CompletionOutcome;
 
-const NOMINATION_REQUESTED: &str = "nomination_requested";
+const NOMINATION_REQUESTED: &str = crate::human_only::NOMINATION_KEY;
 
 // A proxy may name the person it represents; an agent is itself the CPU.
 // Both create and update use this same predicate and record attribution
@@ -1359,29 +1359,15 @@ pub(super) async fn update_step_with_condition<
             && let Some(target) = body.get("assignee_id").and_then(serde_json::Value::as_str)
         {
             let requested = old.metadata.get(NOMINATION_REQUESTED);
-            let requested_actor = requested
-                .and_then(|v| v.get("assignee_id"))
-                .and_then(serde_json::Value::as_str);
-            let date = |v: Option<&serde_json::Value>| {
-                v.and_then(serde_json::Value::as_str)
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            };
-            let requested_at = date(requested.and_then(|v| v.get("at")));
-            let released_at = date(
-                old.metadata
-                    .get(crate::step_release::KEY)
-                    .and_then(|v| v.get("at")),
-            );
-            let intent_stands = requested_actor.is_some_and(|id| !id.trim().is_empty())
-                && match (requested_at, released_at) {
-                    (Some(requested), Some(released)) => requested >= released,
-                    _ => true,
-                };
+            // The one reading of "the nomination still stands", shared
+            // with the dispatcher's run-close release (item 740b25b2).
+            let standing =
+                crate::step_release::standing_nomination(&old.metadata, NOMINATION_REQUESTED);
             if old
                 .assignee_id
                 .as_deref()
                 .is_some_and(|holder| !holder.trim().is_empty() && holder != target)
-                || (intent_stands && requested_actor != Some(target))
+                || standing.is_some_and(|actor| actor != target)
             {
                 return Some((StatusCode::CONFLICT, Json(serde_json::json!({
                 "code":crate::step_release::AUTOMATIC_ASSIGNMENT_SUPERSEDED,
@@ -1889,6 +1875,43 @@ pub(super) async fn update_step_with_condition<
             )),
         )
             .into_response();
+    }
+
+    // A STEP ASKED OF A PERSON IS THEIRS TO ANSWER (backlog bf04cfca).
+    // `boss step ask-human` lets an agent put a step in a person's queue
+    // with an ask, and until this guard the same agent could then flip
+    // it — or move it out of the person's queue and flip it, two writes.
+    // So while the ask stands (`human_only::asked_person`, read off the
+    // STORED row), leaving the open states and moving the holder are a
+    // person's acts. The person's hand-back is the second: a person
+    // clearing the holder ends the ask, and the step is its station's
+    // again. Judged by the roster on the id that signed the write, as the
+    // human-only completion is; the passkey stays the protocol's.
+    if let Some(asked) = crate::human_only::asked_person(&old) {
+        let mut moved: Vec<String> = Vec::new();
+        if matches!(step.status, StepStatus::Completed | StepStatus::Skipped) {
+            moved.push("status".to_string());
+        }
+        if step.assignee_id.as_deref().map(str::trim) != Some(asked) {
+            moved.push("assignee_id".to_string());
+        }
+        if !moved.is_empty()
+            && let Err(why) =
+                crate::human_only::person_check(state.roster.as_deref(), &user.id).await
+        {
+            let door = if condition.is_some() {
+                format!("POST /api/jobs/{job_id}/steps/{step_id}/complete-if")
+            } else {
+                format!("PUT /api/jobs/{job_id}/steps/{step_id}")
+            };
+            return (
+                StatusCode::FORBIDDEN,
+                Json(crate::human_only::asked_refusal_body(
+                    &old, asked, &door, &user.id, &why, &moved,
+                )),
+            )
+                .into_response();
+        }
     }
 
     // A TERMINAL ROW IS FROZEN, AND SAYING SO IS THE POINT.
@@ -3689,8 +3712,13 @@ async fn metadata_patch_refusal<R: JobsRepository + 'static, B: EventBus + 'stat
     // every key it would change that is not context for the person
     // (`human_only::record_keys_changed` holds the rule and its why).
     // Open steps only: a terminal row is the adapter's refusal below.
+    // A step ASKED of a person at runtime is the person's record too
+    // (backlog bf04cfca): an agent may ask and add context, never write
+    // the answer — and the ask itself (`human_presentation`,
+    // `nomination_requested`) is not context, so deleting it to end the
+    // ask without the person is refused here like the answer.
     if !matches!(old.status, StepStatus::Completed | StepStatus::Skipped)
-        && crate::human_only::declared(&old.metadata)
+        && crate::human_only::reserved_for_a_person(old)
     {
         // Validate the same declared-writer guard before treating any
         // of its fields as context. Fetch failure is never no host.
@@ -3736,9 +3764,8 @@ async fn metadata_patch_refusal<R: JobsRepository + 'static, B: EventBus + 'stat
             return Some(
                 (
                     StatusCode::FORBIDDEN,
-                    Json(crate::human_only::write_refusal_body(
-                        &step_id.to_string(),
-                        &old.title,
+                    Json(crate::human_only::reserved_write_refusal_body(
+                        old,
                         &format!("PATCH /api/jobs/{job_id}/steps/{step_id}/metadata"),
                         &user.id,
                         &why,
@@ -4043,7 +4070,8 @@ pub(super) async fn record_step_metadata<R: JobsRepository + 'static, B: EventBu
     if !protocol_keys.is_empty() {
         return (StatusCode::CONFLICT, Json(serde_json::json!({"error":"record changes protocol-owned keys", "refused_keys":protocol_keys}))).into_response();
     }
-    if crate::human_only::declared(&old.metadata) {
+    // A person's record, by protocol or by a runtime ask (bf04cfca).
+    if crate::human_only::reserved_for_a_person(&old) {
         if let Some(refusal) = refuse_undeclared_writer(
             &old,
             &proposed,
@@ -4068,13 +4096,8 @@ pub(super) async fn record_step_metadata<R: JobsRepository + 'static, B: EventBu
         {
             return (
                 StatusCode::FORBIDDEN,
-                Json(crate::human_only::write_refusal_body(
-                    &step_id.to_string(),
-                    &old.title,
-                    &route,
-                    &user.id,
-                    &why,
-                    &refused,
+                Json(crate::human_only::reserved_write_refusal_body(
+                    &old, &route, &user.id, &why, &refused,
                 )),
             )
                 .into_response();

@@ -152,6 +152,10 @@ COPY infra/platform/yard/handoffs.toml ./infra/platform/yard/handoffs.toml
 # boss-jobs `include_str!`s the superseded areas admission refuses new
 # backlog items about (backlog f4b0ad41 rule 1).
 COPY infra/platform/superseded-areas.toml ./infra/platform/superseded-areas.toml
+# boss-jobs `include_str!`s the one trust-area list, which the admission
+# tag registry serves as its trust-area values (backlog 6986138a, design
+# a1ccfebb D1).
+COPY infra/platform/trust-areas.toml ./infra/platform/trust-areas.toml
 # boss-jobs `include_str!`s the department wire's precedence row — the
 # order a department's region states roll to its factory tile's one
 # wire (conductor_decision_20261104_2022Z on backlog 809872c9).

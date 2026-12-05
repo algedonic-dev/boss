@@ -371,7 +371,10 @@ impl Handler for JobsUrgentPinWatch {
                 .filter(|r| watched(r, &c) && agent_ready(r, &agents).next().is_some())
             {
                 let id = text(row, "/id");
-                packets.push(get_json(&self.client, &format!("{base}/api/jobs/{id}"), rule).await?);
+                packets.push(
+                    super::common::get_row(&self.client, &format!("{base}/api/jobs/{id}"), rule)
+                        .await?,
+                );
             }
         }
         let pinned = match packets.is_empty() {

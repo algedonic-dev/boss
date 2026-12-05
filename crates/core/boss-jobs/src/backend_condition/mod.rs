@@ -5,10 +5,31 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::port::JobsError;
+
 pub mod pool;
+
+/// Reader contract for a jobs-side account condition fact (design 2dd0daf0).
+pub const BACKEND_CONDITION_OBSERVED: &str = "jobs.backend_condition.observed";
+
+/// Original columns of one selected audit row. The event ID belongs to the
+/// audit envelope, and the observation ID remains in its payload.
+#[derive(Debug, Clone, Copy)]
+pub struct ObservationAuditRow<'a> {
+    pub audit_id: i64,
+    pub event_id: Uuid,
+    pub source: &'a str,
+    pub kind: &'a str,
+    pub raw_payload: &'a [u8],
+}
+
+const OBSERVATION_SCHEMA: u8 = 1;
+// The constructor bounds leave room for escaped metadata references and
+// fixed fields within 4 KiB. Refuse larger retained records before decoding.
+const MAX_RETAINED_OBSERVATION_BYTES: usize = 4 * 1024;
 
 /// A verified registry binding supplied by an eventual trusted adapter.
 /// Format validation here is not authentication or registry resolution.
@@ -55,7 +76,7 @@ impl Binding {
 }
 
 /// Fixed observation states, not a tenant role or an authorization decision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Condition {
     Usable,
@@ -88,7 +109,7 @@ impl Evidence {
     }
 }
 
-/// Unvalidated constructor input. There is no deserializer, writer, HTTP
+/// Unvalidated constructor input. The observation has no writer, HTTP
 /// route or provider classifier in this source slice.
 pub struct ObservationFact {
     pub id: Uuid,
@@ -121,6 +142,41 @@ pub struct Observation {
     retry_at: Option<DateTime<Utc>>,
 }
 
+// Raw reader shapes stay private. Only the constructors can turn a parsed
+// record into an observation that scoped replay can select.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetainedObservation {
+    schema: u8,
+    id: Uuid,
+    binding: RetainedBinding,
+    revision: u64,
+    condition: Condition,
+    reason: String,
+    evidence: RetainedEvidence,
+    observer: String,
+    observer_generation: String,
+    observed_at: DateTime<Utc>,
+    valid_until: DateTime<Utc>,
+    retry_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetainedBinding {
+    actor: String,
+    account: String,
+    harness: String,
+    generation: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetainedEvidence {
+    file: Uuid,
+    sha256: String,
+}
+
 fn code(value: &str) -> Result<(), &'static str> {
     if value.is_empty()
         || value.len() > 96
@@ -149,7 +205,7 @@ impl Observation {
             return Err("backend observation requires a bounded observer reference");
         }
         Ok(Self {
-            schema: 1,
+            schema: OBSERVATION_SCHEMA,
             id: fact.id,
             binding: fact.binding,
             revision: fact.revision,
@@ -166,6 +222,37 @@ impl Observation {
 
     pub fn condition(&self) -> Condition {
         self.condition
+    }
+
+    fn decode_retained(bytes: &[u8]) -> Result<Self, &'static str> {
+        if bytes.len() > MAX_RETAINED_OBSERVATION_BYTES {
+            return Err("retained backend observation exceeds its byte bound");
+        }
+        let record: RetainedObservation = serde_json::from_slice(bytes)
+            .map_err(|_| "retained backend observation has an invalid record shape")?;
+        if record.schema != OBSERVATION_SCHEMA {
+            return Err("retained backend observation has an unsupported schema");
+        }
+        let binding = Binding::new(
+            record.binding.actor,
+            record.binding.account,
+            record.binding.harness,
+            record.binding.generation,
+        )?;
+        let evidence = Evidence::new(record.evidence.file, record.evidence.sha256)?;
+        Self::new(ObservationFact {
+            id: record.id,
+            binding,
+            revision: record.revision,
+            condition: record.condition,
+            reason: record.reason,
+            evidence,
+            observer: record.observer,
+            observer_generation: record.observer_generation,
+            observed_at: record.observed_at,
+            valid_until: record.valid_until,
+            retry_at: record.retry_at,
+        })
     }
 }
 
@@ -201,7 +288,29 @@ impl BindingScope {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Projection {
     scope: BindingScope,
-    observations: BTreeMap<Binding, Observation>,
+    observations: BTreeMap<Binding, ProjectedBinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProjectedBinding {
+    latest: Observation,
+    transition: Option<ConditionTransition>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConditionTransitionKind {
+    Stopped,
+    Recovered,
+}
+
+/// Historical evidence for the latest material stop or recovery. The
+/// original observation identifies the binding, revision and evidence.
+/// Use the current reading to judge availability at a particular time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConditionTransition {
+    pub kind: ConditionTransitionKind,
+    pub observation: Observation,
 }
 
 impl Projection {
@@ -220,7 +329,8 @@ impl Projection {
         if !self.scope.0.contains(&observation.binding) {
             return Err("backend observation binding is outside the projection scope");
         }
-        match self.observations.get(&observation.binding) {
+        let previous = self.observations.get(&observation.binding);
+        match previous.map(|binding| &binding.latest) {
             Some(previous) if previous == &observation => return Ok(self.clone()),
             Some(previous) => {
                 if previous.revision.checked_add(1) != Some(observation.revision)
@@ -235,27 +345,102 @@ impl Projection {
             }
             None => {}
         }
+
+        let previous_transition = previous.and_then(|binding| binding.transition.as_ref());
+        let was_stopped =
+            previous_transition.is_some_and(|edge| edge.kind == ConditionTransitionKind::Stopped);
+        let kind = match (was_stopped, observation.condition) {
+            (true, Condition::Usable) => Some(ConditionTransitionKind::Recovered),
+            (
+                false,
+                Condition::Exhausted | Condition::Unavailable | Condition::AdministrativelyHeld,
+            ) => Some(ConditionTransitionKind::Stopped),
+            _ => None,
+        };
+        // Unknown and repeated observations preserve the last material
+        // transition (2dd0daf0). Time-based qualification belongs to read.
+        let transition = match kind {
+            Some(kind) => Some(ConditionTransition {
+                kind,
+                observation: observation.clone(),
+            }),
+            None => previous_transition.cloned(),
+        };
         let mut next = self.clone();
-        next.observations
-            .insert(observation.binding.clone(), observation);
+        next.observations.insert(
+            observation.binding.clone(),
+            ProjectedBinding {
+                latest: observation,
+                transition,
+            },
+        );
         Ok(next)
     }
 
     /// Fold every selected binding's full chain in supplied log order. This is
     /// a scoped view, not validation of excluded chains or a whole-log rebuild.
-    /// Inputs are constructor-validated observations, not raw records. An
-    /// eventual adapter must decode/validate raw facts before selection: an
-    /// unread, malformed or unbound fact is an error, never an excluded fact.
+    /// Inputs are constructor-validated observations. Use `replay_retained`
+    /// when the inputs are raw retained records.
     pub fn replay(
         scope: BindingScope,
         observations: impl IntoIterator<Item = Observation>,
     ) -> Result<Self, &'static str> {
-        observations
-            .into_iter()
-            .filter(|observation| scope.0.contains(&observation.binding))
-            .try_fold(Self::new(scope.clone()), |held, observation| {
+        Self::replay_observations(scope, observations.into_iter().map(Ok))
+    }
+
+    /// Decode each retained record before scope selection, so a malformed or
+    /// unread fact cannot disappear as an excluded binding. The caller must
+    /// authenticate provenance and supply the records in log order.
+    pub fn replay_retained<'a>(
+        scope: BindingScope,
+        records: impl IntoIterator<Item = Result<&'a [u8], &'static str>>,
+    ) -> Result<Self, &'static str> {
+        Self::replay_observations(
+            scope,
+            records
+                .into_iter()
+                .map(|record| record.and_then(Observation::decode_retained)),
+        )
+    }
+
+    /// The caller authenticates the recorder and supplies its complete
+    /// account-observation log in audit order. Check each row before scope
+    /// selection. Audit IDs may have gaps for unrelated events.
+    pub fn replay_audited<'a>(
+        scope: BindingScope,
+        records: impl IntoIterator<Item = Result<ObservationAuditRow<'a>, &'static str>>,
+    ) -> Result<Self, &'static str> {
+        let mut previous_audit_id = 0;
+        let observations = records.into_iter().map(|record| {
+            let record = record?;
+            if record.audit_id <= previous_audit_id {
+                return Err("backend observation audit sequence did not advance");
+            }
+            if record.source != "jobs" || record.kind != BACKEND_CONDITION_OBSERVED {
+                return Err("backend observation audit source or kind is invalid");
+            }
+            if record.event_id.is_nil() {
+                return Err("backend observation audit identity is missing");
+            }
+            let observation = Observation::decode_retained(record.raw_payload)?;
+            previous_audit_id = record.audit_id;
+            Ok(observation)
+        });
+        Self::replay_observations(scope, observations)
+    }
+
+    fn replay_observations(
+        scope: BindingScope,
+        mut observations: impl Iterator<Item = Result<Observation, &'static str>>,
+    ) -> Result<Self, &'static str> {
+        observations.try_fold(Self::new(scope), |held, observation| {
+            let observation = observation?;
+            if held.scope.0.contains(&observation.binding) {
                 held.apply(observation)
-            })
+            } else {
+                Ok(held)
+            }
+        })
     }
 
     pub fn read(&self, binding: &Binding, now: DateTime<Utc>) -> Reading {
@@ -266,7 +451,13 @@ impl Projection {
                 observation: None,
             };
         }
-        reading(self.observations.get(binding).cloned(), now)
+        let observation = self.observations.get(binding).map(|e| e.latest.clone());
+        reading(observation, now)
+    }
+
+    /// One edge at most per exact binding. Time alone creates no edge.
+    pub fn latest_transition(&self, binding: &Binding) -> Option<&ConditionTransition> {
+        self.observations.get(binding)?.transition.as_ref()
     }
 }
 
@@ -303,20 +494,61 @@ pub trait ObservationPort: Send + Sync {
     ) -> Result<Option<Observation>, crate::port::JobsError>;
 }
 
+/// Read adapter over a successfully replayed audit snapshot. Callers
+/// authenticate the recorder, select exact bindings, and supply the complete
+/// audit stream in audit order. Replay checks the records without granting
+/// authority or looking up any replacement for an out-of-scope binding.
+pub struct AuditedObservationReader(Projection);
+
+impl AuditedObservationReader {
+    pub fn replay<'a>(
+        scope: BindingScope,
+        records: impl IntoIterator<Item = Result<ObservationAuditRow<'a>, &'static str>>,
+    ) -> Result<Self, JobsError> {
+        Projection::replay_audited(scope, records)
+            .map(Self)
+            .map_err(|reason| {
+                JobsError::Storage(format!("backend observation projection unread: {reason}"))
+            })
+    }
+}
+
+#[async_trait::async_trait]
+impl ObservationPort for AuditedObservationReader {
+    async fn latest(&self, binding: &Binding) -> Result<Option<Observation>, JobsError> {
+        if !self.0.scope.bindings().contains(binding) {
+            return Err(JobsError::Storage("binding-outside-scope".into()));
+        }
+        Ok(self
+            .0
+            .observations
+            .get(binding)
+            .map(|entry| entry.latest.clone()))
+    }
+}
+
 pub async fn read(
     port: &dyn ObservationPort,
     binding: &Binding,
     clock: impl FnOnce() -> DateTime<Utc> + Send,
 ) -> Result<Reading, crate::port::JobsError> {
+    let observation = latest_for_binding(port, binding).await?;
+    // The trusted caller supplies its read clock. Sample after the port
+    // answers, so time spent reading cannot keep expired evidence usable.
+    Ok(reading(observation, clock()))
+}
+
+async fn latest_for_binding(
+    port: &dyn ObservationPort,
+    binding: &Binding,
+) -> Result<Option<Observation>, crate::port::JobsError> {
     let observation = port.latest(binding).await?;
     if observation.as_ref().is_some_and(|o| &o.binding != binding) {
         return Err(crate::port::JobsError::Storage(
             "backend observation answered a different binding".into(),
         ));
     }
-    // The trusted caller supplies its read clock. Sample after the port
-    // answers, so time spent reading cannot keep expired evidence usable.
-    Ok(reading(observation, clock()))
+    Ok(observation)
 }
 
 #[cfg(test)]

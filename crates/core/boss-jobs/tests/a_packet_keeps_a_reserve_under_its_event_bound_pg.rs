@@ -278,6 +278,27 @@ async fn logged_kinds(pool: &sqlx::PgPool, job: &Job) -> Vec<String> {
         .unwrap()
 }
 
+/// The kind's declaration says what the rebuild does (backlog 065b38a5):
+/// a digest the replay cannot reproduce is counted and the rebuild goes
+/// on, as the test below shows. The declared row said it stops, so a
+/// reader took a rebuild that finished for proof every close reproduced.
+#[tokio::test]
+async fn the_declared_bounded_close_says_the_rebuild_counts_a_mismatch_and_goes_on() {
+    let db = boss_testing::TestDb::new().await;
+    let declared: String = sqlx::query_scalar(
+        "SELECT description FROM event_kinds \
+         WHERE kind_pattern = 'jobs.job.closed_over_bound'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(
+        declared.contains("bounded_closes_unreproduced") && declared.contains("goes on"),
+        "{declared}"
+    );
+    assert!(!declared.contains("refuses"), "{declared}");
+}
+
 /// THE BOUNDED CLOSE IS ON THE RECORD (backlog b96df4f8). A packet over
 /// the bound closes on `jobs.job.closed_over_bound`, which carries the
 /// close's fields and the sha256 of the row it left — not the row — and

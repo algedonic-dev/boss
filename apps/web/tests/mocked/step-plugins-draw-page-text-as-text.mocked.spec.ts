@@ -114,6 +114,44 @@ test('sign-off draws the title, every signed key, the case and a refusal as text
   await drawnAsText(page, errs, `Could not record the decision: Error: refused ${PAYLOAD}`);
 });
 
+// Backlog 44db84f6, design 9370a31d: the exact-source full main gate a
+// publish approval draws above what its passkey signs. A failure name
+// comes from a gate receipt, so it is drawn as its characters too.
+test('sign-off draws a known-red source gate, failure names included, as text', async ({ page }) => {
+  const sha = '1d371be53b8cccb1a001d07b8b376dadfcb6a1c9';
+  const gate = '3a625365-ac4b-44d1-ae97-0185b2e2e55b';
+  const step = {
+    id: 'step-approve',
+    kind: 'sign-off',
+    title: 'Approve publishing to the public mirror',
+    status: 'ready',
+    assurance_required: 'presence',
+    sign_offs_required: ['platform-admin'],
+    sign_offs: [],
+    fields: [{ name: 'source_sha', field_type: 'string' }],
+    metadata: {
+      source_sha: sha,
+      source_gate: {
+        source_ref: 'origin/main',
+        source_sha: sha,
+        state: 'failed',
+        gate_run: gate,
+        executed_mode: 'full',
+        verified_head: sha,
+        reason: 'full main gate recorded branch failures; no newer attempt judged the tree',
+        named_failures: [`test: ${PAYLOAD}`],
+        failures_omitted: false,
+      },
+    },
+  };
+  const errs = await mountPlugin(page, 'sign-off.js', { step, jobId: 'publish' }, {});
+  const section = page.getByRole('region', { name: 'Full main gate for this exact source' });
+  await expect(section).toContainText('Failed');
+  await expect(section).toContainText(gate);
+  await expect(section).not.toContainText('Passed');
+  await drawnAsText(page, errs, `test: ${PAYLOAD}`);
+});
+
 test('diagnostic-call draws its title as text and links only an http(s) join URL', async ({ page }) => {
   const step = {
     id: 'step-call',

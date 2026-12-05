@@ -1,3 +1,5 @@
+use boss_core::job::Priority;
+use serde::Deserialize;
 use serde_json::Value;
 use std::future::Future;
 use std::time::Duration;
@@ -85,6 +87,7 @@ enum Work {
     Outcome,
     Upkeep,
     Review,
+    Emergency,
 }
 
 async fn classify<F, Fut>(row: &Value, get: &F) -> Option<Work>
@@ -141,6 +144,9 @@ where
                     .as_object()?
                     .get(boss_jobs::COMPANY_OUTCOME_KEY),
             )?;
+            if Priority::deserialize(parent.get("priority")?).ok()? == Priority::Emergency {
+                return Some(Work::Emergency);
+            }
             if tag == boss_jobs::COMPANY_OUTCOME_UPKEEP {
                 Some(Work::Upkeep)
             } else if crate::company_outcomes::validate_slug(tag).is_ok() {
@@ -170,21 +176,23 @@ where
         Err(why) => return unavailable(why),
     };
     let observation = tokio::time::timeout(Duration::from_secs(8), async {
-        let (mut outcome, mut upkeep, mut reviews, mut unclassified) = (0, 0, 0, 0);
+        let (mut outcome, mut upkeep, mut reviews, mut emergency, mut unclassified) =
+            (0, 0, 0, 0, 0);
         for claim in to_classify {
             match classify(claim, &get).await {
                 Some(Work::Outcome) => outcome += 1,
                 Some(Work::Upkeep) => upkeep += 1,
                 Some(Work::Review) => reviews += 1,
+                Some(Work::Emergency) => emergency += 1,
                 None => unclassified += 1,
             }
         }
-        (outcome, upkeep, reviews, unclassified)
+        (outcome, upkeep, reviews, emergency, unclassified)
     })
     .await;
     match observation {
-        Ok((outcome, upkeep, reviews, unclassified)) => format!(
-            "  W-1 OUTCOME SHARE — agent-run claims at {} with current packet tags · {outcome} outcome · {upkeep} upkeep · {reviews} reviews · {unclassified} unclassified · {other} other w-1 claims · {expired} lease-expired (outside BINDING) · {HISTORY}",
+        Ok((outcome, upkeep, reviews, emergency, unclassified)) => format!(
+            "  W-1 OUTCOME SHARE — agent-run claims at {} with current packet priorities and tags · {outcome} outcome · {upkeep} upkeep · {reviews} reviews · {unclassified} unclassified · {other} other w-1 claims · {emergency} emergency builds (share unknown) · {expired} lease-expired (outside BINDING) · {HISTORY}",
             at.to_rfc3339()
         ),
         Err(_) => unavailable("run and packet reads timed out"),
@@ -235,7 +243,7 @@ mod tests {
 
     fn parent(tag: Value) -> Value {
         json!({
-            "id": PARENT, "kind": "backlog-item", "status": "open",
+            "id": PARENT, "kind": "backlog-item", "status": "open", "priority": "standard",
             "metadata": {"company_outcome": tag}
         })
     }
@@ -267,6 +275,41 @@ mod tests {
             "{line}"
         );
         assert!(line.contains("24h split unavailable"), "{line}");
+    }
+
+    #[tokio::test]
+    async fn emergency_backlog_builds_are_counted_separately() {
+        for tag in [json!("public-front-door"), Value::Null] {
+            let mut source = parent(tag);
+            source["priority"] = json!("emergency");
+            let line = observe(
+                &reading(),
+                Some(run("build", "builder", Value::Null)),
+                Some(source),
+            )
+            .await;
+            assert!(line.contains("0 outcome · 0 upkeep"), "{line}");
+            assert!(
+                line.contains("1 emergency builds (share unknown)"),
+                "{line}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_source_priority_leaves_the_build_unclassified() {
+        for priority in [Value::Null, json!("unknown")] {
+            let mut source = parent(json!("public-front-door"));
+            source["priority"] = priority;
+            let line = observe(
+                &reading(),
+                Some(run("build", "builder", Value::Null)),
+                Some(source),
+            )
+            .await;
+            assert!(line.contains("0 outcome · 0 upkeep"), "{line}");
+            assert!(line.contains("1 unclassified"), "{line}");
+        }
     }
 
     #[tokio::test]

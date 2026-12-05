@@ -2454,12 +2454,12 @@ where
         prior.as_ref(),
         repair.as_ref(),
     )?;
-    rendered.push_str(&review_evidence_sections(job, profile, true, &fetch).await);
+    rendered.push_str(&packet_evidence_sections(job, profile, true, &fetch).await);
     Ok(rendered)
 }
 
-/// Both verbs print the same read-only review context (c6e4d75e).
-pub(crate) async fn review_evidence_sections<F, Fut>(
+/// Both verbs print the same read-only context for builders and reviewers (c6e4d75e).
+pub(crate) async fn packet_evidence_sections<F, Fut>(
     job: Option<&Value>,
     profile: &str,
     read_member_packets: bool,
@@ -2471,7 +2471,9 @@ where
 {
     let mut evidence = review_identity_section(job, profile, &fetch).await;
     evidence
-        .push_str(&bundle_review_members_section(job, profile, read_member_packets, fetch).await);
+        .push_str(&bundle_review_members_section(job, profile, read_member_packets, &fetch).await);
+    evidence
+        .push_str(&bundle_build_members_section(job, profile, read_member_packets, fetch).await);
     evidence
 }
 
@@ -2526,14 +2528,85 @@ where
         if !seen.insert(id) {
             return invalid("member IDs repeat");
         }
-        members.push((id, role));
+        members.push((id.to_string(), role));
     }
 
     let mut out =
         format!("{heading}Read each full packet before judging its scope against the car head.\n");
+    append_bundle_member_lines(&mut out, members, None, read_member_packets, fetch).await;
+    out
+}
+
+/// The approved parent owns the declaration. An interrupted approval can
+/// leave only that first write, so verify each member's links before quoting it.
+async fn bundle_build_members_section<F, Fut>(
+    job: Option<&Value>,
+    profile: &str,
+    read_member_packets: bool,
+    fetch: F,
+) -> String
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Value>>>,
+{
+    use boss_jobs::item_bundle::{self, BUNDLE};
+    use uuid::Uuid;
+
+    let Some(job) = job.filter(|job| job["kind"] == "backlog-item" && profile == "builder") else {
+        return String::new();
+    };
+    let Some(bundle) = job["metadata"].get(BUNDLE) else {
+        return String::new();
+    };
+    let heading = "\n== BUNDLE BUILD MEMBERS ==\n";
+    let invalid = |why: &str| format!("{heading}Member list unread: {why}.\n");
+    let Some(parent) = job["id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) else {
+        return invalid("parent ID must be a full UUID");
+    };
+    let parent = parent.to_string();
+    if ["approved_by", "at"].iter().any(|field| {
+        bundle[*field]
+            .as_str()
+            .is_none_or(|value| value.trim().is_empty())
+    }) {
+        return invalid("bundle approval record is incomplete");
+    }
+    let Some(rows) = bundle["members"].as_array() else {
+        return invalid("bundle members are not a list");
+    };
+    if let Some(why) = item_bundle::size_refusal(rows.len()) {
+        return invalid(&why);
+    }
+    let Some(ids) = rows
+        .iter()
+        .map(|id| Some(Uuid::parse_str(id.as_str()?).ok()?.to_string()))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return invalid("member IDs must be full UUIDs");
+    };
+    if let Err(why) = item_bundle::checked_members(&parent, &ids) {
+        return invalid(&why);
+    }
+    let members = ids.into_iter().map(|id| (id, "bundle member")).collect();
+    let mut out = format!(
+        "{heading}Read each full member packet and its finish line before building the parent.\n"
+    );
+    append_bundle_member_lines(&mut out, members, Some(&parent), read_member_packets, fetch).await;
+    out
+}
+
+async fn append_bundle_member_lines<F, Fut>(
+    out: &mut String,
+    members: Vec<(String, &str)>,
+    parent: Option<&str>,
+    read_member_packets: bool,
+    fetch: F,
+) where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Value>>>,
+{
     let mut unread = false;
     for (id, role) in members {
-        let id = id.to_string();
         let path = format!("/api/jobs/{id}");
         if !read_member_packets {
             out.push_str(&format!("{id} — {role} ({path})\n"));
@@ -2542,6 +2615,20 @@ where
         if let Ok(Some(packet)) = fetch(path.clone()).await
             && packet["id"].as_str() == Some(id.as_str())
         {
+            if let Some(parent) = parent {
+                let metadata = &packet["metadata"];
+                if packet["kind"] != "backlog-item"
+                    || packet["status"] != "open"
+                    || metadata.get(boss_jobs::item_bundle::BUNDLE).is_some()
+                    || boss_jobs::item_bundle::bundled_into(metadata) != Some(parent)
+                    || boss_jobs::block::waits_on(metadata) != Some(parent)
+                    || boss_jobs::block::waits_on_step(metadata).is_some()
+                {
+                    unread = true;
+                    out.push_str(&format!("{id} — bundle link unverified ({path})\n"));
+                    continue;
+                }
+            }
             let title = crate::envelope::job_title(&packet).unwrap_or("(title absent)");
             let finish = match &packet["metadata"]["finish_line"] {
                 Value::String(text) => text,
@@ -2559,11 +2646,17 @@ where
         }
     }
     if !read_member_packets {
-        out.push_str("Read member packets under your own reviewer access.\n");
+        let profile = if parent.is_some() {
+            "builder"
+        } else {
+            "reviewer"
+        };
+        out.push_str(&format!(
+            "Read member packets under your own {profile} access.\n"
+        ));
     } else if unread {
         out.push_str("Member evidence is incomplete.\n");
     }
-    out
 }
 
 struct ReviewIdentityReader<'a, F>(&'a F);
@@ -2673,6 +2766,67 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn bundle_builder_brief_names_members_and_marks_unbound_packets_unread() {
+        use boss_jobs::item_bundle::{BUNDLE, BUNDLED_INTO, record};
+        let parent = uuid::Uuid::from_u128(1);
+        let member = uuid::Uuid::from_u128(2);
+        let unbound = uuid::Uuid::from_u128(3);
+        let job = json!({
+            "id": parent, "kind": "backlog-item",
+            "metadata": { BUNDLE: record(
+                &[member.to_string(), unbound.to_string()], "one change", "agent-coordinator", "2026-12-02T23:00:00Z"
+            ) }
+        });
+        let rendered = packet_evidence_sections(Some(&job), "builder", true, |path| async move {
+            if path == format!("/api/jobs/{member}") {
+                return Ok(Some(json!({
+                    "id": member, "kind": "backlog-item", "status": "open", "title": "Build this member",
+                    "metadata": {
+                        BUNDLED_INTO: parent, "waiting_on": parent, "finish_line": "Member check passes"
+                    }
+                })));
+            }
+            assert_eq!(path, format!("/api/jobs/{unbound}"));
+            Ok(Some(json!({
+                "id": unbound, "kind": "backlog-item", "status": "open", "title": "Unbound evidence",
+                "metadata": {"finish_line": "Unbound finish line"}
+            })))
+        })
+        .await;
+        assert!(rendered.contains("== BUNDLE BUILD MEMBERS =="));
+        assert!(rendered.contains(&format!("{member} — bundle member (/api/jobs/{member})")));
+        assert!(rendered.contains("Build this member"));
+        assert!(rendered.contains("Member check passes"));
+        assert!(rendered.contains(&format!("{unbound} — bundle link unverified")));
+        assert!(!rendered.contains("Unbound evidence"));
+    }
+
+    #[tokio::test]
+    async fn bundle_builder_brief_delegated_actor_gets_only_valid_member_links() {
+        use boss_jobs::item_bundle::{BUNDLE, record};
+        let parent = uuid::Uuid::from_u128(1);
+        let member = uuid::Uuid::from_u128(2);
+        let mut job = json!({
+            "id": parent, "kind": "backlog-item",
+            "metadata": { BUNDLE: record(
+                &[member.to_string()], "one change", "agent-coordinator", "2026-12-02T23:00:00Z"
+            ) }
+        });
+        let no_reads = |_| async {
+            panic!("a delegated builder must read members under its own access");
+            #[allow(unreachable_code)]
+            Ok(None)
+        };
+        let rendered = packet_evidence_sections(Some(&job), "builder", false, no_reads).await;
+        assert!(rendered.contains(&format!("{member} — bundle member (/api/jobs/{member})")));
+        assert!(rendered.contains("Read member packets under your own builder access"));
+        job["metadata"][BUNDLE]["members"] = json!([member, false]);
+        let invalid = packet_evidence_sections(Some(&job), "builder", false, no_reads).await;
+        assert!(invalid.contains("Member list unread"));
+        assert!(!invalid.contains("/api/jobs/"));
+    }
+
+    #[tokio::test]
     async fn bundle_review_brief_names_all_members_and_exposes_an_unread_member() {
         let primary = uuid::Uuid::from_u128(1);
         let extra = uuid::Uuid::from_u128(2);
@@ -2753,7 +2907,7 @@ mod tests {
             "partial_item": primary,
             "also_answers": [extra]
         }});
-        let rendered = review_evidence_sections(Some(&car), "reviewer", false, |path| async move {
+        let rendered = packet_evidence_sections(Some(&car), "reviewer", false, |path| async move {
             assert_eq!(path, "/api/agents", "members must be read by the reviewer");
             Ok(Some(json!({"data": [], "total": 0})))
         })

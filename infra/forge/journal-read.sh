@@ -325,7 +325,22 @@ done
 url="${BASE}/entries${query:+?${query}}"
 desc="${query:-<unfiltered>}"
 
-entries="$(curl -s -m 30 -H 'Accept: application/json' -H "Range: entries=:-${COUNT}:${COUNT}" "$url" 2>/dev/null)" || entries=""
+# A FAILED READ IS NOT ZERO ROWS (backlog f280dd01 item 1). This read
+# used to swallow its curl into an empty body, which then printed "this
+# IS a real 'nothing to report'" — the exact false answer the freshness
+# check above exists to refuse, reached one call later. A curl that did
+# not complete, or a door that answered anything but 200, skips like
+# the freshness read does: the question is not answered.
+code=0
+raw="$(curl -s -m 30 -w '\n%{http_code}' -H 'Accept: application/json' -H "Range: entries=:-${COUNT}:${COUNT}" "$url" 2>/dev/null)" || code=$?
+status="${raw##*$'\n'}"
+entries="${raw%$'\n'*}"
+[ "$code" -eq 0 ] || skip UNREACHABLE \
+    "GET ${url} did not complete (curl exit $code) after the door read FRESH," \
+    "so the entries for ${desc} were never read — that is not zero of them"
+[ "$status" = "200" ] || skip "ANSWERED HTTP ${status}" \
+    "GET ${url} answered ${status}, not 200, after the door read FRESH" \
+    "${entries:0:200}"
 rows="$(printf '%s' "$entries" | grep -c '__REALTIME_TIMESTAMP')" || rows=0
 
 if [ "${rows:-0}" -eq 0 ]; then

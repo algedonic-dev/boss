@@ -190,6 +190,8 @@ impl Handler for MessagesNotifyJobTerminal {
             .json()
             .await
             .map_err(|e| HandlerError::Downstream(format!("GET {url} response not JSON: {e}")))?;
+        let job = super::common::row_or_refuse(job, &format!("GET {url}"))
+            .map_err(HandlerError::Downstream)?;
         let metadata = job.get("metadata").cloned().unwrap_or(json!({}));
 
         // The filer, falling back to the Job's owner. A packet with

@@ -24,6 +24,139 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[test]
+fn host_inventory_capture_brackets_the_native_pod_list_and_keeps_raw_bytes_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let work = scratch_dir("host-inventory-capture");
+    let kubectl = work.join("kubectl");
+    write_exec(
+        &kubectl,
+        r#"#!/bin/bash
+printf '%s\n' "$*" >> "$WORK/calls"
+case "$3" in
+    /api/v1/nodes?limit=500)
+        printf '{"kind":"NodeList","metadata":{"resourceVersion":"%s"},"items":[]}\n' "$(wc -l < "$WORK/calls")"
+        ;;
+    '/api/v1/pods?fieldSelector=spec.nodeName%3Dw-1&limit=500')
+        case "${FAIL_PODS:-}" in
+            denied) printf 'private error detail\n' >&2; exit 1 ;;
+            overflow) dd if=/dev/zero bs=8388609 count=1 status=none; exit ;;
+            diagnostic-overflow) dd if=/dev/zero bs=65537 count=1 status=none >&2 ;;
+        esac
+        printf '%s\n' '{"kind":"PodList","items":[{"spec":{"containers":[{"env":[{"value":"private payload"}]}]}}]}'
+        ;;
+    *) exit 2 ;;
+esac
+"#,
+    );
+    let capture = |node: &str, fail_pods: &str| {
+        write_file(&work.join("calls"), "");
+        Command::new("bash")
+            .args([
+                "-c",
+                r#"source "$1"; node_capture_inventory "$2""#,
+                "capture",
+            ])
+            .arg(repo_root().join("infra/forge/cluster-node-lib.sh"))
+            .arg(node)
+            .env("WORK", &work)
+            .env("K", &kubectl)
+            .env("ME", "fixture-capture")
+            .env("FAIL_PODS", fail_pods)
+            .output()
+            .expect("run capture fixture")
+    };
+
+    let out = capture("w-1", "");
+    assert!(out.status.success(), "{}", text(&out));
+    let expected_calls = concat!(
+        "get --raw /api/v1/nodes?limit=500 --request-timeout=20s\n",
+        "get --raw /api/v1/pods?fieldSelector=spec.nodeName%3Dw-1&limit=500 --request-timeout=20s\n",
+        "get --raw /api/v1/nodes?limit=500 --request-timeout=20s\n",
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.join("calls")).unwrap(),
+        expected_calls
+    );
+    let directory = PathBuf::from(String::from_utf8(out.stdout).unwrap().trim());
+    assert_eq!(directory.parent(), Some(work.as_path()));
+    assert_eq!(
+        std::fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let records: Vec<Value> = serde_json::Deserializer::from_reader(
+        std::fs::File::open(directory.join("reads.jsonl")).unwrap(),
+    )
+    .into_iter::<Value>()
+    .collect::<Result<_, _>>()
+    .unwrap();
+    assert_eq!(records.len(), 3);
+    for (record, stage) in records.iter().zip(["nodes-before", "pods", "nodes-after"]) {
+        assert_eq!(record["stage"], stage);
+        assert_eq!(record["node"], "w-1");
+        let from = record["from"].as_str().unwrap();
+        let to = record["to"].as_str().unwrap();
+        assert_eq!((from.len(), to.len()), (30, 30));
+        assert!(from.ends_with('Z') && to.ends_with('Z') && from <= to);
+        let file = directory.join(format!("{stage}.json"));
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let sha = Command::new("sha256sum").arg(&file).output().unwrap();
+        assert!(sha.status.success());
+        let digest = String::from_utf8(sha.stdout).unwrap();
+        assert_eq!(record["sha256"], digest.split_whitespace().next().unwrap());
+    }
+    let raw = std::fs::read_to_string(directory.join("pods.json")).unwrap();
+    assert!(raw.contains("private payload"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("private payload"));
+    for (stage, revision) in [("nodes-before", "1"), ("nodes-after", "3")] {
+        let bytes = std::fs::read(directory.join(format!("{stage}.json"))).unwrap();
+        let list: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(list["metadata"]["resourceVersion"], revision);
+    }
+
+    for (mode, diagnostic) in [
+        ("denied", "read failed"),
+        ("overflow", "response crossed the inventory byte limit"),
+        (
+            "diagnostic-overflow",
+            "diagnostics crossed the inventory byte limit",
+        ),
+    ] {
+        let out = capture("w-1", mode);
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(diagnostic));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("private error detail"));
+        let calls = std::fs::read_to_string(work.join("calls")).unwrap();
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            expected_calls.lines().take(2).collect::<Vec<_>>()
+        );
+    }
+    let out = capture("w-1&other=query", "");
+    assert_eq!(out.status.code(), Some(78), "{}", text(&out));
+    assert!(std::fs::read(work.join("calls")).unwrap().is_empty());
+
+    let diagnostic_files = std::fs::read_dir(&work)
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("pods.stderr"))
+        .filter(|path| path.is_file())
+        .collect::<Vec<_>>();
+    assert!(diagnostic_files.iter().any(|path| {
+        std::fs::read(path).unwrap() == b"private error detail\n"
+            && std::fs::metadata(path).unwrap().permissions().mode() & 0o777 == 0o600
+    }));
+    assert!(
+        diagnostic_files
+            .iter()
+            .any(|path| { std::fs::metadata(path).unwrap().len() == 65537 })
+    );
+}
+
 fn scheduling_inventory() -> Value {
     let pod = |name: &str, assigned: bool| {
         json!({
@@ -275,7 +408,7 @@ fn pod_scheduling_observation_refuses_unread_ambiguous_or_contradictory_evidence
 fn pod_scheduling_observation_reads_current_cause_threshold_and_disappearance() {
     let mut inventory = scheduling_inventory();
     inventory["pods"]["items"][0]["status"]["conditions"][0]["lastTransitionTime"] =
-        json!("2026-11-23T11:50:00Z");
+        json!("2026-11-23T11:58:00Z");
     let at_bound = scheduling_read(&inventory, "10", "2026-11-23T12:00:01Z");
     let row: Value = serde_json::from_slice(&at_bound.stdout).unwrap();
     assert!(at_bound.status.success(), "{}", text(&at_bound));
@@ -283,7 +416,7 @@ fn pod_scheduling_observation_reads_current_cause_threshold_and_disappearance() 
         row["findings"].as_array().unwrap().is_empty(),
         "strictly beyond N: {row}"
     );
-    let shorter = scheduling_read(&inventory, "5", "2026-11-23T12:00:01Z");
+    let shorter = scheduling_read(&inventory, "1", "2026-11-23T12:00:01Z");
     let row: Value = serde_json::from_slice(&shorter.stdout).unwrap();
     assert!(shorter.status.success(), "{}", text(&shorter));
     assert_eq!(
@@ -316,6 +449,64 @@ fn pod_scheduling_observation_reads_current_cause_threshold_and_disappearance() 
         row["findings"].as_array().unwrap().is_empty(),
         "a vanished Pod leaves no current finding"
     );
+}
+
+/// A builder's bound ends before dev-build retires the pod, or no
+/// builder is ever a finding (backlog 43b9e416: 10 minutes against a
+/// 300 s give-up). The two numbers live in two files that cannot share
+/// one, so this reads both out of the source (CLAUDE.md 9a).
+#[test]
+fn a_builders_bound_is_below_the_wait_dev_build_gives_it() {
+    let number = |path: &str, before: &str| -> u64 {
+        let source = std::fs::read_to_string(repo_root().join(path)).unwrap();
+        let mut found = source
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix(before))
+            .map(|n| n.trim().parse::<u64>().expect("a number of seconds"));
+        let one = found
+            .next()
+            .unwrap_or_else(|| panic!("{path} has no line `{before}<n>`"));
+        assert_eq!(found.next(), None, "{path} says `{before}` twice");
+        one
+    };
+    let gives_up = number("infra/dev/dev-build.py", "deadline = time.monotonic() + ");
+    let bound = number("infra/forge/pod-scheduling.py", "WORKER_BOUND_SECONDS = ");
+    assert!(
+        bound < gives_up,
+        "a builder is a finding only past {bound} s and dev-build retires it at {gives_up} s"
+    );
+}
+
+/// The builder's own bound caps the caller's; a gate, which nothing
+/// retires at 300 s, keeps the caller's minutes. Every wait says the
+/// bound it was judged by.
+#[test]
+fn pod_scheduling_observation_finds_a_builder_inside_the_wait_dev_build_gives_it() {
+    let waited = |mut inventory: Value, since: &str| -> Value {
+        inventory["pods"]["items"][0]["status"]["conditions"][0]["lastTransitionTime"] =
+            json!(since);
+        let out = scheduling_read(&inventory, "10", "2026-11-23T12:00:01Z");
+        assert!(out.status.success(), "{}", text(&out));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let builder = waited(scheduling_inventory(), "2026-11-23T11:57:59Z");
+    assert_eq!(
+        builder["findings"].as_array().unwrap().len(),
+        1,
+        "{builder}"
+    );
+    assert_eq!(builder["findings"][0]["category"], "worker");
+    assert_eq!(builder["findings"][0]["bound_seconds"], 120);
+    let within = waited(scheduling_inventory(), "2026-11-23T11:58:00Z");
+    assert!(
+        within["findings"].as_array().unwrap().is_empty(),
+        "{within}"
+    );
+    let gate = waited(scheduling_gate_inventory(), "2026-11-23T11:57:59Z");
+    assert!(gate["findings"].as_array().unwrap().is_empty(), "{gate}");
+    assert_eq!(gate["waiting"][0]["bound_seconds"], 600);
+    let gate = waited(scheduling_gate_inventory(), "2026-11-23T11:49:59Z");
+    assert_eq!(gate["findings"].as_array().unwrap().len(), 1, "{gate}");
 }
 
 #[test]
@@ -400,8 +591,7 @@ fn pod_scheduling_observation_does_not_report_a_finished_controllers_retained_po
     }
 }
 
-#[test]
-fn pod_scheduling_observation_binds_gate_intent_to_the_actual_volume_claim_uid() {
+fn scheduling_gate_inventory() -> Value {
     let mut inventory = scheduling_inventory();
     inventory["pods"]["items"][0]["metadata"]["labels"] = json!({"app": "gate-runner"});
     inventory["jobs"]["items"][0]["metadata"]["labels"] =
@@ -413,6 +603,12 @@ fn pod_scheduling_observation_binds_gate_intent_to_the_actual_volume_claim_uid()
         "claimRef": {"namespace": "boss-dev", "name": "gate", "uid": "pvc-gate"},
         "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [{"key": "kubernetes.io/hostname", "operator": "In", "values": ["w-1"]}]}]}}
     }}]);
+    inventory
+}
+
+#[test]
+fn pod_scheduling_observation_binds_gate_intent_to_the_actual_volume_claim_uid() {
+    let inventory = scheduling_gate_inventory();
     let out = scheduling_read(&inventory, "10", "2026-11-23T12:00:01Z");
     assert!(out.status.success(), "{}", text(&out));
     let row: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -618,6 +814,14 @@ get)
         /apis/batch/v1/namespaces/boss-dev/jobs) cat "$S/inventory-jobs.json" ;;
         /api/v1/namespaces/boss-dev/persistentvolumeclaims) cat "$S/inventory-persistentvolumeclaims.json" ;;
         /api/v1/persistentvolumes) cat "$S/inventory-persistentvolumes.json" ;;
+        '/api/v1/pods?fieldSelector=spec.nodeName%3D'*)
+            [ -f "$S/podsfail" ] && { echo 'Error from server (Forbidden): pods is forbidden' >&2; exit 1; }
+            n=${3##*%3D}
+            if [ -f "$S/pod-list-$n" ]; then
+                cat "$S/pod-list-$n"
+            else
+                printf '{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"98765"},"items":%s}\n' "$(cat "$S/pods-$n" 2>/dev/null || echo '[]')"
+            fi ;;
         /api/v1/nodes/*/proxy/stats/summary?only_cpu_and_memory=true)
             n=$(printf '%s\n' "$3" | sed 's#^/api/v1/nodes/\([^/]*\)/.*#\1#')
             [ -f "$S/summary-$n" ] || { echo 'Error from server (ServiceUnavailable): the kubelet did not answer' >&2; exit 1; }
@@ -990,7 +1194,7 @@ fn node_pods_lists_namespace_name_phase_and_image_of_every_pod_on_the_node() {
     assert!(
         c.calls()
             .iter()
-            .any(|l| l.starts_with("get pods -A --field-selector spec.nodeName=w-3 ")),
+            .any(|l| l.starts_with("get --raw /api/v1/pods?fieldSelector=spec.nodeName%3Dw-3 ")),
         "{:?}",
         c.calls()
     );
@@ -1020,6 +1224,56 @@ fn node_pods_never_answers_none_for_a_node_it_could_not_read() {
     let o = c.run(PODS, &["w-3"], &[]);
     assert_eq!(o.status.code(), Some(1), "{}", text(&o));
     assert!(text(&o).contains("not found"), "{}", text(&o));
+}
+
+#[test]
+fn node_pods_requires_the_native_list_cut_before_reporting_allocation() {
+    let c = Cluster::new("pods-allocation-cut");
+    let complete = json!({
+        "apiVersion": "v1", "kind": "PodList",
+        "metadata": {"resourceVersion": "98765", "continue": "", "remainingItemCount": 0},
+        "items": []
+    });
+    c.state("pod-list-w-3", &complete.to_string());
+    let output = c.run(PODS, &["w-3"], &[]);
+    let text_output = text(&output);
+    assert!(output.status.success(), "{text_output}");
+    let record = |s: &str| -> Value {
+        let row = s
+            .lines()
+            .find_map(|line| line.strip_prefix("pod-allocation-v1 "))
+            .expect("one typed allocation record");
+        serde_json::from_str(row).expect("typed allocation")
+    };
+    assert_eq!(record(&text_output)["pod_resource_version"], "98765");
+
+    let assert_unknown = |body: &str| {
+        c.state("pod-list-w-3", body);
+        let output = c.run(PODS, &["w-3"], &[]);
+        let stdout = text(&output);
+        assert_eq!(output.status.code(), Some(1), "{body:?}: {stdout}");
+        let row = record(&stdout);
+        assert_eq!(row["status"], "unknown", "{body:?}: {row}");
+        assert!(row.get("allocated").is_none(), "{body:?}: {row}");
+        assert!(!stdout.contains("allocated cpu "), "{body:?}: {stdout}");
+    };
+    assert_unknown("");
+    assert_unknown("   \n");
+    assert_unknown(&format!("{complete}\n{complete}"));
+
+    for (field, value) in [
+        ("/kind", json!("List")),
+        ("/apiVersion", json!("v2")),
+        ("/metadata/resourceVersion", json!("")),
+        ("/metadata/continue", json!("cursor")),
+        ("/metadata/continue", Value::Null),
+        ("/metadata/remainingItemCount", json!(4)),
+    ] {
+        let mut list = complete.clone();
+        *list.pointer_mut(field).expect("fixture field") = value;
+        assert_unknown(&list.to_string());
+    }
+    assert!(c.writes().is_empty(), "READ-ONLY: {:?}", c.calls());
 }
 
 /// THE ALLOCATED BLOCK (backlog 2b7c78f8). On 2026-11-21 builders were

@@ -282,9 +282,10 @@ pub enum SubjectKindError {
 /// - `exists_active` is the hot-path validator — every write that
 ///   sets a Subject's kind calls this to reject typos / unregistered
 ///   kinds.
-/// - `list_active` powers the admin / picker UI.
+/// - `list_active` powers the admin / picker UI, ordered by
+///   `sort_order` then by the bytes of `kind`.
 /// - `children_of` walks `parent_kind` hierarchies (e.g. all kinds
-///   whose parent is `account`).
+///   whose parent is `account`), ordered by the bytes of `kind`.
 #[async_trait]
 pub trait SubjectKindRepository: Send + Sync {
     async fn get(&self, kind: &str) -> Result<Option<SubjectKind>, SubjectKindError>;

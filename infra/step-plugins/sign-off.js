@@ -109,6 +109,101 @@
     return typeof v === 'string' && v.trim().length > 0 ? v : null;
   }
 
+  // THE EXACT-SOURCE FULL MAIN GATE, DRAWN WHERE THE PASSKEY IS ASKED
+  // (backlog 44db84f6, design 9370a31d). Publish packet fbe2e977 was
+  // approved on 2026-11-19 ten hours after our own full main gate
+  // 3a625365 had failed on its exact source_sha, and nothing on the
+  // approve step said so. The collector (boss_jobs::publish_source_gate)
+  // writes one bounded observation as the step's `source_gate`; this
+  // draws it. It is a reading of a signed key, never the record: the key
+  // itself is still drawn in the signing block, byte for byte. Anything
+  // that does not tie the observation to this step's exact source — and,
+  // for a verdict, to a full-mode receipt on that head — reads as
+  // unavailable, never as passed. A step carrying no `source_gate` draws
+  // nothing: this surface does not guess an observation it was not given.
+  const SOURCE_GATE_LABELS = {
+    green: 'Passed',
+    failed: 'Failed',
+    pending: 'Pending — no verdict recorded yet',
+    missing: 'No full main gate has run on this exact source',
+    infrastructure_refused: 'Refused by infrastructure — it judged nothing about this tree',
+    unreadable: 'Evidence unavailable',
+  };
+  const SOURCE_REFS = ['origin/main', 'refs/remotes/origin/main'];
+  const hasKey = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+
+  function sourceGateProblem(md) {
+    const o = md.source_gate;
+    if (o === null || typeof o !== 'object' || Array.isArray(o)) {
+      return 'the recorded source_gate is not an observation';
+    }
+    const source = md.source_sha;
+    if (typeof source !== 'string' || !/^[0-9a-f]{40}$/.test(source)) {
+      return 'this step names no full source_sha';
+    }
+    if (o.source_sha !== source) return 'the observation is for a different source';
+    if (!SOURCE_REFS.includes(o.source_ref)) return 'the observation names no main source ref';
+    if (typeof o.state !== 'string' || !hasKey(SOURCE_GATE_LABELS, o.state)) {
+      return 'the observation names no known state';
+    }
+    if (
+      (o.state === 'green' || o.state === 'failed') &&
+      (o.verified_head !== source || o.executed_mode !== 'full' || !nonEmptyString(o.gate_run))
+    ) {
+      return 'its verdict is not a full-mode receipt for this exact head';
+    }
+    return null;
+  }
+
+  function sourceGateSection(md) {
+    if (!hasKey(md, 'source_gate')) return null;
+    const title = 'Full main gate for this exact source';
+    const box = h(
+      'section',
+      { className: 'step-source-gate', 'aria-label': title },
+      h('div', { className: 'step-signed-keys-head' }, title),
+    );
+    const problem = sourceGateProblem(md);
+    if (problem) {
+      box.append(
+        h('p', null, h('strong', null, SOURCE_GATE_LABELS.unreadable)),
+        h('p', null, `Not drawn as a verdict: ${problem}.`),
+      );
+      return box;
+    }
+    const o = md.source_gate;
+    box.setAttribute('data-state', o.state);
+    box.append(
+      h('p', null, h('strong', null, SOURCE_GATE_LABELS[o.state])),
+      h('p', null, 'Source ', h('code', null, o.source_sha), ' on ', o.source_ref),
+    );
+    if (nonEmptyString(o.gate_run)) box.append(h('p', null, 'Gate ', h('code', null, o.gate_run)));
+    if (nonEmptyString(o.reason)) box.append(h('p', null, o.reason));
+    if (nonEmptyString(o.read_error)) box.append(h('p', null, 'Read error: ', o.read_error));
+    if (o.state === 'failed') {
+      const failures = Array.isArray(o.named_failures) ? o.named_failures.filter(nonEmptyString) : [];
+      if (failures.length) box.append(h('ul', null, failures.map((f) => h('li', null, f))));
+      if (o.failures_omitted === true) {
+        box.append(h('p', null, 'More failures than these are in the gate record.'));
+      }
+    }
+    if (o.state === 'missing' && nonEmptyString(o.control_gate)) {
+      box.append(
+        h(
+          'p',
+          null,
+          'The same read found gate ',
+          h('code', null, o.control_gate),
+          ' for source ',
+          h('code', null, String(o.control_sha)),
+          ', so this absence is not a denied read.',
+        ),
+      );
+    }
+    if (nonEmptyString(o.observed_at)) box.append(h('p', null, `Observed ${when(o.observed_at)}`));
+    return box;
+  }
+
   // HOW WHAT A PASSKEY SIGNS IS DRAWN, AND THE CEREMONY ITSELF, live in
   // passkey-ceremony.js beside this file — one copy, shared with every
   // other bundle that asks a passkey (incident-review.js, since a
@@ -790,6 +885,9 @@
       'div',
       { className: 'step-signoff' },
       contextDiv,
+      // Drawn once, from the step as mounted: `source_gate` is a filer's
+      // key, and nothing this surface does writes it.
+      sourceGateSection(step.metadata || {}),
       fieldsDiv,
       signedDiv,
       h('div', { className: 'step-signoff-head' }, 'Signatures'),

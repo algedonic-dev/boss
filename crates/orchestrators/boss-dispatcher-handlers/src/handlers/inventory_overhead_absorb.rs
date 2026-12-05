@@ -95,7 +95,7 @@ impl Handler for InventoryOverheadAbsorb {
             self.jobs_base.trim_end_matches('/'),
             step.job_id
         );
-        let job = common::get_json(&self.client, &url, &ctx.rule_name).await?;
+        let job = common::get_row(&self.client, &url, &ctx.rule_name).await?;
         let bbl = batch_bbl_from_job(&job);
         if bbl <= 0 {
             return Ok(());

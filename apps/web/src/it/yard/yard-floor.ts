@@ -257,6 +257,8 @@ export type Machines = Readonly<{
      *  Not the boarding hold below: that is why the dock is not
      *  departing, this is how many cars a person has to release. */
     heldCars: number;
+    /** Why the dock is not departing, in the server's words — null while
+     *  a board is in progress, which is work, not a hold (5b392fd4). */
     held: string | null;
     next: string | null;
     cooldownMinutes: number | null;
@@ -1300,21 +1302,27 @@ export function scene(yard: YardState, status: YardStatus | null, nowMs: number,
   // hold clause — somebody is already mid-incident. Same posture as the
   // conductor lamp's "no reading": state the absence, never a default.
   const unread = yard.dockStation.source !== 'station';
+  // A board running now comes before the cooldown it started: for the
+  // minute before its train appears, "empty · cooldown 30 min" read as a
+  // board that left nothing behind (5b392fd4). The server's sentence.
+  const boarding = b?.board_in_progress === true && dockHeld !== null;
   const dockLabel = unread
     ? 'no reading · the station queue did not serve'
-    : parked === 0
-      ? cooling
-        ? `empty · cooldown ${cooldown} min`
-        : dockHeld === null && b?.next_board
-          ? 'empty · boards on the next tick'
-          : 'empty'
-      : dockHeld !== null
-        ? `${parked} parked · held: ${dockHeld}`
-        : b?.next_board
-          ? `${parked} parked · departs next tick`
-          : cooling
-            ? `${parked} parked · cooldown ${cooldown} min`
-            : `${parked} parked`;
+    : boarding
+      ? `${parked === 0 ? 'empty' : `${parked} parked`} · ${dockHeld}`
+      : parked === 0
+        ? cooling
+          ? `empty · cooldown ${cooldown} min`
+          : dockHeld === null && b?.next_board
+            ? 'empty · boards on the next tick'
+            : 'empty'
+        : dockHeld !== null
+          ? `${parked} parked · held: ${dockHeld}`
+          : b?.next_board
+            ? `${parked} parked · departs next tick`
+            : cooling
+              ? `${parked} parked · cooldown ${cooldown} min`
+              : `${parked} parked`;
   // The held cars are appended rather than folded in: the rest of this
   // label is about when the dock BOARDS, and a held car is not waiting
   // for a tick — it is waiting for a person. An empty dock with a held
@@ -1342,7 +1350,11 @@ export function scene(yard: YardState, status: YardStatus | null, nowMs: number,
         label: heldCarLabel,
         parked,
         heldCars: heldCars.length,
-        held: dockHeld,
+        // A board at work is not a hold: this field is the production
+        // panel's "dock held" stop, and handing it the in-progress
+        // sentence listed a running board as a stopped machine (review
+        // 4eb4ac93 on car 5f1cd0b8, item 5b392fd4). The label says it.
+        held: boarding ? null : dockHeld,
         next: b?.next_board ?? null,
         cooldownMinutes: cooldown,
         lamp: !unread && parked > 0 ? 'ok' : 'off',

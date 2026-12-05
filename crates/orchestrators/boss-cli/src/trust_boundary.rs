@@ -30,52 +30,34 @@
 //!   from — and refuse, naming each place, when none holds it; the
 //!   offer's list is read before the triage writes (backlog a693cf9d).
 //! - `boss brief`, and so `boss dispatch`, which renders through it,
-//!   prints it with the exact `--hold` the gate needs ([`brief_section`]).
-//! - `boss gate` refuses a park-intent gate whose item carries it
-//!   without `--hold` ([`gate_refusal`]) — the backstop for a builder
-//!   who did not read the brief, and for the item that was marked after
-//!   its run was briefed.
+//!   directs authorized classification when the mark has no area and
+//!   prints the exact `--hold` for a classified mark ([`brief_section`]).
+//! - `boss gate` refuses a park-intent gate if any marked item has no
+//!   recorded area. Once each marked item has an area, the gate still
+//!   requires `--hold` ([`gate_refusal`]). This also covers items marked
+//!   after the run was briefed.
 //!
-//! A mark is judged PRESENT, not valid, at the gate: an area the list
-//! no longer holds, or none at all, still holds the car. The list is
-//! what a triager chooses from; the mark is what the item says, and a
-//! hold nobody needed costs one `boss release`, while one missed costs
-//! the review.
+//! The classification doors check the area against the registry when
+//! recording it. A recorded area still requires a hold at the gate if
+//! it has since left the registry. A mark with no recorded area needs
+//! classification before admission, even if the builder supplies a hold.
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-/// The packet metadata key the mark lives under.
-pub(crate) const KEY: &str = "trust_boundary";
+/// The packet metadata key the mark lives under — the one reading's key
+/// (backlog a3ecca05).
+pub(crate) const KEY: &str = boss_jobs::trust_mark::KEY;
 
 /// The one list of trust areas, relative to the repo root.
-pub(crate) const REGISTRY: &str = "infra/platform/trust-areas.toml";
+pub(crate) const REGISTRY: &str = boss_jobs::trust_areas::TRUST_AREAS_PATH;
 
-/// One row of [`REGISTRY`].
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
-pub(crate) struct Area {
-    pub name: String,
-    pub what: String,
-}
-
-#[derive(serde::Deserialize)]
-struct Registry {
-    #[serde(default)]
-    area: Vec<Area>,
-}
-
-/// The areas [`REGISTRY`]'s text declares, in its own order. A list
-/// with no rows is refused: a triage that could choose from nothing
-/// would refuse every mark and read as the operator's typo.
-pub(crate) fn areas(toml_text: &str) -> std::result::Result<Vec<Area>, String> {
-    let parsed: Registry = toml::from_str(toml_text).map_err(|e| e.to_string())?;
-    if parsed.area.is_empty() {
-        return Err("declares no [[area]] row — there is nothing to mark a car with".into());
-    }
-    Ok(parsed.area)
-}
+/// One row of [`REGISTRY`], and the one parser of its text: boss-jobs
+/// parses the compiled copy with it, this module the worktree's
+/// (backlog 6986138a, design a1ccfebb D1).
+pub(crate) use boss_jobs::trust_areas::{Area, areas};
 
 /// An area name that can sit inside the single-quoted `--hold` the
 /// brief prints. The list's own rows are pinned to this shape; a mark
@@ -252,7 +234,7 @@ impl Mark {
     /// list when the list could be read.
     fn area_line(&self, areas: Option<&[Area]>) -> String {
         let Some(area) = self.area.as_deref() else {
-            return "(none recorded — the mark names no area; the hold stands regardless)".into();
+            return "(none recorded)".into();
         };
         match areas {
             Some(list) => match list.iter().find(|a| a.name == area) {
@@ -276,33 +258,16 @@ impl Mark {
 
 /// The mark a packet carries, if any: `metadata.trust_boundary` present
 /// and neither `null` nor `false`. Tolerates the `{data: …}` envelope.
+/// The reading is `boss_jobs::trust_mark::read`, the one marshalling
+/// plans a car with (backlog a3ecca05, design 543c7ee1): it parsed the
+/// key here on its own until then, with no pin between the two.
 pub(crate) fn declared(packet: &Value) -> Option<Mark> {
-    let v = packet
-        .get("data")
-        .unwrap_or(packet)
-        .get("metadata")?
-        .get(KEY)?;
-    let text = |v: Option<&Value>| {
-        v.and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    };
-    match v {
-        Value::Null | Value::Bool(false) => None,
-        Value::Object(o) => Some(Mark {
-            area: text(o.get("area")),
-            reason: text(o.get("reason")),
-        }),
-        Value::String(_) => Some(Mark {
-            area: None,
-            reason: text(Some(v)),
-        }),
-        _ => Some(Mark {
-            area: None,
-            reason: None,
-        }),
-    }
+    let metadata = packet.get("data").unwrap_or(packet).get("metadata")?;
+    let mark = boss_jobs::trust_mark::read(metadata)?;
+    Some(Mark {
+        area: mark.area.map(str::to_string),
+        reason: mark.reason.map(str::to_string),
+    })
 }
 
 /// The mark `boss triage` writes: the area must be one [`REGISTRY`]
@@ -384,6 +349,24 @@ pub(crate) fn brief_section(packet: &Value, areas: Option<&[Area]>) -> Option<St
         .get("id")
         .and_then(Value::as_str)
         .unwrap_or("");
+    if m.area.is_none() {
+        let item = if shell_safe(id) && !id.starts_with('-') {
+            id
+        } else {
+            "<item>"
+        };
+        return Some(format!(
+            "== TRUST BOUNDARY — declared on this packet (metadata.{KEY}) ==\n\n\
+             area:    {}\n\
+             reason:  {}\n\n\
+             This item has no trust area recorded.\n\
+             First admission requires an authorized actor to record a trust area.\n\n    \
+             boss mark {item} --trust-boundary <area> --trust-reason '<why>'\n\n\
+             The car still requires --hold and independent adversarial review.\n",
+            m.area_line(areas),
+            m.reason_line(),
+        ));
+    }
     Some(format!(
         "== TRUST BOUNDARY — declared on this packet (metadata.{KEY}), so its car is gated HELD \
          ==\n\n\
@@ -402,10 +385,18 @@ pub(crate) fn brief_section(packet: &Value, areas: Option<&[Area]>) -> Option<St
     ))
 }
 
-/// `boss gate`'s refusal: park intent, no `--hold`, and an item the
-/// park intent names carries a mark. `marked` is every (flag, full id,
-/// mark) the gate read; `None` when there is nothing to refuse.
+/// Admission requires a recorded area for every marked item (design
+/// 543c7ee1 Q1) and an independent review hold. `marked` is every
+/// (flag, full id, mark) the gate read.
 pub(crate) fn gate_refusal(hold: Option<&str>, marked: &[(&str, String, Mark)]) -> Option<String> {
+    if let Some((flag, id, _)) = marked.iter().find(|(_, _, mark)| mark.area.is_none()) {
+        return Some(format!(
+            "boss gate: REFUSED — {flag} {id} has no trust area recorded.\n  Determine the \
+             trust area and record it before gating:\n    \
+             boss mark {id} --trust-boundary <area> --trust-reason '<why>'\n  \
+             The car still requires a hold and independent adversarial review (design 543c7ee1)."
+        ));
+    }
     if hold.is_some() {
         return None;
     }
@@ -447,8 +438,8 @@ pub(crate) fn gate_refusal(hold: Option<&str>, marked: &[(&str, String, Mark)]) 
 /// a boundary its change does not cross, or cross a different one
 /// nobody named; a mark with no area cannot be shown to be the same
 /// area. Either is one `boss mark` from passing, if its change crosses
-/// the boundary — and a split car if it does not. A car of one item is
-/// no bundle: its mark is the hold [`gate_refusal`] already enforces.
+/// the boundary — and a split car if it does not. The single-item area
+/// requirement and the hold are enforced by [`gate_refusal`].
 pub(crate) fn bundle_area_refusal(
     members: &[(&str, &str)],
     marked: &[(&str, String, Mark)],
@@ -772,6 +763,61 @@ mod tests {
         );
     }
 
+    /// ONE READING, TWO DOORS (backlog a3ecca05, design 543c7ee1): the
+    /// gate's mark is `boss_jobs::trust_mark::read`, the reading
+    /// marshalling plans a car with, in every stored shape, so the two
+    /// cannot classify one packet two ways again (CLAUDE.md §9a). The
+    /// callers' decisions are pinned below and in `item_bundle`.
+    #[test]
+    fn the_gate_reads_the_one_classification_marshalling_plans_with() {
+        assert_eq!(KEY, boss_jobs::trust_mark::KEY);
+        for stored in [
+            json!(null),
+            json!(false),
+            json!(true),
+            json!(1),
+            json!(["policy"]),
+            json!("touches the broker"),
+            json!(" "),
+            json!({}),
+            json!({ "area": "policy", "reason": "grants" }),
+            json!({ "area": " policy " }),
+            json!({ "area": "  ", "reason": "r" }),
+            json!({ "area": 7 }),
+        ] {
+            let metadata = json!({ KEY: stored });
+            let one = boss_jobs::trust_mark::read(&metadata).map(|m| Mark {
+                area: m.area.map(str::to_string),
+                reason: m.reason.map(str::to_string),
+            });
+            assert_eq!(declared(&marked(metadata)), one, "{stored}");
+        }
+    }
+
+    /// Design 543c7ee1 Q1 requires an area before admitting even a
+    /// marked one-item car to its held review.
+    #[test]
+    fn a_one_item_car_whose_mark_names_no_area_is_refused() {
+        for stored in [
+            json!(true),
+            json!("touches the broker"),
+            json!({ "reason": "r" }),
+            json!({ "area": "  " }),
+        ] {
+            let mark = declared(&marked(json!({ KEY: stored }))).expect("still a mark");
+            assert_eq!(mark.area, None, "{stored}");
+            let marks = vec![("--park-backlog-item", ITEM.to_string(), mark)];
+            for hold in [None, Some("adversarial review")] {
+                let why = gate_refusal(hold, &marks).expect("classification is required");
+                assert!(why.contains("no trust area recorded"), "{stored}: {why}");
+                assert!(
+                    why.contains("--park-backlog-item") && why.contains(ITEM),
+                    "{why}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_hold_reason_carries_the_area_name_and_never_the_free_text() {
         let m = Mark {
@@ -835,6 +881,42 @@ mod tests {
             unread.contains(REGISTRY) && unread.contains("--hold '"),
             "{unread}"
         );
+    }
+
+    #[test]
+    fn a_trust_boundary_items_brief_requires_classification_before_gating() {
+        for mark in [
+            json!(true),
+            json!("legacy mark"),
+            json!({ "reason": "no area recorded" }),
+            json!({ "area": " " }),
+        ] {
+            let job = marked(json!({ KEY: mark }));
+            let section = brief_section(&job, None).expect("a marked packet has a section");
+            assert!(section.contains("has no trust area recorded"), "{section}");
+            assert!(
+                section.contains(&format!(
+                    "boss mark {ITEM} --trust-boundary <area> --trust-reason '<why>'"
+                )),
+                "{section}"
+            );
+            assert!(
+                section.contains("requires an authorized actor"),
+                "{section}"
+            );
+            assert!(
+                section.contains("still requires --hold and independent adversarial review"),
+                "{section}"
+            );
+            assert!(!section.contains("--hold '"), "{section}");
+        }
+
+        for id in ["untrusted id", "--unexpected-flag"] {
+            let job = json!({ "id": id, "metadata": { KEY: true } });
+            let section = brief_section(&job, None).expect("a marked packet has a section");
+            assert!(section.contains("boss mark <item>"), "{section}");
+            assert!(!section.contains(id), "{section}");
+        }
     }
 
     /// THE PACKET: a park-intent gate on a marked item without `--hold`

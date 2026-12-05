@@ -18,7 +18,7 @@
 # prompt, and completes `briefed`. From there the run is a packet like
 # any other — it sits on /it/crew, it ages, and a rule closes it.
 #
-# FOUR TERMINALS, REACHED BY FIVE DIFFERENT HANDS:
+# TERMINALS:
 #   landed  — either of two endings, both of which then require the
 #             report:
 #             `gated`, a BUILDER's ending — `building` is completed by
@@ -66,6 +66,11 @@
 #             5d1b64b3), with a `host_gone` object beside the result —
 #             unless a gate-run naming it is open or green, whose
 #             verdict ends it instead.
+#   evidence-recorded — the jobs service accepts the evidence receipt
+#             for a builder whose work produced no delivery. The
+#             acceptance checks the pinned version and current parent
+#             claim and commits both steps with the receipt. The
+#             publication hold stands until the service supports it.
 #
 # WHY `delivered` EXISTS, AND WHY IT IS NOT SPELLED `reported` (backlog
 # a9c6ed5b, 2026-09-19). Until it did, an analyst run could not close
@@ -175,9 +180,9 @@ duration_hours = 2.0
 # it once this step is claimed and the merge door never writes it
 # (review fd7f1030 F1), and a release believes it only on a step that
 # declares it.
-metadata_defaults = { at = "0409a62b-1022-4b1a-8507-a1522171d71b", worker_start_expectation = { schema = 1, minutes = 15 }, records_before_claim = ["launch.model"] }
+metadata_defaults = { at = "0409a62b-1022-4b1a-8507-a1522171d71b", worker_start_expectation = { schema = 1, minutes = 15 }, records_before_claim = ["launch.model"], completion_contract = "agent-run-evidence-acceptance-v1" }
 fields = [
-  { name = "result", field_type = "gated|delivered|handed|refused|died", required = true },
+  { name = "result", field_type = "gated|delivered|handed|refused|died|evidence-only", required = true },
 ]
 # THE BILL: one slot of the run's own model class (allocation item 5 of
 # backlog 35e9babf; design 012822ea Q3; conductor decision
@@ -366,3 +371,15 @@ ready_when = "(steps.building.done AND steps.building.metadata.result = \"died\"
 title_template = "Died — silent past twice the build's duration"
 metadata_defaults = { outcome_kind = "aborted" }
 terminal = { outcome = "died" }
+
+# The accepted receipt binds the exact stored report and the parent
+# claim. A public completion always refuses this terminal, including
+# the marker rule if it sees readiness without the service commit.
+[[workflow.step]]
+title = "evidence-recorded"
+kind = "outcome"
+ready_when = "steps.building.done AND steps.building.metadata.result = \"evidence-only\""
+title_template = "Evidence recorded"
+metadata_defaults = { outcome_kind = "completed", completion_contract = "agent-run-evidence-acceptance-v1" }
+fields = [{ name = "evidence_receipt", field_type = "object", required = true }]
+terminal = { outcome = "evidence-recorded" }

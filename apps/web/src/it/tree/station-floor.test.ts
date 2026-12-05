@@ -1,12 +1,12 @@
 import { describe, expect, test } from 'bun:test';
 import { parseStationFlow, parseStationLoad, type StationFlowEnvelope, type StationLoadRow } from '../marshalling/marshalling';
-import { TREE_ROWS, claimsRead, heldClaim, queueRead, treeRead } from '../../../tests/fixtures/station-tree';
+import { TREE_ROWS, claimsRead, heldClaim, queueSummary, treeRead } from '../../../tests/fixtures/station-tree';
 import type { Remote } from '../../data/remote';
 import { parseTree, type StationTree } from './station-tree';
 import { parsePageClaims } from './station-page';
 import {
-  HEAD_MAX, STILL_BOUND, admitOutbound, declaredRoutes, floorModel, layoutFloor, parseFloorEvent, parseQueue, peerOf, pileOf,
-  pileThickness, queuesToRead, stillOf, type FloorReads, type QueueRead,
+  HEAD_MAX, STILL_DEFAULT, admitOutbound, boundOf, declaredRoutes, floorModel, keepAsked, layoutFloor, parseFloorEvent, parseQueue,
+  peerOf, pileOf, pileThickness, queuePath, queuesToRead, stillOf, type FloorReads, type QueueRead,
 } from './station-floor';
 
 // THE STATION FLOOR (backlog dd0eb058, David's decisions on the prototype
@@ -35,7 +35,7 @@ const flowOf = (rows: ReadonlyArray<readonly [string, number, number]>): Remote<
     data: rows.map(([station, arrived, departed]) => ({ station, kind: 'group', basis: 'step-window-v1', arrived, departed, served: departed, net: arrived - departed, unavailable_reason: null })),
   }),
 });
-const queue = (station: string, members: Parameters<typeof queueRead>[1]): Remote<QueueRead> => ({ kind: 'ready', data: parseQueue(queueRead(station, members)) });
+const queue = (station: string, members: Parameters<typeof queueSummary>[1], head?: number): Remote<QueueRead> => ({ kind: 'ready', data: parseQueue(queueSummary(station, members, head, NOW)) });
 
 const reads = (over: Partial<FloorReads> = {}): FloorReads => ({
   load: loadOf([
@@ -59,27 +59,41 @@ const reads = (over: Partial<FloorReads> = {}): FloorReads => ({
 });
 
 describe('the queue read', () => {
-  test('members in the station’s own order; a packet’s last move is its newest step completion, else its opening', () => {
-    const q = parseQueue({ ...queueRead('gates', [{ id: 'a', title: 'A', openedAt: '2026-11-01T00:00:00Z' }, { id: 'b', title: 'B' }]), steps: { a: [{ completed_at: '2026-11-10T00:00:00Z' }, { completed_at: null }] } });
-    expect(q.members.map((m) => m.id)).toEqual(['a', 'b']);
-    expect(q.members[0]?.movedAt).toBe('2026-11-10T00:00:00Z');
-    expect(q.members[1]?.movedAt).toBe('2026-11-08T05:00:00Z');
-    expect(q.total).toBe(2);
+  test('the listed members in the station’s own order, each with its last move, and every member by age', () => {
+    const q = parseQueue(queueSummary('gates', [
+      { id: 'a', title: 'A', openedAt: ago(9), movedAt: ago(1) }, { id: 'b', title: 'B', openedAt: ago(3) }, { id: 'c', title: 'C', openedAt: ago(0.5) },
+    ], 2, NOW));
+    expect(q.members.map((m) => [m.id, m.movedAt])).toEqual([['a', ago(1)], ['b', ago(3)]]);
+    expect(q.bands.map((b) => b.ids)).toEqual([['c'], ['b'], ['a'], []]);
+    expect(q.movedAt).toBe(ago(0.5));
+    expect(q.total).toBe(3);
   });
 
-  test('a body that is not the envelope is refused, never an empty queue', () => {
+  test('a body that is not the summary is refused, never an empty queue', () => {
     expect(() => parseQueue({ rows: [] })).toThrow('queue read');
+    // The whole queue, which this page read before the summary.
+    expect(() => parseQueue({ station: 'gates', total: 1, data: [{ id: 'a' }] })).toThrow('queue read');
+    const whole = queueSummary('gates', [{ id: 'a', title: 'A' }]);
+    expect(() => parseQueue({ ...whole, rows: [{ title: 'no id' }] })).toThrow('queue read');
+    expect(() => parseQueue({ ...whole, age_bands: whole.age_bands.slice(1) })).toThrow('queue read');
+    expect(() => parseQueue({ ...whole, age_bands: whole.age_bands.map(({ label }) => ({ label })) })).toThrow('queue read');
+  });
+
+  test('the summary is asked for, with enough of the head for every part, never more than the server gives', () => {
+    expect(queuePath('gates', 5)).toBe('/api/stations/gates/queue/summary?head=20');
+    expect(queuePath('a/b', 1)).toBe('/api/stations/a%2Fb/queue/summary?head=4');
+    expect(queuePath('gates', 40)).toBe('/api/stations/gates/queue/summary?head=100');
   });
 });
 
 describe('the pile behind the head', () => {
-  test('four age bands — under a day, 1 to 7, 8 to 30, over 30 — and an age the read lacks said apart', () => {
-    const members = [0.5, 3, 7.5, 10, 30, 31, 45].map((d, i) => ({ id: `p${i}`, title: `p${i}`, priority: null, openedAt: ago(d), movedAt: ago(d) }));
-    const pile = pileOf([...members, { id: 'x', title: 'x', priority: null, openedAt: null, movedAt: null }], NOW);
-    expect(pile?.bands).toEqual([1, 2, 2, 2]);
-    expect(pile?.unaged).toBe(1);
-    expect(pile?.words).toBe('8 behind the head: 2 over 30 days, 2 at 8 to 30 days, 1 of unread age');
-    expect(pileOf([], NOW)).toBeNull();
+  test('every member drawn nowhere, in the bands the read gives', () => {
+    const { bands } = parseQueue(queueSummary('gates', [0.5, 3, 7.5, 10, 30, 31, 45].map((d, i) => ({ id: `p${i}`, title: `p${i}`, openedAt: ago(d) })), 4, NOW));
+    const pile = pileOf(bands, (id) => id === 'p0' || id === 'p3');
+    expect(pile?.bands.map((b) => b.count)).toEqual([0, 2, 1, 2]);
+    expect(pile?.total).toBe(5);
+    expect(pile?.words).toBe('5 behind the head (over 30 days: 2; 8 to 30 days: 1)');
+    expect(pileOf(bands, () => true)).toBeNull();
   });
 
   test('thickness grows with depth and stays bounded', () => {
@@ -92,10 +106,52 @@ describe('the pile behind the head', () => {
 
 describe('stillness', () => {
   test('how long since the record moved, orange past its bound, and unrecorded said so', () => {
-    expect(stillOf(ago(0.0001), NOW, STILL_BOUND.working)).toEqual({ ms: 8640, words: 'just moved', past: false });
-    expect(stillOf(ago(2), NOW, STILL_BOUND.working)).toEqual({ ms: 2 * DAY, words: 'still 2d', past: true });
-    expect(stillOf(ago(2), NOW, STILL_BOUND.waiting).past).toBe(false);
-    expect(stillOf(null, NOW, STILL_BOUND.station)).toEqual({ ms: null, words: 'still: not recorded', past: false });
+    expect(stillOf(ago(0.0001), NOW, STILL_DEFAULT.held)).toEqual({ ms: 8640, words: 'just moved', past: false });
+    expect(stillOf(ago(2), NOW, STILL_DEFAULT.held)).toEqual({ ms: 2 * DAY, words: 'still 2d', past: true });
+    expect(stillOf(ago(2), NOW, STILL_DEFAULT.waiting).past).toBe(false);
+    expect(stillOf(null, NOW, STILL_DEFAULT.quiet)).toEqual({ ms: null, words: 'still: not recorded', past: false });
+  });
+});
+
+describe('a row’s own stillness bound (backlog f54fa212)', () => {
+  const bounded = (bounds: Readonly<Record<string, Readonly<{ waiting_hours?: number; held_hours?: number; quiet_hours?: number }>>>): StationTree =>
+    tree(TREE_ROWS.map((r) => (bounds[r.name] === undefined ? r : { ...r, still_bound: bounds[r.name]! })));
+
+  test('the station’s own, else the nearest up its parents, else the page’s default, said to be one', () => {
+    const t = bounded({ engineering: { held_hours: 4, waiting_hours: 48 }, gates: { waiting_hours: 72 } });
+    expect(boundOf(t, 'gates', 'waiting')).toEqual({ ms: 3 * DAY, from: 'gates' });
+    expect(boundOf(t, 'gates', 'held')).toEqual({ ms: 4 * 3_600_000, from: 'engineering' });
+    expect(boundOf(t, 'gates', 'quiet')).toEqual({ ms: STILL_DEFAULT.quiet, from: null });
+    expect(boundOf(t, 'operations', 'waiting')).toEqual({ ms: STILL_DEFAULT.waiting, from: null });
+  });
+
+  test('a token and a station turn orange past the bound that is theirs, and the legend names each one declared', () => {
+    const plain = floorModel(tree(), 'engineering', reads(), NOW);
+    expect(plain.bounds).toEqual([]);
+    const m = (t: StationTree) => floorModel(t, 'engineering', reads(), NOW);
+    const past = (model: ReturnType<typeof m>, id: string) => model.tokens.find((t) => t.key === id)!.still.past;
+    // j-1 opened 0.2 days ago, j-2 nine; j-held was claimed half a day ago.
+    expect([past(plain, 'j-1'), past(plain, 'j-2'), past(plain, 'j-held')]).toEqual([false, true, false]);
+    const tight = m(bounded({ gates: { waiting_hours: 2, held_hours: 6, quiet_hours: 1 } }));
+    expect([past(tight, 'j-1'), past(tight, 'j-2'), past(tight, 'j-held')]).toEqual([true, true, true]);
+    expect(tight.parts.find((p) => p.name === 'gates')!.still.past).toBe(true);
+    expect(tight.bounds).toEqual(['gates waiting over 2 h', 'gates held over 6 h', 'gates quiet over 1 h']);
+    const loose = m(bounded({ engineering: { waiting_hours: 240 } }));
+    expect(past(loose, 'j-2')).toBe(false);
+    expect(loose.bounds).toContain('gates waiting over 10 d (engineering\'s)');
+  });
+
+  test('a claim is held to its own station’s bound, whichever floor it is drawn on', () => {
+    const t = bounded({ 'forge-ci': { held_hours: 2 } });
+    const held = claimsRead([heldClaim('j-ci', 'forge-ci', { since: ago(0.25) })]);
+    for (const floor of ['engineering', 'forge', 'forge-ci']) {
+      const m = floorModel(t, floor, reads({ claims: { kind: 'ready', data: parsePageClaims(held) } }), NOW);
+      expect(m.tokens.find((k) => k.key === 'j-ci')!.still.past).toBe(true);
+    }
+  });
+
+  test('a bound that is no hours is not a bound', () => {
+    expect(boundOf(bounded({ gates: { waiting_hours: 0 } }), 'gates', 'waiting').from).toBeNull();
   });
 });
 
@@ -200,7 +256,7 @@ describe('the floor', () => {
     const waiting = m.tokens.filter((t) => t.place === 'waiting');
     expect(waiting.map((t) => t.key)).toEqual(['j-1', 'j-2', 'j-3', 'j-4']);
     expect(waiting).toHaveLength(HEAD_MAX);
-    expect(gates.pile?.bands).toEqual([0, 0, 1, 1]);
+    expect(gates.pile?.bands.map((b) => b.count)).toEqual([0, 0, 1, 1]);
     expect(gates.queue).toEqual({ kind: 'ready', total: 7 });
     const held = m.tokens.find((t) => t.key === 'j-held')!;
     expect(held.place).toBe('working');
@@ -223,6 +279,46 @@ describe('the floor', () => {
     const probe = quiet.parts.find((p) => p.name === 'probe-shed')!;
     expect(probe.holding).toBe(false);
     expect(probe.queue).toEqual({ kind: 'empty' });
+  });
+
+  test('a packet held far behind the head keeps its title and leaves the pile; one behind the head is still on the floor', () => {
+    const many = Array.from({ length: 50 }, (_, i) => ({ id: `k-${i}`, title: `K${i}`, openedAt: ago(2), working: i === 40 }));
+    const m = floorModel(tree(), 'engineering', reads({
+      claims: { kind: 'ready', data: parsePageClaims(claimsRead([heldClaim('k-40', 'gates', { since: ago(0.1) })])) },
+      queues: new Map([['gates', queue('gates', many, 4)]]),
+    }), NOW);
+    expect(m.tokens.find((t) => t.key === 'k-40')).toMatchObject({ place: 'working', label: 'K40' });
+    expect(m.tokens.filter((t) => t.place === 'waiting').map((t) => t.key)).toEqual(['k-0', 'k-1', 'k-2', 'k-3']);
+    const gates = m.parts.find((p) => p.name === 'gates')!;
+    expect(gates.pile?.total).toBe(45);
+    expect(gates.queue).toEqual({ kind: 'ready', total: 50 });
+    expect(m.onFloor.size).toBe(50);
+    expect(m.onFloor.get('k-49')).toBe('a packet behind the head');
+    expect(m.ageBands).toEqual(['under a day', '1 to 7 days', '8 to 30 days', 'over 30 days']);
+  });
+
+  test('a part whose last packet left drops its last answer; a part that still holds one keeps its own (backlog 5fce708d)', () => {
+    const t = tree();
+    const rows = (gates: number, dock: number) => loadOf([
+      { station: 'gates', kind: 'group', workflow_kind: 'gate-run', depth: gates, oldest_age_days: 9, also_elsewhere: 0 },
+      { station: 'loading-dock', kind: 'group', workflow_kind: 'ship-a-change', depth: dock, oldest_age_days: 9, also_elsewhere: 0 },
+    ]);
+    const queues = new Map([
+      ['gates', queue('gates', [{ id: 'j-left', title: 'Left', openedAt: ago(9) }])],
+      ['loading-dock', queue('loading-dock', [{ id: 'j-left', title: 'Left', openedAt: ago(9) }, { id: 'j-stays', title: 'Stays', openedAt: ago(9) }])],
+    ]);
+    const none = { claims: { kind: 'ready', data: parsePageClaims(claimsRead([])) } } as const;
+    const drawn = (load: FloorReads['load']) => floorModel(t, 'engineering', reads({ ...none, load, queues: keepAsked(queues, queuesToRead(t, 'engineering', load)) }), NOW);
+    const before = drawn(rows(1, 1));
+    const part = (m: typeof before, n: string) => m.parts.find((p) => p.name === n)!;
+    expect(part(before, 'gates').queue).toEqual({ kind: 'ready', total: 1 });
+    // The gates' packet moved on to the dock: the gates' load is empty, so
+    // they are read no more, and what they last answered is no longer so.
+    const after = drawn(rows(0, 2));
+    expect(part(after, 'gates')).toMatchObject({ queue: { kind: 'empty' }, holding: false });
+    expect(part(after, 'loading-dock').queue).toEqual({ kind: 'ready', total: 2 });
+    const tokens = after.tokens.map((k) => [k.key, k.title]);
+    expect(tokens).toEqual([['j-left', 'Left — waiting at loading-dock, standard'], ['j-stays', 'Stays — waiting at loading-dock, standard']]);
   });
 
   test('a move the stream saw marks the token and its station moving, and resets the station’s stillness', () => {

@@ -180,6 +180,63 @@ async fn late_closed_cars_and_rerail_origins_clear_only_settled_lanes() {
     assert!(lane_branches(&body, "stranded").is_empty(), "{body}");
 }
 
+/// A held run keeps its `hold` for life, so the held read is every run
+/// ever gated on one; a run whose car settled awaits nothing and its
+/// steps, which carry the gate's whole receipt, are not read (backlog
+/// e150d1aa: about 180 MB on every status and map read). One whose car is
+/// open, and one no car carries, are read however old they are.
+#[tokio::test]
+async fn a_held_run_whose_car_settled_costs_no_steps_read() {
+    let (app, jobs) = app_with(vec![], vec![]);
+    for (n, branch, status) in [
+        (0xa100, "feat/landed", JobStatus::Closed),
+        (0xa101, "feat/reworked", JobStatus::Open),
+    ] {
+        let car = job(
+            "ship-a-change",
+            &Uuid::from_u128(n).to_string(),
+            "A car",
+            status,
+            json!({"branch":branch}),
+        );
+        jobs.create_job_at(&car, t(NOW), &[]).await.unwrap();
+    }
+    history_gate(&jobs, 0, "feat/landed", "green", true).await;
+    history_gate(&jobs, 1, "feat/reworked", "failed", true).await;
+    history_gate(&jobs, 2, "feat/kept", "green", true).await;
+    // Push all three past the recency window, which reads whatever it holds.
+    for n in 0..boss_jobs::yard::GATE_RUN_WINDOW {
+        let mut newer = job(
+            "gate-run",
+            &Uuid::from_u128(0xe000 + u128::from(n.unsigned_abs())).to_string(),
+            "A newer gate",
+            JobStatus::Closed,
+            json!({"branch":"main", "main_gate": true}),
+        );
+        newer.opened_on = NaiveDate::from_ymd_opt(2026, 9, 4).unwrap();
+        jobs.create_job_at(&newer, t(NOW), &[]).await.unwrap();
+    }
+    let (status, body) = get(&app, "operator").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(lane_branches(&body, "held"), vec!["feat/kept"], "{body}");
+    assert_eq!(
+        lane_branches(&body, "garage"),
+        vec!["feat/reworked"],
+        "{body}"
+    );
+    let reads = |n: u128| {
+        jobs.steps_reads(&boss_core::job::JobId::from_uuid(Uuid::from_u128(
+            0xc000 + n,
+        )))
+    };
+    assert_eq!(reads(0), 0, "its car landed: nothing awaits this run");
+    assert!(
+        reads(1) > 0,
+        "its car is open: the garage needs its verdict"
+    );
+    assert!(reads(2) > 0, "no car carries it: the held lane needs it");
+}
+
 #[tokio::test]
 async fn every_car_page_keeps_the_callers_scope_and_invisible_cars_spend_no_green() {
     let (app, jobs) = app_with(vec![depth_rule()], vec![]);
@@ -413,6 +470,7 @@ fn policy_row() -> StoredPolicy {
             gate_queue_owner: boss_jobs::delivery::legacy_gate_queue_owner(),
             car_gate_age_bound_mins: boss_jobs::delivery::DEFAULT_CAR_GATE_AGE_BOUND_MINS,
             held_review_bound: boss_jobs::delivery::DEFAULT_HELD_REVIEW_BOUND,
+            gate_queue_floor: boss_jobs::delivery::DEFAULT_GATE_QUEUE_FLOOR,
             channels: serde_json::Value::Null,
         },
         status: "active".into(),
@@ -1399,12 +1457,52 @@ async fn a_recent_board_firing_reads_as_a_cooldown_hold_with_the_minutes_left() 
     assert_eq!(b["dock_depth"], 2);
     assert_eq!(b["threshold_met"], true);
     assert_eq!(b["held_because"], "cooldown — 87 min left");
+    // A finished board is no board in progress, and says nothing new on
+    // the wire: the key is absent, as it is to every older reader.
+    assert!(b.get("board_in_progress").is_none(), "{b}");
     assert_eq!(b["cooldown_remaining_minutes"], 87);
     assert_eq!(b["last_board_at"], "2026-09-03T11:27:00Z");
     assert_eq!(
         b["next_board"],
         "boards on the next tick once the cooldown clears (87 min)"
     );
+}
+
+/// Backlog 5b392fd4: the board records its firing before it opens the
+/// train packet, so for the ~70 s of assembly and consist check the
+/// block read as a board that produced no train and spent its cooldown.
+/// A firing with no outcome yet, and no train on the track, is served as
+/// the board in progress — and its cooldown minutes stand, unchanged.
+#[tokio::test]
+async fn a_board_firing_with_no_outcome_yet_reads_as_boarding_in_progress() {
+    let mut d = depth_rule();
+    d.min_dock_depth = Some(2);
+    let cadence = InMemoryCadence::new(vec![d]);
+    fire(
+        &cadence,
+        "train-board-on-dock-depth",
+        "board",
+        "2026-09-03T11:59:10Z",
+        None,
+    )
+    .await;
+    let (app, jobs) = app_with_cadence(cadence, vec![policy_row()]);
+    seed_dock_only(&jobs).await;
+    let (status, body) = get(&app, "operator").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let b = &body["boarding"];
+    assert_eq!(
+        b["held_because"], "boarding in progress since 11:59Z (no outcome recorded yet)",
+        "{b}"
+    );
+    assert_eq!(
+        b["next_board"], "when the board in progress records its outcome",
+        "{b}"
+    );
+    assert_eq!(b["board_in_progress"], true, "{b}");
+    assert_eq!(b["cooldown_remaining_minutes"], 120, "{b}");
+    assert_eq!(b["last_board_at"], "2026-09-03T11:59:10Z", "{b}");
 }
 
 /// 43fb424f, measured 2026-09-14 off the live yard: train 33eaad45
@@ -1620,6 +1718,10 @@ async fn the_dock_recent_stranded_and_policy_all_read_from_the_record() {
     // `held_cars`, at the key `crate::owed_review::pile` reads it by
     // (boss-cli; backlog 544984e5).
     assert_eq!(body["policy"]["held_review_bound"], 10);
+    // The gates' queue floor, served as policy and against the line
+    // (backlog 9dbac3e7).
+    assert_eq!(body["policy"]["gate_queue_floor"], 3);
+    assert_eq!(body["gates"]["floor"]["floor"], 3);
 
     // The server clock rides along so the client dates elapsed times
     // against it, not its own wallclock.

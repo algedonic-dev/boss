@@ -66,6 +66,7 @@ fn the_bundle_is_one_file_per_station() {
     assert_eq!(
         names,
         [
+            "admission",
             "algedonic",
             "build",
             "converge",
@@ -107,7 +108,8 @@ fn the_bundle_is_one_file_per_station() {
          person's own station (design 01fa5bdf, backlog 5cb56bb3), `drafting`, \
          the backlog's draft-design queue under design (2026-11-27, backlog \
          c4ab4e11), `folding`, the designs waiting for their fold (2026-11-28, \
-         backlog 84d94505), and no other"
+         backlog 84d94505), Engineering's `admission` (design 187ab077, \
+         item 00fa31bf), and no other"
     );
 }
 
@@ -453,6 +455,29 @@ fn marks_on_a_station_that_holds_stations_are_refused() {
         Vec::<String>::new(),
         "a retired station stands nowhere"
     );
+}
+
+/// A row file says its stillness bound as the wire does (backlog
+/// f54fa212), and a key no floor reads is refused, not dropped.
+#[test]
+fn a_row_file_declares_its_still_bound() {
+    let with = |bound: &str| {
+        boss_jobs::seed_loader::parse_stations(
+            &format!(
+                "[[station]]\nname = \"press\"\nversion = 1\nstatus = \"active\"\n\
+                 title = \"Press\"\nkind = \"group\"\nid = \"press-id\"\nmode = \"standing\"\n\
+                 predicate = {{ tags_any = [\"station:press\"] }}\nstill_bound = {bound}\n"
+            ),
+            "fixture",
+        )
+    };
+    let rows = with("{ waiting_hours = 72, held_hours = 8 }").expect("a declared bound parses");
+    assert_eq!(
+        serde_json::to_value(&rows[0]).unwrap()["still_bound"],
+        serde_json::json!({"waiting_hours": 72, "held_hours": 8})
+    );
+    assert!(with("{ waiting_days = 3 }").is_err());
+    assert!(with("{ waiting_hours = 0 }").is_err());
 }
 
 /// The limit is data: another number is another number in the row, and the

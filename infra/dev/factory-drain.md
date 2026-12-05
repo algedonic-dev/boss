@@ -28,9 +28,17 @@ packets, read and written through the jobs API.
    `boss job file --kind work-session --title 'Session: <your agent id> on <host>' --metadata <body.json>`,
    the body holding `actor` (your agent id), `host` and `started_at`.
    The loop and the conductor both find you by it.
-3. Read MY WORK in the `boss orient` output. Finish what you already hold
-   (active steps, your open agent-runs) before you claim anything new.
-   For each open agent-run of yours, first read `dev-build receipt --run
+3. Read MY WORK in the `boss orient` output. Finish active steps you can
+   advance and the runs listed in the supervisor's **Held runs to finish**
+   at turn start before you claim anything new. The supervisor reads the
+   same building steps as the station pull. A handed-off run and its
+   source step can stay open while the gate owns the verdict. Record
+   that dependency and continue with ready work. If the judgment is
+   missing, unknown or stale, read
+   current own-run records and confirm which building steps are still
+   open before taking another claim. Gate-feed limits and worker capacity
+   apply independently of this judgment. For each held run, first read
+   `dev-build receipt --run
    <run>`, because a turn the loop's timeout or a pod roll ended still
    took its commands with it (design 40517105, backlog 8a8264f4): an
    `observed` exec's exit is used, an `active` one is waited on, and a

@@ -9,6 +9,7 @@ pub(super) fn selected_kinds() -> Vec<&'static str> {
         .chain([
             crate::events::JOB_CREATED,
             crate::events::JOB_UPDATED,
+            crate::events::JOB_CLOSED_OVER_BOUND,
             crate::events::STEP_CREATED,
             crate::events::STEP_UPDATED,
             crate::events::STATION_CLAIMED,

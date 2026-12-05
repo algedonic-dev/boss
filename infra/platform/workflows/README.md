@@ -212,7 +212,10 @@ c0ae096f, backlog baac0b65): a robot's work at `build`, a car's
 engineering's `review` stage, a boarding train at `loading-dock`, a
 train's PR and merge on the `forge` and its CI at `forge-ci`, a landed
 car's two debts at `probe-shed` and `landed-review`, a design's
-questions at `design-review` and its fold at `design`. A step that
+questions at `design-review` and its fold at `design`. Sweep 3 puts a
+protocol's experiment and its weekly retro at `design` as well, robot
+steps included, because that stage is where protocols are worked on;
+`build` holds the robot work that ships a car. A step that
 waits on another packet hands off to it: a car's `gate` and a run's
 `verdict` are `fulfilled_by = "gate-run"`. An `at` never names a
 station whose own predicate refuses the packets standing at that step:

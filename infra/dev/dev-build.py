@@ -2391,13 +2391,18 @@ def save_record(path, record):
         temporary.unlink(missing_ok=True)
 
 
-def load_record(path):
+def load_record(path, *, limit=None):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError("controller record ownership or mode is unsafe")
-        return json.load(stream)
+        if limit is None:
+            return json.load(stream)
+        raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError("controller record exceeds read bound")
+        return json.loads(raw)
 
 
 def store_entries(root, pattern):
@@ -2448,13 +2453,52 @@ def observation_publication_order(session):
         return None
 
 
+OBSERVATION_SHARDS = "observations"
+
+
+def observation_shard(root, session):
+    """The private directory holding one session's observation receipts.
+
+    Backlog ca0349c1: observe() wrote three receipts per call into the flat
+    store and nothing retires them. Measured 2026-12-04 00:12Z: 333,401
+    entries, 202,617 of them observations, which were 15,882 of the ~28,000
+    entries written that day, and every controller scan of the store pays
+    for each one. A session is the unit a run owns (its binding), so its
+    shard is also the unit a reviewed retirement can later release whole.
+    Receipts already in the flat store stay exactly where they are; the
+    artifact inventory reads both places (dev-artifact-inventory.py).
+
+    Held to run_verb's rule for the store itself: a directory, this uid's,
+    open to nobody else. A symlink is never followed.
+    """
+    if not isinstance(session, str) or not re.fullmatch(r"dev-build-[0-9a-f]{16}", session):
+        raise ValueError("observation shard needs a controller session name, not %r" % (session,))
+    path = root
+    for part in (OBSERVATION_SHARDS, session):
+        path = path / part
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            pass
+        info = os.lstat(path)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("observation shard %s is not a private controller directory" % path)
+    return path
+
+
 def observe(session, root=Path("/work/home/.config/boss/workers"), transport=kube, sleep=None):
+    # Judged before the first read, so an unsafe shard refuses with no
+    # cluster read left unrecorded.
+    shard = observation_shard(root, session.job)
+
     def record(receipt):
         # Serialize clock sampling and publication. The position is the
         # controller's publish order, never filename or mtime order. Still
         # keep the whole native read when the ordering clock is unavailable.
+        # The lock stays in the flat store, where a controller generation
+        # that predates the shard takes the same one (ca0349c1).
         with controller_lock(root / (session.job + ".observation.lock")):
-            path = root / (session.job + ".observation-" + uuid.uuid4().hex + ".json")
+            path = shard / (session.job + ".observation-" + uuid.uuid4().hex + ".json")
             save_record(path, {**receipt, "publication_order": observation_publication_order(session)})
 
     def read(argv):
@@ -2552,6 +2596,96 @@ def failure_cause_class(failure):
     """
     recorded = failure.get("cause_class")
     return launch_cause_class(failure.get("cause")) if recorded is None else recorded
+
+
+def capacity_witness(failure, session):
+    """A failed placement attributed to this exact unassigned Pod."""
+    pod = failure.get("pod_observation") or {}
+    job_uid, pod_uid = failure.get("job_uid"), pod.get("uid")
+    name, node = pod.get("name"), pod.get("required_node")
+    if (not isinstance(job_uid, str) or not canonical_run(job_uid)
+            or not isinstance(pod_uid, str) or not canonical_run(pod_uid) or pod_uid == job_uid
+            or pod.get("namespace") != "boss-dev"
+            or not isinstance(name, str) or not re.fullmatch(session + r"-[a-z0-9]{1,63}", name)
+            or not isinstance(node, str) or not NODE_NAME.fullmatch(node)
+            or "assigned_node" not in pod or pod["assigned_node"] is not None):
+        raise ValueError("capacity failure lacks an attributable unassigned Pod read")
+    raw_times = [pod[key] for key in ("read_started_at", "read_finished_at")]
+    if any(not isinstance(value, str) or len(value) > 35 for value in raw_times):
+        raise ValueError("capacity failure has an invalid Pod read window")
+    try:
+        started, finished = map(datetime.datetime.fromisoformat, raw_times)
+    except ValueError:
+        raise ValueError("capacity failure has an invalid Pod read window") from None
+    if started.utcoffset() is None or finished.utcoffset() is None or started > finished:
+        raise ValueError("capacity failure has an invalid Pod read window")
+
+    # Launch also accepts a scheduler Event when the Pod condition is
+    # absent. Events can outlive their Pod, so require the exact target
+    # before passing that historical observation to another reader.
+    conditions = (failure.get("pod_status") or {}).get("conditions", [])
+    scheduled = [c for c in conditions if c.get("type") == "PodScheduled"]
+    cause = failure["cause"]
+    if launch_cause_class(cause) != "capacity":
+        raise ValueError("capacity failure lacks a recorded scheduler cause")
+    if len(scheduled) == 1:
+        condition, = scheduled
+        qualified = (condition.get("status") == "False" and condition.get("reason") == "Unschedulable"
+                     and "PodScheduled Unschedulable: " + condition["message"] == cause)
+    elif not scheduled:
+        target = {"kind": "Pod", "namespace": "boss-dev", "name": name, "uid": pod_uid}
+        qualified = any(event.get("type") == "Warning" and event.get("reason") == "FailedScheduling"
+                        and declared_matches(event.get("involvedObject"), target)
+                        and "FailedScheduling: " + event["message"] == cause
+                        for event in failure.get("events", []))
+    else:
+        qualified = False
+    if not qualified:
+        raise ValueError("capacity failure lacks a matching scheduler witness")
+    return {key: pod[key] for key in (
+        "namespace", "name", "uid", "read_started_at", "read_finished_at", "assigned_node", "required_node")}
+
+
+def placement_failures(root, run):
+    """Read retained launch outcomes, including attempts superseded by readmission.
+
+    This bounded history can omit a concurrent readmission. It supplies
+    evidence about past attempts and cannot clear a placement alarm.
+    """
+    record_limit = 1024 * 1024
+    chain = run_worker_chain(root, run, limit=record_limit)
+    if not chain:
+        raise ValueError("no retained worker chain for run " + run)
+    attempts, seen = [], set()
+    for index, claim in enumerate(chain):
+        session, head = claim.get("session"), claim.get("source_head")
+        if (claim.get("run") != run or not isinstance(session, str)
+                or not re.fullmatch(r"dev-build-[0-9a-f]{16}", session) or session in seen
+                or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)):
+            raise ValueError("invalid retained run worker attempt")
+        seen.add(session)
+        row = {"session": session, "state": "unknown"}
+        attempts.append(row)
+        try:
+            failure = load_record(root / (session + ".failure.json"), limit=record_limit)
+            if failure.get("name") != session or failure.get("head") != head:
+                raise ValueError("retained launch failure names another worker or head")
+            if failure_cause_class(failure) != "capacity":
+                if "cause_class" not in failure or failure["cause_class"] is not None:
+                    raise ValueError("retained launch failure has no recorded classification")
+                # The chain already verifies which session each link replaces.
+                if index + 1 < len(chain) and chain[index + 1].get("cause_class") == "capacity":
+                    row["why"] = "retained launch failure conflicts with capacity readmission"
+                    continue
+                row["state"] = "other"
+                continue
+            pod = capacity_witness(failure, session)
+            row.update(state="capacity", head=head, job_uid=failure["job_uid"], pod=pod)
+        except FileNotFoundError:
+            row["why"] = "no retained launch failure"
+        except (AttributeError, KeyError, OSError, TypeError, ValueError):
+            row["why"] = "retained launch failure is unreadable"
+    return {"schema": 1, "run": run, "attempts": attempts}
 
 
 def retained_pod_observation(pod, job_metadata, requested_spec, node, read_window):
@@ -3410,7 +3544,7 @@ def is_run_claim(path):
     return RUN_CLAIM.fullmatch(path.name) is not None
 
 
-def run_worker_chain(root, run):
+def run_worker_chain(root, run, *, limit=None):
     """The run's pending claims, oldest first: its intent, then each re-admission.
 
     Each re-admission names the session it replaces, so the chain is read,
@@ -3419,12 +3553,12 @@ def run_worker_chain(root, run):
     intent_path = run_worker_path(root, run, "intent.json")
     if not intent_path.exists():
         return []
-    chain = [load_record(intent_path)]
+    chain = [load_record(intent_path, limit=limit)]
     for n in range(1, RUN_WORKER_READMISSIONS + 1):
         path = run_worker_path(root, run, "readmit-%d.json" % n)
         if not path.exists():
             break
-        record = load_record(path)
+        record = load_record(path, limit=limit)
         if (record.get("run") != run or record.get("replaces") != chain[-1].get("session")
                 or record.get("local_root") != chain[0].get("local_root")):
             raise ValueError("run worker re-admission %d does not follow its chain" % n)
@@ -3839,10 +3973,14 @@ def arguments():
                                              "lost or unjudged, newest first, as JSON (design 141be047 D4)")
     receipt.add_argument("--run", required=True)
     receipt.add_argument("--head", help="only receipts for commands run on this head")
-    receipt.add_argument("--archive", type=Path,
+    output_kind = receipt.add_mutually_exclusive_group()
+    output_kind.add_argument("--archive", type=Path,
                          help="write the whole run's exact started and terminal records and decoded streams to "
                               "this new file (receipt-archive.py); exit 3 when it names anything UNKNOWN, "
                               "4 when a step after the link failed or the path's identity could not be read")
+    output_kind.add_argument("--placement-failures", action="store_true",
+                             help="read bounded historical launch failures as JSON; refuses a missing worker chain "
+                                  "and cannot clear a placement alarm")
     receipt.add_argument("argv", nargs=argparse.REMAINDER, help="-- then a prefix of the command as typed")
     return parser
 
@@ -3942,6 +4080,11 @@ def run_verb(args, root):
         return 0
     if args.verb == "receipt" and args.archive is not None:
         return archive_receipts(args, root)
+    if args.verb == "receipt" and args.placement_failures:
+        if args.head is not None or [a for a in args.argv if a != "--"]:
+            raise ValueError("--placement-failures reads all placement attempts for the run")
+        print(json.dumps(placement_failures(root, args.run)))
+        return 0
     if args.verb == "receipt":
         prefix = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
         print(json.dumps({"run": args.run, "head": args.head, "argv_prefix": prefix,

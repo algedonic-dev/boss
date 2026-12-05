@@ -4,11 +4,9 @@
 //! The IT department map's top board shows what outranks regular order,
 //! what needs the viewer, and what happens next. The first and third are
 //! fields on `GET /api/yard/regions` (`outranks`, `next_up`), computed
-//! once on the server; the second is `GET /api/jobs/assignments?for=me`,
-//! the viewer's queue with the agents registry's aliases and the roles
-//! they hold expanded on the server (Q2). This verb prints the SAME
-//! payloads, so the terminal and the page cannot disagree about what is
-//! urgent, whose it is, or when the next train boards. One thing the
+//! once on the server; in orient, NEEDS YOU uses the strict personal
+//! assignments read, including registry-attested aliases. The broader
+//! role read is printed separately (9b381927). One thing the
 //! terminal adds: a claim an open car carries prints as that car, in MY
 //! WORK's words, off the cars orient already reads (backlog e7f3ed8c).
 //!
@@ -91,6 +89,15 @@ fn run_state_words(run: &Value) -> (bool, String) {
     let ago = |m: Option<i64>| m.map_or_else(|| "?".to_string(), span);
     match s(run, "state") {
         "building" => (false, format!("run {}", id8(s(run, "run")))),
+        // Handed to its gate, the verdict still open (backlog 8edfe21c):
+        // the gate holds it, the builder is free for other work.
+        "awaiting-verdict" => (
+            false,
+            format!(
+                "run {} handed to its gate, awaiting the verdict: not a held build",
+                id8(s(run, "run"))
+            ),
+        ),
         // Briefed, inside the start bound its protocol declares (backlog
         // 57326714): not stalled yet.
         "starting" => (
@@ -405,7 +412,7 @@ pub(crate) fn outranks_lines(map: &Value, carried: &Carried) -> Vec<String> {
     out
 }
 
-/// NEEDS YOU — the viewer's queue from `assignments?for=me`: the count,
+/// NEEDS YOU — the viewer's personal queue: the count,
 /// whom it was read for, and the first few rows, urgent first then
 /// oldest. MY WORK, further down, lists every row.
 pub(crate) fn needs_you_lines(read: &Result<Value, String>, carried: &Carried) -> Vec<String> {
@@ -517,8 +524,7 @@ pub(crate) fn for_ids(body: &Value) -> Vec<String> {
 }
 
 /// The roles a `for=me` answer was read for — the audience a step's
-/// `authority_role` is spelled in, which `dispatch --next` and MY WORK
-/// filter on (design 6e42c6de car 1).
+/// `authority_role` is spelled in for the role-inclusive queue.
 pub(crate) fn for_roles(body: &Value) -> Vec<String> {
     for_list(body, "/for/roles")
 }
@@ -610,6 +616,140 @@ where
     Fut: std::future::Future<Output = anyhow::Result<Option<Value>>>,
 {
     read_queue(get, own_path(), Some(HELD_OWN)).await
+}
+
+/// The display needs a qualified snapshot even when the queue fits on
+/// one page. Reuse the bounded paging reader without changing the
+/// compatibility rules of dispatch's admission read.
+pub(crate) async fn read_display_queue<F, Fut>(
+    get: F,
+    caller: &str,
+    own: bool,
+) -> Result<Value, String>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Option<Value>>>,
+{
+    let (path, held) = if own {
+        (own_path(), Some(HELD_OWN))
+    } else {
+        (for_me_path(), None)
+    };
+    let get = &get;
+    read_queue(
+        |path| async move {
+            let (path, offset) = match path.rsplit_once("&offset=") {
+                Some((_, offset)) => (path.clone(), offset.parse::<u64>()?),
+                None => (format!("{path}&offset=0"), 0),
+            };
+            let body = get(path.clone())
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("GET {path} answered nothing"))?;
+            validate_display_page(&body, caller, own, offset)
+                .ok_or_else(|| anyhow::anyhow!("GET {path} returned an invalid assignment page"))?;
+            Ok(Some(body))
+        },
+        path,
+        held,
+    )
+    .await
+}
+
+fn distinct_strings(values: &[String]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    values
+        .iter()
+        .all(|v| !v.trim().is_empty() && seen.insert(v))
+}
+
+fn validate_display_page(body: &Value, caller: &str, own: bool, offset: u64) -> Option<()> {
+    let viewer = body.get("for")?;
+    let who: boss_jobs::me::Me = serde_json::from_value(viewer.clone()).ok()?;
+    let held = viewer.get("held").filter(|value| !value.is_null());
+    let own_scope = held.and_then(Value::as_str) == Some(HELD_OWN) && who.roles.is_empty();
+    // The caller is a MEMBER of the attested ids, not their first: the
+    // login door rewrites a mapped alias to the registered agent's id
+    // before resolve_me, so `ids[0]` is the canonical id and the alias
+    // BOSS_ACTOR named follows it (review accec8a8: every personal and
+    // shared section read "unread" as claude@algedonic.dev). Membership
+    // still refuses an answer read for another viewer.
+    if !who.ids.iter().any(|id| id == caller)
+        || !distinct_strings(&who.ids)
+        || !distinct_strings(&who.roles)
+        || (own && !own_scope)
+        || (!own && held.is_some())
+    {
+        return None;
+    }
+
+    let data = body.get("data")?.as_array()?;
+    let total = body.get("total")?.as_u64()?;
+    let end = offset.checked_add(data.len() as u64)?;
+    let more = end < total;
+    let snapshot = body.get("snapshot")?.as_str()?;
+    if body.get("offset")?.as_u64()? != offset
+        || body.get("limit")?.as_u64()? != FOR_ME_LIMIT as u64
+        || body.get("has_more")?.as_bool()? != more
+        || body.get("truncated")?.as_bool()? != (more || offset > 0)
+        || snapshot.len() != 64
+        || !snapshot.bytes().all(|b| b.is_ascii_hexdigit())
+        || data.len() as u64 != total.checked_sub(offset)?.min(FOR_ME_LIMIT as u64)
+    {
+        return None;
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    for row in data {
+        let job = row.get("job_id")?.as_str()?;
+        let id = row.pointer("/step/id")?.as_str()?;
+        let status = row.pointer("/step/status")?.as_str()?;
+        let assignee = row
+            .pointer("/step/assignee_id")
+            .filter(|value| !value.is_null());
+        if job.is_empty()
+            || !job.is_ascii()
+            || id.is_empty()
+            || !seen.insert(id)
+            || row.pointer("/step/job_id")?.as_str()? != job
+            || !matches!(status, "ready" | "active")
+            || assignee.is_some_and(|value| value.as_str().is_none_or(str::is_empty))
+        {
+            return None;
+        }
+        if personal_assignment(row, &who.ids) {
+            continue;
+        }
+        // The broad reader preserves role visibility into a peer's
+        // active work. A ready step already nominated to a peer has
+        // never been part of that role queue.
+        if own
+            || (assignee.is_some() && status != "active")
+            || !row["step"]["metadata"][boss_jobs::audience::AUTHORITY_ROLE_KEY]
+                .as_str()
+                .is_some_and(|role| who.roles.iter().any(|held| held == role))
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// The server also routes a ready proof to the owner of the act it
+/// waits on, preserving the proof step's original assignee.
+pub(crate) fn personal_assignment(row: &Value, ids: &[String]) -> bool {
+    row.pointer("/step/assignee_id")
+        .and_then(Value::as_str)
+        .is_some_and(|holder| ids.iter().any(|id| id == holder))
+        || (row["workflow"] == "ship-a-change"
+            && row["step"]["status"] == "ready"
+            && row["step"]["spec_slug"] == "proven"
+            && row[boss_jobs::owned_wait_queue::ROW_KEY]["car"] == row["job_id"]
+            && row[boss_jobs::owned_wait_queue::ROW_KEY]["owner"]
+                .as_str()
+                .is_some_and(|owner| ids.iter().any(|id| id == owner))
+            && row[boss_jobs::owned_wait_queue::ROW_KEY]["on"]
+                .as_str()
+                .is_some_and(|act| !act.trim().is_empty()))
 }
 
 /// One `for=me` queue at `path`, whole — complete caller assignments,
@@ -1077,6 +1217,31 @@ mod tests {
         assert_eq!(
             words(json!({"state": "building", "run": "086d9793-92d8-402f"})),
             "run 086d9793"
+        );
+    }
+
+    /// A RUN HANDED TO ITS GATE IS NOT A HELD BUILD (backlog 8edfe21c):
+    /// the server reads `awaiting-verdict` for a run whose `building`
+    /// ended `handed` with its verdict still open, and MY WORK, NEEDS
+    /// YOU and OUTRANKS say the gate holds it, never `run <id>` — the
+    /// words of a run at work, which a seat read as a build it had to
+    /// finish before starting another (codex-factory turns 623-631).
+    #[test]
+    fn a_run_awaiting_its_gate_verdict_says_it_is_not_a_held_build() {
+        assert_eq!(
+            run_reading(&json!({"state": "awaiting-verdict", "run": "6f3f4525-a1b2-c3d4"})),
+            (
+                false,
+                "run 6f3f4525 handed to its gate, awaiting the verdict: not a held build"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            run_reading(
+                &json!({"state": "awaiting-verdict", "run": "6f3f4525-a1b2", "selected_by": "next"})
+            )
+            .1,
+            "run 6f3f4525 handed to its gate, awaiting the verdict: not a held build, selected_by next"
         );
     }
 

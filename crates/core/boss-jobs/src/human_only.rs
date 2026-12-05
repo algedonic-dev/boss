@@ -447,11 +447,215 @@ pub fn change_refusal_body(step_id: &str, step_title: &str, stored: &Value) -> V
     })
 }
 
+// ── A STEP ASKED OF A PERSON AT RUNTIME (backlog bf04cfca) ─────────────
+//
+// `human_only` is the PROTOCOL reserving a step for a person. `boss step
+// ask-human` (car 05890e69) is the runtime twin: an agent puts a READY
+// step in a person's queue with the ask they read — `human_presentation`
+// and the `nomination_requested` record, then the assignee. Its header
+// named what it left open: the server did not refuse an agent completing
+// a step a person was asked for, so an agent could ask David and then
+// answer for him. "An agent may ask but never answer: completion stays
+// the person's door."
+//
+// WHAT A RUNTIME ASK CAN AND CANNOT CARRY. A runtime write cannot raise a
+// step to passkey presence (the declaration is frozen on the step,
+// adac8fa4), so the asked step is judged by the roster check alone — the
+// half of the human-only rule that refuses an agent signing as itself.
+// The passkey that refuses an agent asserting a person's id stays the
+// protocol's: a step that needs THAT proof declares `human_only` on its
+// row.
+//
+// THE ASK STANDS WHILE THE PERSON HOLDS IT, started or not. The person
+// hands it back, their own act, signed as themselves, by one of two
+// bodies, because the step has two open states they can hold it in.
+// READY (not started): clear the holder, a step PUT of `{"assignee_id":
+// null}`, which the step page's Assignee picker (GenericSurface, through
+// holder.ts `assigneeChange`) sends when set to unassigned and saved.
+// ACTIVE (the person pressed Start, their own claim): that bare clear is
+// the active-holder rule's 409 and the page disables the picker, so the
+// hand-back is the page's Release, `{"status": "ready", "assignee_id":
+// null}` (holder.ts `RELEASE`; review 7a3b22b4, B2). Not `boss step
+// unname`: that verb refuses any holder outside the agents registry, so
+// it refuses the person (review 55dafbd1, B1). The step is then its
+// station's again, the record of the ask kept. So the guard
+// reads the holder as well as the record, and the roads that would end
+// the ask without the person — moving the holder, deleting the ask —
+// are refused to a non-person like the completion itself.
+
+/// The key the person's queue reads an ask from (`human_presentation`
+/// on the row, or written at runtime by `boss step ask-human`).
+pub const PRESENTATION_KEY: &str = "human_presentation";
+
+/// The record `boss step nominate` and `boss step ask-human` write beside
+/// the assignee: who was asked for, why, by whom, when.
+pub const NOMINATION_KEY: &str = "nomination_requested";
+
+/// The person an OPEN step stands asked of, when it stands asked of one:
+/// it carries an ask (`human_presentation`), its nomination record names
+/// a person-shaped id, and that id holds the step. `None` for a terminal
+/// step, a step nominated to an agent (an agent's own step is its own to
+/// finish), a nomination with no ask (a routing, not a request for the
+/// person's act), and a step its person has handed back.
+pub fn asked_person(step: &boss_core::job::Step) -> Option<&str> {
+    use boss_core::job::StepStatus;
+    if matches!(step.status, StepStatus::Completed | StepStatus::Skipped) {
+        return None;
+    }
+    if step
+        .metadata
+        .get(PRESENTATION_KEY)
+        .is_none_or(Value::is_null)
+    {
+        return None;
+    }
+    let asked = step
+        .metadata
+        .get(NOMINATION_KEY)
+        .and_then(|record| record.get("assignee_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && !is_automation_shaped(id))?;
+    (step.assignee_id.as_deref().map(str::trim) == Some(asked)).then_some(asked)
+}
+
+/// Is this open step's record a PERSON's — declared `human_only` by its
+/// protocol, or asked of a person at runtime? The question the record
+/// guards on both metadata doors ask before a non-person writes.
+pub fn reserved_for_a_person(step: &boss_core::job::Step) -> bool {
+    declared(&step.metadata) || asked_person(step).is_some()
+}
+
+/// The sentence a refusal on an asked step carries as its `rule`.
+pub const ASKED_RULE: &str = "a step asked of a person (human_presentation, and a \
+                              nomination_requested naming the person who holds it) is the \
+                              person's to answer: while the ask stands only a person may \
+                              complete or skip it, move it out of their queue, or write their \
+                              record on it. An agent may ask, and may add context — \
+                              context_md, sign_off_context, or a field the step declares \
+                              filled_by = \"filer\"";
+
+/// The refusal for a non-person's write to a step asked of a person:
+/// names the step, the person, the actor, which test it failed, what the
+/// write tried, and the rule. `refused` is the keys or step fields the
+/// write would have changed.
+pub fn asked_refusal_body(
+    step: &boss_core::job::Step,
+    asked: &str,
+    door: &str,
+    actor_id: &str,
+    why: &NotAPerson,
+    refused: &[String],
+) -> Value {
+    serde_json::json!({
+        "error": "a step asked of a person refuses a non-human actor answering for them",
+        "step_id": step.id.to_string(),
+        "step_title": step.title,
+        "asked_person": asked,
+        "door": door,
+        "actor_id": actor_id,
+        "why": why.to_string(),
+        "refused": refused,
+        "context_keys": CONTEXT_KEYS,
+        "rule": ASKED_RULE,
+        "hint": format!(
+            "{asked} answers this step, signed in as themselves, or hands it back, signed in \
+             as themselves. Not yet started (ready): clear its holder, a step PUT of \
+             {{\"assignee_id\": null}}, which the step page's Assignee picker sends when set \
+             to unassigned and saved. Started (active): release it, a step PUT of \
+             {{\"status\": \"ready\", \"assignee_id\": null}}, which the step page's Release \
+             sends; a bare clear is refused while it is active. Either way it is then its \
+             station's again. Write what they need to decide as context_md on the step"
+        ),
+    })
+}
+
+/// The record guard's refusal, in the words of the reservation the step
+/// carries: the protocol's `human_only`, or a runtime ask.
+pub fn reserved_write_refusal_body(
+    step: &boss_core::job::Step,
+    door: &str,
+    actor_id: &str,
+    why: &NotAPerson,
+    refused_keys: &[String],
+) -> Value {
+    match asked_person(step) {
+        Some(asked) if !declared(&step.metadata) => {
+            asked_refusal_body(step, asked, door, actor_id, why, refused_keys)
+        }
+        _ => write_refusal_body(
+            &step.id.to_string(),
+            &step.title,
+            door,
+            actor_id,
+            why,
+            refused_keys,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use async_trait::async_trait;
     use serde_json::json;
+
+    fn step_asked(assignee: Option<&str>, metadata: Value) -> boss_core::job::Step {
+        let mut step = boss_core::job::Step::new(boss_core::job::JobId::new(), "task", "decide", 0);
+        step.status = boss_core::job::StepStatus::Ready;
+        step.assignee_id = assignee.map(str::to_string);
+        step.metadata = metadata;
+        step
+    }
+
+    /// The facts the ask stands on, each one's absence ending it.
+    #[test]
+    fn an_ask_stands_on_its_ask_its_record_and_its_holder() {
+        let ask = json!({
+            "human_presentation": { "ask": "Choose" },
+            "nomination_requested": { "assignee_id": "emp-david" },
+        });
+        assert_eq!(
+            asked_person(&step_asked(Some("emp-david"), ask.clone())),
+            Some("emp-david")
+        );
+        // Handed back: nobody holds it.
+        assert_eq!(asked_person(&step_asked(None, ask.clone())), None);
+        // Held by someone the ask did not name.
+        assert_eq!(asked_person(&step_asked(Some("emp-ana"), ask)), None);
+        // A nomination with no ask is a routing.
+        assert_eq!(
+            asked_person(&step_asked(
+                Some("emp-david"),
+                json!({ "nomination_requested": { "assignee_id": "emp-david" } }),
+            )),
+            None
+        );
+        // An agent's own step is its own to finish.
+        for agent in ["agent-claude-b", "claude:opus-5", "automation:rule"] {
+            assert_eq!(
+                asked_person(&step_asked(
+                    Some(agent),
+                    json!({
+                        "human_presentation": { "ask": "Choose" },
+                        "nomination_requested": { "assignee_id": agent },
+                    }),
+                )),
+                None,
+                "{agent}"
+            );
+        }
+        // A finished step reserves nothing.
+        let mut done = step_asked(
+            Some("emp-david"),
+            json!({
+                "human_presentation": { "ask": "Choose" },
+                "nomination_requested": { "assignee_id": "emp-david" },
+            }),
+        );
+        done.status = boss_core::job::StepStatus::Completed;
+        assert_eq!(asked_person(&done), None);
+    }
 
     #[test]
     fn declared_reads_both_spellings_the_live_registry_carries() {

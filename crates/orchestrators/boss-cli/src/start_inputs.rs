@@ -312,10 +312,44 @@ pub(crate) fn originals_section(run_id: &str, record: &Value) -> String {
     out
 }
 
+/// How many headings an over-bound refusal names; the rest are counted.
+/// A printed packet value can itself hold `== ` lines, so the list is
+/// bounded the way the largest required values beside it are.
+pub(crate) const BY_HEADING_SHOWN: usize = 12;
+
+/// The START cut at every line that opens with `== `, each part named by
+/// its heading line (cut to 80 characters) with its size in UTF-8 bytes,
+/// largest first: the first [`BY_HEADING_SHOWN`], and how many more. The
+/// parts are byte slices of the START, so all of them sum to its length.
+/// This attributes the RENDERED text by its headings; it is not the
+/// renderer's own section plan, which design cc50af09 still owes
+/// (backlog f99ef3bb).
+pub(crate) fn by_heading(start: &str) -> (Vec<(String, usize)>, usize) {
+    let mut cuts: Vec<usize> = std::iter::once(0)
+        .chain(start.match_indices("\n== ").map(|(i, _)| i + 1))
+        .collect();
+    cuts.push(start.len());
+    let mut parts: Vec<(String, usize)> = cuts
+        .windows(2)
+        .filter(|w| w[1] > w[0])
+        .map(|w| {
+            let head = start[w[0]..w[1]].lines().next().unwrap_or_default();
+            (head.chars().take(80).collect(), w[1] - w[0])
+        })
+        .collect();
+    parts.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    let more = parts.len().saturating_sub(BY_HEADING_SHOWN);
+    parts.truncate(BY_HEADING_SHOWN);
+    (parts, more)
+}
+
 /// The refusal when the START does not fit its bound or lists more
 /// originals than the manifest holds individually — naming the largest
 /// REQUIRED sources with their exact sizes, because those are the only
-/// things a classification could move.
+/// things a classification could move, and the START's signed headroom
+/// and its bytes by heading, because a START pushed over by its rules or
+/// invariants rather than by a packet value is moved by no classification
+/// (backlog f99ef3bb: a 571-byte builder rule did exactly that).
 pub(crate) fn bound_refusal(start: &str, eval: &Evaluation, record: &Value) -> Option<String> {
     let listed = record
         .get("manifest")
@@ -344,17 +378,28 @@ pub(crate) fn bound_refusal(start: &str, eval: &Evaluation, record: &Value) -> O
             )
         })
         .collect();
+    let headroom = ei::START_BYTES as i64 - start.len() as i64;
+    let (parts, more) = by_heading(start);
+    let mut sections: Vec<String> = parts
+        .iter()
+        .map(|(head, n)| format!("  {n:>7} bytes  {head}"))
+        .collect();
+    if more > 0 {
+        sections.push(format!("  and {more} smaller part(s)"));
+    }
     Some(format!(
-        "the bounded START is {} bytes, over the {} byte bound of {} — refusing rather than \
-         clipping required material; no run was admitted. The largest REQUIRED values:\n{}\n\
+        "the bounded START is {} bytes, over the {} byte bound of {} (headroom {headroom} \
+         bytes) — refusing rather than clipping required material; no run was admitted. The \
+         largest REQUIRED values:\n{}\n\
          A value that is historical can be classified as an original by a holder of publish \
          on workflow (`boss classify <packet> --pointer <p> --class available_historical`), \
          bound to its exact sha256; a value that still decides the current work stays \
-         required.",
+         required. The START by heading, largest first:\n{}",
         start.len(),
         ei::START_BYTES,
         ei::CONTRACT,
-        largest.join("\n")
+        largest.join("\n"),
+        sections.join("\n")
     ))
 }
 
@@ -591,6 +636,45 @@ pub(crate) mod tests {
             dispatch.contains("{RECEIPT_AFTER_CHECKOUT}"),
             "the unbounded receipt line in dispatch.rs must carry the same clause"
         );
+    }
+
+    /// Backlog f99ef3bb: a refused START named only the largest packet
+    /// values, so a rule's author could not see that the rules section
+    /// was what grew. The attribution is in UTF-8 bytes (the bound's
+    /// unit, not characters), every byte lands under exactly one heading,
+    /// and the list is bounded however many headings a printed value holds.
+    #[test]
+    fn a_start_is_attributed_by_heading_in_bytes_that_sum_to_its_length() {
+        let packet = "== THE PACKET — é ==\nabc\n";
+        let rules = "== THE RULES — profile `builder` ==\na longer body than the packet's\n";
+        let start = format!("preface\n{packet}{rules}");
+        let (parts, more) = by_heading(&start);
+        assert_eq!(more, 0);
+        assert_eq!(
+            parts,
+            vec![
+                (
+                    "== THE RULES — profile `builder` ==".to_string(),
+                    rules.len()
+                ),
+                ("== THE PACKET — é ==".to_string(), packet.len()),
+                ("preface".to_string(), "preface\n".len()),
+            ]
+        );
+        assert_ne!(
+            packet.len(),
+            packet.chars().count(),
+            "the fixture is multibyte"
+        );
+        assert_eq!(parts.iter().map(|(_, n)| n).sum::<usize>(), start.len());
+
+        let many: String = (0..BY_HEADING_SHOWN + 5)
+            .map(|i| format!("== H{i} ==\n{}\n", "x".repeat(i)))
+            .collect();
+        let (shown, more) = by_heading(&many);
+        assert_eq!(shown.len(), BY_HEADING_SHOWN);
+        assert_eq!(more, 5);
+        assert_eq!(shown[0].0, format!("== H{} ==", BY_HEADING_SHOWN + 4));
     }
 
     #[test]

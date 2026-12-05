@@ -1,0 +1,32 @@
+{
+  "about": "MUTATING — freeze, check or thaw the gate seed for ONE width trial, through the tree's Job (infra/forge/gate-seed-trial.sh <freeze|frozen|thaw> <head> <trial>; backlog 4d3550a8, design f9cad6eb D2 with its amended D5). Ordered by David on 2026-11-27 (amendment_20261127T190205Z on f9cad6eb, relayed on 4d3550a8 as david_decision_20261127T190205Z: 'First the build lands the seed freeze and the sidecar-memory and I/O-pressure readings the design's D2 and D3 need, as its own car; then the six arms run'). D2 refreshes the seed to the trial's source head and then FREEZES it for all six arms, so no arm's green refreshes it. WHAT IT DOES: through the forge's ops_kubectl door it creates Job boss-dev/gate-seed-trial from THIS checkout's infra/gate-runner/gate-seed-trial.yaml (car 5c5a364b) with exactly four substitutions — the three values, each in an env value and never in the command, and the gate container's image read off the line after `- name: gate` in gate-runner.yaml. The pod mounts the claim gate's seed and ConfigMap gate-runner-script, runs as 65534:1500 with no service-account token, admits only the three trial actions, and runs main's seed-refresh.sh, which takes the seed's writer lock without waiting and refuses a head or trial of any other shape; freeze pins the installed snapshot only when the seed is already at that head, frozen only reads, and thaw clears only that head's and trial's own marker. The verb waits (the Job's 300 s deadline plus 60 s), prints the pod's WHOLE log, and judges the pod's one RESULT line against the Job: exactly one, naming this action, head and trial, with an exit the Job and the pod agree on. Exit 0 with the helper's own 'seed-refresh: frozen|thawed <head> for trial <trial>' line exactly once is the effect line; a non-zero exit is FAILED, exit 1, the helper's words above it; anything else (no RESULT line, two, another trial, a garbled exit, a disagreement, a Job that never ran or could not be read) is CANNOT ANSWER, exit 1 — the freeze state is then unknown and `frozen` reads it. THE BOUNDS REFUSE, CREATING NOTHING (exit 78): exactly three words, the action freeze, frozen or thaw (never refresh or maintain, the gate's own), a 40-hex lowercase head and a lowercase UUID; one code line per placeholder in the manifest and one gate image; and no UNFINISHED gate-seed-trial Job standing — a running one may be writing the marker and is never touched. IT REMOVES ONE JOB, AND ONLY A FINISHED PREVIOUS ONE, prove-gate-volume's rule: its whole log is printed onto this run first, it is deleted with DeleteOptions preconditions.uid, and it is read back gone before anything is created — a finished Job keeps an hour of history, longer than a trial waits between its freeze and an arm's check. NOTHING IS WRITTEN TO THE TRIAL'S protocol-experiment PACKET: like prove-gate-volume, the ops-request filed for the run, with its output and its effect, is the record; recording the freeze on the experiment itself is a later slice. NO PASSKEY, decided on backlog 4d3550a8 by prove-gate-volume's rule and stated here for its review: (1) it is ONE bounded write — the tree's own Job, whose only caller-supplied words are an action from a literal list, a sha and a UUID, each pattern-checked here, in the verb file and again by the helper; (2) it adds no capability: every green gate's seed-refresh container mounts the same seed, as the same uid, gid and fsGroup, from the same ConfigMap, and runs the same helper under the same lock unattended many times a day, and this pod does a strict subset of that — it writes or removes one marker file and never touches the seed's target; (3) the worst case is bounded and visible: a freeze nobody thaws makes every refresh skip (recorded as refresh=skipped:frozen on each gate's seed-maintenance line) and gates run on a warm target one head old, never a wrong verdict, because a gate builds its own tree; and a thaw can lift only the marker this head and trial wrote; (4) a plan would render nothing an approver could judge beyond the three values the packet already shows (CLAUDE.md Diagnosis: reads and bounded reclaims are mechanical, destructive-by-policy actions are not). A precedent for the PROCESS, not a loosened default: a verb that writes the seed's target, or takes more than these three values, earns no passkey-free door from this one. TIMEOUT 900: the Job's deadline (300 s, read by the script from the manifest) and the wait's 60 s margin, the door's first-time image pull (120 s), a dozen kubectl reads bounded at 20-30 s, and — when a finished previous Job is removed — its log read, the delete and up to six read-backs. Pinned by crates/core/boss-testing/tests/gate_seed_trial_sh.rs.",
+  "hosts": [
+    "forge"
+  ],
+  "argv": [
+    "infra/forge/gate-seed-trial.sh",
+    "{1}",
+    "{2}",
+    "{3}"
+  ],
+  "params": [
+    {
+      "name": "action",
+      "one_of": [
+        "freeze",
+        "frozen",
+        "thaw"
+      ]
+    },
+    {
+      "name": "head",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    {
+      "name": "trial",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    }
+  ],
+  "timeout": 900,
+  "effect": "^gate-seed-trial: (FROZEN|STILL FROZEN|THAWED) seed head [0-9a-f]{40} trial [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} — the helper's own line reads seed-refresh: (frozen|thawed) [0-9a-f]{40} for trial [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}, and its RESULT line exit=0 .+$"
+}

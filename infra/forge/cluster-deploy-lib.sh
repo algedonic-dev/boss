@@ -691,17 +691,29 @@ _create_secret() {
 #   carries this line and nothing else about these Secrets.
 provision_instance_secrets() {
     local k="$1" ki="$2" km="$3" ns="$4" path="$5" share_ns="$6" absent="$7"
-    local name keys required key bad json err endpoint keymap
+    local name keys keys_unread class required key bad json err endpoint keymap
     local svc port user db pw
     local minted="" copied="" empty="" cannot="" byhand=""
     if [ -z "$absent" ]; then
         echo "nothing absent"
         return 0
     fi
-    keys=$(manifest_secret_keys "$km" "$path") || keys=""
+    # A FAILED KEY READ IS NOT "NO KEYS" (backlog f280dd01 item 3). It
+    # used to leave `required` empty, so boss-secrets passed its key
+    # check with nothing to check and a root Secret was created with no
+    # keys at all — a create acting on an input it never read. The two
+    # that consult the keys are named `cannot` instead and the next
+    # converge tries again; the rest never read them.
+    keys_unread=""
+    keys=$(manifest_secret_keys "$km" "$path") || keys_unread=1
     for name in $absent; do
+        class=$(instance_secret_class "$name")
+        if [ -n "$keys_unread" ] && { [ "$name" = boss-secrets ] || [ "$class" = root ]; }; then
+            cannot="${cannot:+$cannot, }$name (the rendered manifests' secret keys could not be read, so the keys it must carry are unknown)"
+            continue
+        fi
         required=$(awk -F'\t' -v n="$name" '$1 == n { print $2 }' <<< "$keys")
-        case "$(instance_secret_class "$name")" in
+        case "$class" in
             internal)
                 case "$name" in
                     boss-secrets)

@@ -54,8 +54,11 @@ use serde_json::{Value as JsonValue, json};
 use std::sync::Arc;
 
 use super::common::{
-    StepEvent, dispatcher_actor_header, dispatcher_reader_header, sim_origin_value,
+    Judged, StepEvent, dispatcher_actor_header, dispatcher_reader_header, sim_origin_value,
+    write_json_expecting,
 };
+
+const MAX_STAMP_ATTEMPTS: usize = 3;
 
 /// One finished-good format a brewed batch can be packaged into. All
 /// fields come from the allocation step's seed metadata + a live stock
@@ -213,9 +216,13 @@ impl PackagingAllocate {
                 "GET {url} returned {status}: {body}"
             )));
         }
-        resp.json()
+        let body = resp
+            .json()
             .await
-            .map_err(|e| HandlerError::Downstream(format!("GET {url} not JSON: {e}")))
+            .map_err(|e| HandlerError::Downstream(format!("GET {url} not JSON: {e}")))?;
+        // A body that is not a job is a bad answer, not a job to
+        // judge (backlog 602640e1).
+        super::common::row_or_refuse(body, &format!("GET {url}")).map_err(HandlerError::Downstream)
     }
 
     /// Count of OPEN Jobs of `kind` — the in-flight pipeline depth. Non-2xx
@@ -285,22 +292,77 @@ impl PackagingAllocate {
         packaged: &[Packaged<'_>],
         rule: &str,
     ) -> Result<(), HandlerError> {
-        for (sid, fields) in produce_stamps(steps, packaged) {
-            let url = format!(
-                "{}/api/jobs/{}/steps/{}/metadata",
-                self.jobs_base.trim_end_matches('/'),
-                job_id,
-                sid
-            );
-            self.write_step(
-                reqwest::Method::PATCH,
-                &url,
-                JsonValue::Object(fields),
-                rule,
-            )
-            .await?;
+        let mut stamped = Vec::new();
+        for stamp in produce_stamps(steps, packaged) {
+            let sid = stamp.step_id.clone();
+            self.stamp_produce_step(job_id, stamp, packaged, rule)
+                .await
+                .map_err(|error| match error {
+                    HandlerError::Downstream(message) if !stamped.is_empty() => {
+                        HandlerError::Downstream(format!(
+                            "{message}; prior produce stamps landed on {stamped:?}"
+                        ))
+                    }
+                    HandlerError::Permanent(message) if !stamped.is_empty() => {
+                        HandlerError::Permanent(format!(
+                            "{message}; prior produce stamps landed on {stamped:?}"
+                        ))
+                    }
+                    other => other,
+                })?;
+            stamped.push(sid);
         }
         Ok(())
+    }
+
+    async fn stamp_produce_step<'a>(
+        &self,
+        job_id: &str,
+        mut stamp: ProduceStamp<'a>,
+        packaged: &[Packaged<'a>],
+        rule: &str,
+    ) -> Result<(), HandlerError> {
+        let url = format!(
+            "{}/api/jobs/{}/steps/{}/metadata",
+            self.jobs_base.trim_end_matches('/'),
+            job_id,
+            stamp.step_id
+        );
+        for attempt in 1..=MAX_STAMP_ATTEMPTS {
+            match write_json_expecting(
+                &self.client,
+                reqwest::Method::PATCH,
+                &url,
+                &stamp.fields,
+                &stamp.expect,
+                rule,
+            )
+            .await?
+            {
+                Judged::Written => return Ok(()),
+                Judged::Moved if attempt == MAX_STAMP_ATTEMPTS => break,
+                Judged::Moved => {}
+            }
+            let fresh_job = self.fetch_job(job_id).await?;
+            let fresh_steps = fresh_job["steps"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            // Rebuild the payload from the new row. Moving an allocated SKU
+            // between steps here could omit it or stamp it twice.
+            stamp = produce_stamps(fresh_steps, packaged)
+                .into_iter()
+                .find(|fresh| fresh.step_id == stamp.step_id && fresh.skus == stamp.skus)
+                .ok_or_else(|| {
+                    HandlerError::Downstream(format!(
+                        "produce step {} no longer routes the same allocated SKUs on job {job_id}",
+                        stamp.step_id
+                    ))
+                })?;
+        }
+        Err(HandlerError::Downstream(format!(
+            "{url} step_changed on all {MAX_STAMP_ATTEMPTS} produce-stamp attempts"
+        )))
     }
 }
 
@@ -458,6 +520,20 @@ fn sku_of(product: &JsonValue) -> Option<&str> {
     product.get("sku").and_then(|v| v.as_str())
 }
 
+struct ProduceStamp<'a> {
+    step_id: String,
+    skus: Vec<&'a str>,
+    fields: JsonValue,
+    expect: serde_json::Map<String, JsonValue>,
+}
+
+fn stamp_expectation(step: &JsonValue) -> serde_json::Map<String, JsonValue> {
+    ["produces_products", LEVIED_KEY]
+        .into_iter()
+        .map(|key| (key.to_owned(), step["metadata"][key].clone()))
+        .collect()
+}
+
 /// PURE: the merges that stamp every packaged format onto the step that
 /// produces it — the FIRST step of `steps` whose `produces_products`
 /// names the SKU — ONE per produce step, in step order. Each carries two
@@ -475,14 +551,10 @@ fn sku_of(product: &JsonValue) -> Option<&str> {
 /// second levied volume erased the first's. Every SKU a step
 /// yields is now set in the one list that step is sent.
 ///
-/// What this does NOT close: a product on the list that this allocation
-/// does not package keeps the `qty` the pre-loop read held, so a writer
-/// changing that entry between the read and this merge is still lost —
-/// the price of a list-valued key under a top-level merge.
-fn produce_stamps(
-    steps: &[JsonValue],
-    packaged: &[Packaged],
-) -> Vec<(String, serde_json::Map<String, JsonValue>)> {
+/// The expectation header guards both fields. A step race triggers a
+/// bounded retry from a fresh read, which preserves concurrent edits
+/// to products this allocation does not package (backlog 6fec488a).
+fn produce_stamps<'a>(steps: &[JsonValue], packaged: &[Packaged<'a>]) -> Vec<ProduceStamp<'a>> {
     // The step each packaged SKU is stamped onto: the first that yields it.
     let stamped_onto = |p: &Packaged| {
         steps
@@ -493,8 +565,8 @@ fn produce_stamps(
     };
     steps
         .iter()
-        .filter_map(producer)
-        .filter_map(|(sid, products)| {
+        .filter_map(|step| {
+            let (sid, products) = producer(step)?;
             let mine: Vec<&Packaged> = packaged
                 .iter()
                 .filter(|p| stamped_onto(p) == Some(sid))
@@ -514,10 +586,13 @@ fn produce_stamps(
                 })
                 .collect();
             let levied: f64 = mine.iter().map(|p| p.qty as f64 * p.unit_volume).sum();
-            let mut fields = serde_json::Map::new();
-            fields.insert("produces_products".into(), JsonValue::Array(stamped));
-            fields.insert(LEVIED_KEY.into(), json!(levied.round() as i64));
-            Some((sid.to_string(), fields))
+            let expect = stamp_expectation(step);
+            Some(ProduceStamp {
+                step_id: sid.to_owned(),
+                skus: mine.iter().map(|p| p.sku).collect(),
+                fields: json!({"produces_products": stamped, LEVIED_KEY: levied.round() as i64}),
+                expect,
+            })
         })
         .collect()
 }
@@ -637,7 +712,9 @@ mod tests {
             json!([{"sku": "SKU-A", "qty": 20}, {"sku": "SKU-C", "qty": 4}]),
         );
         expected.insert(LEVIED_KEY.into(), json!(10));
-        assert_eq!(stamps, vec![("s-half".to_string(), expected)]);
+        assert_eq!(stamps.len(), 1);
+        assert_eq!(stamps[0].step_id, "s-half");
+        assert_eq!(stamps[0].fields, JsonValue::Object(expected));
         let z = Packaged {
             sku: "SKU-Z",
             qty: 1,
@@ -679,7 +756,7 @@ mod tests {
         ];
         let stamps: Vec<(String, JsonValue)> = produce_stamps(&steps, &packaged)
             .into_iter()
-            .map(|(sid, f)| (sid, JsonValue::Object(f)))
+            .map(|stamp| (stamp.step_id, stamp.fields))
             .collect();
         assert_eq!(
             stamps,
@@ -784,6 +861,164 @@ mod tests {
             "the levied volume is the step's whole packaged volume, 3 + 7: {patches:?}"
         );
         assert_eq!(row["authority_role"], "platform-admin");
+    }
+
+    #[test]
+    fn produce_stamp_expects_only_its_two_keys_as_read() {
+        let step = json!({"metadata": produce_row(4)});
+        assert_eq!(
+            JsonValue::Object(stamp_expectation(&step)),
+            json!({"produces_products": step["metadata"]["produces_products"], LEVIED_KEY: null})
+        );
+        let step =
+            json!({"metadata": through_the_merge_door(produce_row(4), &[json!({LEVIED_KEY: 12})])});
+        assert_eq!(
+            JsonValue::Object(stamp_expectation(&step)),
+            json!({"produces_products": step["metadata"]["produces_products"], LEVIED_KEY: 12})
+        );
+    }
+
+    fn produce_row(unpackaged_qty: i64) -> JsonValue {
+        json!({
+            "produces_products": [{"sku": "SKU-A", "qty": 0}, {"sku": "SKU-C", "qty": unpackaged_qty}],
+            "authority_role": "platform-admin",
+        })
+    }
+
+    #[derive(Default)]
+    struct StampWire {
+        reads: usize,
+        writes: Vec<Option<JsonValue>>,
+        row: JsonValue,
+    }
+
+    async fn stamp_wire(
+        competing_writes: usize,
+        refusal: Option<&'static str>,
+    ) -> (Result<(), HandlerError>, Arc<std::sync::Mutex<StampWire>>) {
+        use axum::{
+            Json, Router,
+            http::{HeaderMap, StatusCode},
+            routing::{get, patch},
+        };
+        use boss_jobs::step_metadata_write::{
+            EXPECT_HEADER, STEP_CHANGED_CODE, expectation_from_header,
+        };
+
+        let initial_row = produce_row(4);
+        let initial_steps = [json!({"id": "s-produce", "metadata": initial_row})];
+        let wire = Arc::new(std::sync::Mutex::new(StampWire {
+            row: initial_row,
+            ..StampWire::default()
+        }));
+        let writer = Arc::clone(&wire);
+        let reader = Arc::clone(&wire);
+        let routes = Router::new()
+            .route(
+                "/api/jobs/j1",
+                get(move || async move {
+                    let mut wire = reader.lock().unwrap();
+                    wire.reads += 1;
+                    Json(json!({"id": "j1", "steps": [{"id": "s-produce", "metadata": wire.row}]}))
+                }),
+            )
+            .route(
+                "/api/jobs/j1/steps/s-produce/metadata",
+                patch(
+                    move |headers: HeaderMap, Json(patch): Json<JsonValue>| async move {
+                        let expected = headers.get(EXPECT_HEADER).map(|value| {
+                            JsonValue::Object(expectation_from_header(value.as_bytes()).unwrap())
+                        });
+                        let mut wire = writer.lock().unwrap();
+                        wire.writes.push(expected.clone());
+                        if let Some(code) = refusal {
+                            return (StatusCode::CONFLICT, Json(json!({"code": code})));
+                        }
+                        if wire.writes.len() <= competing_writes {
+                            let qty = wire.row["produces_products"][1]["qty"].as_i64().unwrap();
+                            wire.row["produces_products"][1]["qty"] = json!(qty + 1);
+                            wire.row[LEVIED_KEY] = json!(8);
+                        }
+                        if let Some(JsonValue::Object(expect)) = expected
+                            && !boss_jobs::step_metadata_write::metadata_still_reads(
+                                &wire.row, &expect,
+                            )
+                        {
+                            return (
+                                StatusCode::CONFLICT,
+                                Json(json!({"code": STEP_CHANGED_CODE})),
+                            );
+                        }
+                        wire.row = through_the_merge_door(wire.row.clone(), &[patch]);
+                        (StatusCode::OK, Json(json!({})))
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let handler = PackagingAllocate::new(base.clone(), base);
+        let packaged = [Packaged {
+            sku: "SKU-A",
+            qty: 20,
+            unit_volume: HALF,
+        }];
+        let result = handler
+            .stamp_produce_qtys("j1", &initial_steps, &packaged, "packaging-allocate")
+            .await;
+        server.abort();
+        (result, wire)
+    }
+
+    #[tokio::test]
+    async fn produce_stamp_preserves_a_concurrent_unpacked_sku_change() {
+        let (result, wire) = stamp_wire(1, None).await;
+        result.unwrap();
+        let wire = wire.lock().unwrap();
+        assert_eq!(
+            wire.row["produces_products"],
+            json!([{"sku": "SKU-A", "qty": 20}, {"sku": "SKU-C", "qty": 5}])
+        );
+        assert_eq!(wire.row[LEVIED_KEY], 10);
+        assert_eq!(wire.row["authority_role"], "platform-admin");
+        assert_eq!(wire.reads, 1);
+        assert_eq!(
+            wire.writes,
+            [
+                Some(
+                    json!({"produces_products": produce_row(4)["produces_products"], LEVIED_KEY: null})
+                ),
+                Some(
+                    json!({"produces_products": produce_row(5)["produces_products"], LEVIED_KEY: 8})
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn produce_stamp_stops_after_three_step_races() {
+        let (result, wire) = stamp_wire(3, None).await;
+        assert!(matches!(result, Err(HandlerError::Downstream(message))
+            if message.contains("s-produce") && message.contains("3")));
+        let wire = wire.lock().unwrap();
+        assert_eq!(wire.reads, 2);
+        assert_eq!(wire.writes.len(), 3);
+        assert!(wire.writes.iter().all(Option::is_some));
+        assert_eq!(
+            wire.row["produces_products"],
+            produce_row(7)["produces_products"]
+        );
+        assert_eq!(wire.row[LEVIED_KEY], 8);
+    }
+
+    #[tokio::test]
+    async fn produce_stamp_reports_other_conflicts_without_retrying() {
+        let (result, wire) = stamp_wire(0, Some("step_complete")).await;
+        assert!(matches!(result, Err(HandlerError::Downstream(message))
+            if message.contains("step_complete")));
+        let wire = wire.lock().unwrap();
+        assert_eq!(wire.reads, 0);
+        assert_eq!(wire.writes.len(), 1);
     }
 
     #[test]

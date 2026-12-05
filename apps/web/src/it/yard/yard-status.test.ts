@@ -479,6 +479,7 @@ describe('parseYardStatus', () => {
       threshold_met: null,
       summary: 'x',
       held_because: null,
+      board_in_progress: false,
       cooldown_remaining_minutes: null,
       last_board_at: null,
       last_board_reading: 'read',
@@ -581,6 +582,7 @@ describe('parseYardStatus', () => {
       threshold_met: true,
       summary: 'Boards at 4 parked cars; 5 car(s) parked now.',
       held_because: null,
+      board_in_progress: false,
       cooldown_remaining_minutes: null,
       last_board_at: null,
       last_board_reading: null,
@@ -788,6 +790,7 @@ describe('boardHold', () => {
     threshold_met: true,
     summary: 'x',
     held_because: null,
+    board_in_progress: false,
     cooldown_remaining_minutes: null,
     last_board_at: null,
     last_board_reading: 'read',
@@ -808,6 +811,28 @@ describe('boardHold', () => {
       primary: { tone: null, text: 'held: cooldown — 12 min left' },
       next: 'boards on the next tick once the cooldown clears (12 min)',
       lastBoard: '20:41 UTC',
+    });
+  });
+
+  // 5b392fd4: for the minute a board assembles its train, the row read
+  // "held: cooldown — 30 min left" beside no train — a board that left
+  // nothing. The server names the board instead, and it is not a hold.
+  test('a board in progress is the primary line, without the held word', () => {
+    const { boarding } = parseYardStatus({
+      boarding: {
+        ...predicate(),
+        board_in_progress: true,
+        held_because: 'boarding in progress since 19:42Z (no outcome recorded yet)',
+        cooldown_remaining_minutes: 30,
+        last_board_at: '2026-09-26T19:42:02Z',
+        next_board: 'when the board in progress records its outcome',
+      },
+    });
+    expect(boarding.board_in_progress).toBe(true);
+    expect(boardHold(boarding)).toEqual({
+      primary: { tone: null, text: 'boarding in progress since 19:42Z (no outcome recorded yet)' },
+      next: 'when the board in progress records its outcome',
+      lastBoard: '19:42 UTC',
     });
   });
 
@@ -904,6 +929,11 @@ describe('the readings on the wire', () => {
     const older = parseYardStatus({ boarding: { dock_depth: 0, at_times: [], summary: 'x' } }).boarding;
     expect(older.cadence_reading).toBeNull();
     expect(older.last_board_reading).toBeNull();
+    // Nor does it say a board is running (5b392fd4): absent is false,
+    // and so is anything but a literal true.
+    expect(older.board_in_progress).toBe(false);
+    const truthy = parseYardStatus({ boarding: { dock_depth: 0, at_times: [], summary: 'x', board_in_progress: 'yes' } }).boarding;
+    expect(truthy.board_in_progress).toBe(false);
     const junk = parseYardStatus({
       boarding: { dock_depth: 0, at_times: [], summary: 'x', cadence_reading: 'yes' },
     }).boarding;

@@ -20,7 +20,7 @@
 # workspaces where robots build"). What its parent allocates to it:
 #
 #   - every robot pool, whole: robots:opus and robots:sol, read off their
-#     rows (infra/platform/pools/robots:*.toml). Engineering's robots
+#     rows (infra/platform/pools/robots+*.toml). Engineering's robots
 #     build (station-tree.md section 3), and today every robot claim is a
 #     builder's. The slot counts are the pool rows' tunables; the tree's
 #     allocation rule (validate_station_tree) refuses this row if a pool

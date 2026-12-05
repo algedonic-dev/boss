@@ -502,7 +502,11 @@ pub async fn rebuild_jobs_and_steps(pool: &PgPool) -> Result<RebuildReport, Rebu
                 | "jobs.job.input_classified"
                 // A re-pin's rows ride its sibling JOB_UPDATED /
                 // STEP_UPDATED / STEP_CREATED (design 7cf202a9).
-                | "jobs.job.repinned" => Ok(Applied::Skipped),
+                | "jobs.job.repinned"
+                // Frame history is projected from its own events by
+                // station_frames::replay. This rebuild owns job and step rows.
+                | crate::events::STATION_FRAME_PUSHED
+                | crate::events::STATION_FRAME_POPPED => Ok(Applied::Skipped),
                 other => {
                     warn!(event_id = ev.audit_id, kind = %other, "unknown jobs.* event kind; skipping");
                     Ok(Applied::Skipped)

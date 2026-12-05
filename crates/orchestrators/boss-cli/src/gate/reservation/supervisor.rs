@@ -132,6 +132,78 @@ mod evidence_tests {
         assert_ne!(held[0], held[1], "never borrow another packet's attachment");
         server.abort();
     }
+
+    /// A FORGE THAT NEVER ANSWERS (backlog df63e98c). The pass reads each
+    /// request's branch with `git ls-remote` while it holds gate-line.lock,
+    /// and that read had no deadline, so a forge that took the connection
+    /// and said nothing held every launch until the conductor restarted.
+    /// The read is bounded, and its timeout is a refusal that names what
+    /// timed out — never an answer: not the branch absent (which settles
+    /// the request), not an empty list. A plain error retains the request,
+    /// so the next pass reads the forge again. Time is paused, so the
+    /// deadline is reached at once; the listener completes git's connection
+    /// and never reads or writes, the silent forge's own shape.
+    #[tokio::test(start_paused = true)]
+    async fn a_forge_that_never_answers_is_a_named_refusal_not_an_answer() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let forge = format!("http://{}/boss.git", silent.local_addr().unwrap());
+        let checkout = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "--initial-branch=main"][..],
+            &["remote", "add", "origin", forge.as_str()][..],
+        ] {
+            let output = std::process::Command::new("git")
+                .current_dir(checkout.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        let client =
+            crate::machine_http::MachineClient::unstamped(reqwest::Client::builder().no_proxy())
+                .unwrap();
+        // Nothing may be retained from a read that never answered, so
+        // these doors lead nowhere.
+        let doors = Doors {
+            http: &client,
+            jobs_base: "http://127.0.0.1:9".into(),
+            content_base: "http://127.0.0.1:9".into(),
+            caller: Some(identity::Caller {
+                id: identity::CONDUCTOR.into(),
+                source: identity::Source::Env,
+            }),
+            native_args: Vec::new(),
+            create_program: None,
+        };
+        let head = "a".repeat(40);
+        let mut report = Report::default();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(600),
+            exact_branch(
+                &doors,
+                checkout.path(),
+                "fixture-packet",
+                "fixture",
+                &head,
+                &mut report,
+            ),
+        )
+        .await
+        .expect("a forge that never answers must not hold the pass for ten minutes");
+        let error = read.expect_err("a read that never answered is no answer");
+        assert!(
+            error.downcast_ref::<NeverLaunches>().is_none(),
+            "a timeout proves nothing about the branch, so the request is retained: {error:#}"
+        );
+        let reason = format!("{error:#}");
+        assert!(
+            reason.contains("timed out after 10s")
+                && reason.contains("git ls-remote origin HEAD refs/heads/fixture"),
+            "the refusal names what timed out: {reason}"
+        );
+        assert!(report.reads.is_empty(), "{:?}", report.reads);
+        drop(silent);
+    }
 }
 
 #[derive(Default, Debug, Serialize)]
@@ -150,7 +222,9 @@ pub(super) struct Report {
     /// any that failed, with the error (backlog 9f510bcf).
     pub annotated: Vec<Value>,
     /// Requests this pass kept waiting ONLY for a bay, in the bay line's
-    /// order: `{packet, position, reason}` (backlog 64d960e7).
+    /// order: `{packet, position, reason}` (backlog 64d960e7), and what its
+    /// waiter is told beside them (80f63289): `running`, `capacity`, and
+    /// `oldest_accepted_at`, the oldest request waiting only for a bay.
     pub waiting: Vec<Value>,
     /// The `gate_queue_place` writes this pass made — `{packet, place}`,
     /// a null place for a deletion — and any that failed, with the error.
@@ -217,8 +291,9 @@ fn retained_writes(
 }
 
 /// PURE: the metadata writes that make each waiting request say where it
-/// stands in the bay line and why (backlog 64d960e7): `{position,
-/// reason}` under `gate_queue_place`, written when it changes, deleted
+/// stands in the bay line and why (backlog 64d960e7): its waiting entry,
+/// `{position, reason, running, capacity, oldest_accepted_at}`, under
+/// `gate_queue_place`, written when it changes, deleted
 /// once the packet no longer waits for a bay (it launched, was settled,
 /// or is retained with a reason of its own). An unchanged place is not
 /// rewritten, so the audit log records each move, not each pass. Another
@@ -245,7 +320,12 @@ fn place_writes(gates: &[Value], report: &Report) -> Vec<(String, Value)> {
                 .waiting
                 .iter()
                 .find(|w| w.get("packet").and_then(Value::as_str) == Some(packet))
-                .map(|w| json!({"position": w["position"], "reason": w["reason"]}));
+                .and_then(Value::as_object)
+                .map(|w| {
+                    let mut place = w.clone();
+                    place.remove("packet");
+                    Value::Object(place)
+                });
             let body = match (place, carried) {
                 (Some(place), Some(carried)) if &place == carried => return None,
                 (Some(place), _) => place,
@@ -412,6 +492,11 @@ fn firing_digest(operation: &str, reply: Option<&Value>) -> Value {
     }
 }
 
+/// How long the pass waits for the forge to answer one branch read: room
+/// for a slow forge, and a bound on what a silent one costs the line,
+/// which holds gate-line.lock for the read (backlog df63e98c).
+const EXACT_BRANCH_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 async fn exact_branch(
     http: &Doors<'_>,
     checkout: &Path,
@@ -431,10 +516,22 @@ async fn exact_branch(
     command
         .current_dir(checkout)
         .args(["ls-remote", "origin", "HEAD", reference.as_str()]);
-    let output = tokio::process::Command::from(command)
+    // Bounded (backlog df63e98c): the pass holds gate-line.lock while it
+    // reads, so an unbounded read of a forge that never answers held every
+    // launch until the conductor restarted. A timeout is a refusal naming
+    // the read, never an answer — the request is retained and the next
+    // pass reads again; dropping the read kills git (`kill_on_drop`).
+    let read = tokio::process::Command::from(command)
         .kill_on_drop(true)
-        .output()
-        .await?;
+        .output();
+    let Ok(output) = tokio::time::timeout(EXACT_BRANCH_READ_LIMIT, read).await else {
+        bail!(
+            "exact source branch read timed out after {}s: git ls-remote origin HEAD {reference} \
+             never answered; the request is retained and the next pass reads the forge again",
+            EXACT_BRANCH_READ_LIMIT.as_secs()
+        );
+    };
+    let output = output?;
     // The content store's digest is global, but attachment reuse is deliberately
     // target-scoped. Retain the packet provenance, not an unbound identical read
     // that a previous gate already owns (74778aad, measured c9 HTTP409).
@@ -995,6 +1092,7 @@ async fn pass_line(
         .map(|(at, packet, submission)| (standing_of(&packet, at), at, packet, submission))
         .collect();
     line.sort_by(|a, b| (a.0.tier, a.1, &a.2).cmp(&(b.0.tier, b.1, &b.2)));
+    let mut oldest: Option<chrono::DateTime<chrono::Utc>> = None;
     for (standing, accepted_at, packet, submission) in line {
         // A request that has waited past the bound counts no dock claim
         // ahead of itself; a waiting train still does (backlog 7c2ad89b).
@@ -1101,9 +1199,11 @@ async fn pass_line(
                     reason.push_str("; ");
                     reason.push_str(boss_jobs::full_gate_on_main::OVERDUE_PLACE);
                 }
-                report
-                    .waiting
-                    .push(json!({"packet": packet, "position": position, "reason": reason}));
+                report.waiting.push(
+                    json!({"packet": packet, "position": position, "reason": reason,
+                        "running": occupied, "capacity": max}),
+                );
+                oldest = Some(oldest.map_or(accepted_at, |at| at.min(accepted_at)));
                 return Ok(false);
             }
             submission::launch_on(http, &packet, now).await?;
@@ -1146,6 +1246,9 @@ async fn pass_line(
                     .push(json!({"packet":packet,"reason":format!("{error:#}")})),
             },
         }
+    }
+    for waiting in &mut report.waiting {
+        waiting["oldest_accepted_at"] = json!(oldest);
     }
     Ok(())
 }
@@ -1291,6 +1394,11 @@ mod tests {
         let urgent = "position 2: behind 1 train gate; urgent: answers urgent item 47601829";
         let first =
             "position 3: behind 1 train gate and 1 gate ahead in line; a first gate, by age";
+        // What a waiter is told beside its place (backlog 80f63289).
+        let counted = json!({"position": 5, "reason": first, "running": 2, "capacity": 3,
+            "oldest_accepted_at": "2026-12-01T20:00:00Z"});
+        let mut entry = counted.clone();
+        entry["packet"] = json!("counted");
         let gates = vec![
             json!({"id": "new", "metadata": {}}),
             json!({"id": "same", "metadata": carrying(place(2, urgent))}),
@@ -1298,6 +1406,7 @@ mod tests {
             json!({"id": "launched", "metadata": carrying(place(2, first))}),
             json!({"id": "retained", "metadata": carrying(place(3, first))}),
             json!({"id": "elsewhere", "metadata": carrying(place(1, first))}),
+            json!({"id": "counted", "metadata": {}}),
         ];
         let report = Report {
             waiting: vec![
@@ -1305,6 +1414,7 @@ mod tests {
                 json!({"packet": "moved", "position": 3, "reason": first}),
                 json!({"packet": "new", "position": 4,
                     "reason": "position 4: behind 1 train gate and 2 gates ahead in line; a first gate, by age"}),
+                entry,
             ],
             launched: vec!["launched".into()],
             retained: vec![
@@ -1326,6 +1436,7 @@ mod tests {
                 ("moved".to_string(), carrying(place(3, first))),
                 ("launched".to_string(), json!({ key: null })),
                 ("retained".to_string(), json!({ key: null })),
+                ("counted".to_string(), carrying(counted)),
             ]
         );
     }

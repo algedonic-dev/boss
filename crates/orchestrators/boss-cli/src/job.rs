@@ -370,16 +370,21 @@ fn run_delivery_notice(run: &Value, steps: &[&Value]) -> Option<&'static str> {
         || recorded(metadata.pointer("/review/verdict"));
     let delivery = building.pointer("/metadata/delivered");
 
-    if terminal == "evidence-recorded" {
+    if terminal == crate::dispatch::EVIDENCE_TERMINAL {
+        if gate_link
+            || other_delivery
+            || recorded(delivery)
+            || matches!(result, Some("gated" | "delivered" | "handed"))
+        {
+            return Some("Evidence-recorded terminal conflicts with delivery evidence");
+        }
         return Some(
-            if gate_link
-                || other_delivery
-                || recorded(delivery)
-                || matches!(result, Some("gated" | "delivered"))
+            if result == Some(boss_jobs::agent_runs::evidence_only::EVIDENCE_RESULT)
+                && evidence_receipt_matches(run, metadata, steps).unwrap_or(false)
             {
-                "Evidence-recorded terminal conflicts with delivery evidence"
+                "Recorded terminal: evidence-recorded (receipt matches report and claim)"
             } else {
-                "Recorded terminal: evidence-recorded"
+                "Evidence-recorded terminal lacks a matching receipt"
             },
         );
     }
@@ -419,31 +424,49 @@ fn unbound_legacy_rule_delivery(metadata: &Value, receipt: &Value) -> bool {
 }
 
 fn matching_run_delivery(metadata: &Value, receipt: &Value) -> bool {
-    let parent = metadata.get("packet").and_then(Value::as_str);
-    let slug = metadata.get("step").and_then(Value::as_str);
-    let step_id = metadata
-        .pointer("/claim_receipt/id")
-        .and_then(Value::as_str);
-    parent.is_some_and(looks_like_uuid)
-        && step_id.is_some_and(looks_like_uuid)
-        && slug.is_some_and(|slug| !slug.is_empty())
-        && parent
-            == metadata
-                .pointer("/claim_receipt/job_id")
-                .and_then(Value::as_str)
-        && slug
-            == metadata
-                .pointer("/claim_receipt/spec_slug")
-                .and_then(Value::as_str)
-        && step_id == receipt.get("step").and_then(Value::as_str)
+    let Some((parent, step_id)) = run_claim_binding(metadata) else {
+        return false;
+    };
+    receipt.get("step").and_then(Value::as_str) == Some(step_id)
         && ["packet", "car"]
             .iter()
-            .any(|key| receipt.get(*key).and_then(Value::as_str) == parent)
+            .any(|key| receipt.get(*key).and_then(Value::as_str) == Some(parent))
         && ["packet", "car"].iter().all(|key| {
             receipt
                 .get(*key)
-                .is_none_or(|value| value.as_str() == parent)
+                .is_none_or(|value| value.as_str() == Some(parent))
         })
+}
+
+fn run_claim_binding(metadata: &Value) -> Option<(&str, &str)> {
+    let parent = metadata.get("packet")?.as_str()?;
+    let slug = metadata.get("step")?.as_str()?;
+    let claim = metadata.get("claim_receipt")?;
+    let step_id = claim.get("id")?.as_str()?;
+    (looks_like_uuid(parent)
+        && looks_like_uuid(step_id)
+        && !slug.is_empty()
+        && claim.get("job_id").and_then(Value::as_str) == Some(parent)
+        && claim.get("spec_slug").and_then(Value::as_str) == Some(slug))
+    .then_some((parent, step_id))
+}
+
+fn evidence_receipt_matches(run: &Value, metadata: &Value, steps: &[&Value]) -> Option<bool> {
+    let (parent, step_id) = run_claim_binding(metadata)?;
+    let report = metadata.get("report")?.as_str()?;
+    let terminal = steps.iter().find(|step| {
+        step.get("spec_slug").and_then(Value::as_str) == Some(crate::dispatch::EVIDENCE_TERMINAL)
+            && step.get("kind").and_then(Value::as_str) == Some("outcome")
+            && step.get("status").and_then(Value::as_str) == Some("completed")
+    })?;
+    let receipt = terminal.pointer("/metadata/evidence_receipt")?;
+    Some(boss_jobs::agent_runs::evidence_only::receipt_matches(
+        receipt,
+        crate::envelope::job_id(run)?,
+        parent,
+        step_id,
+        report,
+    ))
 }
 
 /// A station's queue: the station's own facts, then one line per packet.
@@ -2376,7 +2399,35 @@ pub(crate) mod tests {
 
         run["steps"][0]["metadata"] = json!({"result": "evidence-only"});
         run["steps"][1]["spec_slug"] = json!("evidence-recorded");
+        let unresolved = "Evidence-recorded terminal lacks a matching receipt";
+        assert!(render_packet(&run, 120).contains(unresolved));
+
+        let report = run["metadata"]["report"].as_str().unwrap();
+        run["steps"][1]["metadata"] = json!({"evidence_receipt": {
+            "schema": 1,
+            "run": run["id"],
+            "parent_job": run["metadata"]["packet"],
+            "parent_step": run["metadata"]["claim_receipt"]["id"],
+            "reason": "Captured evidence for the next station run.",
+            "report_sha256": boss_jobs::execution_inputs::sha256_hex(report.as_bytes())
+        }});
         assert!(render_packet(&run, 120).contains("Recorded terminal: evidence-recorded"));
+
+        let bound = run.clone();
+        run["metadata"]["report"] =
+            json!("No edits, push, preflight, car, gate, or live changes. ");
+        assert!(render_packet(&run, 120).contains(unresolved));
+        run = bound.clone();
+        run["steps"][1]["metadata"]["evidence_receipt"]["parent_step"] =
+            json!("0a3dc0aa-cc59-4f57-9a6b-667c376bee89");
+        assert!(render_packet(&run, 120).contains(unresolved));
+        run = bound.clone();
+        run["metadata"]["claim_receipt"]["spec_slug"] = json!("triage");
+        assert!(render_packet(&run, 120).contains(unresolved));
+        run = bound.clone();
+        run["steps"][1]["metadata"]["evidence_receipt"]["reason"] = json!("é".repeat(4096));
+        assert!(render_packet(&run, 120).contains(unresolved));
+        run = bound;
         run["metadata"]["handed_to_gate"] = json!({"gate_run": "a-gate"});
         assert!(
             render_packet(&run, 120)

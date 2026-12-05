@@ -589,7 +589,7 @@ terminal={outcome="done"}
     let pools = scratch.join("pools");
     boss_testing::create_dir(&pools);
     boss_testing::write_file(
-        &pools.join("fixture:refused.toml"),
+        &pools.join("fixture+refused.toml"),
         "[[pool]]\nname='fixture:refused'\nversion=1\nstatus='active'\n\
          unit='changed without a version'\nkind='flow'\ncapacity={state='unknown'}\n",
     );
@@ -749,7 +749,7 @@ terminal={outcome="done"}
             .output()
             .expect("actual seed executable")
     };
-    boss_testing::write_file(&pools.join("disk:fixture.toml"), &row("no-such-station"));
+    boss_testing::write_file(&pools.join("disk+fixture.toml"), &row("no-such-station"));
     let output = run(&pools);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
@@ -759,7 +759,7 @@ terminal={outcome="done"}
     );
     // The control: a declared station passes the lint and the run goes on
     // to the connect, which fails without naming any station.
-    boss_testing::write_file(&pools.join("disk:fixture.toml"), &row("gates"));
+    boss_testing::write_file(&pools.join("disk+fixture.toml"), &row("gates"));
     let output = run(&pools);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "unreachable database: {stderr}");

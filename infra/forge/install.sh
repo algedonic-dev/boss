@@ -208,6 +208,10 @@ fi
 if [ -n "${INSTALL_NETBOOT_ROOT:-}" ]; then
     host_seam INSTALL_NETBOOT_ROOT /var/lib/boss/netboot
 fi
+if [ -n "${INSTALL_SYSCTL_D:-}" ]; then
+    host_seam INSTALL_SYSCTL_D
+    host_seam INSTALL_SYSCTL
+fi
 case ",${BOSS_NODE_ROLES:-}," in
     *,cluster-operator,*)
         host_seam INSTALL_TALOSCTL 1
@@ -300,6 +304,22 @@ if [ "$ETC" = "/etc/systemd/system" ] || [ -n "${BOSS_CONVERGE_HOLD:-}" ]; then
     [ "$hold_rc" -eq 0 ] || run_summary_field converge_hold "prepare failed (exit $hold_rc) — see the journal"
 else
     echo "install.sh: scratch run (INSTALL_ETC=$ETC) — the converge hold's directory is the host's, left alone"
+fi
+
+# THE FORGE'S ARP SETTINGS, EARLY (backlog 0258a5a3). On 2026-12-04 the
+# forge's Wi-Fi answered ARP for its LAN address, NetworkManager took its
+# own Wi-Fi for an address conflict and dropped the 10.20.0.0/24 route
+# for 25 minutes — and every later step of this run, every unit it
+# installs and boss-gcp's tunnel use that route. infra/forge/arp-sysctl.sh
+# `ensure` is the one definition: a drop-in under /etc/sysctl.d, applied
+# from that file alone and read back from the kernel. Carried, not fatal,
+# like the hold's: a value the kernel does not hold reds this run at its
+# end and names itself on the packet (`arp_sysctl`), but never leaves a
+# unit uninstalled. A scratch run (the lints) touches neither the
+# directory nor the kernel unless it names both seams.
+arp_rc=0
+if [ "$ETC" = "/etc/systemd/system" ] || [ -n "${INSTALL_SYSCTL_D:-}" ]; then
+    bash "${HERE}/arp-sysctl.sh" ensure || arp_rc=$?
 fi
 
 # THE ADDRESS FILE, FIRST. /etc/boss/sor.env is the one place on this
@@ -816,6 +836,13 @@ if [ "$hold_rc" -ne 0 ]; then
     echo "install.sh: the converge hold's directory was NOT prepared (exit $hold_rc) — converge-hold.sh said why above." >&2
     echo "    Every unit converged; a hold-converge refuses loudly until the directory is root's." >&2
     exit "$hold_rc"
+fi
+# The ARP settings', the same way: arp-sysctl.sh named the key, what it
+# reads and what was wanted above and on the packet (`arp_sysctl`).
+if [ "$arp_rc" -ne 0 ]; then
+    echo "install.sh: the forge's ARP settings did NOT read back (exit $arp_rc) — arp-sysctl.sh said why above." >&2
+    echo "    Every unit converged; this host may still answer ARP for its LAN address on its Wi-Fi." >&2
+    exit "$arp_rc"
 fi
 # The probe account's, last: probe-account.sh named what failed above and
 # on the packet (`probe_account`).

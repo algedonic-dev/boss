@@ -10,14 +10,18 @@
 # THE DATA. The node (w-1, the build node: infra/estate/estate.toml) and
 # the bound (10 minutes, the item's own chosen threshold, which the
 # verb's file names as "supplied as registry data by its eventual
-# caller") are this rule's args. A second node is a second rule.
+# caller") are this rule's args. A second node is a second rule. The ten
+# minutes are a gate's; a builder is judged at the observer's
+# WORKER_BOUND_SECONDS, below the 300 s dev-build gives it (43b9e416).
 #
 # WHY FIFTEEN MINUTES. The forge runner walks its queue serially, so
 # every read waits behind and delays whatever is ahead of it (a
 # converge): measured 2026-09-19, run-car-probe at hourly was 171 of 300
 # requests. Fifteen minutes is 96 short reads a day — five bounded
-# kubectl GETs each — and a refusal past ten minutes is seen within
-# twenty-five. Faster wants the queue depth read first.
+# kubectl GETs each — and a gate refused past ten minutes is seen within
+# twenty-five. A BUILDER is not promised: its pod is retired after 300 s,
+# so one refusal is read only when a sample falls in the three minutes
+# past its bound. Faster wants the queue depth read first.
 #
 # NO GUARD. The check is read-only and idempotent; a `NOT open_*` guard
 # would let one unfinished request retire the cadence

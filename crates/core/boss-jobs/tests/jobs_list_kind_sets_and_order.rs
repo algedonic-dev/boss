@@ -159,6 +159,7 @@ async fn packet_budget_cohort_counts_only_the_authorized_open_page() {
     let (status, body) = get_as(&app, query, &owner).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let cohort: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(cohort["status"], "open");
     assert_eq!(cohort["page"]["examined"], 4);
     assert_eq!(cohort["page"]["limit"], 32);
     assert_eq!(cohort["page"]["has_more"], false);
@@ -195,13 +196,73 @@ async fn packet_budget_cohort_counts_only_the_authorized_open_page() {
     };
     assert_eq!(get_as(&app, query, &denied).await.0, StatusCode::FORBIDDEN);
     assert_eq!(
-        get_as(&app, &format!("{query}&status=closed"), &owner)
+        get_as(&app, &format!("{query}&status=draft"), &owner)
             .await
             .0,
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
         get_as(&app, &format!("{query}&closed_within=30"), &owner)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn packet_budget_cohort_counts_only_the_explicit_closed_page() {
+    use boss_jobs::packet_budget::{BUDGET, WARN_AT};
+    use serde_json::json;
+
+    let (app, jobs) = app();
+    let rows = [
+        (1, JobStatus::Closed, "emp-david", "a".repeat(WARN_AT)),
+        (2, JobStatus::Closed, "emp-david", "a".repeat(BUDGET)),
+        (3, JobStatus::Open, "emp-david", "a".repeat(BUDGET)),
+        (4, JobStatus::Cancelled, "emp-david", "a".repeat(BUDGET)),
+        (5, JobStatus::Closed, "emp-other", "a".repeat(BUDGET)),
+    ];
+    for (n, status, owner, evidence) in rows {
+        let mut job = packet(
+            n,
+            "machine-a",
+            "synthetic packet",
+            json!({"evidence": evidence}),
+        );
+        job.status = status;
+        job.owner_id = owner.into();
+        jobs.create_job(&job).await.unwrap();
+    }
+    let owner = User {
+        id: "emp-david".into(),
+        role: "owner".into(),
+        ..ceo()
+    };
+    let query = "kind=machine-a&budget_cohort=true&status=closed&order=oldest&limit=1";
+    let (status, first) = get_as(&app, query, &owner).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let (status, second) = get_as(&app, &format!("{query}&offset=1"), &owner).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    let first: serde_json::Value = serde_json::from_str(&first).unwrap();
+    let second: serde_json::Value = serde_json::from_str(&second).unwrap();
+    assert_eq!(first["status"], "closed");
+    assert_eq!(
+        first["page"],
+        json!({"offset": 0, "limit": 1, "examined": 1, "has_more": true})
+    );
+    assert_eq!(first["warning_band"], 1);
+    assert_eq!(first["at_or_over_budget"], 0);
+    assert_eq!(second["status"], "closed");
+    assert_eq!(
+        second["page"],
+        json!({"offset": 1, "limit": 1, "examined": 1, "has_more": false})
+    );
+    assert_eq!(second["warning_band"], 0);
+    assert_eq!(second["at_or_over_budget"], 1);
+    assert!(first.get("data").is_none());
+    assert!(second.get("data").is_none());
+    assert_eq!(
+        get_as(&app, &format!("{query}&terminal=false"), &owner)
             .await
             .0,
         StatusCode::BAD_REQUEST

@@ -1,0 +1,50 @@
+# A seat's supervisor files this alarm even while the seat cannot run
+# a model turn (1bbbd7c5, design 43dae74a). Publish the row to change the
+# threshold or owner role. Jobs admission resolves the role to a person,
+# and the notice sends that person a BOSS signal through the existing
+# notify-on-step-done-marked rule. IT readiness still reads department,
+# while the station tree uses the Operations owner.
+
+[[workflow]]
+kind = "factory-seat-alarm"
+label = "Factory seat alarm"
+category = "platform"
+subject_kinds = ["custom"]
+owning_team = "platform"
+description = "A factory seat's supervisor observes repeated failed turns or a model limit. One open packet per seat, actor and cause. Its notice goes to the named person. The seat's next clean turn records recovery."
+metadata = { owner = "9660c60f-eb47-4405-ae08-fcbb30c71e5f", department = "it", owner_role = "platform-admin", open_per_subject = "one", alarm = { consecutive_failures = 3, on_limit = true } }
+metadata_schema = { type = "object", required = ["seat", "actor", "cause", "reason", "failed_turns"], properties = { seat = { type = "string" }, actor = { type = "string" }, cause = { type = "string", enum = ["model-limit", "turn-failure"] }, reason = { type = "string" }, failed_turns = { type = "integer", minimum = 1 } } }
+
+[[workflow.step]]
+title = "raised"
+kind = "trigger"
+ready_when = "true"
+title_template = "Factory seat alarm raised"
+metadata_defaults = { trigger_kind = "operator", trigger_name = "factory-seat-supervisor" }
+
+[[workflow.step]]
+title = "notice"
+kind = "task"
+ready_when = "steps.raised.done"
+title_template = "Notify the factory seat alarm owner"
+executor_class = "machine"
+audience = { role = "platform-admin" }
+metadata_defaults = { notify_on_done = true, procedure = "The supervisor completes this step to send the packet owner a BOSS signal. The alarm names the seat, cause, reset time when reported, orders without a later handoff, and the seat's ready or active work." }
+
+[[workflow.step]]
+title = "recover"
+kind = "task"
+ready_when = "steps.notice.done"
+title_template = "Observe a clean turn"
+authority_role = "platform-admin"
+claimable = true
+executor_class = "machine"
+metadata_defaults = { procedure = "The supervisor completes this step after a clean CLI turn of the named seat and actor." }
+
+[[workflow.step]]
+title = "recovered"
+kind = "outcome"
+ready_when = "steps.recover.done"
+title_template = "Factory seat recovered"
+metadata_defaults = { outcome_kind = "completed" }
+terminal = { outcome = "recovered" }

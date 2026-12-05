@@ -352,6 +352,128 @@ async fn fetch_installed_accessories(
 }
 
 // ---------------------------------------------------------------------------
+// Rebuild
+// ---------------------------------------------------------------------------
+
+/// Held for the rebuild's one transaction, so two rebuilds of the Parts
+/// tables never interleave — the lock every `boss-rebuild-all` step takes.
+const REBUILD_LOCK_KEY: i64 = boss_core::rebuild::lock_key("asset-parts");
+
+/// What one Parts rebuild did. `events_processed` is the name
+/// boss-rebuild's tally reads.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PartsRebuildReport {
+    pub events_processed: u64,
+    pub software_configs_written: u64,
+    pub accessories_written: u64,
+}
+
+/// Fold the two Parts facts in `audit_log` onto `asset_software_configs`
+/// and `asset_accessories`, in log order.
+///
+/// WHY (backlog bf2ca00a). Since d2bea664 each Parts write stages one
+/// fact carrying the row as written (RETURNING), and nothing read them
+/// back: a log-rooted rebuild onto a fresh database — migrations, then
+/// the log — came back with both tables empty although every write's
+/// fact was in the log. Each fact IS its row, so the fold is an upsert
+/// per fact: a config keyed by asset (the later fact wins, as the later
+/// write did), an accessory keyed by the id its write took. Nothing is
+/// truncated, so a row on a live table that no fact names is left as it
+/// is, and a second run writes the same values again. An accessory's
+/// `created_at` is not in its fact; a row the fold inserts takes the
+/// fact's audit timestamp, so two rebuilds agree. The id sequence is
+/// then moved past every replayed id, never back, so the next attach
+/// cannot collide with a replayed row. A fact that cannot be written (an
+/// asset the database does not hold) fails the whole rebuild naming its
+/// audit row, and the transaction rolls back.
+pub async fn rebuild_parts(pool: &PgPool) -> Result<PartsRebuildReport, String> {
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(REBUILD_LOCK_KEY)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("taking the asset-parts rebuild lock: {e}"))?;
+    type LoggedFact = (
+        i64,
+        String,
+        chrono::DateTime<chrono::Utc>,
+        serde_json::Value,
+    );
+    let rows: Vec<LoggedFact> = sqlx::query_as(
+        "SELECT id, kind, timestamp, payload FROM audit_log \
+          WHERE kind = ANY($1) ORDER BY id",
+    )
+    .bind([SOFTWARE_CONFIG_UPSERTED, ACCESSORY_ATTACHED].map(String::from))
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| format!("reading the asset Parts facts: {e}"))?;
+
+    let mut report = PartsRebuildReport::default();
+    for (id, kind, logged_at, payload) in rows {
+        let written = if kind == SOFTWARE_CONFIG_UPSERTED {
+            let cfg: SoftwareConfig = serde_json::from_value(payload)
+                .map_err(|e| format!("audit_log {id} ({kind}): {e}"))?;
+            report.software_configs_written += 1;
+            sqlx::query(
+                "INSERT INTO asset_software_configs \
+                   (asset_id, firmware_version, modules, license_tier, last_updated_on, updated_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6) \
+                 ON CONFLICT (asset_id) DO UPDATE SET \
+                   firmware_version = EXCLUDED.firmware_version, modules = EXCLUDED.modules, \
+                   license_tier = EXCLUDED.license_tier, \
+                   last_updated_on = EXCLUDED.last_updated_on, updated_at = EXCLUDED.updated_at",
+            )
+            .bind(&cfg.asset_id)
+            .bind(&cfg.firmware_version)
+            .bind(&cfg.modules)
+            .bind(&cfg.license_tier)
+            .bind(cfg.last_updated_on)
+            .bind(cfg.updated_at)
+            .execute(&mut *tx)
+            .await
+        } else {
+            let acc: Accessory = serde_json::from_value(payload)
+                .map_err(|e| format!("audit_log {id} ({kind}): {e}"))?;
+            report.accessories_written += 1;
+            sqlx::query(
+                "INSERT INTO asset_accessories \
+                   (id, asset_id, accessory_kind, serial, installed_on, removed_on, notes, created_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+                 ON CONFLICT (id) DO UPDATE SET \
+                   asset_id = EXCLUDED.asset_id, accessory_kind = EXCLUDED.accessory_kind, \
+                   serial = EXCLUDED.serial, installed_on = EXCLUDED.installed_on, \
+                   removed_on = EXCLUDED.removed_on, notes = EXCLUDED.notes",
+            )
+            .bind(acc.id)
+            .bind(&acc.asset_id)
+            .bind(&acc.accessory_kind)
+            .bind(&acc.serial)
+            .bind(acc.installed_on)
+            .bind(acc.removed_on)
+            .bind(&acc.notes)
+            .bind(logged_at)
+            .execute(&mut *tx)
+            .await
+        };
+        written.map_err(|e| format!("writing audit_log {id} ({kind}): {e}"))?;
+        report.events_processed += 1;
+    }
+
+    // Forward only: a sequence already past the highest id keeps its place.
+    sqlx::query(
+        "SELECT setval(pg_get_serial_sequence('asset_accessories', 'id'), \
+                GREATEST(t.m, CASE WHEN s.is_called THEN s.last_value ELSE 0 END)) \
+           FROM (SELECT MAX(id) AS m FROM asset_accessories) t, asset_accessories_id_seq s \
+          WHERE t.m IS NOT NULL",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| format!("moving the asset_accessories id sequence: {e}"))?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(report)
+}
+
+// ---------------------------------------------------------------------------
 // Part conversion
 // ---------------------------------------------------------------------------
 

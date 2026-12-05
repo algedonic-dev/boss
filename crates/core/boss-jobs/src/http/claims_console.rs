@@ -219,6 +219,55 @@ fn narrow(
     }
 }
 
+/// D3 OF DESIGN 834c9d5e (item 740b25b2): each claim says whether the
+/// run it names is open, read from the run packets themselves — one
+/// `get_jobs` over the claims this answer holds (one `= ANY` on
+/// Postgres), after the row limit, so the read is bounded by the page.
+///
+/// A failed read fails the answer, named, rather than leaving the field
+/// null: null already says "names no run, or none the jobs API holds",
+/// and an unread run is neither (builder rule 21.2). A run id that does
+/// not parse, or names no packet, stays null.
+async fn mark_open_runs<R: JobsRepository + ?Sized>(
+    jobs: &R,
+    claims: &mut [crate::claims_console::OpenClaim],
+) -> Result<(), crate::claims_console::ClaimsError> {
+    let key = |run: &str| {
+        uuid::Uuid::parse_str(run.trim())
+            .ok()
+            .map(boss_core::job::JobId::from_uuid)
+    };
+    let ids: Vec<boss_core::job::JobId> = claims
+        .iter()
+        .filter_map(|claim| claim.run.as_deref().and_then(key))
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let runs = jobs.get_jobs(&ids).await.map_err(|error| {
+        crate::claims_console::ClaimsError::Unavailable(format!(
+            "the runs the claims name could not be read: {error}"
+        ))
+    })?;
+    let open: std::collections::HashMap<String, bool> = runs
+        .iter()
+        .map(|run| {
+            (
+                run.id.to_string(),
+                run.status == boss_core::job::JobStatus::Open,
+            )
+        })
+        .collect();
+    for claim in claims.iter_mut() {
+        claim.run_open = claim
+            .run
+            .as_deref()
+            .and_then(key)
+            .and_then(|id| open.get(&id.to_string()).copied());
+    }
+    Ok(())
+}
+
 /// The gate the claims read stands behind: the existing full job-read
 /// scope, and a wired materialized reader. A narrower scope is 403, an
 /// unwired reader is named 503, never a missing route.
@@ -312,10 +361,14 @@ pub(super) async fn read<R: JobsRepository + 'static, B: EventBus + 'static>(
             observer.start("clock");
             let now = state.claims_history_clock.now().await.now;
             observer.finish();
-            history
-                .read_traced(hours, now, observer)
+            let mut narrowed = history
+                .read_traced(hours, now, observer.clone())
                 .await
-                .map(|reading| narrow(reading, within, query.limit))
+                .map(|reading| narrow(reading, within, query.limit))?;
+            observer.start("runs");
+            mark_open_runs(state.jobs.as_ref(), &mut narrowed.reading.claims).await?;
+            observer.finish();
+            Ok(narrowed)
         },
         trace,
     )

@@ -17,7 +17,9 @@ const MAX_CHANGES: usize = 64;
 const MAX_BLOB_BYTES: usize = 1024 * 1024;
 const MAX_OBSERVATION_BYTES: usize = 8 * 1024;
 
-pub(super) const OBSERVATION_KEY: &str = "authored_workflow_observation";
+/// One spelling, shared with the auto-park handler that locates it from
+/// the car (`boss_jobs::protocol_scope`, backlog b141b8e4).
+pub(super) const OBSERVATION_KEY: &str = boss_jobs::protocol_scope::OBSERVATION;
 
 #[derive(Debug)]
 pub(super) enum ReadFailure {

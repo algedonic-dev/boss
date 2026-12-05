@@ -98,6 +98,7 @@ mod probe_reader;
 mod proof_observation;
 mod prose;
 mod prove;
+mod prove_sweep;
 mod publish;
 mod publish_requests;
 mod qualification;
@@ -141,6 +142,7 @@ mod unpushed;
 mod upgrade;
 mod urgent_first;
 mod workflow;
+mod workflow_claim_worklist;
 #[path = "../workflow_roster.rs"]
 mod workflow_roster;
 mod worktree_release;
@@ -671,17 +673,21 @@ enum Commands {
         /// Branch to park. Must already have a green gate.
         branch: String,
         /// What the change does. Its first sentence becomes the title.
-        #[arg(long)]
-        summary: String,
+        #[arg(long, required_unless_present = "park_file")]
+        summary: Option<String>,
         /// What it deliberately leaves out.
-        #[arg(long)]
-        excludes: String,
+        #[arg(long, required_unless_present = "park_file")]
+        excludes: Option<String>,
         /// What was run, and what it proves.
-        #[arg(long)]
-        test: String,
+        #[arg(long, required_unless_present = "park_file")]
+        test: Option<String>,
         /// What was observed working, beyond the gate being green.
-        #[arg(long)]
-        verified: String,
+        #[arg(long, required_unless_present = "park_file")]
+        verified: Option<String>,
+        /// Read the four prose fields and optional proof from a gate park file.
+        /// Proof already recorded on the gate or car must agree with the file.
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["summary", "excludes", "test", "verified"])]
+        park_file: Option<std::path::PathBuf>,
         /// Backlog item this change answers (a ref-checked job edge).
         #[arg(long)]
         backlog_item: Option<String>,
@@ -1202,7 +1208,9 @@ enum Commands {
     /// not depend on the host. Other environment boundaries are unchanged.
     Prove {
         /// Car to prove: its branch, or 8+ characters of its id.
-        car: String,
+        /// Absent only with --sweep, which reads every car.
+        #[arg(required_unless_present = "sweep")]
+        car: Option<String>,
         /// Command to run against production. Its exit and output are
         /// the evidence; it is recorded so it can be re-run later.
         #[arg(long)]
@@ -1244,6 +1252,9 @@ enum Commands {
         /// original stays on the step; the replacement is recorded
         /// beside it, because a proof that used to hold is evidence
         /// about the system rather than a mistake to erase (2b30eff4).
+        /// A closed car takes one too, beside its completed proof, so a
+        /// recorded probe that can never pass is not its last word
+        /// (90f6ede0).
         #[arg(long)]
         replace: bool,
         /// Run the probe and report, without recording anything.
@@ -1302,6 +1313,20 @@ enum Commands {
         /// written.
         #[arg(long, requires = "disproved", value_name = "CAR_OR_ITEM")]
         superseded_by: Option<String>,
+        /// Judge every car's RECORDED proof against the current probe
+        /// rules and print each one a rule now refuses that carries no
+        /// correction naming that rule (design acadeac5). Writes
+        /// nothing: a correction needs a fresh measurement, through
+        /// `boss correct <car> --step proven --field proof`.
+        #[arg(long, conflicts_with_all = ["car", "probe", "expect", "record_probe", "exit_only", "verified", "verified_file", "method", "method_file", "recheck", "replace", "dry_run", "from_car", "unattended", "probe_anyway", "disproved", "superseded_by"])]
+        sweep: bool,
+        /// With --sweep: judge only proofs recorded at or after this
+        /// date (2026-10-01) or RFC 3339 instant. It conflicts with the
+        /// car because `requires = "sweep"` alone let `--since` ride a
+        /// plain `boss prove <car>` (measured by the parse test): every
+        /// prove that is not a sweep takes a car, so this refuses it.
+        #[arg(long, requires = "sweep", conflicts_with = "car", value_name = "DATE")]
+        since: Option<String>,
     },
     /// Publish a branch to the forge, in one verb, and verify it.
     ///
@@ -1945,6 +1970,8 @@ enum InspectAction {
 
 #[derive(Subcommand)]
 enum WorkflowAction {
+    /// Report current claim stations and draws outside their protocol owner's subtree.
+    ClaimWorklist,
     /// Publish a protocol version through the whole safe sequence:
     /// lint, refuse a dirty registry, create the draft and read it
     /// back, publish, then confirm what actually went live.
@@ -2028,6 +2055,13 @@ enum RuleAction {
         #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
         before: Option<i32>,
     },
+    /// Classify a factory turn with the authorized seat-limit rule and a prior
+    /// cache row (JSON on stdin, null on the first turn).
+    ClassifySeatLimit {
+        provider: rule::seat_limit::Provider,
+        exit_code: u8,
+        turn_output: std::path::PathBuf,
+    },
     /// Publish an unheld rule at the version declared in its TOML file.
     Publish {
         name: String,
@@ -2057,7 +2091,8 @@ enum RuleAction {
 #[derive(Subcommand)]
 enum PoolAction {
     /// Publish one pool row at the version its file declares
-    /// (`infra/platform/pools/<name>.toml`, or the directory, read by
+    /// (`infra/platform/pools/<name>.toml` with `:` spelled `+`, e.g.
+    /// `robots+opus.toml`, or the directory, read by
     /// the seed loader): lint through the door's `_validate`, refuse a
     /// live lineage already at or past that version, publish, then
     /// confirm by reading the lineage back.
@@ -2080,11 +2115,11 @@ enum PoolAction {
     /// (backlog f399458f): the dry run, the diff against live, the row's
     /// bytes and their sha256 ride on the packet, and on a passkey
     /// approval the publish-pool verb publishes exactly those bytes. The
-    /// file must be the row's own `<name>.toml`.
+    /// file must be the row's own `<name>.toml`, its `:` spelled `+`.
     Request {
         /// The pool's name, e.g. `robots:opus`.
         name: String,
-        /// The row's file, `infra/platform/pools/<name>.toml`.
+        /// The row's file, e.g. `infra/platform/pools/robots+opus.toml`.
         file: std::path::PathBuf,
     },
 }
@@ -2567,20 +2602,21 @@ async fn main() -> Result<()> {
             excludes,
             test,
             verified,
+            park_file,
             backlog_item,
             dry_run,
         } => {
-            park::run(
-                &branch,
-                &summary,
-                &excludes,
-                &test,
-                &verified,
-                backlog_item,
-                dry_run,
-                chrono::Utc::now(),
-            )
-            .await
+            let prose = match park_file {
+                Some(path) => prose::park_file(&path)?,
+                None => prose::ParkProse {
+                    summary,
+                    excludes,
+                    test,
+                    verified,
+                    ..Default::default()
+                },
+            };
+            park::run(&branch, prose, backlog_item, dry_run, chrono::Utc::now()).await
         }
         Commands::Car { action } => match action {
             CarAction::Open {
@@ -2702,6 +2738,7 @@ async fn main() -> Result<()> {
             }
         },
         Commands::Workflow { action } => match action {
+            WorkflowAction::ClaimWorklist => workflow_claim_worklist::run().await,
             WorkflowAction::Publish {
                 kind,
                 spec,
@@ -2736,6 +2773,11 @@ async fn main() -> Result<()> {
         },
         Commands::Rule { action } => match action {
             RuleAction::Show { name, before } => rule::show(&name, before).await,
+            RuleAction::ClassifySeatLimit {
+                provider,
+                exit_code,
+                turn_output,
+            } => rule::seat_limit::classify(provider, exit_code, &turn_output).await,
             RuleAction::Publish {
                 name,
                 file,
@@ -3180,7 +3222,14 @@ async fn main() -> Result<()> {
             probe_anyway,
             disproved,
             superseded_by,
+            sweep,
+            since,
         } => {
+            if sweep {
+                return prove_sweep::run(since).await;
+            }
+            // clap requires the car unless --sweep, which returned above.
+            let car = car.unwrap_or_default();
             if unattended {
                 return prove::run_unattended(&car, chrono::Utc::now()).await;
             }
@@ -3367,7 +3416,7 @@ async fn main() -> Result<()> {
             // that arm is matched above.
             let branch =
                 branch.ok_or_else(|| anyhow::anyhow!("boss gate: a branch to gate is required"))?;
-            gate::run(
+            let gated = gate::run(
                 &branch,
                 mode,
                 manifest,
@@ -3388,7 +3437,16 @@ async fn main() -> Result<()> {
                 // than reading the clock again.
                 chrono::Utc::now(),
             )
-            .await
+            .await;
+            // A wait that lost the record judged nothing, so it does not
+            // exit as a red gate does (backlog 22c142af).
+            if let Err(error) = &gated
+                && let Some(code) = gate::lost_contact_exit(error)
+            {
+                eprintln!("Error: {error:#}");
+                std::process::exit(code);
+            }
+            gated
         }
         Commands::Queue { column } => queue::run(&column).await,
         Commands::Packet { action } => match action {
@@ -4384,6 +4442,42 @@ mod tests {
         let mut with = base.to_vec();
         with.extend(["--park-waits-on-max-wait-hours", "48"]);
         assert!(Cli::try_parse_from(with).is_err());
+    }
+
+    #[test]
+    fn the_manual_park_accepts_file_or_legacy_flags() {
+        let file = [
+            "boss",
+            "park",
+            "feat/x",
+            "--park-file",
+            "park.toml",
+            "--backlog-item",
+            "abcd1234",
+            "--dry-run",
+        ];
+        Cli::try_parse_from(file).unwrap_or_else(|e| panic!("manual park file parses: {e}"));
+        for flag in ["--summary", "--excludes", "--test", "--verified"] {
+            let mut mixed = file.to_vec();
+            mixed.extend([flag, "inline"]);
+            assert!(Cli::try_parse_from(mixed).is_err(), "mixed {flag}");
+        }
+
+        let inline = [
+            "boss",
+            "park",
+            "feat/x",
+            "--summary",
+            "summary",
+            "--excludes",
+            "excludes",
+            "--test",
+            "test",
+            "--verified",
+            "verified",
+        ];
+        assert!(Cli::try_parse_from(inline).is_ok());
+        assert!(Cli::try_parse_from(&inline[..9]).is_err());
     }
 
     /// `boss car waits-on` MERGES (backlog e9b164a1 piece 3), so `--on`

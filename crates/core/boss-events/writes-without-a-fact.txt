@@ -62,6 +62,7 @@ not-a-fact file crates/core/boss-subject-kinds/src/bin/boss_subjects_rebuild.rs 
 not-a-fact fn crates/core/boss-subject-kinds/src/subjects.rs::rebuild_subjects -- projection rebuilder: TRUNCATE-and-replay of subjects from audit_log
 not-a-fact file crates/core/boss-views/src/rebuild_event_facts.rs -- projection rebuilder: event_facts is a windowed projection of audit_log
 not-a-fact file crates/modules/boss-accounts/src/rebuild.rs -- projection rebuilder: replays accounts.* events from audit_log
+not-a-fact fn crates/modules/boss-assets/src/asset_parts.rs::rebuild_parts -- projection rebuilder: replays assets.software_config.upserted and assets.accessory.attached from audit_log onto asset_software_configs and asset_accessories (backlog bf2ca00a)
 not-a-fact file crates/modules/boss-campaigns/src/rebuild.rs -- projection rebuilder: replays campaign events from audit_log
 not-a-fact file crates/modules/boss-catalog/src/rebuild.rs -- projection rebuilder: replays catalog events from audit_log
 not-a-fact file crates/modules/boss-commerce/src/rebuild.rs -- projection rebuilder: replays commerce events from audit_log

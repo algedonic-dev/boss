@@ -772,6 +772,85 @@ fn addressed_work_prefers_active_steps_and_never_guesses_past_a_declaration() {
     ));
 }
 
+/// The queue's summary (backlog c66a9009): the head in the station's own
+/// order, every member being worked wherever it stands, the count per
+/// priority, and every member's id under its age, with none of the
+/// metadata and none of the steps that made the whole read megabytes.
+#[tokio::test]
+async fn a_queue_summary_reads_the_head_the_working_members_and_the_ages() {
+    let mut workflow = car_kind();
+    workflow.metadata = serde_json::json!({"owner": "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"});
+    let (app, jobs) = app_with_workflow(workflow);
+    let urgent = post_car(&app, "feat/urgent", "urgent", "2026-08-10", false).await;
+    let older = post_car(&app, "feat/older", "standard", "2026-08-01", false).await;
+    let worked = post_car(&app, "feat/worked", "standard", "2026-08-02", false).await;
+    let newer = post_car(&app, "feat/newer", "standard", "2026-08-03", false).await;
+    let mut step = jobs
+        .list_steps(&boss_core::job::JobId::from_uuid(worked.parse().unwrap()))
+        .await
+        .unwrap()
+        .remove(0);
+    step.status = boss_core::job::StepStatus::Active;
+    jobs.update_step(&step).await.unwrap();
+
+    let path = "/api/stations/engineering/queue/summary?head=1";
+    let (status, summary) = get_json(&app, path, "emp-ceo", "ceo").await;
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    let (_, queue) = get_json(&app, "/api/stations/engineering/queue", "emp-ceo", "ceo").await;
+    assert_eq!(summary["station"], "engineering");
+    assert_eq!(summary["total"], 4);
+    assert_eq!(summary["total"], queue["total"]);
+    let ids = |rows: &serde_json::Value| -> Vec<String> {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    // The whole queue's order, cut to the head and to what is worked.
+    let expected: Vec<String> = ids(&queue["data"])
+        .into_iter()
+        .filter(|id| [&urgent, &worked].contains(&id))
+        .collect();
+    assert_eq!(ids(&summary["rows"]), expected, "{summary}");
+    assert_eq!(
+        summary["by_priority"],
+        serde_json::json!({"standard": 3, "urgent": 1})
+    );
+    let bands = summary["age_bands"].as_array().unwrap();
+    let mut aged: Vec<&str> = bands
+        .iter()
+        .flat_map(|b| {
+            let ids = b["ids"].as_array().unwrap();
+            assert_eq!(b["count"], ids.len());
+            ids.iter().map(|id| id.as_str().unwrap())
+        })
+        .collect();
+    aged.sort_unstable();
+    let mut all = [&urgent, &older, &worked, &newer].map(String::as_str);
+    all.sort_unstable();
+    assert_eq!(aged, all, "every member stands in exactly one band");
+    assert_eq!(bands.len(), 4);
+    for row in summary["rows"].as_array().unwrap() {
+        assert!(row.get("metadata").is_none(), "{row}");
+        assert!(row["opened_at"].is_string() && row["moved_at"].is_string());
+    }
+
+    // The queue's own policy and refusals, and a bounded head.
+    let (status, _) = get_json(&app, path, "nobody", "denied").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for (path, refused) in [
+        ("/api/stations/no-such/queue/summary", StatusCode::NOT_FOUND),
+        (
+            "/api/stations/engineering/queue/summary?head=101",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (status, why) = get_json(&app, path, "emp-ceo", "ceo").await;
+        assert_eq!(status, refused, "{path}: {why}");
+    }
+}
+
 #[tokio::test]
 async fn queue_of_unknown_station_is_404() {
     let (app, _jobs) = app();

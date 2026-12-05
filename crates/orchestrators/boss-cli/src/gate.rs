@@ -109,12 +109,15 @@ use crate::sor_client::{all_open_cars, api, api_at, jobs_base, stamp};
 // The ONE rows helper (backlog 7b7e0529): a body that is not a list
 // refuses rather than reading as an empty yard. See `train::rows`.
 use crate::train::rows;
+mod contact;
 mod reservation;
 mod workflow_scope;
+pub(crate) use contact::lost_contact_exit;
 pub(crate) use reservation::bay::NoGateBay;
 /// The one reading of "the cluster ended this gate Job" (backlog db6bdb4f):
 /// the bay frees on it and the conductor's recorder reads a Job finished on it.
 pub(crate) use reservation::bay::{job_live, terminal_condition};
+pub(crate) use reservation::gate_executor;
 /// A car gate's age bound (backlog 7c2ad89b), read by orient's marker and
 /// the dock's re-gate count; it lives with the line's order it decides.
 pub(crate) use reservation::line_order::past_the_bound;
@@ -968,8 +971,31 @@ pub(crate) const QUEUE_HEARTBEAT_AT: &str = "queue_heartbeat_at";
 /// Why the resident supervisor last kept a queued gate-run in line, on
 /// the packet itself: `{reason, since}`, written when the reason changes
 /// and deleted once the packet is no longer retained (backlog 9f510bcf).
-/// The supervisor writes it; `boss orient` prints it beside the wait.
+/// The supervisor writes it; `boss orient` and the waiter print it
+/// ([`retained_line`]).
 pub(crate) const QUEUE_RETAINED: &str = "gate_queue_retained";
+
+/// PURE: why the supervisor holds this request back and for how long, as
+/// every reader says it; `None` when the packet carries no reason.
+pub(crate) fn retained_line(md: &Value, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+    let retained = md.get(QUEUE_RETAINED)?;
+    let reason = retained
+        .get("reason")
+        .and_then(Value::as_str)
+        .filter(|reason| !reason.is_empty())?;
+    let since = retained.get("since").and_then(Value::as_str);
+    let held = since
+        .and_then(parse_instant)
+        .map(|at| {
+            let minutes = (now - at).num_minutes().max(0);
+            format!(" ({})", boss_jobs::region_states::duration_text(minutes))
+        })
+        .unwrap_or_default();
+    Some(format!(
+        "RETAINED since {}{held}: {reason}",
+        since.unwrap_or("an unrecorded time")
+    ))
+}
 
 /// An RFC3339 stamp as an instant. `None` for anything that does not
 /// parse: a stamp that cannot be read is no stamp, never a guess into
@@ -1660,6 +1686,7 @@ pub(crate) fn render_job(
 /// `infra/lint/a-car-stays-under-the-edit-level.sh` judges it and makes
 /// no request (backlog 934ccad1).
 pub(crate) const EDIT_LEVEL_ENV: &str = "BOSS_EDIT_LEVEL_ANSWER";
+pub(crate) const EDIT_LEVEL_BASE_ENV: &str = "BOSS_EDIT_LEVEL_BASE";
 
 /// The manifest line the handed variable is rendered after: the gate
 /// container's carrier variable. A manifest without it is from a branch
@@ -1692,9 +1719,19 @@ pub(crate) fn hand_edit_level(job: &str, answer: Option<&Value>) -> String {
     let Some(answer) = handable_edit_level(answer) else {
         return job.to_string();
     };
+    hand_gate_env(job, EDIT_LEVEL_ENV, &answer)
+}
+
+/// Freeze a lighter train's base in its admitted Job so the recorder can
+/// compare its delivery plan against the native launch rather than a live ref.
+pub(crate) fn hand_edit_level_base(job: &str, base: &str) -> String {
+    hand_gate_env(job, EDIT_LEVEL_BASE_ENV, base)
+}
+
+fn hand_gate_env(job: &str, name: &str, value: &str) -> String {
     // A YAML single-quoted scalar: everything is literal but the quote,
     // which is doubled. Compact JSON has no line break to fold.
-    let value = answer.replace('\'', "''");
+    let value = value.replace('\'', "''");
     let mut handed = false;
     let mut out = String::with_capacity(job.len() + value.len() + 80);
     for line in job.split_inclusive('\n') {
@@ -1704,9 +1741,7 @@ pub(crate) fn hand_edit_level(job: &str, answer: Option<&Value>) -> String {
             if !line.ends_with('\n') {
                 out.push('\n');
             }
-            out.push_str(&format!(
-                "{indent}- {{name: {EDIT_LEVEL_ENV}, value: '{value}'}}\n"
-            ));
+            out.push_str(&format!("{indent}- {{name: {name}, value: '{value}'}}\n"));
             handed = true;
         }
     }
@@ -1867,6 +1902,7 @@ pub use boss_jobs::probe::{
     reads_the_sor_unidentified as probe_reads_the_sor_unidentified,
 };
 
+use boss_jobs::car::PARK_PROBE_UNPRODUCED;
 /// The gate-run key each proof flag stamps. The auto-park handler
 /// reads these and writes the car's `proof_*` keys
 /// (`boss_jobs::car::PROOF_*`).
@@ -2632,12 +2668,62 @@ impl ParkIntent {
             PARK_NO_ITEM: Value::Null,
             PARK_BOARDS_AFTER: Value::Null,
             PARK_PROBE: Value::Null,
+            PARK_PROBE_UNPRODUCED: Value::Null,
             PARK_EXPECT: Value::Null,
             PARK_PROOF_EVENT: Value::Null,
             PARK_WAITS_ON: Value::Null,
             PARK_ALSO_ANSWERS: Value::Null,
         })
     }
+}
+
+/// Read only the fixed, bounded jobs-list sample as the gate caller.
+/// The supplied probe and its query are never executed or forwarded.
+async fn park_probe_key_sample(
+    http: &crate::machine_http::MachineClient,
+    park: &ParkIntent,
+) -> Option<Value> {
+    use boss_jobs::probe::{KEY_SAMPLE_ROWS, record_kinds_read, unproduced_keys};
+
+    let Some(probe) = park.probe.as_deref() else {
+        return park.proof_event.is_some().then(|| json!([]));
+    };
+    let kinds = record_kinds_read(probe);
+    if kinds.is_empty() {
+        eprintln!("boss gate: probe key check not applicable (no literal kind= job-list read)");
+    }
+    let mut samples = Vec::new();
+    for kind in &kinds {
+        let path = format!("/api/jobs?kind={kind}&order=newest&limit={KEY_SAMPLE_ROWS}&full=true");
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            api(http, reqwest::Method::GET, &path, None),
+        )
+        .await;
+        if let Ok(Ok(Some(body))) = reply
+            && body
+                .get("data")
+                .and_then(Value::as_array)
+                .is_some_and(|rows| {
+                    rows.iter()
+                        .all(|row| row.get("kind").and_then(Value::as_str) == Some(kind.as_str()))
+                })
+        {
+            samples.push((kind.as_str(), body));
+        }
+    }
+    let readable: Vec<_> = samples.iter().map(|(kind, value)| (*kind, value)).collect();
+    let findings = unproduced_keys(probe, &readable);
+    for finding in &findings {
+        match &finding.key {
+            Some(key) => eprintln!(
+                "{LAUNCH_WARNING_LEAD}--park-probe names key {key}, absent from all {} sampled {} packets",
+                finding.sampled, finding.kind
+            ),
+            None => eprintln!("boss gate: probe key sample for {} is unread", finding.kind),
+        }
+    }
+    Some(json!(findings))
 }
 
 /// THE ITEM A DESIGN'S CAR CLOSES — read off the design, not typed
@@ -5189,7 +5275,7 @@ pub async fn run(
                 "a gate packet handle accepts only --wait; submission modifiers cannot change the original request"
             );
         }
-        let http = crate::sor_client::machine_client()?;
+        let http = contact::client()?;
         return reservation::observe(&http, branch).await;
     }
     // Carries `now` forward to a stamp written later in this verb.
@@ -5286,7 +5372,7 @@ pub async fn run(
             Err(why) => bail!("{why}"),
         }
     };
-    let http = crate::sor_client::machine_client()?;
+    let http = contact::client()?;
     // THE GATES HOLD (backlog 95401d82), read before anything is filed,
     // reused, replayed or pushed: a declared quiet window on the gate
     // volume refuses an operator's gate exactly as it defers the
@@ -5911,6 +5997,7 @@ pub async fn run(
         println!("boss gate: DRY would submit a durable request for {branch} (packet {packet})");
         return Ok(());
     }
+    let probe_key_sample = park_probe_key_sample(&http, &park).await;
     reservation::capability(&http).await?;
     reservation::renew(&http, &packet, now).await?;
     let mut patch = ParkIntent::clear_patch()
@@ -5923,6 +6010,9 @@ pub async fn run(
             .cloned()
             .unwrap_or_default(),
     );
+    if let Some(sample) = probe_key_sample {
+        patch.insert(PARK_PROBE_UNPRODUCED.to_string(), sample);
+    }
     patch.extend(
         crate::freshness::base_metadata(&base_obs, stale_base_anyway.as_deref())
             .as_object()
@@ -6532,8 +6622,17 @@ const ABSENCE_TOLERANCE: std::time::Duration = std::time::Duration::from_secs(18
 /// alternative is matching on reqwest internals, which is both harder
 /// to read and harder to pin.
 pub(crate) fn is_transient(msg: &str) -> bool {
+    // An answered status decides it: a 5xx is the service failing, not
+    // deciding, whatever its body says (backlog 22c142af: a 500 whose body
+    // was the API's own database lookup failing matched no phrase below
+    // and ended two waits as red); any other status is an answer, even one
+    // whose body quotes an outage.
+    if let Some(status) = answered_status(msg) {
+        return (500..600).contains(&status);
+    }
     let m = msg.to_ascii_lowercase();
     m.contains("connection refused")
+        || m.contains("reading the response body")
         || m.contains("tcp connect error")
         || m.contains("error sending request")
         || m.contains("connection reset")
@@ -6549,6 +6648,13 @@ pub(crate) fn is_transient(msg: &str) -> bool {
         || crate::train::names_a_policy_outage(msg)
 }
 
+/// The HTTP status an error carries, as the one signed door spells it
+/// (`sor_client::http_refusal`: `<service> <method> <path> -> <status>`).
+fn answered_status(msg: &str) -> Option<u16> {
+    let (_, answer) = msg.split_once(" -> ")?;
+    answer.get(..3)?.parse().ok()
+}
+
 /// What the wait says it is waiting out, named off the error that
 /// sent it there: a dark SoR, or a live one whose policy check is
 /// failing closed. The two send an operator to different services.
@@ -6556,6 +6662,8 @@ fn absence_named(msg: &str) -> &'static str {
     if crate::train::names_a_policy_outage(msg) {
         "the jobs API is refusing reads because its policy service is failing \
          (a 503: policy-unreachable)"
+    } else if answered_status(msg).is_some() {
+        "the jobs API is answering with an error (a 5xx), not with the packet"
     } else {
         "system of record unreachable"
     }
@@ -6592,7 +6700,7 @@ async fn wait_for_verdict(
     //
     // Observed on 2026-08-30: the SoR dropped mid-gate, this poller
     // died, and the gate it was watching went green on its own.
-    let mut absent_since: Option<std::time::Instant> = None;
+    let mut contact = contact::Contact::new(packet, ABSENCE_TOLERANCE);
     // When this wait first saw a verdict-carrying Job finished with its
     // packet still silent (934ccad1) — the conductor's turn, timed.
     let mut carried_since: Option<std::time::Instant> = None;
@@ -6604,38 +6712,16 @@ async fn wait_for_verdict(
     let mut unstarted_held: Option<UnstartedRead> = None;
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-        let fetched = match api(
+        let began = std::time::Instant::now();
+        let read = api(
             http,
             reqwest::Method::GET,
             &format!("/api/jobs/{packet}"),
             None,
         )
-        .await
-        {
-            Ok(v) => {
-                absent_since = None;
-                v
-            }
-            Err(e) if is_transient(&format!("{e:#}")) => {
-                let since = *absent_since.get_or_insert_with(std::time::Instant::now);
-                if since.elapsed() > ABSENCE_TOLERANCE {
-                    bail!(
-                        "the system of record has been unreachable for over {}s, which is \
-                         longer than a deploy takes — giving up on the WAIT, not on the \
-                         gate.\n  The Job {job_name} may still be running; read the packet \
-                         {packet} when the API is back.\n  Last error: {e:#}",
-                        ABSENCE_TOLERANCE.as_secs()
-                    );
-                }
-                eprintln!(
-                    "boss gate: {} ({}s) — a deploy rolls it briefly; the gate Job is \
-                     unaffected, still waiting",
-                    absence_named(&format!("{e:#}")),
-                    since.elapsed().as_secs()
-                );
-                continue;
-            }
-            Err(e) => return Err(e),
+        .await;
+        let Some(fetched) = contact.judge(began, read)? else {
+            continue;
         };
         let Some(job) = fetched else {
             continue;
@@ -7089,7 +7175,7 @@ mod tests {
             .find("launch_head(branch,")
             .expect("run judges the head through launch_head");
         let client = submission
-            .find("crate::sor_client::machine_client()")
+            .find("contact::client()")
             .expect("the submission's client");
         assert!(judged < client, "launch_head precedes the first SoR client");
         assert!(
@@ -8732,13 +8818,16 @@ mod tests {
                 ..Default::default()
             },
         };
-        let stampable: std::collections::BTreeSet<String> = everything
+        let mut stampable: std::collections::BTreeSet<String> = everything
             .metadata_patch()
             .as_object()
             .unwrap()
             .keys()
             .cloned()
             .collect();
+        // This observation is read by the launch door at park time,
+        // after the builder's declared intent has been rendered.
+        stampable.insert(PARK_PROBE_UNPRODUCED.to_string());
         let cleared: std::collections::BTreeSet<String> =
             p.as_object().unwrap().keys().cloned().collect();
         assert_eq!(
@@ -12223,6 +12312,17 @@ kind: Job\n\
         // Nowhere to hand it: a manifest from before the carrier.
         let old = job.replace(CARRIER_ENV_LINE, "");
         assert_eq!(hand_edit_level(&old, Some(&none)), old);
+        let base = "a".repeat(40);
+        let bound = hand_edit_level_base(&handed, &base);
+        let base_line = bound
+            .lines()
+            .find(|line| line.contains(EDIT_LEVEL_BASE_ENV))
+            .unwrap();
+        assert_eq!(
+            base_line.trim(),
+            format!("- {{name: {EDIT_LEVEL_BASE_ENV}, value: '{base}'}}")
+        );
+        assert_eq!(bound.replace(&format!("{base_line}\n"), ""), handed);
     }
 
     /// Every launcher hands it, on the Job it is about to create — held
@@ -12694,6 +12794,16 @@ kind: Job\n\
             "operation timed out",
             "connection reset by peer",
             "dns error: failed to lookup address",
+            // Backlog 22c142af: the API answering that its OWN database
+            // lookup failed, and a gateway or registry outage. No 5xx is
+            // a decision about the packet.
+            "jobs api GET /api/jobs/x -> 500 Internal Server Error: storage failure: failed to \
+             lookup address information: Name or service not known",
+            "jobs api GET /api/jobs/x -> 502 Bad Gateway: upstream",
+            "jobs api GET /api/jobs/x -> 503 Service Unavailable: the agents registry could not \
+             answer, so this agent's role is unknown",
+            "reading the packet: jobs api GET /api/jobs/x -> 504 Gateway Timeout: ",
+            "jobs api GET /api/jobs/x: reading the response body: error decoding response body",
             // Backlog 5d4ad086: the 21:35Z outage that ended a wait on a
             // gate that went green — the policy client failing closed
             // while the policy service rolled, answered since #699 as a
@@ -12729,6 +12839,8 @@ kind: Job\n\
             "jobs api GET /api/jobs/x: 404 job not found",
             "invalid job id",
             "the gate receipt names no head",
+            // A refusal that QUOTES an outage is still the API's answer.
+            "jobs api GET /api/jobs/x -> 409 Conflict: the upstream read timed out -> 503",
             // A pre-#699 server's deny of a policy 5xx: no door has sent
             // this reason since, and it no longer names an outage
             // (backlog 9b8ab2a0).
@@ -12883,7 +12995,7 @@ mod agent_run_tests {
         let refused = at("crate::shared_checkout::refusal(");
         assert!(refused < at("let agent_run = with_worktree("));
         let branch_client = body[refused..]
-            .find("crate::sor_client::machine_client()")
+            .find("contact::client()")
             .expect("submission client after refusal");
         assert!(branch_client > 0);
         let reader = &body[..refused];

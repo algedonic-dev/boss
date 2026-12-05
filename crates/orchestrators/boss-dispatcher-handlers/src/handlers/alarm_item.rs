@@ -58,9 +58,9 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Map, Value, json};
 
 use super::common::{
-    Hold, complete_step, get_json, held_evidence, hold, hold_end_note, hold_note, hold_priority,
-    post_json, post_json_minted_id, recovery_note, relapse_patch, retraction, told_recovered,
-    with_note, withdrawal_fields, write_json,
+    Hold, Judged, complete_step, get_row, held_evidence, hold, hold_end_note, hold_note,
+    hold_priority, merge_while_unchanged, post_json, post_json_minted_id, recovery_note,
+    relapse_patch, retraction, told_recovered, with_note, withdrawal_fields, write_json,
 };
 
 /// How many times the item's condition has occurred: 1 when filed.
@@ -400,6 +400,43 @@ pub async fn raise_minted(
     .await
 }
 
+/// [`raise`] onto the open `item`, landing only while every key in
+/// `judged` still reads as it does on `item` (backlog a8151276). `None`
+/// is a lost race: nothing was written, and the caller reads the item
+/// again and judges it again.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn raise_judged(
+    client: &boss_core::machine_token::Client,
+    jobs_base: &str,
+    item: &Value,
+    judged: &[&str],
+    body: Value,
+    occ: &Occurrence,
+    refresh: Map<String, Value>,
+    rule: &str,
+) -> Result<Option<Raised>, HandlerError> {
+    let Plan::Patch {
+        id,
+        merge,
+        appended,
+    } = plan(Some(item), body, occ, refresh)
+    else {
+        return Ok(Some(Raised::Held(
+            item["id"].as_str().unwrap_or_default().to_string(),
+        )));
+    };
+    let after = with_note(item, &Value::Object(merge.clone()));
+    if merge_while_unchanged(client, jobs_base, item, judged, merge, rule).await? == Judged::Moved {
+        return Ok(None);
+    }
+    hold_priority(client, jobs_base, &after, rule).await?;
+    Ok(Some(if appended {
+        Raised::Appended(id)
+    } else {
+        Raised::Held(id)
+    }))
+}
+
 /// The open alarm of one handler, read clear: THE HOLD (backlog
 /// f4b0ad41, `common::hold`), for a watch whose alarm is one item per
 /// subject. Moved here from `jobs.held_review_age_watch` when
@@ -440,7 +477,7 @@ impl Recovery<'_> {
         };
         let id = text(listed, "/id");
         let subject = format!("/metadata/{key}");
-        let alarm = get_json(client, &format!("{base}/api/jobs/{id}"), rule).await?;
+        let alarm = get_row(client, &format!("{base}/api/jobs/{id}"), rule).await?;
         // A close or a change of subject since the listing is not ours.
         if !is_open(&alarm)
             || text(&alarm, "/id") != id

@@ -627,7 +627,7 @@ impl JobsIdleActorWatch {
         rule: &str,
     ) -> Result<(), HandlerError> {
         let id = text(alarm, "id");
-        let alarm = get_json(
+        let alarm = super::common::get_row(
             &self.client,
             &format!("{}/api/jobs/{id}", self.base()),
             rule,

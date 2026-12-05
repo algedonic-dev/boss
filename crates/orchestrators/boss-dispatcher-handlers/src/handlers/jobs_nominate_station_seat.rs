@@ -244,7 +244,7 @@ impl Handler for JobsNominateStationSeat {
         if ev.assignee_id.is_some_and(|a| !a.trim().is_empty()) {
             return Ok(());
         }
-        let job = get_json(
+        let job = super::common::get_row(
             &self.client,
             &format!("{}/api/jobs/{}", self.base(), ev.job_id),
             rule,

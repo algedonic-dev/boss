@@ -45,7 +45,7 @@ pub(super) struct ListJobsQuery {
     /// selected identities and total are read from one snapshot, before
     /// the ordinary step enrichment. Claiming uses the claim door.
     unassigned_ready_step: Option<String>,
-    /// Aggregate byte-budget counts for one authorized open-job page.
+    /// Aggregate byte-budget counts for one authorized open or closed job page.
     #[serde(default)]
     budget_cohort: bool,
     limit: Option<i64>,
@@ -398,17 +398,25 @@ pub(super) async fn list_jobs<R: JobsRepository + 'static, B: EventBus + 'static
     // (`JobScope::from_predicate`), so every packet read surface
     // passes through one policy path.
     let scope = JobScope::from_predicate(&user, &predicate);
-    if q.budget_cohort {
+    let cohort_status = if q.budget_cohort {
         if matches!(scope, JobScope::None) {
             return (StatusCode::FORBIDDEN, "budget_cohort: job read denied").into_response();
         }
-        if !matches!(q.status, None | Some(JobStatus::Open))
-            || q.terminal == Some(true)
-            || q.closed_within.is_some()
-        {
+        let status = q.status.unwrap_or(JobStatus::Open);
+        if !matches!(status, JobStatus::Open | JobStatus::Closed) || q.closed_within.is_some() {
             return (
                 StatusCode::BAD_REQUEST,
-                "budget_cohort: use open jobs without a terminal retention window",
+                "budget_cohort: use status=open or status=closed without a retention window",
+            )
+                .into_response();
+        }
+        if matches!(
+            (status, q.terminal),
+            (JobStatus::Open, Some(true)) | (JobStatus::Closed, Some(false))
+        ) {
+            return (
+                StatusCode::BAD_REQUEST,
+                "budget_cohort: terminal filter contradicts the selected status",
             )
                 .into_response();
         }
@@ -426,7 +434,10 @@ pub(super) async fn list_jobs<R: JobsRepository + 'static, B: EventBus + 'static
             )
                 .into_response();
         }
-    }
+        Some(status)
+    } else {
+        None
+    };
     if let Some(slug) = q.unassigned_ready_step.as_deref() {
         if slug.is_empty() || slug.trim() != slug || slug.chars().any(char::is_control) {
             return (
@@ -508,7 +519,7 @@ pub(super) async fn list_jobs<R: JobsRepository + 'static, B: EventBus + 'static
         oldest_first,
         kind_prefix: q.kind_prefix,
         department,
-        status: q.budget_cohort.then_some(JobStatus::Open).or(q.status),
+        status: cohort_status.or(q.status),
         owner_id: q.owner_id,
         subject_id: q.subject_id,
         waiting_on: q.waiting_on,
@@ -544,7 +555,7 @@ pub(super) async fn list_jobs<R: JobsRepository + 'static, B: EventBus + 'static
             tracing::warn!(error = %e, "packet budget page read failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "budget_cohort: open-job page could not be read",
+                "budget_cohort: selected job page could not be read",
             )
                 .into_response();
         }
@@ -553,7 +564,7 @@ pub(super) async fn list_jobs<R: JobsRepository + 'static, B: EventBus + 'static
         }
     };
 
-    if q.budget_cohort {
+    if let Some(status) = cohort_status {
         use crate::packet_budget::{BUDGET, NEAR_BUDGET, WARN_AT, count_current_job_updates};
 
         let actor = user
@@ -568,14 +579,14 @@ pub(super) async fn list_jobs<R: JobsRepository + 'static, B: EventBus + 'static
                 tracing::warn!(error = %e, "packet budget page measurement failed");
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "budget_cohort: open-job page could not be measured",
+                    "budget_cohort: selected job page could not be measured",
                 )
                     .into_response();
             }
         };
         return Json(serde_json::json!({
             "event_kind": events::JOB_UPDATED,
-            "status": "open",
+            "status": status,
             "budget_bytes": BUDGET,
             "near_budget_from_bytes": NEAR_BUDGET,
             "warning_band_from_bytes": WARN_AT,
@@ -730,9 +741,9 @@ async fn closed_since_from<R: JobsRepository, B: EventBus>(
 pub(super) struct AssignmentsQuery {
     /// Steps assigned to this employee are returned.
     assignee_id: Option<String>,
-    /// Comma-separated role slugs; unassigned steps whose
-    /// `authority_role` is one of these are returned (claimable by
-    /// role). e.g. `roles=bookkeeper,head-brewer`.
+    /// Comma-separated role slugs. Matches include unassigned steps
+    /// and active steps held by peers. A ready step assigned to a
+    /// peer is excluded. Example: `roles=bookkeeper,head-brewer`.
     roles: Option<String>,
     /// Bulk mode: when true, ignore `assignee_id`/`roles` and return the
     /// entire assigned-and-workable backlog (every open-Job Ready/Active
@@ -767,9 +778,11 @@ const FOR_ME: &str = "me";
 const HELD_OWN: &str = "own";
 
 /// Pull surface for the "human-powered state machine" dispatcher:
-/// the open, workable steps (Ready | Active) an executor can act on
-/// right now — assigned to them, or unassigned and matching a role
-/// they hold. Consumed by the SPA My Day surface and the sim's
+/// open, workable steps (Ready | Active). The role-inclusive read
+/// includes direct assignments, unassigned role work and active
+/// peer-held role work. Use `for=me&held=own` for a personal queue.
+/// The read does not determine authority to claim or complete a step.
+/// Consumed by the SPA My Day surface and the sim's
 /// workforce loop (which queries as each simulated employee). Returns
 /// `{ data: [AssignmentRow], total, truncated }`: `total` is counted
 /// before the limit cut, and `truncated` is true whenever `data` is not
@@ -4940,7 +4953,55 @@ async fn judge_move<R: JobsRepository + 'static, B: EventBus + 'static>(
         .iter()
         .filter_map(|(s, _)| s.spec_slug.clone().map(|slug| (slug, s.status)))
         .collect();
-    let verdict = crate::protocol_conversion::convertibility_for_packet(&from, &to, &at);
+    // What the rows themselves prove (3b0e241a): which steps the
+    // TARGET's predicate opens on the packet as stored, read by the
+    // engine's own reader, and which of the target's required fields
+    // each completed row already satisfies, judged by the completion
+    // validator itself. Present and non-null, or it was not collected.
+    let steps: Vec<boss_core::job::Step> = rows.iter().map(|(s, _)| s.clone()).collect();
+    let stored = crate::protocol_conversion::StoredPacket {
+        target_holds: steps
+            .iter()
+            .filter(|s| {
+                matches!(
+                    crate::registry::read_step(
+                        &to,
+                        &steps,
+                        &existing.subject,
+                        &existing.metadata,
+                        &s.id
+                    ),
+                    crate::registry::ProtocolReading::Holds { .. }
+                )
+            })
+            .filter_map(|s| s.spec_slug.clone())
+            .collect(),
+        collected: steps
+            .iter()
+            .filter(|s| s.status == boss_core::job::StepStatus::Completed)
+            .filter_map(|s| {
+                let slug = s.spec_slug.clone()?;
+                let spec = to.steps.iter().find(|t| t.title == slug)?;
+                let fields = spec
+                    .fields
+                    .iter()
+                    .filter(|f| {
+                        f.required
+                            && s.metadata.get(&f.name).is_some_and(|v| !v.is_null())
+                            && crate::step_registry::StepRegistry::validate_authored_fields(
+                                std::slice::from_ref(*f),
+                                &s.metadata,
+                            )
+                            .is_ok()
+                    })
+                    .map(|f| f.name.clone())
+                    .collect();
+                Some((slug, fields))
+            })
+            .collect(),
+    };
+    let verdict =
+        crate::protocol_conversion::convertibility_for_stored_packet(&from, &to, &at, &stored);
     let plan = crate::repin::plan_read(&from, &to, &existing, &rows);
     Ok(JudgedMove {
         existing,

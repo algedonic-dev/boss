@@ -425,11 +425,18 @@ impl SelectionReceipt {
                 let count = digest.get("count").and_then(Value::as_u64).ok_or_else(|| {
                     JobsError::Storage("competitor digest lacks its count".into())
                 })?;
-                // The head always competes. Beyond it, every competitor
-                // passed `admitted_by` when it was read; a reader whose
-                // scope does not cover that one could be shown a packet it
-                // cannot read, so the replay refuses rather than redacts.
-                if count > 1 {
+                let skipped_pins = self
+                    .pointer("/owner_consumption/population_read")
+                    .is_some_and(|read| {
+                        read.get("unavailable_pins").is_some()
+                            || read["skipped_unavailable_pin"]
+                                .as_u64()
+                                .is_some_and(|count| count > 0)
+                    });
+                // Every competitor beyond the head and every counted skip
+                // was read under `admitted_by`. Replay those counts and
+                // any pin names only to a scope covering that population.
+                if count > 1 || skipped_pins {
                     let admitted_by: JobScope =
                         serde_json::from_value(digest.get("admitted_by").cloned().ok_or_else(
                             || JobsError::Storage("competitor digest lacks its admission".into()),
@@ -437,7 +444,7 @@ impl SelectionReceipt {
                         .map_err(|error| JobsError::Storage(error.to_string()))?;
                     if !scope.covers(&admitted_by) {
                         return Err(JobsError::SelectionConflict(
-                            "original competitors were admitted under a read scope the current one does not cover".into(),
+                            "original selection population was read under a scope the current one does not cover".into(),
                         ));
                     }
                 }
@@ -1502,22 +1509,78 @@ pub(crate) fn head_in_tree(
     executor: &PullExecutor,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<(Job, Step)>, JobsError> {
-    competitors_in_tree(station, scope, active, packets, inputs, executor, now)
-        .map(|competitors| competitors.into_iter().next())
+    let population = competitors_in_tree(station, scope, active, packets, inputs, executor, now)?;
+    let skipped = &population.unavailable_pins;
+    if population.eligible.is_empty() && skipped.count > 0 {
+        let omission = if skipped.names_omitted {
+            " (some names omitted)"
+        } else {
+            ""
+        };
+        return Err(JobsError::SelectionConflict(format!(
+            "no eligible packet at {}; cannot establish an empty queue: {} scoped packets have unavailable exact protocol pins {:?}{omission}",
+            station.name,
+            skipped.count,
+            skipped.names(),
+        )));
+    }
+    Ok(population.eligible.into_iter().next())
+}
+
+struct SelectionPopulation<'a> {
+    eligible: Vec<(Job, Step)>,
+    unavailable_pins: UnavailablePins<'a>,
+}
+
+// Bound both the sample and the bytes copied per name. An omitted name
+// still counts toward the total, and the receipt says the sample is partial.
+const MAX_UNAVAILABLE_PIN_NAMES: usize = 8;
+const MAX_UNAVAILABLE_PIN_KIND_BYTES: usize = 128;
+
+#[derive(Default)]
+struct UnavailablePins<'a> {
+    count: usize,
+    sample: BTreeSet<(&'a str, i32)>,
+    names_omitted: bool,
+}
+
+impl<'a> UnavailablePins<'a> {
+    fn record(&mut self, job: &'a Job) {
+        self.count += 1;
+        if job.kind.len() > MAX_UNAVAILABLE_PIN_KIND_BYTES {
+            self.names_omitted = true;
+            return;
+        }
+        self.sample
+            .insert((job.kind.as_str(), job.workflow_version));
+        if self.sample.len() > MAX_UNAVAILABLE_PIN_NAMES {
+            // Keep the same sample regardless of the packet read order.
+            self.sample.pop_last();
+            self.names_omitted = true;
+        }
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.sample
+            .iter()
+            .map(|(kind, version)| format!("{kind}@v{version}"))
+            .collect()
+    }
 }
 
 /// Every packet that competed for the head of a tree pull, in queue
-/// order, each with the step it would have claimed. A packet absent from
-/// this list yielded no candidate, so it cannot change which one heads it.
-fn competitors_in_tree(
+/// order, each with the step it would have claimed. Capture scoped packets
+/// whose exact pins are unavailable and whose routing therefore cannot be
+/// judged.
+fn competitors_in_tree<'a>(
     station: &StationSpec,
     scope: &JobScope,
     active: &BTreeMap<String, WorkflowSpec>,
-    packets: &[(Job, Vec<Step>)],
+    packets: &'a [(Job, Vec<Step>)],
     inputs: &TreePullInputs,
     executor: &PullExecutor,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<Vec<(Job, Step)>, JobsError> {
+) -> Result<SelectionPopulation<'a>, JobsError> {
     let id = station.id.as_deref().ok_or_else(|| {
         JobsError::SelectionConflict("tree selection requires a declared station id".into())
     })?;
@@ -1528,6 +1591,7 @@ fn competitors_in_tree(
         .flat_map(|node| node.station.id.into_iter().chain([node.station.name]))
         .collect();
     let mut candidates = Vec::new();
+    let mut unavailable_pins = UnavailablePins::default();
     let mut seen = std::collections::BTreeSet::new();
     for (job, steps) in packets {
         if !seen.insert(job.id.to_string()) {
@@ -1547,16 +1611,17 @@ fn competitors_in_tree(
         if inputs.declined.contains(job.id.inner().as_uuid()) {
             continue;
         }
-        let protocol = inputs
+        let Some(protocol) = inputs
             .protocols
             .iter()
             .find(|row| row.kind == job.kind && row.version == job.workflow_version)
-            .ok_or_else(|| {
-                JobsError::SelectionConflict(format!(
-                    "pinned protocol {}@v{} unavailable for tree selection",
-                    job.kind, job.workflow_version
-                ))
-            })?;
+        else {
+            // A newly admitted or repinned packet can arrive in the writer's
+            // population without a prepared definition to compare under its
+            // fence. A packet needs its exact pinned definition to compete.
+            unavailable_pins.record(job);
+            continue;
+        };
         let mut resolved = crate::agent_spec::resolved_steps(steps, active.get(&job.kind));
         resolved.sort_by_key(|step| (step.sort_order, step.id.to_string()));
         let mut step_ids = std::collections::BTreeSet::new();
@@ -1600,7 +1665,10 @@ fn competitors_in_tree(
             candidates.push((job.clone(), raw.clone()));
         }
     }
-    Ok(in_queue_order(station, candidates))
+    Ok(SelectionPopulation {
+        eligible: in_queue_order(station, candidates),
+        unavailable_pins,
+    })
 }
 
 /// Does `job` wait on another packet, or on one step of it — the block
@@ -1844,7 +1912,8 @@ impl SelectionContext {
     /// into its owner consumption: the head packet whole
     /// (`competing_head`), the count of every packet that COMPETED for
     /// it with the scope each one passed (`competitor_digest`), and the
-    /// counts (`population_read`).
+    /// population counts and bounded unavailable pin names
+    /// (`population_read`).
     ///
     /// The receipt copied every scope-visible open packet until 2026-11-18,
     /// competitor or not, and spent the whole five-second ingress budget
@@ -1862,22 +1931,30 @@ impl SelectionContext {
         packets: &[(Job, Vec<Step>)],
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<serde_json::Map<String, Value>, JobsError> {
-        let competing = self.revalidated_competitors(packets, now)?;
+        let population = self.revalidated_competitors(packets, now)?;
+        let competing = population.eligible.len();
         let head = packets
             .iter()
             .find(|(job, _)| job.id == self.validated_job.id)
             .ok_or_else(|| {
                 JobsError::SelectionConflict("selected packet left the population read".into())
             })?;
-        let evidence = serde_json::json!({
+        let mut evidence = serde_json::json!({
             "competing_head": head,
             "competitor_digest": {
-                "count": competing.len(),
+                "count": competing,
                 "admitted_by": self.scope,
                 "of": COMPETITOR_DIGEST_OF,
             },
-            "population_read": {"open_packets": packets.len(), "competing": competing.len()},
+            "population_read": {"open_packets": packets.len(), "competing": competing},
         });
+        let skipped = &population.unavailable_pins;
+        if skipped.count > 0 {
+            evidence["population_read"]["skipped_unavailable_pin"] = skipped.count.into();
+            evidence["population_read"]["unavailable_pins"] = serde_json::json!(skipped.names());
+            evidence["population_read"]["unavailable_pin_names_omitted"] =
+                skipped.names_omitted.into();
+        }
         match evidence {
             Value::Object(keys) => Ok(keys),
             _ => Err(JobsError::Storage(
@@ -1888,12 +1965,12 @@ impl SelectionContext {
 
     /// Every packet that competed for the head, in queue order, refused
     /// unless the validated claim still heads it.
-    fn revalidated_competitors(
+    fn revalidated_competitors<'a>(
         &self,
-        packets: &[(Job, Vec<Step>)],
+        packets: &'a [(Job, Vec<Step>)],
         now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Vec<(Job, Step)>, JobsError> {
-        let competing = match &self.tree_selection {
+    ) -> Result<SelectionPopulation<'a>, JobsError> {
+        let population = match &self.tree_selection {
             Some(tree) => competitors_in_tree(
                 &self.station,
                 &self.scope,
@@ -1903,20 +1980,25 @@ impl SelectionContext {
                 &tree.executor,
                 now,
             )?,
-            None => competitors(
-                &self.station,
-                &self.scope,
-                &self.active_workflows,
-                packets,
-                now,
-            )?,
+            None => SelectionPopulation {
+                eligible: competitors(
+                    &self.station,
+                    &self.scope,
+                    &self.active_workflows,
+                    packets,
+                    now,
+                )?,
+                unavailable_pins: UnavailablePins::default(),
+            },
         };
-        if competing.first() != Some(&(self.validated_job.clone(), self.validated_step.clone())) {
+        if population.eligible.first()
+            != Some(&(self.validated_job.clone(), self.validated_step.clone()))
+        {
             return Err(JobsError::SelectionConflict(
                 "station head or validated claim shape changed; re-read before claiming".into(),
             ));
         }
-        Ok(competing)
+        Ok(population)
     }
 
     pub fn record_consumed(
@@ -2480,6 +2562,147 @@ mod tree_pull_tests {
     }
 
     #[test]
+    fn tree_selection_isolates_an_unavailable_pin() {
+        let (station, job, step, inputs, executor) = tree_fixture();
+        let (_, mut rival, mut rival_step) = fixture();
+        rival.priority = boss_core::job::Priority::Urgent;
+        rival.workflow_version = job.workflow_version + 1;
+        rival_step.metadata = step.metadata.clone();
+        let prepared = (job.clone(), vec![step.clone()]);
+        let fresh = (rival.clone(), vec![rival_step.clone()]);
+        let active = BTreeMap::from([(job.kind.clone(), inputs.protocols[0].clone())]);
+        let select = |packets: &[(Job, Vec<Step>)]| {
+            head_in_tree(
+                &station,
+                &JobScope::All,
+                &active,
+                packets,
+                &inputs,
+                &executor,
+                at(),
+            )
+        };
+        let selected = select(std::slice::from_ref(&prepared)).unwrap();
+        assert_eq!(selected, Some((job.clone(), step.clone())));
+
+        let context = SelectionContext {
+            native_authority: None,
+            actor_observation: None,
+            prepared_policy: None,
+            definition_fence: None,
+            request_id: uuid::Uuid::new_v4(),
+            station: station.clone(),
+            scope: JobScope::All,
+            active_workflows: active.clone(),
+            tree_selection: Some(TreeSelection {
+                inputs: inputs.clone(),
+                executor: executor.clone(),
+            }),
+            validated_job: job.clone(),
+            validated_step: step.clone(),
+        };
+        let fresh_population = [prepared.clone(), fresh.clone()];
+        let evidence = context
+            .revalidated_evidence(&fresh_population, at())
+            .unwrap();
+        assert_eq!(evidence["population_read"]["competing"], 1);
+        assert_eq!(evidence["population_read"]["skipped_unavailable_pin"], 1);
+        assert_eq!(
+            evidence["population_read"]["unavailable_pins"],
+            serde_json::json!([format!("{}@v{}", rival.kind, rival.workflow_version)])
+        );
+        assert_eq!(select(&fresh_population).unwrap(), selected);
+
+        rival.workflow_version = job.workflow_version;
+        let known_rival = [prepared.clone(), (rival.clone(), vec![rival_step.clone()])];
+        assert_eq!(select(&known_rival).unwrap(), Some((rival, rival_step)));
+        assert!(context.revalidate(&known_rival, at()).is_err());
+        let mut changed_definition = inputs.protocols[0].clone();
+        changed_definition.steps[0].executor = None;
+        assert!(validate_tree_protocols(&context, &[changed_definition]).is_err());
+        let mut repinned = prepared;
+        repinned.0.workflow_version += 1;
+        assert!(context.revalidate(&[repinned], at()).is_err());
+    }
+
+    #[test]
+    fn tree_selection_distinguishes_unreadable_pins_from_an_empty_station() {
+        let (station, mut job, step, inputs, executor) = tree_fixture();
+        job.workflow_version += 1;
+        let pin = format!("{}@v{}", job.kind, job.workflow_version);
+        let scope = JobScope::OwnerIs(job.owner_id.clone());
+        let select = |packets: &[(Job, Vec<Step>)]| {
+            head_in_tree(
+                &station,
+                &scope,
+                &BTreeMap::new(),
+                packets,
+                &inputs,
+                &executor,
+                at(),
+            )
+        };
+        let (_, mut hidden, hidden_step) = fixture();
+        hidden.owner_id = "different-owner".into();
+        hidden.workflow_version += 2;
+        let hidden_pin = format!("{}@v{}", hidden.kind, hidden.workflow_version);
+        let hidden_packet = (hidden, vec![hidden_step]);
+        assert_eq!(select(std::slice::from_ref(&hidden_packet)).unwrap(), None);
+        assert!(matches!(
+            select(&[hidden_packet, (job, vec![step])]),
+            Err(JobsError::SelectionConflict(reason))
+                if reason.contains(&pin) && !reason.contains(&hidden_pin)
+        ));
+    }
+
+    #[test]
+    fn tree_selection_bounds_pin_names_without_losing_the_packet_count() {
+        let (station, job, step, inputs, executor) = tree_fixture();
+        let mut packets: Vec<_> = (2..=11)
+            .rev()
+            .chain([2])
+            .map(|version| {
+                let (_, mut job, step) = fixture();
+                job.workflow_version = version;
+                (job, vec![step])
+            })
+            .collect();
+        let (_, mut long_kind, long_step) = fixture();
+        long_kind.kind = "x".repeat(129);
+        packets.push((long_kind, vec![long_step]));
+        let expected = serde_json::json!(
+            (2..=9)
+                .map(|version| format!("fixture@v{version}"))
+                .collect::<Vec<_>>()
+        );
+        let context = SelectionContext {
+            native_authority: None,
+            actor_observation: None,
+            prepared_policy: None,
+            definition_fence: None,
+            request_id: uuid::Uuid::new_v4(),
+            station,
+            scope: JobScope::All,
+            active_workflows: BTreeMap::new(),
+            tree_selection: Some(TreeSelection { inputs, executor }),
+            validated_job: job.clone(),
+            validated_step: step.clone(),
+        };
+        packets.push((job, vec![step]));
+        for _ in 0..2 {
+            let evidence = context.revalidated_evidence(&packets, at()).unwrap();
+            assert_eq!(evidence["population_read"]["competing"], 1);
+            assert_eq!(evidence["population_read"]["skipped_unavailable_pin"], 12);
+            assert_eq!(evidence["population_read"]["unavailable_pins"], expected);
+            assert_eq!(
+                evidence["population_read"]["unavailable_pin_names_omitted"],
+                true
+            );
+            packets.reverse();
+        }
+    }
+
+    #[test]
     fn a_robot_can_pull_unaddressed_legacy_work_only_from_the_root() {
         let (root, job, step, mut inputs, executor) = tree_fixture();
         inputs.protocols[0].steps[0].metadata_defaults = serde_json::json!({});
@@ -2863,12 +3086,15 @@ mod counter_scope_tests {
     /// competitor, by the head's own copied binding. Shaped as a receipt
     /// is written since 16a9f940, with no sha256; the stored shapes that
     /// carry one are pinned below.
-    fn digested(count: u64, admitted_by: JobScope) -> SelectionReceipt {
+    fn digested(count: u64, admitted_by: JobScope, skipped: u64) -> SelectionReceipt {
         let selected = serde_json::json!({"owner_id":"claimant","subject":{"subject_kind":"custom","id":"selected"}});
-        let copied = serde_json::json!({"version":1,
+        let mut copied = serde_json::json!({"version":1,
             "competing_head":[selected.clone(),[]],
             "competitor_digest":{"count":count,"admitted_by":admitted_by,"of":COMPETITOR_DIGEST_OF},
             "population_read":{"open_packets":9,"competing":count}});
+        if skipped > 0 {
+            copied["population_read"]["skipped_unavailable_pin"] = skipped.into();
+        }
         let hash = crate::selection_serialization::canonical_hash(&copied, None).unwrap();
         SelectionReceipt::from_value(serde_json::json!({"version":2,
             "validated":{"job":selected},"owner_consumption":copied,"owner_consumption_hash":hash}))
@@ -2897,13 +3123,26 @@ mod counter_scope_tests {
             (1, JobScope::All, claimant(), true),
             (1, JobScope::All, JobScope::OwnerIs("other".into()), false),
         ] {
-            let receipt = digested(count, admitted_by.clone());
+            let receipt = digested(count, admitted_by.clone(), 0);
             assert_eq!(
                 receipt.require_read_scope(&current).is_ok(),
                 admitted,
                 "{count} competitors admitted by {admitted_by:?}, replayed under {current:?}"
             );
         }
+    }
+
+    #[test]
+    fn tree_pull_skip_evidence_respects_the_original_scope() {
+        let claimant = JobScope::OwnerIs("claimant".into());
+        let receipt = digested(1, JobScope::All, 1);
+        assert!(receipt.require_read_scope(&JobScope::All).is_ok());
+        assert!(receipt.require_read_scope(&claimant).is_err());
+        assert!(
+            digested(1, claimant.clone(), 1)
+                .require_read_scope(&claimant)
+                .is_ok()
+        );
     }
 
     /// The unversioned content-hash definition, carried by receipts

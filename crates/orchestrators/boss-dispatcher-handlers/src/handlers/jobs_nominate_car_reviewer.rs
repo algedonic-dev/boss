@@ -188,6 +188,17 @@ impl JobsNominateCarReviewer {
         get_json(&self.client, &format!("{}{path}", self.base()), rule).await
     }
 
+    /// One packet, refusing a body that is not one (backlog 602640e1):
+    /// a car read as "not a car" was left without a word.
+    async fn job(&self, id: &str, rule: &str) -> Result<Value, HandlerError> {
+        super::common::get_row(
+            &self.client,
+            &format!("{}/api/jobs/{id}", self.base()),
+            rule,
+        )
+        .await
+    }
+
     async fn post_nomination(
         &self,
         job_id: &str,
@@ -260,7 +271,7 @@ impl Handler for JobsNominateCarReviewer {
             return Ok(());
         }
         // THE CAR AS IT STANDS NOW: the event's row may be a write behind.
-        let car = self.get(&format!("/api/jobs/{job_id}"), rule).await?;
+        let car = self.job(job_id, rule).await?;
         if text(&car, "/kind") != CAR_KIND
             || text(&car, "/status") != "open"
             || !matches!(text(&car, "/partition"), "" | "real")
@@ -283,7 +294,7 @@ impl Handler for JobsNominateCarReviewer {
             return Ok(());
         }
         let builder_run = match boss_jobs::car_release::builder_run(&car) {
-            Some(run) => Some(self.get(&format!("/api/jobs/{run}"), rule).await?),
+            Some(run) => Some(self.job(run, rule).await?),
             None => None,
         };
         let listing = self.get("/api/agents", rule).await?;

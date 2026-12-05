@@ -1243,6 +1243,10 @@ impl CredentialRotateSelfIssued {
     ) -> Result<HashMap<String, StepView>, HandlerError> {
         let url = format!("{}/api/jobs/{job_id}", self.jobs());
         let packet = get_json(&self.client, &url).await?;
+        // A body that is not a job is a bad answer, refused before it
+        // is judged (backlog 602640e1).
+        let packet = super::common::row_or_refuse(packet, &format!("GET {url}"))
+            .map_err(HandlerError::Downstream)?;
         judge_packet(&packet, credential_id)?;
         Ok(steps_of(&packet))
     }
@@ -1823,6 +1827,10 @@ impl CredentialRotateSelfIssued {
             .json()
             .await
             .map_err(|e| HandlerError::Downstream(format!("GET {url}: {e}")))?;
+        // A body that is not a job is a bad answer, refused before it
+        // is judged (backlog 602640e1).
+        let job = super::common::row_or_refuse(job, &format!("GET {url}"))
+            .map_err(HandlerError::Downstream)?;
         // The id is whatever the Secret's `next.minted-for` says; the packet
         // it names vouches for the value only if it IS a rotation of this
         // credential (review 1718e070, G4).

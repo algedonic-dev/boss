@@ -3390,8 +3390,28 @@ pub(crate) enum Eligible {
     /// `--recheck` re-runs a probe already recorded on the car and
     /// writes nothing, so a finished car is a legitimate target — which
     /// is the whole reason [`crate::sor_client::all_cars_at`] pages over closed
-    /// cars instead of filtering `status=open` at the API.
+    /// cars instead of filtering `status=open` at the API. `--replace`
+    /// appends beside the record rather than over it, so it is one too
+    /// ([`eligible_for`]).
     AnyStatus,
+}
+
+/// Which cars this invocation may resolve to.
+///
+/// `--recheck` writes nothing, and `--replace` writes nothing OVER the
+/// record: it appends to the car's `reproof` list and leaves the step
+/// and its original proof as they were. So both may name a finished
+/// car. Before backlog 90f6ede0 only `--recheck` could, which left a
+/// closed, merged car whose recorded probe can never pass (ff0eb3bb,
+/// cd58450a, 9b0a8ed7, e9cdc638) holding that proof forever — and
+/// seven W41 cars carrying a better probe under an invented dated key
+/// that no reader of the step sees and nothing re-runs.
+pub(crate) fn eligible_for(recheck: bool, replace: bool) -> Eligible {
+    if recheck || replace {
+        Eligible::AnyStatus
+    } else {
+        Eligible::Live
+    }
 }
 
 /// The car's `status` as the jobs API spelled it, or `"?"` when the row
@@ -3480,7 +3500,8 @@ pub(crate) fn find_car<'a>(
             "no car for {given:?} that can take a proof — every match is finished:{}\n\n\
              A closed or cancelled car is done, and recording a new proof on one would be \
              writing to a terminal. Use --recheck to re-run the probe already recorded on \
-             it, or name the car that carries this work now.",
+             it, --replace to record a better probe beside its proof, or name the car that \
+             carries this work now.",
             listed(&matched)
         ),
         0 => bail!(
@@ -3514,7 +3535,22 @@ pub(crate) fn proven_step(car: &Value, replace: bool) -> Result<&Value> {
             )
         })?;
 
-    match step.get("status").and_then(Value::as_str) {
+    // A FINISHED CAR TAKES A REPLACEMENT ONLY BESIDE A COMPLETED PROOF
+    // (backlog 90f6ede0). [`eligible_for`] lets `--replace` name a closed
+    // car because a replacement sits beside a frozen proof; one closed
+    // with its `proven` step still open was never proven, and a reproof
+    // there would read as the proof it never had.
+    let step_status = step.get("status").and_then(Value::as_str);
+    if !boss_jobs::car::is_open(car) && step_status != Some("completed") {
+        bail!(
+            "this car is {}, and its `{PROVEN}` step is {} — a finished car takes a \
+             replacement only beside a completed proof, and this one was never proven",
+            status_of(car),
+            step_status.unwrap_or("?"),
+        );
+    }
+
+    match step_status {
         // --replace WITH NOTHING TO REPLACE (backlog 251dba77, measured
         // 2026-09-11). The flag's write path appends to `reproof` in JOB
         // metadata and never touches the step, because a COMPLETED step
@@ -3604,19 +3640,27 @@ pub(crate) struct Recorded {
     pub source: Source,
 }
 
+/// The newest `reproof` entry, when it carries a proof — the one entry
+/// [`recorded_probe_for`] reads in preference to the step. ONE copy of
+/// that precedence: `boss prove --sweep` reads the same entry for the
+/// claim (`verified`) and date (`recorded_at`) that proof was recorded
+/// with, because judging a reproof's probe against the original step's
+/// claim judges a pair nobody recorded (review b515302c B2).
+pub(crate) fn newest_reproof(car: &Value) -> Option<&Value> {
+    car.get("metadata")
+        .and_then(|m| m.get("reproof"))
+        .and_then(Value::as_array)
+        .and_then(|a| a.last())
+        .filter(|last| last.get("proof").is_some())
+}
+
 /// Read back a recorded proof so `--recheck` can re-run it.
 pub(crate) fn recorded_probe_for(car: &Value, step: &Value) -> Result<Recorded> {
     // A REPLACEMENT SUPERSEDES THE ORIGINAL, and is read in preference
     // to it — the same precedence `regate_receipt` has over a stale
     // gate receipt. The original stays on the step; this is which proof
     // `--recheck` should be re-running, not which one happened.
-    if let Some(last) = car
-        .get("metadata")
-        .and_then(|m| m.get("reproof"))
-        .and_then(Value::as_array)
-        .and_then(|a| a.last())
-        && let Some(p) = last.get("proof")
-    {
+    if let Some(p) = newest_reproof(car).and_then(|last| last.get("proof")) {
         return read_proof(p);
     }
     if recorded_proof_on(step).is_some() {
@@ -3869,6 +3913,8 @@ fn probe_registration_patch(
     let mut patch = json!({
         boss_jobs::car::PROOF_PROBE: probe,
         boss_jobs::car::PROOF_EXPECT: expect,
+        // Manual registration supplies no sample for its explicit probe.
+        boss_jobs::car::PROOF_PROBE_UNPRODUCED: Value::Null,
         "proof_probe_verified": meaning,
     });
     patch[format!("proof_probe_registration_{registration}")] = json!({
@@ -3937,7 +3983,7 @@ pub(crate) async fn record_probe(
         .ok_or_else(|| anyhow::anyhow!("registered probe patch is not an object"))?;
     if expected
         .iter()
-        .any(|(key, value)| actual.get(key) != Some(value))
+        .any(|(key, value)| actual.get(key) != (!value.is_null()).then_some(value))
     {
         bail!("registered probe readback differs; no execution or proof was claimed");
     }
@@ -4251,7 +4297,9 @@ impl Shell {
 
 /// The proven step, by slug first and title second — the twin's read,
 /// and the one the arrival handler uses to decide a car is probe-able.
-fn proven_step_unattended(car: &Value) -> Option<&Value> {
+/// `boss prove --sweep` reads it too, so the sweep judges the step this
+/// door would prove (design acadeac5).
+pub(crate) fn proven_step_unattended(car: &Value) -> Option<&Value> {
     let steps = car.get("steps").and_then(Value::as_array)?;
     steps
         .iter()
@@ -4892,17 +4940,14 @@ pub(crate) async fn run_at(
             reader = boss_jobs::probe::SOR_READER,
         );
     }
-    // `--recheck` RE-RUNS a recorded probe and writes nothing, so a
-    // finished car is a legitimate target for it and for nothing else.
-    // Every other path records a proof, which a closed or cancelled car
-    // cannot take — so those are not candidates, and naming them as
-    // "open" is what sent an operator after a dead twin (0a58827d).
-    let eligible = if recheck {
-        Eligible::AnyStatus
-    } else {
-        Eligible::Live
-    };
-    let car = find_car(&cars, car_ref, eligible)?;
+    // `--recheck` RE-RUNS a recorded probe and writes nothing, and
+    // `--replace` appends a better one BESIDE the frozen proof (backlog
+    // 90f6ede0), so a finished car is a legitimate target for those two
+    // and for nothing else. Every other path records a FIRST proof, which
+    // a closed or cancelled car cannot take — so those are not
+    // candidates, and naming them as "open" is what sent an operator
+    // after a dead twin (0a58827d).
+    let car = find_car(&cars, car_ref, eligible_for(recheck, replace))?;
     let car_id = car
         .get("id")
         .and_then(Value::as_str)
@@ -5688,7 +5733,8 @@ mod tests {
     #[test]
     fn registering_a_probe_retains_prior_intent_and_never_records_a_verdict() {
         let car = json!({"id":"c0ffee12", "kind":"ship-a-change", "status":"open",
-            "metadata":{"merged":"true", "proof_event":"actual native event", "proof_probe":"old", "proof_expect":"old-expect"},
+            "metadata":{"merged":"true", "proof_event":"actual native event", "proof_probe":"old", "proof_expect":"old-expect",
+                boss_jobs::car::PROOF_PROBE_UNPRODUCED: [{"kind":"maintenance-forge-converge", "key":"exit_status", "sampled":40}]},
             "steps":[{"title":PROVEN,"status":"ready"}]});
         let original = car.clone();
         let patch = probe_registration_patch(
@@ -5714,6 +5760,10 @@ mod tests {
             "actual native event"
         );
         assert_eq!(patch["proof_probe"], "boss-sor-read /api/jobs/known");
+        assert_eq!(
+            patch.get(boss_jobs::car::PROOF_PROBE_UNPRODUCED),
+            Some(&Value::Null),
+        );
         for state in ["pending", "completed", "skipped"] {
             let mut bad = car.clone();
             bad["steps"][0]["status"] = json!(state);
@@ -6672,6 +6722,10 @@ mod tests {
             e.contains("--recheck"),
             "names what a closed car can do: {e}"
         );
+        assert!(
+            e.contains("--replace"),
+            "both things it can do (90f6ede0): {e}"
+        );
     }
 
     /// `--recheck` re-runs a probe already recorded on the car, which is
@@ -6681,6 +6735,37 @@ mod tests {
     fn a_recheck_can_still_name_a_closed_car() {
         let cars = vec![car_at("538775dd-bbb", "feat/x", "closed")];
         assert!(find_car(&cars, "feat/x", Eligible::AnyStatus).is_ok());
+    }
+
+    /// THE DEFECT (backlog 90f6ede0). Cars ff0eb3bb, cd58450a, 9b0a8ed7
+    /// and e9cdc638 are closed and merged, each with a recorded probe
+    /// that can never pass, and `--replace` — the door that records a
+    /// better probe BESIDE a frozen proof, never over it — refused every
+    /// one, because a finished car was a candidate for `--recheck` alone.
+    /// A replacement appends to `reproof`; the step and its original
+    /// proof are untouched, so a finished car IS its candidate.
+    #[test]
+    fn a_replacement_can_name_a_closed_car() {
+        let cars = vec![car_at("538775dd-bbb", "feat/x", "closed")];
+        assert_eq!(eligible_for(false, true), Eligible::AnyStatus);
+        assert!(find_car(&cars, "feat/x", eligible_for(false, true)).is_ok());
+        // A first proof still takes a live car only; a recheck takes any.
+        assert_eq!(eligible_for(false, false), Eligible::Live);
+        assert_eq!(eligible_for(true, false), Eligible::AnyStatus);
+    }
+
+    /// A finished car takes a replacement ONLY beside a completed proof:
+    /// one closed with its `proven` step still open was never proven, and
+    /// a reproof there would read as a proof nobody recorded.
+    #[test]
+    fn a_finished_car_takes_a_replacement_only_beside_a_completed_proof() {
+        let mut c = car_at("538775dd-bbb", "feat/x", "closed");
+        c["steps"][0]["metadata"] = json!({"proof": "{\"exit\":0,\"probe\":\"true\"}"});
+        let e = proven_step(&c, true).unwrap_err().to_string();
+        assert!(e.contains("closed"), "names the car's status: {e}");
+        assert!(e.contains("ready"), "and the step's: {e}");
+        c["steps"][0]["status"] = json!("completed");
+        assert!(proven_step(&c, true).is_ok());
     }
 
     /// A listing is not homogeneous, so one collective word cannot
@@ -9464,7 +9549,7 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         else {
             panic!("not a prove");
         };
-        assert_eq!(car, "c0ffee12");
+        assert_eq!(car.as_deref(), Some("c0ffee12"));
         assert!(!from_car);
         assert!(
             probe.is_some() && expect.is_some() && verified.is_some(),

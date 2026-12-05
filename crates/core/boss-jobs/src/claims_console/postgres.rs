@@ -165,7 +165,9 @@ fn dependencies(batch: &HistoryBatch) -> Result<Vec<(String, String)>, ClaimsErr
         };
         match fact.kind.as_str() {
             "jobs.pool.published" | "jobs.pool.retired" => add("pool", value["name"].as_str()),
-            "jobs.job.created" | "jobs.job.updated" => add("job", value["id"].as_str()),
+            "jobs.job.created" | "jobs.job.updated" | crate::events::JOB_CLOSED_OVER_BOUND => {
+                add("job", value["id"].as_str())
+            }
             "jobs.step.created" | "jobs.step.updated" => add("step", value["id"].as_str()),
             crate::flow_resources::RESERVED
             | crate::flow_resources::RELEASED

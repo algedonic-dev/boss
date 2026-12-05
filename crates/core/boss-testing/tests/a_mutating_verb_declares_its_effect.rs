@@ -62,6 +62,30 @@ const EFFECT_UNREAD: &[&str] = &["publish-github-pr"];
 /// is also checked against its own `FAILED — ` and `REFUSED — ` lines
 /// (see the test).
 const NOT_EFFECTS: &[(&str, &str)] = &[
+    // gate-seed-trial (backlog 4d3550a8), at the head as the entries below
+    // are: the bounds-hold line, the create's answer and the removal of a
+    // previous Job (a Job made, or removed, is not a freeze), the helper's
+    // refusal, and a RESULT line this run could not vouch for.
+    (
+        "gate-seed-trial",
+        "gate-seed-trial: every bound holds — action freeze, head 26b7e3081a52923879dd07cda85c2f3f74e7abdf, trial 12345678-9abc-4def-8123-456789abcdef; no trial Job running (none). Creating Job boss-dev/gate-seed-trial from infra/gate-runner/gate-seed-trial.yaml.",
+    ),
+    (
+        "gate-seed-trial",
+        "gate-seed-trial: created Job boss-dev/gate-seed-trial (uid 6f1e9b99-0000-4000-8000-0000000000ae); waiting up to 360s (its own deadline of 300s and 60s for the controller)",
+    ),
+    (
+        "gate-seed-trial",
+        "gate-seed-trial: removed the previous trial Job boss-dev/gate-seed-trial (uid 6f1e9b99-0000-4000-8000-0000000000aa; read back gone)",
+    ),
+    (
+        "gate-seed-trial",
+        "gate-seed-trial: FAILED — the helper refused frozen of the seed at 26b7e3081a52923879dd07cda85c2f3f74e7abdf for trial 12345678-9abc-4def-8123-456789abcdef: exit 1, its own words in the log above",
+    ),
+    (
+        "gate-seed-trial",
+        "gate-seed-trial: CANNOT ANSWER — its RESULT line reads exit=0, and its log does not carry the helper's own line 'seed-refresh: frozen 26b7e3081a52923879dd07cda85c2f3f74e7abdf for trial 12345678-9abc-4def-8123-456789abcdef' exactly once",
+    ),
     // registry-probe (backlog 01927489), at the head as the entries below
     // are: the bounds-hold line, the create's answer and the removal of
     // its own Job (a Job made, or removed, is not a pull), and a completed

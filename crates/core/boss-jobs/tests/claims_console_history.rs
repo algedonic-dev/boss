@@ -422,6 +422,7 @@ boss_testing::adapters_agree! {
         open_claim_legacy_packet_opening_is_explicitly_null,
         open_claim_missing_run_and_station_are_named_not_inferred,
         open_claim_context_follows_the_latest_holder_and_keeps_the_opening,
+        a_close_over_the_bound_ends_its_packets_claims,
         every_claim_holder_resolves_to_exactly_one_executor_kind,
         unknown_resource_kinds_are_counted_and_make_every_pool_attention,
         both_refusal_doors_share_one_attempt_count_and_binding_ties_use_registry_keys,
@@ -1314,6 +1315,88 @@ async fn open_claim_context_follows_the_latest_holder_and_keeps_the_opening<H: C
         head["claims"][0]["packet_opened_at"],
         "2027-01-14T08:00:00Z"
     );
+}
+
+/// What an over-bound close records (backlog 0dae5378): a delta, so it
+/// names the packet and its new status and carries none of the row, the
+/// opening included.
+fn close_over_the_bound() -> serde_json::Value {
+    json!({
+        "id": "context-job", "status": "closed", "closed_on": "2027-01-15",
+        "merged": {"outcome": "completed"}, "row_sha256": "0".repeat(64),
+        "row_bytes": 984_000, "whole_row_event_bytes": 984_200, "bound": 983_040,
+    })
+}
+
+/// The close of a packet too large for one event is a close here too
+/// (backlog 0dae5378). The console read only the whole-row kinds, so a
+/// packet closed over the bound kept its last `open` in the projection.
+async fn a_close_over_the_bound_ends_its_packets_claims<H: ClaimsHistory>(history: &H, _: &str) {
+    context_fixture(history, true, Some("run-one")).await;
+    let close = fact(
+        3,
+        boss_jobs::events::JOB_CLOSED_OVER_BOUND,
+        close_over_the_bound(),
+    );
+    let at = close.recorded_at;
+    assert_eq!(
+        history.read(24, at).await.unwrap().claims.len(),
+        1,
+        "the control: the packet's claim is open before its close"
+    );
+    history
+        .materialize(&HistoryBatch {
+            through: 3,
+            through_at: at,
+            facts: vec![close],
+        })
+        .await
+        .unwrap();
+    assert!(
+        history.read(24, at).await.unwrap().claims.is_empty(),
+        "the packet's bounded close did not reach the claims console"
+    );
+}
+
+/// The same close off the audit log (backlog 0dae5378): the native source
+/// selects the kind, and the packet's row takes the close's status beside
+/// the opening the earlier state event recorded, which the delta carries
+/// no copy of. Advanced twice, so the close finds that row in Postgres
+/// rather than in its own batch, then rebuilt in one batch.
+#[tokio::test]
+async fn the_native_source_folds_a_close_over_the_bound_onto_its_packet() {
+    let db = boss_testing::TestDb::new().await;
+    let history = PgClaimsHistory::for_fold_fixture(db.pool.clone());
+    for (kind, payload) in [
+        (
+            boss_jobs::events::JOB_CREATED,
+            json!({"id":"context-job","status":"open","opened_at":"2027-01-14T08:00:00Z"}),
+        ),
+        (
+            boss_jobs::events::JOB_CLOSED_OVER_BOUND,
+            close_over_the_bound(),
+        ),
+    ] {
+        sqlx::query("INSERT INTO audit_log(event_id,timestamp,source,kind,payload) VALUES($1,now(),'jobs',$2,$3)").bind(uuid::Uuid::new_v4()).bind(kind).bind(payload).execute(&db.pool).await.unwrap();
+        boss_jobs::claims_console::source::advance_native_once(&history, &db.pool, 1024)
+            .await
+            .unwrap();
+    }
+    let closed = json!({"status":"closed","packet_opened_at":"2027-01-14T08:00:00Z"});
+    let current = "SELECT c.body FROM jobs_claim_history_current c JOIN jobs_claim_history_head h USING(generation) WHERE c.kind='job' AND c.key='context-job'";
+    let folded: serde_json::Value = sqlx::query_scalar(current)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(folded, closed);
+    boss_jobs::claims_console::source::rebuild_native_with(&history, &db.pool)
+        .await
+        .unwrap();
+    let rebuilt: serde_json::Value = sqlx::query_scalar(current)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(rebuilt, closed);
 }
 
 /// The false-fourth-kind check over the claims history (factory taxonomy

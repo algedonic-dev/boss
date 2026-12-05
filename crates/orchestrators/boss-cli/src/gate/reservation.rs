@@ -11,6 +11,7 @@ pub(super) mod bay;
 #[cfg(test)]
 mod identity_tests;
 pub(super) mod line_order;
+mod observer;
 mod settlement;
 mod source_claim;
 mod staging;
@@ -204,32 +205,7 @@ pub(super) async fn submit(
 }
 
 pub(super) async fn observe(http: &crate::machine_http::MachineClient, packet: &str) -> Result<()> {
-    let doors = Doors::live(http)?;
-    loop {
-        let row = read_on(&doors, packet).await?;
-        if row.pointer("/metadata/gate_submission").is_some() {
-            let (_, receipt) = submission::original_on(&doors, packet).await?;
-            eprintln!(
-                "boss gate: resident owns {packet}; accepted {} by {}",
-                receipt.applied_at, receipt.actor
-            );
-        } else {
-            eprintln!(
-                "boss gate: {packet} has legacy ownership; this observer cannot renew or adopt it"
-            );
-        }
-        if let Some(verdict) = own_verdict(packet, &row)? {
-            println!("{}", verdict_line(&verdict, packet, &row));
-            if verdict != "green" {
-                bail!(
-                    "gate verdict: {verdict}; {}",
-                    red_verdict_detail(&row).unwrap_or_default()
-                );
-            }
-            return Ok(());
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-    }
+    observer::observe(http, packet).await
 }
 
 /// Why the resident supervisor will not launch a request, read off the
@@ -1098,7 +1074,7 @@ pub(super) fn execution_mode(mode: &str) -> Result<(String, String)> {
 /// is the `seed-refresh` helper, so a reader of `containers` alone finds
 /// the helper. A lone regular container that declares nothing is still
 /// taken, as before, unless an init container is named `gate`.
-pub(super) fn gate_executor(job: &Value) -> Result<String> {
+pub(crate) fn gate_executor(job: &Value) -> Result<String> {
     let spec = job
         .pointer("/spec/template/spec")
         .context("native gate request has no containers")?;

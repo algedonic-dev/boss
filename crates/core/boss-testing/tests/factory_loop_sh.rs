@@ -96,6 +96,14 @@ exec /usr/bin/date "$@"
 const BOSS_API_STUB: &str = r#"#!/usr/bin/env bash
 echo "boss-api $1 $2" >> "$STUB_LOG"
 [ "${STUB_API_DOWN:-}" = 1 ] && { echo "curl: (7) Failed to connect" >&2; exit 7; }
+case "$1 $2" in
+  'GET /api/workflows/factory-seat-alarm'|'GET /api/agents'|'GET /api/jobs/assignments?for=me&held=own&limit=20'|'GET /api/jobs/sess-1'|'GET /api/jobs?kind=factory-seat-alarm&status=open&limit=10&metadata='*|'POST /api/jobs?if_no_open_subject=true'|'GET /api/jobs/alarm-'*|'PUT /api/jobs/alarm-'*'/steps/recovery-step'|'PUT /api/jobs/alarm-'*'/steps/notice-step')
+    [ "${STUB_SEAT_ALARM:-}" != 1 ] || exec "${0%/*}/seat-alarm-api" "$@" ;;
+esac
+[ "$2" != /api/workflows/factory-seat-alarm ] || { echo "HTTP:404" >&2; exit 1; }
+case "$2" in
+  /api/jobs\?kind=factory-seat-alarm\&*) printf '%s\n' '{"data":[],"total":0}'; exit 0 ;;
+esac
 case "$1" in
   GET)
     if [ "$2" = /api/jobs/sess-1 ] && [ -n "${STUB_JOB:-}" ]; then cat "$STUB_JOB"
@@ -119,6 +127,7 @@ impl Fixture {
         write_exec(&stubs.join("codex"), CLI_STUB);
         write_exec(&stubs.join("fake-sleep"), SLEEP_STUB);
         write_exec(&stubs.join("boss-api"), BOSS_API_STUB);
+        write_exec(&stubs.join("seat-alarm-api"), SEAT_ALARM_API_STUB);
         std::fs::write(root.join("prompt.md"), "one factory turn\n").expect("write prompt");
         Self { root, stubs }
     }
@@ -224,6 +233,204 @@ impl Fixture {
             .filter(|n| n.get("factory_turn").is_some())
             .collect()
     }
+}
+
+// This fixture records the three doors and maintains the open packet
+// projection, including status-only recovery. A second POST for an
+// occupied subject is a failure in the fixture as well as in the API.
+const SEAT_ALARM_API_STUB: &str = r#"#!/usr/bin/env bash
+set -eu
+alarm_dir=${STUB_LOG%/*}/alarms
+mkdir -p "$alarm_dir"
+case "$1 $2" in
+  'GET /api/workflows/factory-seat-alarm')
+    jq -n --argjson threshold "${STUB_ALARM_THRESHOLD:-3}" --argjson on_limit "${STUB_ALARM_ON_LIMIT:-true}" '
+      {kind:"factory-seat-alarm",status:"active",
+       metadata:{open_per_subject:"one",owner_role:"platform-admin",alarm:{consecutive_failures:$threshold,on_limit:$on_limit}}}' ;;
+  'GET /api/agents')
+    printf '%s\n' '{"data":[{"id":"agent-codex","aliases":[],"role":"platform-admin","stations":["engineering"]}],"total":1}' ;;
+  'GET /api/jobs/assignments?for=me&held=own&limit=20')
+    printf '%s\n' '{"for":{"held":"own","ids":["agent-codex"]},"data":[{"job_id":"waiting-job","step":{"spec_slug":"build","status":"ready"}}],"total":1}' ;;
+  'GET /api/jobs/sess-1')
+    printf '%s\n' '{"id":"sess-1","kind":"work-session","metadata":{"actor":"agent-codex","handoff":{"at":"2026-11-30T01:00:00Z"},"order":{"at":"2026-11-29T23:00:00Z","text":"old"},"david_order_20261130T020000Z":{"at":"2026-11-30T02:00:00Z","text":"check the next train"},"david_order_20261130T0230Z":{"at":{"raw":"not a timestamp"}},"david_order_unrelated":{"at":"2026-11-30T03:00:00Z"}}}' ;;
+  'GET /api/jobs?kind=factory-seat-alarm&status=open&limit=10&metadata='*)
+    rows=()
+    for file in "$alarm_dir"/alarm-*; do
+      [ -f "$file" ] && rows+=("$file")
+    done
+    if [ "${#rows[@]}" -eq 0 ]; then
+      printf '%s\n' '{"data":[],"total":0}'
+    else
+      jq -n '[inputs | select(.status=="open")] | {data:.,total:length}' "${rows[@]}"
+    fi ;;
+  'POST /api/jobs?if_no_open_subject=true')
+    echo "ALARM $(jq -c . "$3")" >> "$STUB_LOG"
+    cause=$(jq -er '.metadata.cause' "$3")
+    file=$alarm_dir/alarm-$cause
+    if [ -f "$file" ] && jq -e '.status=="open"' "$file" >/dev/null; then
+      jq '{code:"open-subject-occupied",subject:.subject.id}' "$file"
+      exit 1
+    fi
+    jq --arg id "alarm-$cause" '
+      .id=$id | .owner_id="emp-david" | .steps=[
+        {id:"notice-step",spec_slug:"notice",status:"ready",metadata:{notify_on_done:true}},
+        {id:"recovery-step",spec_slug:"recover",status:"pending",assignee_id:null}]
+    ' "$3" >"$file"
+    jq '{id,admission:"if-no-open-subject"}' "$file" ;;
+  'GET /api/jobs/alarm-'*) cat "$alarm_dir/${2##*/}" ;;
+  'PUT /api/jobs/alarm-'*'/steps/notice-step')
+    file=${2%/steps/notice-step}
+    file=$alarm_dir/${file##*/}
+    if [ "${STUB_FAIL_NOTICE_ONCE:-}" = 1 ] && [ ! -e "$file.refused" ]; then
+      : >"$file.refused"
+      exit 7
+    fi
+    echo "NOTICE $2 $(jq -cr '.owner_id' "$file")" >> "$STUB_LOG"
+    jq '.steps[0].status="completed" | .steps[1].status="ready"' "$file" >"$file.next"
+    mv "$file.next" "$file" ;;
+  'PUT /api/jobs/alarm-'*'/steps/recovery-step')
+    echo "RECOVER $2 $(jq -c . "$3")" >> "$STUB_LOG"
+    file=$alarm_dir/${2%/steps/recovery-step}
+    file=$alarm_dir/${file##*/}
+    jq '.status="closed" | .steps[1].status="completed" | .metadata.outcome="recovered"' "$file" >"$file.next"
+    mv "$file.next" "$file" ;;
+  *) echo "unexpected seat-alarm call: $1 $2" >&2; exit 1 ;;
+esac
+"#;
+
+#[test]
+fn failed_turns_and_limits_file_once_per_cause_and_recover_on_a_clean_turn() {
+    let f = Fixture::new("seat-alarm-episode");
+    let (rc, out) = f.run(
+        "fail fail fail fail cap cap ok ok",
+        8,
+        &[("STUB_SEAT_ALARM", "1")],
+    );
+    assert_eq!(rc, 0, "{out}");
+    let alarms = f.lines("ALARM ");
+    assert_eq!(alarms.len(), 2, "{out}\n{}", f.log());
+    let alarm: serde_json::Value = serde_json::from_str(&alarms[0]["ALARM ".len()..]).unwrap();
+    assert_eq!(
+        alarm["owner_id"], "",
+        "admission resolves the configured role"
+    );
+    assert_eq!(alarm["metadata"]["seat"], "codex-factory");
+    assert_eq!(alarm["metadata"]["cause"], "turn-failure");
+    assert_eq!(alarm["metadata"]["failed_turns"], 3);
+    assert_eq!(
+        alarm["metadata"]["unacknowledged_orders"][0]["key"],
+        "david_order_20261130T0230Z"
+    );
+    assert_eq!(alarm["metadata"]["unacknowledged_order_count"], 2);
+    assert_eq!(
+        alarm["metadata"]["unacknowledged_orders"][1]["key"],
+        "david_order_20261130T020000Z"
+    );
+    assert_eq!(
+        alarm["metadata"]["unacknowledged_orders"][0]["at"],
+        "2026-11-30T02:30:00Z"
+    );
+    assert_eq!(alarm["metadata"]["role"], "platform-admin");
+    assert_eq!(
+        alarm["metadata"]["waiting_work"][0]["job_id"],
+        "waiting-job"
+    );
+    let limit: serde_json::Value = serde_json::from_str(&alarms[1]["ALARM ".len()..]).unwrap();
+    assert_eq!(limit["metadata"]["cause"], "model-limit");
+    assert_eq!(f.lines("NOTICE ").len(), 2, "{out}\n{}", f.log());
+    assert!(
+        f.lines("NOTICE ")
+            .iter()
+            .all(|line| line.ends_with(" emp-david")),
+        "{out}\n{}",
+        f.log()
+    );
+    assert_eq!(f.lines("RECOVER ").len(), 2, "{out}\n{}", f.log());
+}
+
+#[test]
+fn the_seat_alarm_reads_policy_from_the_active_workflow() {
+    let f = Fixture::new("seat-alarm-policy");
+    let (rc, out) = f.run(
+        "cap fail ok",
+        3,
+        &[
+            ("STUB_SEAT_ALARM", "1"),
+            ("STUB_ALARM_THRESHOLD", "2"),
+            ("STUB_ALARM_ON_LIMIT", "false"),
+        ],
+    );
+    assert_eq!(rc, 0, "{out}");
+    let alarms = f.lines("ALARM ");
+    assert_eq!(alarms.len(), 1, "{out}\n{}", f.log());
+    let alarm: serde_json::Value = serde_json::from_str(&alarms[0]["ALARM ".len()..]).unwrap();
+    assert_eq!(alarm["metadata"]["cause"], "turn-failure");
+    assert_eq!(alarm["metadata"]["failed_turns"], 2);
+}
+
+#[test]
+fn a_clean_turn_reconciles_alarms_left_by_a_previous_supervisor() {
+    let f = Fixture::new("seat-alarm-restart");
+    let env = [("STUB_SEAT_ALARM", "1")];
+    assert_eq!(f.run("cap", 1, &env).0, 0);
+    assert_eq!(f.lines("ALARM ").len(), 1, "{}", f.log());
+    assert!(f.lines("RECOVER ").is_empty(), "{}", f.log());
+    assert_eq!(f.run("cap ok", 1, &env).0, 0);
+    assert_eq!(f.lines("ALARM ").len(), 1, "{}", f.log());
+    assert_eq!(f.lines("RECOVER ").len(), 1, "{}", f.log());
+}
+
+#[test]
+fn a_filed_alarm_can_recover_its_notice_without_opening_a_twin() {
+    let f = Fixture::new("seat-alarm-interrupted-notice");
+    let env = [("STUB_SEAT_ALARM", "1"), ("STUB_FAIL_NOTICE_ONCE", "1")];
+    let (rc, out) = f.run("cap cap ok", 3, &env);
+    assert_eq!(rc, 0, "{out}");
+    for prefix in ["ALARM ", "NOTICE ", "RECOVER "] {
+        assert_eq!(f.lines(prefix).len(), 1, "{out}\n{}", f.log());
+    }
+}
+
+#[test]
+fn seat_alarm_policy_defaults_and_recovery_are_owned_by_the_authored_row() {
+    let source = std::fs::read_to_string(
+        repo_root().join("infra/platform/workflows/factory-seat-alarm.toml"),
+    )
+    .expect("read factory seat alarm workflow");
+    let doc: toml::Value = toml::from_str(&source).expect("parse factory seat alarm workflow");
+    let row = &doc["workflow"][0];
+    let metadata = &row["metadata"];
+    let steps = row["step"].as_array().expect("workflow steps");
+    let step = |slug| {
+        steps
+            .iter()
+            .find(|step| step["title"].as_str() == Some(slug))
+            .expect("named workflow step")
+    };
+    assert_eq!(metadata["open_per_subject"].as_str(), Some("one"));
+    assert_eq!(
+        metadata["alarm"]["consecutive_failures"].as_integer(),
+        Some(3)
+    );
+    assert_eq!(metadata["alarm"]["on_limit"].as_bool(), Some(true));
+    assert_eq!(metadata["owner_role"].as_str(), Some("platform-admin"));
+    assert_eq!(metadata["department"].as_str(), Some("it"));
+    assert_eq!(
+        step("notice")["metadata_defaults"]["notify_on_done"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        step("notice")["audience"]["role"].as_str(),
+        metadata["owner_role"].as_str()
+    );
+    assert_eq!(
+        step("recover")["ready_when"].as_str(),
+        Some("steps.notice.done")
+    );
+    assert_eq!(
+        step("recovered")["ready_when"].as_str(),
+        Some("steps.recover.done")
+    );
 }
 
 #[test]
@@ -339,6 +546,101 @@ fn a_codex_limit_waits_for_a_future_reset_and_bounds_invalid_dates() {
     for index in [1, 2] {
         assert_eq!(body(index)["reason"], "model rate or capacity limit");
         assert!(body(index).get("resets_at").is_none());
+    }
+}
+
+#[test]
+fn the_loop_uses_the_runtime_limit_decision_and_remembers_only_a_live_row() {
+    let f = Fixture::new("runtime-limit-wordings");
+    write_exec(&f.stubs.join("date"), LIMIT_DATE_STUB);
+    write_exec(
+        &f.stubs.join("boss"),
+        r#"#!/usr/bin/env bash
+[ "$*" = "rule classify-seat-limit codex 3 ${FACTORY_LOG}.turn" ] ||
+  [ "$*" = "rule classify-seat-limit codex 1 ${FACTORY_LOG}.turn" ] || exit 90
+cached=$(cat)
+case $(cat "$STUB_COUNT") in
+  1)
+    [ "$cached" = null ] || exit 91
+    echo '{"rule":"seat-limit-wordings v2 (live)","limit":true,"reset_hints":["Try again at 2026-11-30T08:15:00Z"],"cache":{"version":2}}'
+    ;;
+  2)
+    [ "$cached" = '{"version":2}' ] || exit 92
+    echo '{"rule":"seat-limit-wordings v2 (cached, registry unavailable)","limit":false,"reset_hints":[],"cache":{"version":2}}'
+    ;;
+  3)
+    [ "$cached" = '{"version":2}' ] || exit 93
+    echo '{"rule":"seat-limit-wordings v1 (compiled default, read refused)","limit":true,"reset_hints":[],"cache":null}'
+    ;;
+  4)
+    [ "$cached" = null ] || exit 94
+    echo '{"rule":"seat-limit-wordings v1 (compiled default, registry unavailable)","limit":true,"reset_hints":[],"cache":null}'
+    ;;
+esac
+"#,
+    );
+    let (rc, out) = f.run("fail cap cap cap", 4, &[]);
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(f.sleeps(), ["sleep 21300", "sleep 300", "sleep 600"]);
+    let notes = f.notes();
+    let body = |index: usize| notes[index].as_object().unwrap().values().next().unwrap();
+    assert_eq!(body(0)["reason"], "model rate or capacity limit");
+    assert_eq!(body(0)["limit_rule"], "seat-limit-wordings v2 (live)");
+    assert_eq!(body(1)["reason"], "exit 1");
+    assert_eq!(
+        body(1)["limit_rule"],
+        "seat-limit-wordings v2 (cached, registry unavailable)"
+    );
+    // A refused read clears the cache, and the reader still classifies the
+    // turn with its compiled default (review 250b8289 B1, 2026-12-02).
+    assert_eq!(body(2)["reason"], "model rate or capacity limit");
+    assert_eq!(
+        body(2)["limit_rule"],
+        "seat-limit-wordings v1 (compiled default, read refused)"
+    );
+    assert_eq!(body(3)["reason"], "model rate or capacity limit");
+    assert_eq!(
+        body(3)["limit_rule"],
+        "seat-limit-wordings v1 (compiled default, registry unavailable)"
+    );
+}
+
+/// A reader that returns no decision — it fails, or prints something that
+/// is not one — is never worse than an absent reader: the turn is read
+/// with the loop's own compiled words (review 250b8289 B1, 2026-12-02).
+/// Before, a limit the turn ended on with exit 0 read as a clean turn,
+/// the ladder reset and the seat relaunched every minute until the reset.
+#[test]
+fn a_reader_that_returns_no_decision_falls_back_to_the_compiled_words() {
+    for (name, reader, code) in [
+        (
+            "reader-fails",
+            "echo 'error: jobs door refused' >&2; exit 1",
+            1,
+        ),
+        ("reader-garbles", "echo 'not a decision'", 0),
+    ] {
+        let f = Fixture::new(name);
+        write_exec(
+            &f.stubs.join("boss"),
+            &format!(
+                "#!/usr/bin/env bash\n[ \"$1 $2\" = 'rule classify-seat-limit' ] || exit 90\ncat >/dev/null\n{reader}\n"
+            ),
+        );
+        let (rc, out) = f.run("capok ok", 2, &[]);
+        assert_eq!(rc, 0, "{name}: {out}");
+        assert_eq!(f.sleeps(), ["sleep 120"], "{name}: {}", f.log());
+        let notes = f.notes();
+        assert_eq!(notes.len(), 1, "{name}: {}", f.log());
+        let body = notes[0].as_object().unwrap().values().next().unwrap();
+        assert_eq!(body["reason"], "model rate or capacity limit", "{name}");
+        assert_eq!(
+            body["limit_rule"],
+            format!(
+                "seat-limit-wordings v1 (compiled, reader did not return a decision, exit {code})"
+            ),
+            "{name}"
+        );
     }
 }
 
@@ -1348,6 +1650,10 @@ exit "$code"
 /// <open|closed> <body>`, so a test reads which packet a write landed
 /// on and whether it was open when it did.
 const WORLD_BOSS_STUB: &str = r#"#!/usr/bin/env bash
+if [ "$1 $2" = 'rule classify-seat-limit' ]; then
+  echo "error: unrecognized subcommand 'classify-seat-limit'" >&2
+  exit 2
+fi
 echo "boss $*" >> "$STUB_LOG"
 case "$1 $2" in
   'job file')
@@ -1784,6 +2090,22 @@ fn run_row(id: &str, building: &str, agent: &str, holder: Option<&str>) -> Strin
     .to_string()
 }
 
+fn gate_owned_run_row(id: &str) -> String {
+    let mut gate: serde_json::Value = serde_json::from_str(&run_row(
+        id,
+        "completed",
+        "codex@algedonic.dev",
+        Some("agent-codex"),
+    ))
+    .expect("a run row is JSON");
+    gate["metadata"]["report"] = "worker retired and handed to gate".into();
+    gate["steps"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"spec_slug": "verdict", "status": "ready"}));
+    gate.to_string()
+}
+
 /// A codex CLI that keeps each turn's stdin, so a test can read which
 /// prompt the turn was handed: `$STUB_STDIN.<turn>`. The turn numbered
 /// STUB_END_ON_TURN ends the pulled run's building step, as an executor
@@ -1902,6 +2224,10 @@ fn coordinator_capacity_retry_waits_for_a_changed_constraint() {
 /// building placed on the registered id the login belongs to (review
 /// f8cbaa0e scenario M: a loop started by hand signs as the actor file).
 const BOSS_STUB: &str = r#"#!/usr/bin/env bash
+if [ "$1 $2" = 'rule classify-seat-limit' ]; then
+  echo "error: unrecognized subcommand 'classify-seat-limit'" >&2
+  exit 2
+fi
 echo "boss $*" >> "$STUB_LOG"
 who=$(printf '%s' "${BOSS_ACTOR:-}" | tr -d '[:space:]')
 [ -n "$who" ] || who=$(tr -d '[:space:]' < "$HOME/.config/boss/actor" 2>/dev/null)
@@ -1945,6 +2271,7 @@ esac
 ///   STUB_AGENTS_DOWN=1 — the registry read fails;
 ///   STUB_RUNS_DOWN=1   — the run listing is refused (a 403);
 ///   STUB_RUNS_CUT=1    — the listing says one more run than it holds;
+///   STUB_RUNS_BLANK=1  — the open listing answers with no JSON body;
 ///   STUB_BLIND=1       — every agent-run read answers 200 with nothing
 ///                        in it, as a denied read scope or a wrong or
 ///                        dark instance answers (jobs.rs list_jobs);
@@ -1967,6 +2294,11 @@ case "$1 $2" in
     [ "${STUB_HIDE_NEW:-}" = 1 ] && hide=$STUB_RUN
     case $2 in
       *status=open*)
+        if [ "${STUB_RUNS_BLANK:-}" = 1 ]; then
+          printf ' \n'
+          echo "HTTP:200" >&2
+          exit 0
+        fi
         cat "$STUB_RUNS" 2>/dev/null |
           jq -s --arg hide "$hide" --argjson more "${STUB_RUNS_CUT:-0}" \
             '[.[] | select(.id != $hide)] | {data: ., total: (length + $more)}' ;;
@@ -1993,13 +2325,17 @@ impl Fixture {
     /// A fixture whose seat list holds one codex seat, `puller`, with
     /// `pull` in its pull column and a 45 s pause.
     fn puller(name: &str, pull: &str) -> Self {
+        Self::with_pull_prompt(name, pull, "unused")
+    }
+
+    fn with_pull_prompt(name: &str, pull: &str, prompt: &str) -> Self {
         let f = Self::new(name);
         write_exec(&f.stubs.join("codex"), PULL_CLI_STUB);
         write_exec(&f.stubs.join("boss"), BOSS_STUB);
         write_exec(&f.stubs.join("boss-api"), PULL_API_STUB);
         std::fs::write(
             f.root.join("seats.tsv"),
-            format!("# seat cli actor prompt pause twin pull\npuller codex agent-codex unused 45 - {pull}\n"),
+            format!("# seat cli actor prompt pause twin pull\npuller codex agent-codex {prompt} 45 - {pull}\n"),
         )
         .expect("write seats");
         // The agent's past on the record: one closed run its login
@@ -2136,8 +2472,10 @@ fn a_pull_seat_hands_its_executor_the_step_its_station_pull_took() {
     );
     assert_eq!(
         f.stdin(2),
-        "one factory turn\n",
-        "a held slot runs the seat's own prompt"
+        format!(
+            "one factory turn\n\n## Held work at turn start\n\nHeld runs to finish: {PULLED_RUN}\n"
+        ),
+        "a held slot runs the seat's own prompt with the recorded run"
     );
     assert_eq!(f.sleeps(), ["sleep 45"], "{}", f.log());
     assert_eq!(
@@ -2223,6 +2561,7 @@ fn a_seat_started_again_with_nothing_kept_pulls_nothing_while_its_run_builds() {
         &[("FACTORY_LOG", first.to_str().unwrap())],
     );
     assert_eq!(rc, 0, "{out}");
+    f.seed_run(&gate_owned_run_row("0199aaaa-bbbb-4ccc-8ddd-eeeeffff0123"));
     let (rc, out) = f.pull(
         "brief brief",
         1,
@@ -2231,7 +2570,14 @@ fn a_seat_started_again_with_nothing_kept_pulls_nothing_while_its_run_builds() {
     assert_eq!(rc, 0, "{out}");
     assert_eq!(f.pulls().len(), 1, "{}", f.log());
     assert_eq!(f.turns().len(), 2, "{}", f.log());
-    assert_eq!(f.stdin(2), "one factory turn\n", "{}", f.log());
+    assert_eq!(
+        f.stdin(2),
+        format!(
+            "one factory turn\n\n## Held work at turn start\n\nHeld runs to finish: {PULLED_RUN}\n"
+        ),
+        "the restarted seat only names the run still building: {}",
+        f.log()
+    );
 }
 
 /// Whose run holds the slot: any open run of the seat's own AGENT — its
@@ -2484,7 +2830,14 @@ fn a_pull_whose_run_is_not_read_back_holds_the_seat_until_the_record_shows_it() 
     let (rc, out) = f.pull("brief brief", 1, &[]);
     assert_eq!(rc, 0, "{out}");
     assert_eq!(f.pulls().len(), 1, "{}", f.log());
-    assert_eq!(f.stdin(2), "one factory turn\n", "{}", f.log());
+    assert_eq!(
+        f.stdin(2),
+        format!(
+            "one factory turn\n\n## Held work at turn start\n\nHeld runs to finish: {PULLED_RUN}\n"
+        ),
+        "{}",
+        f.log()
+    );
 
     // Its building ended: the record shows a newer run, so the seat pulls.
     let runs = std::fs::read_to_string(f.runs()).unwrap();
@@ -2659,6 +3012,57 @@ fn a_seat_that_does_not_pull_never_calls_the_station_door() {
     assert_eq!(f.turns().len(), 2, "{}", f.log());
     assert_eq!(f.stdin(1), "one factory turn\n");
     assert!(f.pull_outcomes().is_empty(), "{}", f.log());
+}
+
+#[test]
+fn the_standing_prompt_lists_held_builds_and_excludes_the_reported_gate() {
+    let held = "0199aaaa-bbbb-4ccc-8ddd-eeeeffff0123";
+    for building in [None, Some(held)] {
+        let name = if building.is_some() {
+            "standing-held"
+        } else {
+            "standing-gate"
+        };
+        let f = Fixture::with_pull_prompt(name, "-", "infra/dev/factory-drain.md");
+        f.seed_run(&gate_owned_run_row(PULLED_RUN));
+        if let Some(id) = building {
+            f.seed_run(&run_row(
+                id,
+                "active",
+                "codex@algedonic.dev",
+                Some("agent-codex"),
+            ));
+        }
+        let (rc, out) = f.pull("brief", 1, &[]);
+        assert_eq!(rc, 0, "{out}");
+        let stdin = f.stdin(1);
+        assert!(stdin.starts_with("one factory turn\n"), "{stdin}");
+        assert!(
+            stdin.contains(&format!(
+                "Held runs to finish: {}",
+                building.unwrap_or("none.")
+            )),
+            "{stdin}"
+        );
+        assert!(!stdin.contains(PULLED_RUN), "{stdin}");
+        assert!(f.pulls().is_empty(), "{}", f.log());
+    }
+}
+
+#[test]
+fn the_standing_prompt_reports_an_unreadable_or_uncontrolled_run_listing_as_unknown() {
+    for (name, env) in [
+        ("cut", ("STUB_RUNS_CUT", "1")),
+        ("blind", ("STUB_BLIND", "1")),
+        ("blank", ("STUB_RUNS_BLANK", "1")),
+    ] {
+        let f = Fixture::with_pull_prompt(name, "-", "infra/dev/factory-drain.md");
+        let (rc, out) = f.pull("brief", 1, &[env]);
+        assert_eq!(rc, 0, "{out}");
+        let stdin = f.stdin(1);
+        assert!(stdin.contains("Held runs to finish: unknown."), "{stdin}");
+        assert!(f.pulls().is_empty(), "{}", f.log());
+    }
 }
 
 /// A pull value the loop does not define is refused before anything

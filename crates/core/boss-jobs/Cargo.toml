@@ -433,6 +433,10 @@ name = "stations_pg"
 required-features = ["postgres"]
 
 [[test]]
+name = "station_frame_admission_pg"
+required-features = ["postgres"]
+
+[[test]]
 name = "the_adapters_agree_on_the_station_registry_pg"
 required-features = ["postgres"]
 

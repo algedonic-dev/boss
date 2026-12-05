@@ -42,6 +42,43 @@ pub fn may_start(count: usize, limit: i32) -> bool {
     usize::try_from(limit).is_ok_and(|limit| count < limit)
 }
 
+/// How many builds the gates' queue floor asks to start now (backlog
+/// 9dbac3e7; fb016721, David 2026-12-03: "we like to have at least a few
+/// cars always waiting" at the gates, a floor of 3 to start). The one
+/// judgement the dispatcher's refill reaction is to call; as of
+/// 2026-12-03 nothing calls it to start anything.
+///
+/// ONE COUNTING DEFINITION. A car stands in front of the gates from its
+/// build's start to its gate's launch: first as a builder run whose
+/// `building` is active (`building`, this module's count, [`read`]'s
+/// `runs`), then as a car gate-run waiting for a bay (`waiting`,
+/// [`crate::yard::GateFloor::waiting`]: queued, not launched, neither a
+/// train's gate nor main's). A gate running in a bay is no longer in
+/// front of them. Counting only the cars waiting, the same shortfall read
+/// on every clock tick would start builds every tick until the slots were
+/// full, since a build takes about an hour (57 min median, 2026-12-01);
+/// counting each build as the car it will be, a second delivery of the
+/// same tick asks for none more.
+///
+/// NEVER PAST A FREE SLOT OR THE FEED. `free_slots` are the builder slots
+/// the claim door would admit now (8b841a11 stays that guard), and `room`
+/// is how many more fit under the gates' `feed_limit` ([`FeedReading`]):
+/// the floor pulls work in, the limit caps it, and the start is the least
+/// of the three. A floor that is not a count (0 or below) asks for none.
+pub fn builds_to_start(
+    floor: i32,
+    waiting: usize,
+    building: usize,
+    room: usize,
+    free_slots: usize,
+) -> usize {
+    usize::try_from(floor)
+        .unwrap_or(0)
+        .saturating_sub(waiting.saturating_add(building))
+        .min(room)
+        .min(free_slots)
+}
+
 /// One builder run in progress at a station that feeds the constraint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedRun {
@@ -331,6 +368,53 @@ mod tests {
             0,
         );
         assert_eq!((r.count, r.unread.len()), (Some(1), 0), "{r:?}");
+    }
+
+    /// Backlog 9dbac3e7 (fb016721, David 2026-12-03: "at least a few cars
+    /// always waiting", a floor of 3). The floor asks for the cars it is
+    /// short, and a build in progress is a car on its way.
+    #[test]
+    fn the_floor_asks_for_the_cars_it_is_short_counting_each_build_as_one() {
+        // (floor, waiting, building, room, free slots) -> builds to start
+        for (case, want) in [
+            ((3, 0, 0, 6, 4), 3),
+            ((3, 2, 0, 6, 4), 1),
+            ((3, 1, 1, 6, 4), 1),
+            ((3, 3, 0, 6, 4), 0),
+            ((3, 0, 3, 6, 4), 0),
+            ((3, 5, 2, 6, 4), 0),
+        ] {
+            let (floor, waiting, building, room, free) = case;
+            assert_eq!(
+                builds_to_start(floor, waiting, building, room, free),
+                want,
+                "{case:?}"
+            );
+        }
+    }
+
+    /// The same shortfall read on the next tick, after the builds it asked
+    /// for started, asks for none: a clock delivered twice starts nothing
+    /// twice. Counting only the cars waiting, it asked again every tick
+    /// until the slots were full.
+    #[test]
+    fn a_tick_after_the_builds_started_asks_for_none_more() {
+        let first = builds_to_start(3, 1, 0, 6, 4);
+        assert_eq!(first, 2);
+        assert_eq!(builds_to_start(3, 1, first, 6, 4), 0);
+    }
+
+    /// Never past the free builder slots (8b841a11 stays the admission
+    /// guard) and never past the room under the feed's limit.
+    #[test]
+    fn the_floor_never_starts_past_a_free_slot_or_the_feed_limit() {
+        assert_eq!(builds_to_start(3, 0, 0, 6, 1), 1, "one free slot");
+        assert_eq!(builds_to_start(3, 0, 0, 6, 0), 0, "no free slot");
+        assert_eq!(builds_to_start(3, 0, 0, 2, 4), 2, "room for two");
+        assert_eq!(builds_to_start(3, 0, 0, 0, 4), 0, "the feed at its limit");
+        assert_eq!(builds_to_start(0, 0, 0, 6, 4), 0, "no floor");
+        assert_eq!(builds_to_start(-1, 0, 0, 6, 4), 0, "a nonsense floor");
+        assert_eq!(builds_to_start(3, usize::MAX, 1, 6, 4), 0, "no overflow");
     }
 
     #[test]

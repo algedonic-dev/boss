@@ -111,7 +111,7 @@ pub(super) struct Conductor {
     /// `Kubectl` at the site, so the tests drive the SAME lines reconcile
     /// runs (`settle_gate_runs`) instead of a wiring that was dead code
     /// under `cfg!(test)` (review e0ecb2f6, F4/m22).
-    cluster: Box<dyn GateCluster>,
+    pub(super) cluster: Box<dyn GateCluster>,
     /// The re-gates this walk of the dock has filed, against
     /// [`REGATES_PER_WALK`]; a walk begins it at zero.
     regates_filed: std::sync::atomic::AtomicUsize,
@@ -917,6 +917,7 @@ impl Conductor {
             verdict,
             receipt,
             CompletionWrite::MergeThenStatus,
+            None,
         )
         .await
     }
@@ -930,8 +931,25 @@ impl Conductor {
         verdict: String,
         receipt: String,
         write: CompletionWrite,
+        native_edit_level: Option<Value>,
     ) -> Result<()> {
-        let parsed: Option<Value> = serde_json::from_str(&receipt).ok();
+        let mut parsed: Option<Value> = serde_json::from_str(&receipt).ok();
+        // This member belongs to the conductor. Keep it out of copied
+        // branch output, including on a retry or a gate for another route.
+        let receipt = if let Some(body) = parsed.as_mut().and_then(Value::as_object_mut) {
+            let removed = body.remove(native_edit_level::KEY);
+            let changed = removed.is_some() || native_edit_level.is_some();
+            if let Some(observation) = native_edit_level {
+                body.insert(native_edit_level::KEY.into(), observation);
+            }
+            if changed {
+                serde_json::to_string(body)?
+            } else {
+                receipt
+            }
+        } else {
+            receipt
+        };
         let facts = boss_jobs::failure_facts::failure_facts(&verdict, parsed.as_ref()).writes();
         self.complete_step_with(
             run,
@@ -2335,6 +2353,7 @@ impl Conductor {
                     crate::gate::WITHDRAWN_VERDICT.to_string(),
                     receipt.to_string(),
                     CompletionWrite::Conditional,
+                    None,
                 )
                 .await
             {
@@ -2625,7 +2644,18 @@ impl Conductor {
                 receipt.len()
             ));
             let step = find_step(&run, "record-verdict", "Record the gate verdict");
-            if let Err(e) = self.record_gate_verdict(&run, step, verdict, receipt).await {
+            let edit_level = self.native_edit_level_for(&run, job, &receipt).await;
+            if let Err(e) = self
+                .record_gate_verdict_with(
+                    &run,
+                    step,
+                    verdict,
+                    receipt,
+                    CompletionWrite::MergeThenStatus,
+                    edit_level,
+                )
+                .await
+            {
                 log(format!(
                     "{who}: gate-run {} — the verdict from Job {} was NOT recorded this pass \
                      (retries next; the log keeps it): {e:#}",
@@ -2635,6 +2665,37 @@ impl Conductor {
             }
         }
         Ok(())
+    }
+
+    async fn native_edit_level_for(
+        &self,
+        run: &Value,
+        job: &GateJob,
+        receipt: &str,
+    ) -> Option<Value> {
+        let (forge, repo) = self.forge.native_repository()?;
+        if run.pointer("/metadata/train_gate") != Some(&Value::Bool(true)) {
+            return None;
+        }
+        let train_id = run.pointer("/metadata/train")?.as_str()?;
+        let train_id = uuid::Uuid::parse_str(train_id).ok()?.to_string();
+        let train = match self.get_job(&train_id).await {
+            Ok(train) => train,
+            Err(_) => {
+                return Some(native_edit_level::refused(
+                    "the train record was unreadable",
+                ));
+            }
+        };
+        if train
+            .pointer("/metadata/delivery_plan/route")
+            .and_then(Value::as_str)
+            != Some("data")
+        {
+            return None;
+        }
+        let receipt = serde_json::from_str::<Value>(receipt).ok()?;
+        Some(native_edit_level::observe(run, &train, job, &receipt, &self.cfg, forge, repo).await)
     }
 
     /// Write a finished judged-init gate's housekeeping record onto its
@@ -4569,11 +4630,14 @@ impl Conductor {
                 .into());
             }
         }
-        self.launch_gate(
+        let who = crate::gate::Requester::Train;
+        self.launch_gate_as(
             branch,
             &sha,
-            crate::gate::Requester::Train,
+            who,
+            who.mode(),
             crate::train_gate::packet_marks(tid, title),
+            native_edit_level::launch_base(t, &sha),
         )
         .await
         // The train counts its failed launches and names the cause
@@ -4981,7 +5045,7 @@ impl Conductor {
         who: crate::gate::Requester,
         marks: Value,
     ) -> std::result::Result<String, GateLaunchFailed> {
-        self.launch_gate_as(branch, sha, who, who.mode(), marks)
+        self.launch_gate_as(branch, sha, who, who.mode(), marks, None)
             .await
     }
 
@@ -4994,6 +5058,7 @@ impl Conductor {
         who: crate::gate::Requester,
         mode: &str,
         marks: Value,
+        edit_level_base: Option<&str>,
     ) -> std::result::Result<String, GateLaunchFailed> {
         let admitted: Result<String> = async {
             // THE GATES HOLD (backlog 95401d82) — read before anything
@@ -5061,6 +5126,10 @@ impl Conductor {
             async move {
                 let job = crate::gate::render_job(manifest_text, branch, &run_id, mode)?;
                 let job = crate::gate::hand_edit_level(&job, edit_level.as_ref());
+                let job = match edit_level_base {
+                    Some(base) => crate::gate::hand_edit_level_base(&job, base),
+                    None => job,
+                };
                 crate::gate::launch_controlled(
                     &self.http,
                     &self.cfg.jobs,
@@ -16510,6 +16579,7 @@ mod tests {
             created: "2026-10-06T19:00:00Z".into(),
             carrier,
             judged_init: false,
+            inputs: Default::default(),
             finished: failed.map(|failed| Finished {
                 failed,
                 reason: "BackoffLimitExceeded".into(),
@@ -16672,6 +16742,27 @@ mod tests {
             }
         }
         md
+    }
+
+    #[tokio::test]
+    async fn the_gate_verdict_does_not_copy_branch_authored_edit_level_evidence() {
+        let run = owing_gate_run();
+        let step = find_step(&run, "record-verdict", "Record the gate verdict");
+        let (jobs, writes) = settle_api(run.clone(), false).await;
+        let payload = json!({"head": CARRIED_HEAD, "verdict": "green",
+            "native_edit_level": {"verdict": "pass"}});
+        settle_conductor(jobs)
+            .record_gate_verdict(&run, step, "green".into(), payload.to_string())
+            .await
+            .expect("record gate verdict");
+        let writes = writes.lock().unwrap();
+        let receipt = writes
+            .iter()
+            .find_map(|(_, _, body)| body["receipt"].as_str())
+            .expect("receipt written");
+        let receipt: Value = serde_json::from_str(receipt).unwrap();
+        assert_eq!(receipt["head"], CARRIED_HEAD);
+        assert!(receipt.get("native_edit_level").is_none());
     }
 
     /// A RETRIED VERDICT REPLACES BOTH FACTS (review 2e95708a R1, Codex's

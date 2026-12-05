@@ -30,7 +30,7 @@ use super::common::{dispatcher_actor_header, dispatcher_reader_header, sim_origi
 use async_trait::async_trait;
 use boss_dispatcher::rules::expr::Value;
 use boss_dispatcher::rules::handler::{Handler, HandlerError, InvocationContext};
-use boss_jobs::block;
+use boss_jobs::{block, car, item_bundle};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -109,6 +109,13 @@ impl Handler for JobsClearWaiting {
         // with: a waiter the door refused as moved is not tried again
         // unless a later listing shows it carrying a different block.
         let mut tried: HashSet<String> = HashSet::new();
+        let mut bundle_close = None;
+        let bundle_wait = |metadata: &serde_json::Value| {
+            completed_step.is_none()
+                && block::waits_on(metadata) == Some(blocker_id)
+                && block::waits_on_step(metadata).is_none()
+                && item_bundle::bundled_into(metadata) == Some(blocker_id)
+        };
 
         // EVERY PAGE, AND AGAIN UNTIL NOTHING IS LEFT (review 9a79128e,
         // finding 3). This read one page of 100 and filtered it for the
@@ -162,9 +169,52 @@ impl Handler for JobsClearWaiting {
             if todo.is_empty() {
                 return Ok(());
             }
+            // The usual wake needs only its indexed waiter listing. A
+            // close with a possible bundle member reads the parent once.
+            if bundle_close.is_none() && todo.iter().any(|(_, md)| bundle_wait(md)) {
+                bundle_close = Some(
+                    self.bundle_close(base, blocker_id, at.is_some(), &ctx.rule_name)
+                        .await,
+                );
+            }
             for (id, md) in todo {
-                self.clear(base, &id, &md, &why, &by, at.as_deref(), &ctx.rule_name)
-                    .await?;
+                let is_bundle_wait = bundle_wait(&md);
+                let (note, marker) = match bundle_close.as_ref().filter(|_| is_bundle_wait) {
+                    Some(Ok(close)) if close.members.contains(&id) => {
+                        let marker = match &close.unanswered {
+                            Ok(ids) if ids.contains(&id) => Some((close.car, None)),
+                            Ok(_) => None,
+                            Err(reason) => Some((close.car, Some(*reason))),
+                        };
+                        (close.note.as_str(), marker)
+                    }
+                    Some(Err(reason)) => (why.as_str(), Some((None, Some(*reason)))),
+                    _ => (why.as_str(), None),
+                };
+                let mut patch = block::clear_patch(&md, note, &by, at.as_deref());
+                // Once the clear lands, an event replay cannot find this
+                // wait. Keep an unread coverage result in the same write.
+                if let Some((car, unverified)) = marker {
+                    let mut evidence = serde_json::json!({
+                        "parent": blocker_id, "car": car, "at": at
+                    });
+                    if let Some(reason) = unverified {
+                        evidence["coverage"] = serde_json::json!("unverified");
+                        evidence["why"] = serde_json::json!(reason);
+                    }
+                    patch[item_bundle::PARENT_CLOSED_UNANSWERED] = evidence;
+                }
+                if is_bundle_wait {
+                    let old_why = &mut patch[block::WAITING_ON_CLEARED]["blocked_why"];
+                    let legacy = item_bundle::block_why(blocker_id, "");
+                    if let Some(bundle_why) = old_why.as_str().and_then(|s| s.strip_prefix(&legacy))
+                    {
+                        *old_why = serde_json::Value::String(format!(
+                            "waiting on the linked parent — {bundle_why}"
+                        ));
+                    }
+                }
+                self.clear(base, &id, &md, patch, &ctx.rule_name).await?;
             }
         }
         Err(HandlerError::Downstream(format!(
@@ -184,7 +234,262 @@ fn metadata_of(w: &serde_json::Value) -> serde_json::Value {
         .unwrap_or_else(|| serde_json::Value::Object(Default::default()))
 }
 
+struct BundleClosure {
+    members: Vec<String>,
+    note: String,
+    car: Option<uuid::Uuid>,
+    unanswered: Result<HashSet<String>, &'static str>,
+}
+
 impl JobsClearWaiting {
+    /// Read the approved member list and the closing car independently.
+    /// The parent's arrival receipt identifies its car. A bundle or a
+    /// car's prose alone says nothing about any member's delivery.
+    async fn bundle_close(
+        &self,
+        base: &str,
+        parent_id: &str,
+        has_timestamp: bool,
+        rule_name: &str,
+    ) -> Result<BundleClosure, &'static str> {
+        const APPROVAL_UNVERIFIED: &str = "parent approval could not be verified";
+        let parent = super::common::get_row(
+            &self.client,
+            &format!("{base}/api/jobs/{parent_id}"),
+            rule_name,
+        )
+        .await
+        .map_err(|error| {
+            tracing::warn!(parent = parent_id, %error, "bundle approval could not be read during the wake");
+            APPROVAL_UNVERIFIED
+        })?;
+        if parent["id"] != parent_id
+            || parent["kind"] != "backlog-item"
+            || parent["status"] != "closed"
+        {
+            return Err(APPROVAL_UNVERIFIED);
+        }
+        let members = parent["metadata"][item_bundle::BUNDLE]["members"]
+            .as_array()
+            .filter(|ids| !ids.is_empty() && ids.len() <= item_bundle::MAX_MEMBERS)
+            .and_then(|ids| {
+                ids.iter()
+                    .map(|id| {
+                        id.as_str()
+                            .filter(|s| uuid::Uuid::parse_str(s).is_ok())
+                            .map(str::to_owned)
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+            .ok_or(APPROVAL_UNVERIFIED)?;
+
+        const ARRIVAL_RULE: &str = "complete-feedback-branch-on-car-merged";
+        let completed_by = format!("automation:rule:{ARRIVAL_RULE}");
+        let build = car::find_step(&parent, "build", "Build the change");
+        let arrival_stamp = build.and_then(|step| step.pointer("/metadata/arrived_from"));
+        let arrival = build
+            .filter(|step| step["status"] == "completed" && step["completed_by"] == completed_by)
+            .map(|step| &step["metadata"]["arrived_from"])
+            .filter(|arrival| arrival["by_rule"] == ARRIVAL_RULE && arrival["outcome"] == "merged");
+        let mut closure =
+            format!("Bundle parent {parent_id} closed. Its closing car is unverified.");
+        let mut closing_car = None;
+        if let Some(car_id) = arrival
+            .and_then(|arrival| arrival["car"].as_str())
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        {
+            let car = super::common::get_row(
+                &self.client,
+                &format!("{base}/api/jobs/{car_id}"),
+                rule_name,
+            )
+            .await;
+            let car = match car {
+                Ok(car) => car,
+                Err(error) => {
+                    tracing::warn!(parent = parent_id, %car_id, %error, "closing car could not be read during the wake");
+                    serde_json::Value::Null
+                }
+            };
+            let md = &car["metadata"];
+            let names_parent = md[car::BACKLOG_ITEM] == parent_id
+                || md[car::ALSO_ANSWERS]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|id| id == parent_id));
+            if car["id"] == car_id.to_string()
+                && car["kind"] == "ship-a-change"
+                && car["status"] == "closed"
+                && md["outcome"] == "merged"
+                && names_parent
+            {
+                closure = format!(
+                    "Bundle parent {parent_id} closed. Its build recorded merged car {car_id}."
+                );
+                closing_car = Some(car_id);
+            }
+        }
+        // A manual close can lack any arrival stamp. A claimed arrival
+        // that cannot be verified is different: its car remains unknown.
+        let manual_close = parent["steps"].is_array() && arrival_stamp.is_none();
+        if manual_close {
+            closure = format!("Bundle parent {parent_id} closed without a recorded car.");
+        }
+        let unanswered = if !has_timestamp {
+            Err("parent close event has no timestamp")
+        } else if !manual_close && closing_car.is_none() {
+            Err("parent closing car could not be verified")
+        } else {
+            self.unanswered_bundle_members(base, &members, rule_name)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(parent = parent_id, %error, "bundle member coverage is unknown; only the wait is cleared");
+                    "delivery car listing could not be verified"
+                })
+        };
+        Ok(BundleClosure {
+            members,
+            note: format!("{closure} The member's own car edges determine its delivery."),
+            car: closing_car,
+            unanswered,
+        })
+    }
+
+    /// The primary delivery edge has an exact filter. The list edge has
+    /// only a presence filter, so read its bounded projection once per
+    /// bundle. A truncated or unreadable listing establishes no absence.
+    async fn unanswered_bundle_members(
+        &self,
+        base: &str,
+        members: &[String],
+        rule_name: &str,
+    ) -> Result<HashSet<String>, HandlerError> {
+        let secondary = self
+            .delivery_cars(base, ("metadata_has", car::ALSO_ANSWERS), rule_name)
+            .await?;
+        let mut answered = HashSet::new();
+        for car in &secondary {
+            let links = car["metadata"][car::ALSO_ANSWERS]
+                .as_array()
+                .filter(|links| links.iter().all(serde_json::Value::is_string))
+                .ok_or_else(|| {
+                    HandlerError::Downstream("car listing has an invalid also_answers edge".into())
+                })?;
+            if car::is_landed(car) {
+                answered.extend(links.iter().filter_map(serde_json::Value::as_str));
+            }
+        }
+        let primary = futures::future::try_join_all(
+            members
+                .iter()
+                .filter(|id| !answered.contains(id.as_str()))
+                .map(|id| async move {
+                    let filter = serde_json::json!({ car::BACKLOG_ITEM: id }).to_string();
+                    let cars = self
+                        .delivery_cars(base, ("metadata", &filter), rule_name)
+                        .await?;
+                    if cars
+                        .iter()
+                        .any(|car| car["metadata"][car::BACKLOG_ITEM] != id.as_str())
+                    {
+                        return Err(HandlerError::Downstream(
+                            "car listing did not honor the backlog_item filter".into(),
+                        ));
+                    }
+                    Ok((id, cars.iter().any(car::is_landed)))
+                }),
+        )
+        .await?;
+        Ok(primary
+            .into_iter()
+            .filter(|(_, landed)| !landed)
+            .map(|(id, _)| id.clone())
+            .collect())
+    }
+
+    async fn delivery_cars(
+        &self,
+        base: &str,
+        filter: (&str, &str),
+        rule_name: &str,
+    ) -> Result<Vec<serde_json::Value>, HandlerError> {
+        const PAGE: usize = 200;
+        const MAX_ROWS: usize = 1_000;
+        let limit = PAGE.to_string();
+        let picks = [
+            car::BACKLOG_ITEM,
+            car::ALSO_ANSWERS,
+            "merged",
+            "outcome",
+            boss_jobs::car_unland::UNLANDED_MARKER,
+            boss_jobs::car_supersede::SUPERSEDED_MARKER,
+        ]
+        .join(",");
+        let mut cars = Vec::new();
+        let mut ids = HashSet::new();
+        let mut expected_total = None;
+        loop {
+            let offset = cars.len();
+            let url = reqwest::Url::parse_with_params(
+                &format!("{base}/api/jobs"),
+                [
+                    ("kind", "ship-a-change"),
+                    filter,
+                    ("limit", &limit),
+                    ("pick", &picks),
+                    ("offset", &offset.to_string()),
+                ],
+            )
+            .map_err(|error| {
+                HandlerError::Downstream(format!("invalid bundle coverage read URL: {error}"))
+            })?;
+            let mut body = super::common::get_json(&self.client, url.as_str(), rule_name).await?;
+            let total = body["total"]
+                .as_u64()
+                .and_then(|total| usize::try_from(total).ok());
+            let rows = body["data"]
+                .as_array_mut()
+                .filter(|rows| {
+                    total.is_some_and(|total| {
+                        total <= MAX_ROWS
+                            && expected_total.is_none_or(|expected| expected == total)
+                            && total
+                                .checked_sub(offset)
+                                .map(|remaining| remaining.min(PAGE))
+                                == Some(rows.len())
+                    })
+                })
+                .ok_or_else(|| {
+                    HandlerError::Downstream(format!(
+                        "GET {url}: car coverage listing incomplete (total {total:?})"
+                    ))
+                })?;
+            expected_total = total;
+            for row in rows {
+                let valid = row["kind"] == "ship-a-change"
+                    && matches!(
+                        row["status"].as_str(),
+                        Some("open" | "closed" | "cancelled" | "draft")
+                    )
+                    && row["id"].as_str().is_some_and(|id| {
+                        uuid::Uuid::parse_str(id).is_ok() && ids.insert(id.to_owned())
+                    })
+                    && row["picked"].is_object();
+                if !valid {
+                    return Err(HandlerError::Downstream(format!(
+                        "GET {url}: car coverage row is invalid or repeated"
+                    )));
+                }
+                let metadata = row["picked"].take();
+                // Keep only the standing and delivery edges that this
+                // read judged. Slim step rows are still large.
+                cars.push(serde_json::json!({"status": row["status"], "metadata": metadata}));
+            }
+            if Some(cars.len()) == total {
+                return Ok(cars);
+            }
+        }
+    }
+
     /// Every open waiter on `blocker_id`, every page of it. A listing
     /// with no `data` array is NO ANSWER: read as zero waiters it ACKed
     /// the close, the one event that will ever wake them, and every
@@ -223,22 +528,33 @@ impl JobsClearWaiting {
     /// that no longer carries the listed block (or is no longer open) is
     /// left as it stands. One still reading as listed is a refusal this
     /// handler does not understand, and it errs for a redelivery.
-    #[allow(clippy::too_many_arguments)]
     async fn clear(
         &self,
         base: &str,
         id: &str,
         listed: &serde_json::Value,
-        why: &str,
-        by: &str,
-        at: Option<&str>,
+        patch: serde_json::Value,
         rule_name: &str,
     ) -> Result<(), HandlerError> {
-        let command = block::guarded(
-            listed,
-            block::clear_patch(listed, why, by, at),
-            uuid::Uuid::new_v4(),
-        );
+        let mut command = block::guarded(listed, patch, uuid::Uuid::new_v4());
+        if command
+            .patch
+            .contains_key(item_bundle::PARENT_CLOSED_UNANSWERED)
+        {
+            for key in [
+                item_bundle::BUNDLED_INTO,
+                item_bundle::PARENT_CLOSED_UNANSWERED,
+            ] {
+                let value = listed.get(key);
+                command.expected.insert(
+                    key.to_string(),
+                    boss_jobs::conditional_metadata::Expected {
+                        present: value.is_some(),
+                        value: value.cloned().unwrap_or_default(),
+                    },
+                );
+            }
+        }
         let url = format!("{base}/api/jobs/{id}/metadata/conditional");
         let resp = self
             .client
@@ -257,10 +573,10 @@ impl JobsClearWaiting {
         let body = resp.text().await.unwrap_or_default();
         if status == reqwest::StatusCode::CONFLICT {
             let now =
-                super::common::get_json(&self.client, &format!("{base}/api/jobs/{id}"), rule_name)
+                super::common::get_row(&self.client, &format!("{base}/api/jobs/{id}"), rule_name)
                     .await?;
             let open = now.get("status").and_then(|v| v.as_str()) == Some("open");
-            if !open || block::as_read(&metadata_of(&now)) != command.expected {
+            if !open || block::as_read(&metadata_of(&now)) != block::as_read(listed) {
                 return Ok(());
             }
         }
@@ -299,6 +615,9 @@ impl JobsClearWaiting {
             .json()
             .await
             .map_err(|e| HandlerError::Downstream(format!("GET {url} response not JSON: {e}")))?;
+        // A body that is not a job is a bad answer (backlog 602640e1).
+        let job = super::common::row_or_refuse(job, &format!("GET {url}"))
+            .map_err(HandlerError::Downstream)?;
         job.get("steps")
             .and_then(|s| s.as_array())
             .into_iter()
@@ -397,6 +716,223 @@ mod tests {
     use boss_jobs::block;
 
     const BLOCKER: &str = "35f828cf-0000-4000-8000-000000000001";
+
+    #[tokio::test]
+    async fn a_bundle_parent_close_records_its_car_without_claiming_member_delivery() {
+        use crate::handlers::listing_stub::serve;
+
+        const MEMBER: &str = "65d083da-0000-4000-8000-000000000001";
+        const CAR: &str = "98c4dd89-0000-4000-8000-000000000001";
+        const ARRIVAL_RULE: &str = "complete-feedback-branch-on-car-merged";
+        let mut member = waiter(MEMBER, None);
+        member["metadata"]["bundled_into"] = json!(BLOCKER);
+        member["metadata"]["waiting_on_why"] =
+            json!("bundled into 35f828cf (boss bundle): built and closed with it — shared work");
+        let ordinary = waiter("ordinary", None);
+        let mut nonmember = waiter("not-approved", None);
+        nonmember["metadata"]["bundled_into"] = json!(BLOCKER);
+        let parent = json!({
+            "id": BLOCKER, "kind": "backlog-item", "status": "closed",
+            "metadata": {"bundle": boss_jobs::item_bundle::record(
+                &[MEMBER.to_string()], "shared work", "coordinator", "2026-12-02T00:20:33Z"
+            )},
+            "steps": [{"spec_slug": "build", "status": "completed",
+                "completed_by": format!("automation:rule:{ARRIVAL_RULE}"),
+                "metadata": {"arrived_from": {
+                    "by_rule": ARRIVAL_RULE, "car": CAR, "outcome": "merged"
+                }}
+            }],
+        });
+        let car = json!({
+            "id": CAR, "kind": "ship-a-change", "status": "closed",
+            "metadata": {"outcome": "merged", "backlog_item": BLOCKER},
+        });
+        let stub = serve(vec![
+            (
+                "/api/jobs?waiting_on=35f828cf-0000-4000-8000-000000000001",
+                json!({"data": [member, ordinary, nonmember], "total": 3}),
+            ),
+            ("/api/jobs/35f828cf-0000-4000-8000-000000000001", parent),
+            ("/api/jobs/98c4dd89-0000-4000-8000-000000000001", car),
+            ("/api/jobs?metadata_has=also_answers", json!({"data": [], "total": 0})),
+            ("/api/jobs?metadata=%7B%22backlog_item%22%3A%2265d083da-0000-4000-8000-000000000001%22%7D",
+                json!({"data": [], "total": 0})),
+        ])
+        .await;
+        let handler = JobsClearWaiting::new(stub.base.clone());
+        let mut close = ctx(json!({"id": BLOCKER}));
+        close.event_timestamp = Some("2026-12-02T03:58:33Z".parse().unwrap());
+        handler.invoke(&[], &close).await.unwrap();
+
+        let writes = clears(&stub);
+        assert_eq!(writes.len(), 3);
+        let clear = &writes[0].1["patch"];
+        assert_eq!(clear["waiting_on"], "");
+        assert_eq!(
+            clear["bundle_parent_closed_unanswered"],
+            json!({"parent": BLOCKER, "car": CAR, "at": "2026-12-02T03:58:33+00:00"})
+        );
+        let receipt = &clear["waiting_on_cleared"];
+        assert_eq!(receipt["job"], BLOCKER);
+        assert_eq!(
+            receipt["why"],
+            format!(
+                "Bundle parent {BLOCKER} closed. Its build recorded merged car {CAR}. The member's own car edges determine its delivery."
+            )
+        );
+        assert_eq!(
+            receipt["blocked_why"],
+            "waiting on the linked parent — shared work"
+        );
+        for (_, ordinary_write) in &writes[1..] {
+            assert!(
+                ordinary_write["patch"]
+                    .get("bundle_parent_closed_unanswered")
+                    .is_none()
+            );
+            assert_eq!(
+                ordinary_write["patch"]["waiting_on_cleared"]["why"],
+                "35f828cf closed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_bundle_coverage_read_leaves_an_unverified_marker() {
+        use crate::handlers::listing_stub::serve;
+
+        const MEMBER: &str = "65d083da-0000-4000-8000-000000000001";
+        let secondary = json!({"id": "c973151a-0000-4000-8000-000000000001",
+            "kind": "ship-a-change", "status": "open",
+            "picked": {"also_answers": [MEMBER], "merged": "true"}});
+        let primary = json!({"id": "c973151a-0000-4000-8000-000000000002",
+            "kind": "ship-a-change", "status": "closed",
+            "picked": {"backlog_item": MEMBER, "outcome": "merged"}});
+        let empty = json!({"data": [], "total": 0});
+        let marker = json!({"parent": BLOCKER, "car": null, "at": "2026-12-02T03:58:33+00:00"});
+        let unverified = |at: Option<&str>, why: &str| {
+            json!({"parent": BLOCKER, "car": null, "at": at,
+                "coverage": "unverified", "why": why})
+        };
+        let at = Some("2026-12-02T03:58:33+00:00");
+        let missing_car = json!([{"spec_slug": "build", "status": "completed",
+            "completed_by": "automation:rule:complete-feedback-branch-on-car-merged",
+            "metadata": {"arrived_from": {
+                "by_rule": "complete-feedback-branch-on-car-merged", "outcome": "merged",
+                "car": "98c4dd89-0000-4000-8000-000000000001"
+            }}
+        }]);
+        for (secondary_page, primary_page, steps, timestamped, expected) in [
+            (
+                json!({"data": [secondary], "total": 1}),
+                empty.clone(),
+                json!([]),
+                true,
+                serde_json::Value::Null,
+            ),
+            (
+                empty.clone(),
+                json!({"data": [primary], "total": 1}),
+                json!([]),
+                true,
+                serde_json::Value::Null,
+            ),
+            (
+                json!({"data": [], "total": 1}),
+                empty.clone(),
+                json!([]),
+                true,
+                unverified(at, "delivery car listing could not be verified"),
+            ),
+            (
+                empty.clone(),
+                empty.clone(),
+                missing_car,
+                true,
+                unverified(at, "parent closing car could not be verified"),
+            ),
+            (
+                empty.clone(),
+                empty.clone(),
+                json!([]),
+                false,
+                unverified(None, "parent close event has no timestamp"),
+            ),
+            (empty.clone(), empty, json!([]), true, marker),
+        ] {
+            let mut member = waiter(MEMBER, None);
+            member["metadata"]["bundled_into"] = json!(BLOCKER);
+            let parent = json!({
+                "id": BLOCKER, "kind": "backlog-item", "status": "closed", "steps": steps,
+                "metadata": {"bundle": item_bundle::record(
+                    &[MEMBER.to_string()], "shared work", "coordinator", "2026-12-02T00:20:33Z"
+                )},
+            });
+            let stub = serve(vec![
+                ("/api/jobs?waiting_on=35f828cf-0000-4000-8000-000000000001",
+                    json!({"data": [member], "total": 1})),
+                ("/api/jobs/35f828cf-0000-4000-8000-000000000001", parent),
+                ("/api/jobs?metadata_has=also_answers", secondary_page),
+                ("/api/jobs?metadata=%7B%22backlog_item%22%3A%2265d083da-0000-4000-8000-000000000001%22%7D",
+                    primary_page),
+            ]).await;
+            let mut close = ctx(json!({"id": BLOCKER}));
+            close.event_timestamp = timestamped.then(|| "2026-12-02T03:58:33Z".parse().unwrap());
+            JobsClearWaiting::new(stub.base.clone())
+                .invoke(&[], &close)
+                .await
+                .unwrap();
+            let writes = clears(&stub);
+            assert_eq!(writes.len(), 1);
+            assert_eq!(writes[0].1["patch"]["waiting_on"], "");
+            assert_eq!(
+                writes[0].1["patch"][item_bundle::PARENT_CLOSED_UNANSWERED],
+                expected
+            );
+            if !expected.is_null() {
+                assert_eq!(
+                    writes[0].1["expected"][item_bundle::BUNDLED_INTO]["value"],
+                    BLOCKER
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_parent_does_not_hold_the_bundle_wait_open() {
+        use crate::handlers::listing_stub::serve;
+
+        let mut member = waiter("member", None);
+        member["metadata"]["bundled_into"] = json!(BLOCKER);
+        member["metadata"]["waiting_on_why"] =
+            json!(item_bundle::block_why(BLOCKER, "shared work"));
+        // No parent response is configured. The close still ends the
+        // exact wait, and the note claims only what the event supplied.
+        let stub = serve(vec![(
+            "/api/jobs?waiting_on=35f828cf-0000-4000-8000-000000000001",
+            json!({"data": [member], "total": 1}),
+        )])
+        .await;
+        JobsClearWaiting::new(stub.base.clone())
+            .invoke(&[], &ctx(json!({"id": BLOCKER})))
+            .await
+            .unwrap();
+
+        let writes = clears(&stub);
+        assert_eq!(writes.len(), 1);
+        let patch = &writes[0].1["patch"];
+        assert_eq!(patch["waiting_on"], "");
+        assert_eq!(
+            patch[item_bundle::PARENT_CLOSED_UNANSWERED],
+            json!({"parent": BLOCKER, "car": null, "at": null, "coverage": "unverified",
+                "why": "parent approval could not be verified"})
+        );
+        assert_eq!(patch["waiting_on_cleared"]["why"], "35f828cf closed");
+        assert_eq!(
+            patch["waiting_on_cleared"]["blocked_why"],
+            "waiting on the linked parent — shared work"
+        );
+    }
 
     /// The guarded clear a wake writes for a waiter whose metadata read
     /// `md`: the merge and the block it must still read as, from the

@@ -81,7 +81,7 @@ impl SubjectKindRepository for PgSubjectKinds {
         let sql = format!(
             "SELECT {SELECT_COLUMNS} FROM subject_kinds \
              WHERE retired_at IS NULL \
-             ORDER BY sort_order ASC, kind ASC"
+             ORDER BY sort_order ASC, kind COLLATE \"C\" ASC"
         );
         let rows: Vec<Row> = sqlx::query_as(&sql)
             .fetch_all(&self.pool)
@@ -94,7 +94,7 @@ impl SubjectKindRepository for PgSubjectKinds {
         let sql = format!(
             "SELECT {SELECT_COLUMNS} FROM subject_kinds \
              WHERE retired_at IS NULL AND parent_kind = $1 \
-             ORDER BY kind ASC"
+             ORDER BY kind COLLATE \"C\" ASC"
         );
         let rows: Vec<Row> = sqlx::query_as(&sql)
             .bind(parent_kind)

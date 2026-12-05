@@ -5698,7 +5698,23 @@ async fn the_resident_keeps_a_train_then_overdue_main_then_the_line_with_the_doc
     for waiting in &report.waiting {
         let reason = waiting["reason"].as_str().unwrap();
         assert!(reason.contains(full::OVERDUE_PLACE), "{reason}");
+        // What a waiter is told beside its place (backlog 80f63289).
+        assert_eq!(
+            (&waiting["running"], &waiting["capacity"]),
+            (&json!(2), &json!(3)),
+            "{waiting}"
+        );
+        assert!(
+            waiting["oldest_accepted_at"]
+                .as_str()
+                .is_some_and(|s| model::instant(s).is_some()),
+            "{waiting}"
+        );
     }
+    assert_eq!(
+        report.waiting[0]["oldest_accepted_at"],
+        report.waiting[1]["oldest_accepted_at"]
+    );
 
     // Two bays free: one stays main's, and the line's front, the re-gate,
     // takes the other.

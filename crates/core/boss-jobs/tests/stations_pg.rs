@@ -33,6 +33,78 @@ fn author() -> ActorId {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn admission_protocol_survives_pg_and_checks_the_active_owner() {
+    use boss_jobs::registry::{PgWorkflows, StepSpec, Terminal, WorkflowRegistry, WorkflowSpec};
+    use boss_jobs::stations::StationMode;
+
+    let db = TestDb::new().await;
+    let registry = PgStations::new(db.pool.clone());
+    let mut row = spec("admission-dock");
+    row.created_at = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
+    row.id = Some("admission-dock-id".into());
+    row.mode = Some(StationMode::Standing);
+    row.admits_with = Some("dock-intake".into());
+    let mut workflow = WorkflowSpec::platform_seed(
+        "dock-intake",
+        "Dock intake",
+        "test",
+        vec!["custom".into()],
+        vec![
+            StepSpec {
+                title: "receive".into(),
+                kind: "trigger".into(),
+                ready_when: "true".into(),
+                ..Default::default()
+            },
+            StepSpec {
+                title: "finished".into(),
+                kind: "outcome".into(),
+                ready_when: "steps.receive.done".into(),
+                terminal: Some(Terminal {
+                    outcome: "done".into(),
+                }),
+                ..Default::default()
+            },
+        ],
+    );
+    workflow.metadata = serde_json::json!({"owner": "admission-dock-id"});
+    let workflows = PgWorkflows::new(db.pool.clone());
+    workflows
+        .bootstrap_reconcile(&[workflow], &author(), row.created_at)
+        .await
+        .unwrap();
+
+    let draft = registry
+        .create_draft(row.clone(), &author(), row.created_at)
+        .await
+        .unwrap();
+    assert_eq!(registry.get_version(&row.name, 1).await.unwrap(), draft);
+    let active = registry
+        .publish(&row.name, &author(), row.created_at)
+        .await
+        .unwrap();
+    assert_eq!(active.admits_with, row.admits_with);
+    assert_eq!(registry.get_active(&row.name).await.unwrap(), active);
+
+    row.version = 2;
+    row.status = WorkflowStatus::Active;
+    let declared = registry
+        .publish_declared(row.clone(), &author(), row.created_at)
+        .await
+        .unwrap();
+    assert_eq!(declared.admits_with, row.admits_with);
+    assert_eq!(registry.get_active(&row.name).await.unwrap(), declared);
+
+    row.id = Some("other-dock".into());
+    row.version = 3;
+    let refused = registry
+        .publish_declared(row.clone(), &author(), row.created_at)
+        .await;
+    assert!(matches!(refused, Err(StationError::Unviable(p)) if p[0].field == "admits_with"));
+    assert_eq!(registry.get_active(&row.name).await.unwrap(), declared);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn floor_coordinates_survive_pg() {
     let db = TestDb::new().await;
     let registry = PgStations::new(db.pool.clone());
@@ -1090,6 +1162,235 @@ async fn the_dock_brake_migration_lands_on_a_hand_published_row() {
     );
 }
 
+async fn routing_draft_fixture(
+    registry: &PgStations,
+) -> boss_jobs::station_routes::StationRouteSet {
+    use boss_jobs::station_routes::{StationRoute, StationRouteSet};
+
+    for (name, parent) in [
+        ("route-draft-parent", None),
+        ("route-draft-child", Some("route-draft-parent")),
+    ] {
+        let mut row = spec(name);
+        row.status = WorkflowStatus::Active;
+        row.id = Some(name.into());
+        row.parent = parent.map(str::to_owned);
+        row.mode = Some(boss_jobs::StationMode::Standing);
+        registry
+            .publish_declared(row.clone(), &author(), row.created_at)
+            .await
+            .unwrap();
+    }
+    StationRouteSet {
+        parent: "route-draft-parent".into(),
+        version: 1,
+        rules: vec![StationRoute {
+            from: "route-draft-child".into(),
+            outcome: "done".into(),
+            to: "route-draft-child".into(),
+        }],
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_routing_draft_stages_return_the_recorded_version() {
+    use boss_core::publisher::EventStamp;
+
+    let db = TestDb::new().await;
+    let registry = PgStations::new(db.pool.clone());
+    let mut draft = routing_draft_fixture(&registry).await;
+    let stamp = EventStamp::new("jobs", author());
+    for (same_version, same_declaration) in [(true, true), (true, false), (false, true)] {
+        let mut competing = draft.clone();
+        if !same_version {
+            competing.version += 1;
+        }
+        if !same_declaration {
+            competing.rules[0].outcome = "held".into();
+        }
+        // Both transactions read their version as absent before either can
+        // insert. SHARE allows those reads and blocks the outbox writes.
+        let mut blocker = db.pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE event_outbox IN SHARE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let unblock_writes = async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let waiting: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM pg_locks
+                         WHERE relation = 'event_outbox'::regclass
+                           AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                           AND mode = 'RowExclusiveLock' AND NOT granted",
+                    )
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap();
+                    if waiting == 2 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("both writers should reach the outbox while the version is absent");
+            blocker.commit().await.unwrap();
+        };
+        let (first, second, ()) = tokio::join!(
+            registry.stage_routing_draft(&draft, &stamp),
+            registry.stage_routing_draft(&competing, &stamp),
+            unblock_writes,
+        );
+        if !same_version {
+            let first = first.expect("the first independent draft must stage");
+            let second = second.expect("the second independent draft must stage");
+            assert_ne!(first, second);
+            for (receipt, expected) in [(first, &draft), (second, &competing)] {
+                assert_eq!(
+                    registry
+                        .get_routing_draft(&expected.parent, expected.version)
+                        .await
+                        .unwrap()
+                        .as_ref(),
+                    Some(expected)
+                );
+                let events: i64 =
+                    sqlx::query_scalar("SELECT count(*) FROM event_outbox WHERE event_id = $1")
+                        .bind(receipt)
+                        .fetch_one(&db.pool)
+                        .await
+                        .unwrap();
+                assert_eq!(events, 1, "each distinct draft stages one event");
+            }
+            continue;
+        }
+        let (receipt, expected) = match (same_declaration, first, second) {
+            (true, Ok(first), Ok(second)) => {
+                assert_eq!(first, second);
+                (first, &draft)
+            }
+            (false, Ok(id), Err(StationError::Conflict(_))) => (id, &draft),
+            (false, Err(StationError::Conflict(_)), Ok(id)) => (id, &competing),
+            (_, first, second) => panic!("unexpected stage results: {first:?}, {second:?}"),
+        };
+        assert_eq!(
+            registry
+                .get_routing_draft(&draft.parent, draft.version)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(expected)
+        );
+        let events: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM event_outbox WHERE event_id = $1")
+                .bind(receipt)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            events, 1,
+            "only the winning declaration may append an event"
+        );
+        draft.version += 1;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn route_drafts_are_validated_and_append_by_parent_version() {
+    use boss_core::publisher::EventStamp;
+
+    let db = TestDb::new().await;
+    let registry = PgStations::new(db.pool.clone());
+    let draft = routing_draft_fixture(&registry).await;
+    let stamp = EventStamp::new("jobs", author());
+    let receipt = registry.stage_routing_draft(&draft, &stamp).await.unwrap();
+    assert_eq!(
+        registry.get_routing_draft(&draft.parent, 1).await.unwrap(),
+        Some(draft.clone())
+    );
+    assert_eq!(
+        registry.stage_routing_draft(&draft, &stamp).await.unwrap(),
+        receipt
+    );
+    let mut revised = draft.clone();
+    revised.rules[0].outcome = "held".into();
+    assert!(matches!(
+        registry.stage_routing_draft(&revised, &stamp).await,
+        Err(StationError::Conflict(_))
+    ));
+    revised.version = 2;
+    revised.rules[0].to = "absent".into();
+    assert!(matches!(
+        registry.stage_routing_draft(&revised, &stamp).await,
+        Err(StationError::Invalid(_))
+    ));
+    assert_eq!(
+        registry.get_routing_draft(&draft.parent, 2).await.unwrap(),
+        None
+    );
+    revised.rules[0].to = "route-draft-child".into();
+    let next = registry
+        .stage_routing_draft(&revised, &stamp)
+        .await
+        .unwrap();
+    assert_ne!(next, receipt);
+
+    let events: Vec<(uuid::Uuid, String, serde_json::Value)> = sqlx::query_as(
+        "SELECT event_id, kind, payload FROM event_outbox
+         WHERE event_id = ANY($1) ORDER BY id",
+    )
+    .bind(vec![receipt, next])
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(events.len(), 2);
+    for ((id, kind, payload), (expected_id, expected)) in
+        events.into_iter().zip([(receipt, draft), (next, revised)])
+    {
+        assert_eq!(id, expected_id);
+        assert_eq!(kind, "jobs.station.routing_draft_saved");
+        assert_eq!(
+            payload["declaration"],
+            serde_json::to_value(expected).unwrap()
+        );
+    }
+
+    // The relay's audit copy becomes the only record after retention.
+    sqlx::query(
+        "INSERT INTO audit_log (event_id, timestamp, source, kind, payload)
+         SELECT event_id, timestamp, source, kind, payload
+         FROM event_outbox WHERE event_id = $1",
+    )
+    .bind(receipt)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM event_outbox WHERE event_id = $1")
+        .bind(receipt)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let archived = registry
+        .get_routing_draft("route-draft-parent", 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        registry
+            .stage_routing_draft(&archived, &stamp)
+            .await
+            .unwrap(),
+        receipt
+    );
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event_outbox WHERE event_id = $1")
+        .bind(receipt)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn station_event_kinds_are_registered() {
     let db = TestDb::new().await;
@@ -1118,6 +1419,7 @@ async fn station_event_kinds_are_registered() {
             STATION_QUARANTINED.to_string(),
             boss_jobs::events::STATION_RESOURCE_REFUSED.to_string(),
             STATION_RETIRED.to_string(),
+            boss_jobs::events::STATION_ROUTING_DRAFT_SAVED.to_string(),
             boss_jobs::events::STATION_SELECTION_EVIDENCE.to_string(),
         ]
     );

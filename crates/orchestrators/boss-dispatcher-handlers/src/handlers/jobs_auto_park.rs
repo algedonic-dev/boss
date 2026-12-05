@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 use boss_dispatcher::rules::handler::{Handler, HandlerError, InvocationContext};
 use boss_jobs::car::{self, Receipt};
 use boss_jobs::car_refresh;
+use boss_jobs::item_bundle;
 
 use super::common::{
     Judged, StepEvent, api_client, dispatcher_actor_header, get_json, owner_for_filing,
@@ -168,7 +169,7 @@ impl JobsAutoPark {
         verdict: &str,
         rule: &str,
     ) -> Result<(), HandlerError> {
-        let run = get_json(
+        let run = super::common::get_row(
             &self.client,
             &format!("{}/api/jobs/{gate_run}", self.base()),
             rule,
@@ -183,7 +184,7 @@ impl JobsAutoPark {
                 return self.hand_gate_back(gate_run, verdict, rule).await;
             }
         };
-        let held = get_json(
+        let held = super::common::get_row(
             &self.client,
             &format!("{}/api/jobs/{}", self.base(), edge.job),
             rule,
@@ -566,6 +567,10 @@ impl JobsAutoPark {
             .json()
             .await
             .map_err(|_| ("read-item", LinkRoutingRefusal::InvalidItemResponse))?;
+        // A body that is not the item is an invalid answer, not an item
+        // with no triage to route (backlog 602640e1).
+        let item = super::common::row_or_refuse(item, "GET item")
+            .map_err(|_| ("read-item", LinkRoutingRefusal::InvalidItemResponse))?;
         let Some(write) = car::triage_on_park(&item, car_id, branch) else {
             return Ok(());
         };
@@ -646,6 +651,15 @@ struct AutoParkInputs {
     /// aggregate a train's tiers without a checkout. Empty when the
     /// gate could not classify the diff: absent, never nulled.
     tiers: serde_json::Map<String, Value>,
+    /// WHERE THIS CAR'S AUTHORED PROTOCOL SCOPE LIVES (backlog b141b8e4,
+    /// design 52b65a31): `protocol_scope::SOURCE` → the locator of the
+    /// observation `boss gate` froze in the gate-run's immutable
+    /// submission, bound to this green's receipt head, or `unknown` with
+    /// its reason. Read off the RAW gate-run in `invoke`, before the
+    /// projection drops the submission's command, so `auto_park_inputs`
+    /// leaves it empty. Carried by all three park paths, and written on
+    /// every green, so a re-gated car never keeps an older head's locator.
+    scope_source: serde_json::Map<String, Value>,
     /// THE WAIT THE BUILDER DECLARED AT PARK (backlog e9b164a1 piece 3):
     /// the gate-run's `park_waits_on` object, as stamped. Not a ready
     /// patch like the maps above, because a car that already exists may
@@ -912,6 +926,7 @@ fn refresh_patch(car: &Value, inputs: &AutoParkInputs, note: &str) -> car::Regat
         m.extend(inputs.flake.clone());
         m.extend(inputs.agent_run.clone());
         m.extend(inputs.tiers.clone());
+        m.extend(inputs.scope_source.clone());
         m.extend(waits_on_patch(Some(car), inputs));
         m.extend(car::regate_prose(
             &inputs.summary,
@@ -1017,6 +1032,13 @@ fn auto_park_inputs(
                 md.get(car::PARK_NO_ITEM).and_then(Value::as_str),
             );
             p.extend(car::also_answers(md.get(car::PARK_ALSO_ANSWERS)));
+            if let Some(leaves) = md.get(item_bundle::PARK_BUNDLE_LEAVES) {
+                p.insert(item_bundle::BUNDLE_LEAVES.to_string(), leaves.clone());
+                // A complete declaration replaces prior member claims.
+                // An older gate that supplies neither key keeps them.
+                p.entry(car::ALSO_ANSWERS.to_string())
+                    .or_insert_with(|| json!([]));
+            }
             p
         },
         // The ordering edge the gate's `--park-after` stamped. Blank is
@@ -1038,6 +1060,7 @@ fn auto_park_inputs(
             .unwrap_or_default(),
         agent_run: agent_run_of(md),
         tiers: car::tier_stamps(md),
+        scope_source: serde_json::Map::new(),
         waits_on: md
             .get(car::PARK_WAITS_ON)
             .filter(|w| w.is_object())
@@ -1279,6 +1302,7 @@ fn adopt_patch(car: &Value, inputs: &AutoParkInputs) -> Value {
     patch.extend(inputs.flake.clone());
     patch.extend(inputs.agent_run.clone());
     patch.extend(inputs.tiers.clone());
+    patch.extend(inputs.scope_source.clone());
     patch.extend(waits_on_patch(Some(car), inputs));
     patch.extend(clear_stale_item_answer(car, inputs));
     if let Some(dc) = inputs.delivery_channel.as_deref() {
@@ -1586,11 +1610,18 @@ fn car_body_with_proof(inputs: &AutoParkInputs, owner: &str) -> Value {
         owner,
     );
     if let Some(md) = body.get_mut("metadata").and_then(Value::as_object_mut) {
-        md.extend(inputs.proof.clone());
+        md.extend(
+            inputs
+                .proof
+                .iter()
+                .filter(|(_, value)| !value.is_null())
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
         md.extend(inputs.item_provenance.clone());
         md.extend(inputs.flake.clone());
         md.extend(inputs.agent_run.clone());
         md.extend(inputs.tiers.clone());
+        md.extend(inputs.scope_source.clone());
         md.extend(waits_on_patch(None, inputs));
     }
     body
@@ -1662,7 +1693,7 @@ impl Handler for JobsAutoPark {
         }
 
         // The gate-run packet carries the branch + the `park_*` intent.
-        let gate_run = get_json(
+        let gate_run = super::common::get_row(
             &self.client,
             &format!("{}/api/jobs/{}", self.base(), ev.job_id),
             &ctx.rule_name,
@@ -1683,6 +1714,14 @@ impl Handler for JobsAutoPark {
         )
         .map_err(HandlerError::Permanent)?
         .clone();
+        // Located on the RAW gate-run: the projection below keeps the
+        // submission's source and drops the command that names it
+        // (backlog b141b8e4).
+        let scope_source = boss_jobs::protocol_scope::source(
+            ev.job_id,
+            gate_run.get("metadata").unwrap_or(&Value::Null),
+            gated_head(ev.metadata).as_deref().unwrap_or_default(),
+        );
         let gate_run = {
             let mut projected = gate_run;
             projected["metadata"] = source;
@@ -1720,10 +1759,43 @@ impl Handler for JobsAutoPark {
             }
         }
 
-        let Some(inputs) = auto_park_inputs(&gate_run, ev.metadata) else {
+        let Some(mut inputs) = auto_park_inputs(&gate_run, ev.metadata) else {
             // Green, but no park intent — a manual gate. Nothing to do.
             return Ok(());
         };
+        let metadata = &gate_run["metadata"];
+        if let Some(leaves) = metadata.get(item_bundle::PARK_BUNDLE_LEAVES) {
+            let id = inputs
+                .backlog_item
+                .as_deref()
+                .or_else(|| {
+                    inputs
+                        .item_provenance
+                        .get(car::PARTIAL_ITEM)
+                        .and_then(Value::as_str)
+                })
+                .and_then(|id| uuid::Uuid::try_parse(id).ok())
+                .filter(|id| !id.is_nil())
+                .ok_or_else(|| {
+                    HandlerError::Permanent("bundle leaves need a full primary item id".into())
+                })?;
+            let parent = super::common::get_row(
+                &self.client,
+                &format!("{}/api/jobs/{id}", self.base()),
+                &ctx.rule_name,
+            )
+            .await?;
+            item_bundle::checked_park_coverage(
+                &id.to_string(),
+                &parent["metadata"],
+                metadata.get(car::PARK_ALSO_ANSWERS),
+                Some(leaves),
+            )
+            .map_err(HandlerError::Permanent)?;
+        }
+        inputs
+            .scope_source
+            .insert(boss_jobs::protocol_scope::SOURCE.to_string(), scope_source);
 
         // THE VERDICT COMPLETES THE STEP ITS GATE-RUN FULFILS (design
         // 689d1f7f car 2, backlog a3a367e4). A gate launched on a car
@@ -1741,7 +1813,7 @@ impl Handler for JobsAutoPark {
             .map(str::to_string);
         let by_edge = match &edge {
             Ok(Some(edge)) => {
-                let full = get_json(
+                let full = super::common::get_row(
                     &self.client,
                     &format!("{}/api/jobs/{}", self.base(), edge.job),
                     &ctx.rule_name,
@@ -1888,7 +1960,7 @@ impl Handler for JobsAutoPark {
                 .is_some_and(|s| s.get(boss_core::job::SLIM_STEP_MARKER).is_some());
             let whole = if slim {
                 let url = format!("{}/api/jobs/{id}", self.base());
-                Some(get_json(&self.client, &url, &ctx.rule_name).await?)
+                Some(super::common::get_row(&self.client, &url, &ctx.rule_name).await?)
             } else {
                 None
             };
@@ -1998,7 +2070,7 @@ impl Handler for JobsAutoPark {
                     .get("id")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let full = get_json(
+                let full = super::common::get_row(
                     &self.client,
                     &format!("{}/api/jobs/{id}", self.base()),
                     &ctx.rule_name,
@@ -2126,7 +2198,7 @@ impl Handler for JobsAutoPark {
         };
         let car_id = car_id.as_str();
 
-        let car = get_json(
+        let car = super::common::get_row(
             &self.client,
             &format!("{}/api/jobs/{}", self.base(), car_id),
             &ctx.rule_name,
@@ -2225,11 +2297,19 @@ mod tests {
             http::{Method, StatusCode},
             response::IntoResponse,
         };
-        let source = json!({"branch":"fix/x","sha":"deadbeef","park_summary":"original work",
+        // A uuid and a full object id, so the scope locator can bind
+        // (backlog b141b8e4); the drift below must not reach it either.
+        const GATE: &str = "8d31e09b-ade0-4934-8ff3-88a036a61fc4";
+        const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const BASE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        use boss_jobs::protocol_scope::OBSERVATION;
+        let source = json!({"branch":"fix/x","sha":HEAD,"park_summary":"original work",
             "park_excludes":"original exclusions","park_test":"actual original tests","park_verified":"original observations",
             "park_probe":"printf original-proof","park_expect":"original-proof","park_proof_event":"proof.original",
             "park_partial_item":"11111111-1111-4111-8111-111111111111","hold":"original required review",
-            "agent_run":"22222222-2222-4222-8222-222222222222","worktree":"/scratch/original"});
+            "agent_run":"22222222-2222-4222-8222-222222222222","worktree":"/scratch/original",
+            OBSERVATION:{"version":1,"basis":"authored-platform-workflow-diff",
+                "base":BASE,"head":HEAD,"state":"unknown","reason":"no-platform-declaration-changes"}});
         let envelope = serde_json::to_value(boss_jobs::gate_reservation::Submission {
             contract_version: 1,
             command: uuid::Uuid::new_v4(),
@@ -2237,10 +2317,10 @@ mod tests {
             supervisor: "automation:train-conductor".into(),
             intent: boss_jobs::gate_reservation::LaunchIntent {
                 contract_version: 1,
-                packet: "gate-fixture".into(),
+                packet: GATE.into(),
                 namespace: "fixture".into(),
                 name: "fixture-retained-job".into(),
-                head: "deadbeef".into(),
+                head: HEAD.into(),
                 mode: "full".into(),
                 transition_generation: None,
                 file_id: "fixture-file".into(),
@@ -2250,6 +2330,7 @@ mod tests {
             source: source.as_object().unwrap().clone(),
         })
         .unwrap();
+        let command = envelope["command"].clone();
         let mut metadata = source.clone();
         metadata["gate_submission"] = envelope.clone();
         metadata["_immutable_metadata"] = json!({"gate_submission":envelope});
@@ -2264,8 +2345,9 @@ mod tests {
             .unwrap()
             .remove("park_partial_item");
         metadata["park_backlog_item"] = json!("33333333-3333-4333-8333-333333333333");
-        let gate =
-            json!({"id":"gate-fixture","kind":"gate-run","status":"closed","metadata":metadata});
+        // A raw observation written after launch is not the frozen one.
+        metadata[OBSERVATION] = json!({"version":1,"head":"later raw head"});
+        let gate = json!({"id":GATE,"kind":"gate-run","status":"closed","metadata":metadata});
         let car = json!({"id":"car-fixture","kind":"ship-a-change","status":"open","metadata":{"branch":"fix/x"},
             "steps":[{"id":"review-fixture","spec_slug":"review","status":"ready","metadata":{}}]});
         type Writes = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
@@ -2277,7 +2359,7 @@ mod tests {
                 let path = request.uri().path().to_string();
                 let query = request.uri().query().unwrap_or_default().to_string();
                 if request.method() == Method::GET {
-                    return if path == "/api/jobs/gate-fixture" {
+                    return if path == format!("/api/jobs/{GATE}") {
                         Json(gate).into_response()
                     } else if path == "/api/jobs" {
                         Json(if query.contains("status=closed") {
@@ -2305,12 +2387,19 @@ mod tests {
             base,
             Arc::new(boss_core::platform_owner::Fixed("emp-owner".into())),
         );
+        let mut verdict = green_step_meta();
+        verdict.insert(
+            "receipt".into(),
+            Value::String(
+                json!({"verdict":"green","head":HEAD,"mode":"full","fails":[]}).to_string(),
+            ),
+        );
         let ctx = InvocationContext {
             rule_name: "jobs.auto-park".into(),
             triggering_event_id: "evt-original-green".into(),
             triggering_topic: "step.done.gate-verdict".into(),
             event_timestamp: None,
-            event_payload: json!({"job_id":"gate-fixture","step_id":"verdict","kind":"gate-verdict","metadata":green_step_meta()}),
+            event_payload: json!({"job_id":GATE,"step_id":"verdict","kind":"gate-verdict","metadata":verdict}),
         };
         let result = handler.invoke(&[], &ctx).await;
         server.abort();
@@ -2338,7 +2427,13 @@ mod tests {
         assert_eq!(patch[car::PARTIAL_ITEM], source["park_partial_item"]);
         assert_eq!(patch["agent_run"], source["agent_run"]);
         assert!(patch.get(car::BACKLOG_ITEM).is_none_or(Value::is_null));
-        assert_eq!(patch["regate_receipt"], green_step_meta()["receipt"]);
+        assert_eq!(patch["regate_receipt"], verdict["receipt"]);
+        assert_eq!(
+            patch[boss_jobs::protocol_scope::SOURCE],
+            json!({"version":1,"state":"bound","gate_run":GATE,
+                "submission_command":command,
+                "base":BASE,"head":HEAD}),
+        );
     }
 
     #[test]
@@ -2463,6 +2558,34 @@ mod tests {
         .as_object()
         .unwrap()
         .clone()
+    }
+
+    /// THE SCOPE LOCATOR RIDES ALL THREE PARK PATHS (backlog b141b8e4):
+    /// a filed, an adopted and a refreshed car each carry where their
+    /// frozen workflow scope lives, so no path leaves a car the readiness
+    /// join cannot find — or, on a refresh, a locator for an older head.
+    #[test]
+    fn all_three_park_paths_carry_the_scope_locator() {
+        let gr = gate_run(json!({"park_summary": "s", "park_probe": "echo ok",
+            "park_expect": "ok"}));
+        let mut inputs = auto_park_inputs(&gr, &green_step_meta()).expect("parks");
+        assert!(
+            inputs.scope_source.is_empty(),
+            "located on the raw gate-run in invoke, never on the projection"
+        );
+        let locator = json!({"version": 1, "state": "unknown", "reason": "observation-absent"});
+        inputs.scope_source.insert(
+            boss_jobs::protocol_scope::SOURCE.to_string(),
+            locator.clone(),
+        );
+        let key = boss_jobs::protocol_scope::SOURCE;
+        assert_eq!(
+            car_body_with_proof(&inputs, "emp-owner")["metadata"][key],
+            locator
+        );
+        let car = json!({"kind": "ship-a-change", "metadata": {"branch": "fix/x"}});
+        assert_eq!(adopt_patch(&car, &inputs)[key], locator);
+        assert_eq!(refresh_patch(&car, &inputs, "n").patch[key], locator);
     }
 
     /// Measured 2026-09-16 (c30e6276): a re-gate wrote the fresh
@@ -2658,6 +2781,57 @@ mod tests {
         assert_eq!(body["kind"], "ship-a-change");
     }
 
+    #[test]
+    fn park_key_samples_follow_the_proof_and_clear_on_replacement() {
+        let finding = json!([{
+            "kind": "maintenance-forge-converge", "key": "exit_status", "sampled": 40
+        }]);
+        let mut gate = gate_run(json!({
+            "park_summary": "s", "park_probe": "echo proof", "park_expect": "proof",
+            car::PARK_PROBE_UNPRODUCED: finding,
+        }));
+        let colored = &green_step_meta();
+        let inputs = auto_park_inputs(&gate, colored).unwrap();
+        let parked = car_body_with_proof(&inputs, "emp-owner");
+        assert_eq!(parked["metadata"][car::PROOF_PROBE_UNPRODUCED], finding);
+        assert_eq!(
+            adopt_patch(&parked, &inputs)[car::PROOF_PROBE_UNPRODUCED],
+            finding
+        );
+        gate["metadata"][car::PARK_PROBE_UNPRODUCED] = json!([]);
+        let inputs = auto_park_inputs(&gate, colored).unwrap();
+        let patch = refresh_patch(&parked, &inputs, "refreshed").patch;
+        assert_eq!(patch.get(car::PROOF_PROBE_UNPRODUCED), Some(&Value::Null));
+        assert!(
+            car_body_with_proof(&inputs, "emp-owner")["metadata"]
+                .get(car::PROOF_PROBE_UNPRODUCED)
+                .is_none()
+        );
+
+        gate["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove(car::PARK_PROBE_UNPRODUCED);
+        let inputs = auto_park_inputs(&gate, colored).unwrap();
+        assert_eq!(
+            refresh_patch(&parked, &inputs, "refreshed")
+                .patch
+                .get(car::PROOF_PROBE_UNPRODUCED),
+            Some(&Value::Null)
+        );
+
+        for key in [car::PARK_PROBE, car::PARK_EXPECT] {
+            gate["metadata"].as_object_mut().unwrap().remove(key);
+        }
+        let inputs = auto_park_inputs(&gate, colored).unwrap();
+        assert!(
+            refresh_patch(&parked, &inputs, "refreshed")
+                .patch
+                .get(car::PROOF_PROBE_UNPRODUCED)
+                .is_none()
+        );
+    }
+
     /// THE RUN THAT BUILT THE CAR RIDES ONTO IT (design c87fb59b car 3,
     /// backlog cb78818d). `boss gate` stamps `agent_run` on the gate-run
     /// when a dispatched builder exports BOSS_AGENT_RUN; car 2's landing
@@ -2827,6 +3001,39 @@ mod tests {
         );
         let patch = boards_after_patch(None, &got).expect("a fresh car needs the edge written");
         assert_eq!(patch[car::BOARDS_AFTER], "a1b2c3d4");
+    }
+
+    #[test]
+    fn bundle_leaves_reach_the_parked_car_without_delivery_edges() {
+        let member = "ee7ef18b-92a5-40de-b0f9-75b75937992a";
+        let answered = "f82a6534-de44-4394-9ef8-0ba80fd59e7d";
+        let leaves = json!([{ "member": member, "reason": "needs separate proof" }]);
+        let gr = gate_run(json!({
+            "park_summary": "s",
+            car::PARK_ALSO_ANSWERS: [answered],
+            "park_bundle_leaves": leaves,
+        }));
+        let inputs = auto_park_inputs(&gr, &green_step_meta()).expect("parks");
+        let body = car_body_with_proof(&inputs, "emp-owner");
+        assert_eq!(body["metadata"]["bundle_leaves"], leaves);
+        assert_eq!(body["metadata"][car::ALSO_ANSWERS], json!([answered]));
+
+        let car = json!({ "metadata": { car::ALSO_ANSWERS: [member] } });
+        assert_eq!(adopt_patch(&car, &inputs)["bundle_leaves"], leaves);
+        let refreshed = refresh_patch(&car, &inputs, "new green");
+        assert_eq!(refreshed.patch["bundle_leaves"], leaves);
+        assert_eq!(refreshed.patch[car::ALSO_ANSWERS], json!([answered]));
+        let all_left = gate_run(json!({"park_summary": "s", "park_bundle_leaves": leaves}));
+        let all_left = auto_park_inputs(&all_left, &green_step_meta()).expect("parks");
+        assert_eq!(
+            refresh_patch(&car, &all_left, "new green").patch[car::ALSO_ANSWERS],
+            json!([])
+        );
+        let legacy = gate_run(json!({"park_summary": "s"}));
+        let legacy = auto_park_inputs(&legacy, &green_step_meta()).expect("parks");
+        let legacy = refresh_patch(&car, &legacy, "new green");
+        assert!(legacy.patch.get(car::ALSO_ANSWERS).is_none());
+        assert!(legacy.patch.get("bundle_leaves").is_none());
     }
 
     /// IDEMPOTENT, AND NOTHING WRITTEN WHEN NOTHING WAS SAID. A re-gate
@@ -3973,6 +4180,7 @@ mod building_car_tests {
             flake: serde_json::Map::new(),
             agent_run: serde_json::Map::new(),
             tiers: serde_json::Map::new(),
+            scope_source: serde_json::Map::new(),
             waits_on: None,
             hold: None,
             hold_bound: true,
@@ -4007,6 +4215,13 @@ mod building_car_tests {
             async move {
                 let method = request.method().clone();
                 let path = request.uri().path().to_string();
+                // The gate-run itself is a row with no fulfils edge, so
+                // the red is handed back by the scan; a listing answered
+                // here would now be refused as no row (backlog 602640e1).
+                if method == Method::GET && path == "/api/jobs/gr-red" {
+                    return Json(json!({"id": "gr-red", "kind": "gate-run", "metadata": {}}))
+                        .into_response();
+                }
                 if method == Method::GET {
                     return Json(cars).into_response();
                 }
@@ -4096,6 +4311,7 @@ mod building_car_tests {
             flake: serde_json::Map::new(),
             agent_run: serde_json::Map::new(),
             tiers: serde_json::Map::new(),
+            scope_source: serde_json::Map::new(),
             waits_on: None,
             hold: None,
             hold_bound: true,
@@ -4159,6 +4375,7 @@ mod building_car_tests {
             flake: serde_json::Map::new(),
             agent_run: serde_json::Map::new(),
             tiers: serde_json::Map::new(),
+            scope_source: serde_json::Map::new(),
             waits_on: None,
             hold: None,
             hold_bound: true,
@@ -4217,6 +4434,7 @@ mod building_car_tests {
             flake: serde_json::Map::new(),
             agent_run: serde_json::Map::new(),
             tiers: serde_json::Map::new(),
+            scope_source: serde_json::Map::new(),
             waits_on: None,
             hold: None,
             hold_bound: true,
@@ -4289,6 +4507,7 @@ mod building_car_tests {
             flake: serde_json::Map::new(),
             agent_run: serde_json::Map::new(),
             tiers: serde_json::Map::new(),
+            scope_source: serde_json::Map::new(),
             waits_on: None,
             hold: None,
             hold_bound: true,
@@ -4366,6 +4585,7 @@ mod building_car_tests {
                 flake: serde_json::Map::new(),
                 agent_run: serde_json::Map::new(),
                 tiers: serde_json::Map::new(),
+                scope_source: serde_json::Map::new(),
                 waits_on: None,
                 hold: None,
                 hold_bound: true,
@@ -4443,6 +4663,7 @@ mod building_car_tests {
                 flake: serde_json::Map::new(),
                 agent_run: serde_json::Map::new(),
                 tiers: serde_json::Map::new(),
+                scope_source: serde_json::Map::new(),
                 waits_on: None,
                 hold: None,
                 hold_bound: true,
@@ -4498,6 +4719,7 @@ mod building_car_tests {
             flake: serde_json::Map::new(),
             agent_run: serde_json::Map::new(),
             tiers: serde_json::Map::new(),
+            scope_source: serde_json::Map::new(),
             waits_on: None,
             hold: None,
             hold_bound: true,

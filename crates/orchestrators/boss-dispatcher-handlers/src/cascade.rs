@@ -182,6 +182,19 @@ pub fn handler_emits() -> BTreeMap<&'static str, Vec<&'static str>> {
                 "jobs.step.completed",
             ],
         ),
+        // Retires a car folded into a carrier whose train arrived
+        // (2f75d67d D2): the outcome's evidence, the unfold and the hold
+        // lift are step updates, the `landed_twin` marker a job update,
+        // and the terminal's completion closes the car. None is a
+        // pr-train close, so it cannot re-enter its own rule.
+        (
+            "jobs.retire_folded_cars",
+            vec![
+                "jobs.step.updated",
+                "jobs.job.updated",
+                "jobs.step.completed",
+            ],
+        ),
         // Clears waiting_on through the job's conditional door — on a
         // close, or on the completion of the step a block named
         // (e6416efa), only on the block as listed (review 9a79128e); the
@@ -755,16 +768,19 @@ pub fn handler_emits() -> BTreeMap<&'static str, Vec<&'static str>> {
         ),
         // The build node's capacity alarm (2b7c78f8): a closed
         // check-pod-scheduling request files (`jobs.job.created`) or
-        // appends to (`jobs.job.updated`) its `capacity:` / `unknown:`
-        // alarm, withdraws one at its waiting step (`jobs.step.completed`,
-        // which may close the backlog-item), and notes the request
-        // (`jobs.job.updated`). A closed backlog-item is not an
-        // ops-request of its verb, so the close it causes judges nothing.
+        // appends to (`jobs.job.updated`) its `capacity:`, `placement:`
+        // or `unknown:` alarm, writes its generation on the step a clear
+        // would complete (`jobs.step.updated`, a8151276), withdraws one at
+        // its waiting step (`jobs.step.completed`, which may close the
+        // backlog-item), and notes the request (`jobs.job.updated`). A
+        // closed backlog-item is not an ops-request of its verb, so the
+        // close it causes judges nothing.
         (
             "ops.scheduling.alarm",
             vec![
                 "jobs.job.created",
                 "jobs.job.updated",
+                "jobs.step.updated",
                 "jobs.step.completed",
             ],
         ),

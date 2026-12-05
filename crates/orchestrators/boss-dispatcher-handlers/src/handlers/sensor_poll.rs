@@ -936,6 +936,10 @@ impl SensorPoll {
             return Ok(());
         };
         let job = self.get(&format!("/api/jobs/{id}")).await?;
+        // A body that is not the alarm is a bad answer, not an alarm
+        // with no triage step to close (backlog 602640e1).
+        let job = super::common::row_or_refuse(job, &format!("GET /api/jobs/{id}"))
+            .map_err(HandlerError::Downstream)?;
         match retraction(&job) {
             None => {
                 tracing::warn!(finding = %key, packet = %id, "sensor.poll: the open alarm has no triage step to close");

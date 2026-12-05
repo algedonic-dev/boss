@@ -227,8 +227,9 @@ pub fn admit_whole_row(events: &[Event], moves_status: bool, found: &Value) -> R
 /// the payload of [`crate::events::JOB_CLOSED_OVER_BOUND`] (backlog
 /// b96df4f8). The close's own fields, which the rebuild applies to the
 /// row the log has already built, and the digest of the row the close
-/// leaves, which the rebuild must reproduce before it goes on — so the
-/// record proves the post-close row without carrying it.
+/// leaves, so the record proves the post-close row without carrying it:
+/// a rebuild that does not reproduce the digest counts the close
+/// (`bounded_closes_unreproduced`) and goes on.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BoundedClose {
     /// The packet closed.
