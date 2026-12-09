@@ -87,7 +87,11 @@ test('a refused ledger read says so once and marks no kind never run', async ({ 
   await openRegistry(page, (r) => json(r, 'reading packets is refused', 403));
 
   await expect(page.locator(FAILURE_MARKER)).toHaveCount(1);
-  await expect(page.locator(FAILURE_MARKER)).toContainText('Packet history unavailable');
+  // A refusal is the server saying no to this session, not history
+  // that is down: a guest holding workflow Read met "unavailable" on
+  // every visit (backlog de6ad265).
+  await expect(page.locator(FAILURE_MARKER)).toContainText('Packet history is not available to this session');
+  await expect(page.locator(FAILURE_MARKER)).not.toContainText('unavailable');
   await expect(page.locator(FAILURE_MARKER)).toContainText('HTTP 403');
   // The catalog still renders; the history is unknown, not empty.
   await expect(page.locator('.kb-workflow-row')).toHaveCount(3);

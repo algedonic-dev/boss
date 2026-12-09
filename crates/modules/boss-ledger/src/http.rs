@@ -634,32 +634,51 @@ mod tests {
         (status, String::from_utf8_lossy(&body).into_owned())
     }
 
-    /// The Finance station's balance (design 02894662, backlog
-    /// e955e8e9): the door serves every account the reader projects AT
-    /// THE CLOCK'S NOW, so a reading 31 minutes old reads stale.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_financial_accounts_door_projects_at_the_clocks_now() {
+    /// One Stripe balance gauge for the door tests, observed and polled
+    /// at `observed`, its newest reading `payload`. The payload carries
+    /// what the poll stores (stripe_balance.rs): available, pending and
+    /// `livemode` — a fixture without the flag is a reading the
+    /// projection withholds, so it cannot stand in for a live one
+    /// (gate 0884089e, backlog 445259a7).
+    fn stripe_gauge(
+        observed: chrono::DateTime<chrono::Utc>,
+        payload: serde_json::Value,
+    ) -> Arc<crate::financial_accounts::InMemoryFinancialAccounts> {
         use crate::financial_accounts::{
             GaugeState, InMemoryFinancialAccounts, LatestReading, account_source,
         };
+        Arc::new(InMemoryFinancialAccounts::new(vec![GaugeState {
+            sensor_id: "stripe-balance".into(),
+            source: account_source("stripe-balance").unwrap(),
+            every_minutes: 15,
+            last_polled_at: Some(observed),
+            latest: Some(LatestReading {
+                observed_at: observed,
+                payload,
+            }),
+        }]))
+    }
+
+    /// The Finance station's balance (design 02894662, backlog
+    /// e955e8e9): the door serves every account the reader projects AT
+    /// THE CLOCK'S NOW, so a reading 31 minutes old reads stale — and
+    /// keeps its figure, because a stale balance is still the last one
+    /// Stripe stated, drawn as trouble rather than erased.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_financial_accounts_door_projects_at_the_clocks_now() {
         let at = |s: &str| {
             chrono::DateTime::parse_from_rfc3339(s)
                 .unwrap()
                 .with_timezone(&chrono::Utc)
         };
-        let reader = Arc::new(InMemoryFinancialAccounts::new(vec![GaugeState {
-            sensor_id: "stripe-balance".into(),
-            source: account_source("stripe-balance").unwrap(),
-            every_minutes: 15,
-            last_polled_at: Some(at("2026-11-18T02:00:00Z")),
-            latest: Some(LatestReading {
-                observed_at: at("2026-11-18T02:00:00Z"),
-                payload: serde_json::json!({
-                    "available": [{"currency": "usd", "amount_cents": 50_000}],
-                    "pending": [{"currency": "usd", "amount_cents": 0}]
-                }),
+        let reader = stripe_gauge(
+            at("2026-11-18T02:00:00Z"),
+            serde_json::json!({
+                "available": [{"currency": "usd", "amount_cents": 50_000}],
+                "pending": [{"currency": "usd", "amount_cents": 0}],
+                "livemode": true
             }),
-        }]));
+        );
         let (status, body) = get_json(
             router_with(
                 state_at("2026-11-18T02:10:00Z"),
@@ -691,6 +710,48 @@ mod tests {
         .await;
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["data"][0]["stale"], true, "{v}");
+        assert_eq!(
+            v["data"][0]["balances"][0]["available_cents"], 50_000,
+            "{v}"
+        );
+    }
+
+    /// A test-mode key reads Stripe's sandbox, whose balance is not the
+    /// company's money: the door serves the account with its
+    /// observation time and the reason, and no amount (backlog e955e8e9,
+    /// the live-mode rule in financial_accounts::project).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_financial_accounts_door_serves_no_amount_from_a_test_mode_reading() {
+        let observed = chrono::DateTime::parse_from_rfc3339("2026-11-18T02:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let reader = stripe_gauge(
+            observed,
+            serde_json::json!({
+                "available": [{"currency": "usd", "amount_cents": 50_000}],
+                "pending": [],
+                "livemode": false
+            }),
+        );
+        let (status, body) = get_json(
+            router_with(
+                state_at("2026-11-18T02:10:00Z"),
+                reader,
+                Arc::new(crate::reopening::UnavailableApprovals),
+            ),
+            "/api/ledger/financial-accounts",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["data"][0]["balances"], serde_json::json!([]), "{v}");
+        assert_eq!(v["data"][0]["observed_at"], "2026-11-18T02:00:00Z", "{v}");
+        assert!(
+            v["data"][0]["unreadable"]
+                .as_str()
+                .is_some_and(|why| why.contains("test mode")),
+            "{v}"
+        );
     }
 
     /// The reopening reader a test hands the router: it refuses every
@@ -722,25 +783,17 @@ mod tests {
     /// it (500).
     #[tokio::test(flavor = "multi_thread")]
     async fn one_router_serves_both_the_accounts_reader_and_the_reopening_reader() {
-        use crate::financial_accounts::{
-            GaugeState, InMemoryFinancialAccounts, LatestReading, account_source,
-        };
         let observed = chrono::DateTime::parse_from_rfc3339("2026-11-18T02:00:00Z")
             .unwrap()
             .with_timezone(&chrono::Utc);
-        let accounts = Arc::new(InMemoryFinancialAccounts::new(vec![GaugeState {
-            sensor_id: "stripe-balance".into(),
-            source: account_source("stripe-balance").unwrap(),
-            every_minutes: 15,
-            last_polled_at: Some(observed),
-            latest: Some(LatestReading {
-                observed_at: observed,
-                payload: serde_json::json!({
-                    "available": [{"currency": "usd", "amount_cents": 50_000}],
-                    "pending": [{"currency": "usd", "amount_cents": 0}]
-                }),
+        let accounts = stripe_gauge(
+            observed,
+            serde_json::json!({
+                "available": [{"currency": "usd", "amount_cents": 50_000}],
+                "pending": [{"currency": "usd", "amount_cents": 0}],
+                "livemode": true
             }),
-        }]));
+        );
         let app = router_with(
             state_at("2026-11-18T02:10:00Z"),
             accounts,

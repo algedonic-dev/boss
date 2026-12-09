@@ -416,6 +416,8 @@ export const QUEUE_AGE = /\/api\/jobs\/queue-age$/;
 /// its root's (R3b, backlog 23a4b4d7). The design pair below is more
 /// specific and is routed after it, so it wins for those two.
 export const STATION_QUEUE = /\/api\/stations\/[^/]+\/queue$/;
+/// And its summary, which a station's floor reads (backlog c66a9009).
+export const STATION_QUEUE_SUMMARY = /\/api\/stations\/[^/]+\/queue\/summary(\?|$)/;
 export const DESIGN_STATION_QUEUES = /\/api\/stations\/design-(review|decided)\/queue$/;
 export const LEDGER_STATEMENTS =
   /\/api\/ledger\/(income-statement|balance-sheet|cash-flow|trial-balance|deferred-revenue-runoff|tax-liability)(\?|$)/;
@@ -550,7 +552,7 @@ export const OBJECT_ENDPOINTS: ReadonlyArray<RegExp> = [
   STATIONS_LOAD, STATIONS_FLOW, QUEUE_AGE, DESIGN_STATION_QUEUES,
   // The tree floor /it draws (R3, backlog 23a4b4d7): `{ data }` and the
   // claims object, never a bare list.
-  STATIONS_TREE, CLAIMS_READ, STATION_QUEUE,
+  STATIONS_TREE, CLAIMS_READ, STATION_QUEUE, STATION_QUEUE_SUMMARY,
   // `{data, total}`, not a list: a bare `[]` here is the shape a wrong
   // endpoint answers, and the bar reads it as a failed roster rather
   // than an empty one — deliberately, so the org chart cannot go
@@ -743,6 +745,13 @@ export async function installApiFloor(page: Page): Promise<void> {
   await page.route(STATION_QUEUE, (r) => {
     const station = decodeURIComponent(/\/api\/stations\/([^/]+)\/queue$/.exec(new URL(r.request().url()).pathname)?.[1] ?? '');
     return json(r, { station, kind: 'group', discipline: [], total: 0, data: [], steps: {} });
+  });
+  await page.route(STATION_QUEUE_SUMMARY, (r) => {
+    const station = decodeURIComponent(new URL(r.request().url()).pathname.split('/')[3] ?? '');
+    return json(r, {
+      station, as_of: '2026-09-03T12:00:00Z', total: 0, moved_at: null, rows: [], by_priority: {},
+      age_bands: ['under a day', '1 to 7 days', '8 to 30 days', 'over 30 days'].map((label) => ({ label, count: 0, ids: [] })),
+    });
   });
   await page.route(DESIGN_STATION_QUEUES, (r) => {
     const station = /design-(review|decided)/.exec(r.request().url())?.[0] ?? 'design-review';

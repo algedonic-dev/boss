@@ -292,23 +292,11 @@ fn past_bound_for(
 /// wrote it on the packet (backlog 9f510bcf): on 2026-11-08 four gates
 /// waited 1.7-2.7 h behind a free bay while this lane printed only how
 /// long. Empty when the packet carries no reason.
-fn retained_for(run: &Value) -> String {
-    let Some(retained) = run
-        .get("metadata")
-        .and_then(|m| m.get(crate::gate::QUEUE_RETAINED))
-    else {
-        return String::new();
-    };
-    match retained.get("reason").and_then(Value::as_str) {
-        Some(reason) if !reason.is_empty() => format!(
-            " — RETAINED since {}: {reason}",
-            retained
-                .get("since")
-                .and_then(Value::as_str)
-                .unwrap_or("an unrecorded time")
-        ),
-        _ => String::new(),
-    }
+fn retained_for(run: &Value, now: chrono::DateTime<chrono::Utc>) -> String {
+    run.get("metadata")
+        .and_then(|md| crate::gate::retained_line(md, now))
+        .map(|line| format!(" — {line}"))
+        .unwrap_or_default()
 }
 
 /// THE QUEUED FOR A SLOT LANE LISTS GATE-RUN PACKETS, NOT PROCESSES
@@ -391,7 +379,7 @@ fn queued_lane(
             id(g),
             queued_for(g, now),
             past_bound_for(g, now, bound_mins),
-            retained_for(g)
+            retained_for(g, now)
         ));
     }
     out
@@ -438,6 +426,83 @@ fn residue_cars<'a>(
         })
         .map(|(branch, _)| branch.as_str())
         .collect()
+}
+
+fn unanswered_bundle_line(job: &Value, id: &str) -> String {
+    use boss_jobs::item_bundle::PARENT_CLOSED_UNANSWERED;
+    let marker = &job["picked"][PARENT_CLOSED_UNANSWERED];
+    let parent = marker["parent"]
+        .as_str()
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok());
+    let title = job["title"].as_str().unwrap_or("Untitled backlog item");
+    let Some(parent) = parent else {
+        return format!("    {id} {title} — bundle closure record is unreadable");
+    };
+    let unverified = marker.get("coverage").is_some();
+    let closing = match marker.get("car") {
+        Some(Value::String(car)) if uuid::Uuid::parse_str(car).is_ok() => {
+            format!("closed by car {car}")
+        }
+        Some(Value::Null) if unverified => "closed".to_string(),
+        Some(Value::Null) => "closed with no car recorded".to_string(),
+        _ => "closed with unreadable car evidence".to_string(),
+    };
+    let at = marker["at"].as_str().unwrap_or("unknown time");
+    let coverage = match marker.get("coverage") {
+        None => "no delivery edge recorded at close".to_string(),
+        Some(state) if state == "unverified" => {
+            let why = marker["why"].as_str().unwrap_or("reason unavailable");
+            format!("coverage unread — {why}")
+        }
+        Some(_) => "coverage record is unreadable".to_string(),
+    };
+    format!("    {id} {title} — parent {parent} {closing} at {at} · {coverage}")
+}
+
+async fn unanswered_bundle_members(
+    fetch: impl AsyncFn(&str) -> Result<Option<Value>>,
+) -> Result<Vec<String>> {
+    use boss_jobs::item_bundle::PARENT_CLOSED_UNANSWERED;
+    let mut lines = Vec::new();
+    let mut ids = BTreeSet::new();
+    let mut expected = None;
+    loop {
+        let offset = lines.len();
+        let limit = crate::train::PAGE_LIMIT;
+        let body = fetch(&format!("/api/jobs?kind=backlog-item&status=open&metadata_has={PARENT_CLOSED_UNANSWERED}&pick={PARENT_CLOSED_UNANSWERED}&limit={limit}&offset={offset}"))
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("unanswered bundle member listing returned no body"))?;
+        let total = crate::train::list_total(&body)?;
+        let page = rows(Some(body))?;
+        if expected.is_some_and(|expected| expected != total)
+            || total
+                .checked_sub(offset)
+                .map(|remaining| remaining.min(limit))
+                != Some(page.len())
+        {
+            anyhow::bail!("unanswered bundle member listing changed or was truncated");
+        }
+        expected = Some(total);
+        for row in &page {
+            let id = row["id"]
+                .as_str()
+                .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+                .ok_or_else(|| anyhow::anyhow!("unanswered bundle member row has no valid id"))?;
+            let valid = row["kind"] == "backlog-item"
+                && row["status"] == "open"
+                && row["picked"].get(PARENT_CLOSED_UNANSWERED).is_some()
+                && ids.insert(id.to_owned());
+            if !valid {
+                anyhow::bail!(
+                    "unanswered bundle member listing returned a repeated or unfiltered row"
+                );
+            }
+            lines.push(unanswered_bundle_line(row, id));
+        }
+        if lines.len() == total {
+            return Ok(lines);
+        }
+    }
 }
 
 /// Cars HELD on the dock, each with the reason an operator wrote —
@@ -1735,43 +1800,9 @@ pub(crate) fn half_done_rerail(
 // ALIAS while a box may be named by the agent's id (25 on the alias, 0
 // on `agent-claude`, the same morning).
 //
-// Since design ea906603 (Q2, 2026-09-27) the expansion is the SERVER's:
-// `GET /api/jobs/assignments?for=me` reads for the caller, every alias
-// the agents registry ties to it, and the roles they hold, and names
-// them in its `for` block. This verb read the registry and expanded the
-// aliases itself until then — the same rule in two places, which the
-// page's NEEDS YOU row would have made three.
-
-/// The `for=me` rows that are the caller's (design 6e42c6de car 1): a
-/// step handed to one of its `ids`, or one nobody holds whose audience
-/// is a role in `roles`. MY WORK is this filter on open steps' audience
-/// and assignee — not a station read. The answer also carries steps the
-/// caller's role reaches that another actor already holds (nine under
-/// agent-claude-b in agent-claude's answer, 2026-11-10), and those are
-/// that actor's to move, not the caller's.
-pub(crate) fn callers_steps(rows: &[Value], ids: &[String], roles: &[String]) -> Vec<Value> {
-    rows.iter()
-        .filter(|r| {
-            let step = r.get("step");
-            match step
-                .and_then(|s| s.get("assignee_id"))
-                .and_then(Value::as_str)
-            {
-                Some(holder) => ids.iter().any(|id| id == holder),
-                None => step
-                    .and_then(|s| {
-                        s.pointer(&format!(
-                            "/metadata/{}",
-                            boss_jobs::audience::AUTHORITY_ROLE_KEY
-                        ))
-                    })
-                    .and_then(Value::as_str)
-                    .is_some_and(|role| roles.iter().any(|held| held == role)),
-            }
-        })
-        .cloned()
-        .collect()
-}
+// The server attests the viewer and aliases. The strict `held=own`
+// answer feeds NEEDS YOU and MY WORK. The broader role read feeds its
+// own section (9b381927).
 
 /// How many characters of a title a MY WORK line shows.
 pub(crate) const MY_WORK_TITLE_CHARS: usize = 60;
@@ -2893,6 +2924,73 @@ fn backlog_flow_lines(
     lines
 }
 
+async fn read_personal_assignments<F, Fut>(get: F, caller: &str) -> Result<Value, String>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Value>>>,
+{
+    crate::top_board::read_display_queue(get, caller, true).await
+}
+
+fn shared_role_lines(read: &Result<Value, String>, all: bool) -> Vec<String> {
+    let body = match read {
+        Ok(body) => body,
+        Err(why) => return vec![format!("  SHARED ROLE WORK — unread: {why}")],
+    };
+    let ids = crate::top_board::for_ids(body);
+    let mut rows: Vec<_> = body["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| !crate::top_board::personal_assignment(row, &ids))
+        .collect();
+    rows.sort_by_key(|row| crate::top_board::priority_rank(row));
+    let (unassigned, peer): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .partition(|row| row["step"]["assignee_id"].is_null());
+    let mut lines = vec![format!(
+        "  SHARED ROLE WORK — {} unassigned role step(s), {} active step(s) held by peers",
+        unassigned.len(),
+        peer.len(),
+    )];
+    for (label, rows) in [("Unassigned", unassigned), ("Held by peers", peer)] {
+        if rows.is_empty() {
+            continue;
+        }
+        lines.push(format!("    {label}"));
+        let shown = if all { rows.len() } else { rows.len().min(12) };
+        for row in rows.iter().take(shown) {
+            let packet = row["job_id"].as_str().unwrap_or("");
+            let title = row["job_title"]
+                .as_str()
+                .unwrap_or("?")
+                .chars()
+                .take(MY_WORK_TITLE_CHARS)
+                .collect::<String>();
+            let slug = row["step"]["spec_slug"].as_str().unwrap_or("?");
+            let holder = row["step"]["assignee_id"].as_str();
+            let role = row["step"]["metadata"][boss_jobs::audience::AUTHORITY_ROLE_KEY]
+                .as_str()
+                .unwrap_or("?");
+            let owner = holder.map_or_else(
+                || format!("unassigned ({role})"),
+                |holder| format!("active with {}", holder.escape_default()),
+            );
+            lines.push(format!(
+                "      {} {slug} {title} — {owner}",
+                &packet[..8.min(packet.len())],
+            ));
+        }
+        if shown < rows.len() {
+            lines.push(format!(
+                "      … {} more — use boss orient --all",
+                rows.len() - shown
+            ));
+        }
+    }
+    lines
+}
+
 pub async fn run(all: bool) -> Result<()> {
     let http = crate::sor_client::machine_client()?;
 
@@ -3045,20 +3143,19 @@ pub async fn run(all: bool) -> Result<()> {
     // THE TOP BOARD (backlog 74569e94, design ea906603): what outranks
     // regular order and what happens next, off the same regions payload
     // the page's top board reads, and what needs the actor running this
-    // — `assignments?for=me`, the one read that expands the caller
-    // through the agents registry and the roles they hold on the server
-    // (Q2), which MY WORK below lists in full. A caller nobody named is
-    // not read: an unidentified read answers 0, not an error.
-    let for_me: Option<Result<Value, String>> = match crate::identity::caller() {
-        Some(_) => Some(crate::top_board::for_me_answer(
-            api(
-                &http,
-                reqwest::Method::GET,
-                &crate::top_board::for_me_path(),
-                None,
+    // — the strict assignment read MY WORK below lists in full.
+    let caller = crate::identity::caller();
+    let personal = match &caller {
+        Some(caller) => {
+            let http = &http;
+            Some(
+                read_personal_assignments(
+                    |path| async move { api(http, reqwest::Method::GET, &path, None).await },
+                    &caller.id,
+                )
+                .await,
             )
-            .await,
-        )),
+        }
         None => None,
     };
     // Every car, read ONCE and HERE, before the board (backlog e7f3ed8c):
@@ -3101,7 +3198,7 @@ pub async fn run(all: bool) -> Result<()> {
         }
         _ => println!("{}", unread_map("OUTRANKS REGULAR ORDER")),
     }
-    match &for_me {
+    match &personal {
         Some(read) => {
             for line in crate::top_board::needs_you_lines(read, &carried) {
                 println!("{line}");
@@ -3566,6 +3663,21 @@ pub async fn run(all: bool) -> Result<()> {
     // Read once, and refused if it is not a list: "0 car(s) parked"
     // from a dark door is the empty-yard answer (7b7e0529).
     let dock = rows(dock)?;
+    match unanswered_bundle_members(async |path| api(&http, reqwest::Method::GET, path, None).await)
+        .await
+    {
+        Ok(lines) if !lines.is_empty() => {
+            println!(
+                "\n  BUNDLE MEMBER COVERAGE AT PARENT CLOSE — {} open:",
+                lines.len()
+            );
+            for line in lines {
+                println!("{line}");
+            }
+        }
+        Ok(_) => {}
+        Err(error) => println!("\n  BUNDLE MEMBER COVERAGE AT PARENT CLOSE — unread: {error}"),
+    }
     println!("\n  DOCK — {dock_total} car(s) parked");
     for c in &dock {
         println!(
@@ -3677,32 +3789,12 @@ pub async fn run(all: bool) -> Result<()> {
         }
     }
 
-    // MY WORK — the actor's own queue, after the dock (65a89769): the
-    // `for=me` answer the top board read, whose server expanded the
-    // caller through the agents registry and the roles they hold
-    // (design ea906603 Q2 — this verb expanded the aliases itself until
-    // then, a second copy of the rule). A caller nobody named is refused
-    // here and the rest of the approach still prints (identity's
-    // read/write split); a read that failed says so and prints nothing
-    // in its place.
-    let (identities, read_rows, my_rows): (Option<Vec<String>>, usize, Vec<Value>) = match &for_me {
-        Some(Ok(body)) => {
-            let ids = crate::top_board::for_ids(body);
-            let rows = body
-                .get("data")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let mine = callers_steps(&rows, &ids, &crate::top_board::for_roles(body));
-            (Some(ids), rows.len(), mine)
-        }
-        _ => (None, 0, Vec::new()),
-    };
-    // The read's ceiling is the jobs API's page bound; a queue that
-    // fills it is SAID to be a floor (a limit is not a filter).
-    if read_rows >= 1000 {
-        println!("  (MY WORK: read {read_rows} rows, the page bound — the queue may be longer)");
-    }
+    // MY WORK reuses the qualified personal read from the top board.
+    let personal_body = personal.as_ref().and_then(|read| read.as_ref().ok());
+    let identities = personal_body.map(crate::top_board::for_ids);
+    let my_rows = personal_body
+        .and_then(|body| body["data"].as_array())
+        .map_or(&[][..], Vec::as_slice);
     // The open overdue-real-work alarms (078ddcb0), which MY WORK leads
     // with. Read whenever an identity is, and narrowed on the key the
     // handler writes — a handful at most, so a page that does not hold
@@ -3730,23 +3822,14 @@ pub async fn run(all: bool) -> Result<()> {
         }
     }
     println!();
-    match &for_me {
+    match &personal {
         // The read failed: say so, and print no queue in its place —
         // an empty section would read as "nothing is yours".
         Some(Err(why)) => println!("  MY WORK — unread: {why}"),
         _ => {
-            // A cut queue is named above the list it cut (backlog
-            // 09074ada): MY WORK's count is the rows read, not the queue.
-            if let Some(why) = for_me
-                .as_ref()
-                .and_then(|r| r.as_ref().ok())
-                .and_then(crate::top_board::for_me_cut)
-            {
-                println!("  (MY WORK is CUT: {why} — the list below is not your whole queue)");
-            }
             for line in my_work_section(
                 identities.as_deref(),
-                &my_rows,
+                my_rows,
                 &carried,
                 &overdue_alarms,
                 now,
@@ -3882,10 +3965,26 @@ pub async fn run(all: bool) -> Result<()> {
         Err(e) => println!("\n  LANDED REVIEWS — unread: {e:#}"),
     }
 
-    // No TASK QUEUE line (design 6e42c6de car 1). It printed the size of
-    // `q.platform-admin.task`, a role's view of the company's open task
-    // steps — the role half of MY WORK's filter above, counted a second
-    // way, and a generated-family station read this design retires.
+    // The wider read can drift or fail independently. Print personal
+    // work and owed reviews before asking for it.
+    println!();
+    match &caller {
+        Some(caller) => {
+            let http = &http;
+            let shared = crate::top_board::read_display_queue(
+                |path| async move { api(http, reqwest::Method::GET, &path, None).await },
+                &caller.id,
+                false,
+            )
+            .await;
+            for line in shared_role_lines(&shared, all) {
+                println!("{line}");
+            }
+        }
+        None => {
+            println!("  SHARED ROLE WORK — REFUSED: nothing names the actor running this command")
+        }
+    }
 
     // The checklist this verb exists to make cheap — the load-bearing
     // lines of CLAUDE.md §Engineering Session Startup.
@@ -3904,6 +4003,69 @@ pub async fn run(all: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_unanswered_bundle_member_names_the_parent_and_closing_car() {
+        use boss_jobs::item_bundle::PARENT_CLOSED_UNANSWERED;
+
+        let member = "65d083da-0000-4000-8000-000000000001";
+        let parent = "35f828cf-0000-4000-8000-000000000001";
+        let car = "98c4dd89-0000-4000-8000-000000000001";
+        let at = "2026-12-02T03:58:33+00:00";
+        let mut row = serde_json::json!({"title": "Check the remaining rule",
+            "picked": {PARENT_CLOSED_UNANSWERED: {"parent": parent, "car": car, "at": at}}});
+        assert_eq!(
+            super::unanswered_bundle_line(&row, member),
+            format!(
+                "    {member} Check the remaining rule — parent {parent} closed by car {car} at {at} · no delivery edge recorded at close"
+            )
+        );
+        row["picked"][PARENT_CLOSED_UNANSWERED] = serde_json::json!({
+            "parent": parent, "car": null, "at": null, "coverage": "unverified",
+            "why": "parent close event has no timestamp"
+        });
+        assert_eq!(
+            super::unanswered_bundle_line(&row, member),
+            format!(
+                "    {member} Check the remaining rule — parent {parent} closed at unknown time · coverage unread — parent close event has no timestamp"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_bundle_member_listing_checks_for_a_short_page() {
+        use crate::sor_client::{api_at, machine_client, stub::one_request};
+
+        let (base, request) = one_request(r#"{"data":[],"total":1}"#).await;
+        let http = machine_client().unwrap();
+        let error = super::unanswered_bundle_members(async |path| {
+            api_at(&http, &base, reqwest::Method::GET, path, None).await
+        })
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("changed or was truncated"));
+        let request = request.await.unwrap().unwrap();
+        assert!(request.starts_with("GET /api/jobs?kind=backlog-item&status=open&"));
+        assert!(request.contains("pick=bundle_parent_closed_unanswered"));
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_bundle_member_listing_requires_the_picked_marker() {
+        use crate::sor_client::{api_at, machine_client, stub::one_request};
+
+        let (base, request) = one_request(
+            r#"{"data":[{"id":"65d083da-0000-4000-8000-000000000001","kind":"backlog-item","status":"open"}],"total":1}"#,
+        )
+        .await;
+        let http = machine_client().unwrap();
+        let error = super::unanswered_bundle_members(async |path| {
+            api_at(&http, &base, reqwest::Method::GET, path, None).await
+        })
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("repeated or unfiltered row"));
+        assert!(request.await.unwrap().is_some());
+    }
+
     /// A week of daily flow ending `through`, as the jobs API answers it.
     fn flow_report(through: chrono::NaiveDate) -> boss_jobs::port::JobFlowReport {
         let days: Vec<_> = (0..7)
@@ -4223,6 +4385,7 @@ mod tests {
             active: vec![bay],
             queued: vec![],
             typical_seconds: Some(18 * 60),
+            floor: None,
         };
         assert_eq!(
             super::gate_times(id, &Ok(gates(bay.clone()))),
@@ -4467,7 +4630,7 @@ mod tests {
             lines[1],
             format!(
                 "    #1  fix/older-run  since 2026-11-08T00:00:00Z  packet {RETAINED}  \
-                 (waiting 2h) — RETAINED since 2026-11-08T00:01:00Z: original parent \
+                 (waiting 2h) — RETAINED since 2026-11-08T00:01:00Z (2h): original parent \
                  step no longer links this source run"
             )
         );
@@ -6556,57 +6719,177 @@ mod tests {
         assert!(!render(&generic).contains("[upkeep]"));
     }
 
-    // WHOM MY WORK READS FOR — the caller and every alias the agents
-    // registry ties to it, from either end — is the server's answer now
-    // (`assignments?for=me`, design ea906603 Q2), pinned where it is
-    // computed: `boss_jobs::me`'s tests. This verb reads `for.ids` off
-    // the answer (`top_board::for_ids`) rather than keep a second copy.
+    /// The order is the live one: the jobs API's login door rewrites an
+    /// alias the actor_aliases table maps to the registered agent's id
+    /// BEFORE resolve_me runs, so `for.ids` leads with the REGISTERED id
+    /// and the alias the CLI asserted follows it. Measured 2026-12-03 as
+    /// `claude@algedonic.dev`: ids ["agent-claude","claude@algedonic.dev"]
+    /// on both reads. Binding the caller to `ids[0]` printed NEEDS YOU,
+    /// MY WORK and SHARED ROLE WORK "unread" for that session (review
+    /// accec8a8 on car 03df1d61); the caller is bound as a MEMBER of the
+    /// attested set, which still refuses another viewer's answer.
+    #[tokio::test]
+    async fn orient_uses_the_strict_personal_scope() {
+        let paths = std::sync::Mutex::new(Vec::new());
+        let read = read_personal_assignments(
+            |path| {
+                paths.lock().unwrap().push(path);
+                async {
+                    Ok(Some(json!({
+                    "for": {"ids": ["registered", "actor-alias"], "roles": [], "held": "own"},
+                        "data": [], "total": 0, "truncated": false, "offset": 0, "limit": 1000,
+                        "has_more": false, "snapshot": "a".repeat(64),
+                    })))
+                }
+            },
+            "actor-alias",
+        )
+        .await;
+        assert!(read.is_ok(), "{read:?}");
+        assert_eq!(
+            *paths.lock().unwrap(),
+            ["/api/jobs/assignments?for=me&held=own&limit=1000&offset=0"]
+        );
 
-    /// MY WORK IS A FILTER ON AUDIENCE AND ASSIGNEE (design 6e42c6de car
-    /// 1). The `for=me` answer also carries steps the caller's ROLE
-    /// reaches that another actor already holds — measured 2026-11-10,
-    /// nine steps active under agent-claude-b in agent-claude's answer,
-    /// printed as "yours to move". A step is the caller's when it is
-    /// handed to one of its ids, or nobody holds it and its audience is
-    /// a role the caller holds; nothing else is.
-    #[test]
-    fn my_work_keeps_only_the_steps_that_are_the_callers() {
-        let row = |step: &str, holder: Option<&str>, role: Option<&str>| {
-            let mut r = asg(
-                "j-1",
-                "backlog-item",
-                "build",
-                "A build",
-                "2026-11-10",
-                step,
+        // The role-inclusive read the SHARED ROLE WORK section prints is
+        // bound the same way, and a viewer outside the set is refused.
+        let role_page = json!({
+            "for": {"ids": ["registered", "actor-alias"], "roles": ["platform-admin"]},
+            "data": [], "total": 0, "truncated": false, "offset": 0, "limit": 1000,
+            "has_more": false, "snapshot": "a".repeat(64),
+        });
+        let role = crate::top_board::read_display_queue(
+            |_| std::future::ready(Ok(Some(role_page.clone()))),
+            "actor-alias",
+            false,
+        )
+        .await;
+        assert!(role.is_ok(), "{role:?}");
+        let other = crate::top_board::read_display_queue(
+            |_| std::future::ready(Ok(Some(role_page.clone()))),
+            "agent-different",
+            false,
+        )
+        .await;
+        assert!(other.is_err(), "{other:?}");
+    }
+
+    #[tokio::test]
+    async fn orient_assignment_views_keep_their_own_counts() {
+        fn row(id: &str, name: &str, holder: Option<&str>, status: &str) -> Value {
+            let mut row = asg(id, "backlog-item", "build", name, "2026-11-10", id);
+            row["step"]["job_id"] = json!(id);
+            row["step"]["assignee_id"] = json!(holder);
+            row["step"]["status"] = json!(status);
+            row["step"]["metadata"] = json!({"authority_role": "platform-admin"});
+            row
+        }
+
+        fn page(rows: &[Value], own: bool) -> Value {
+            let mut body = json!({
+                "for": {"ids": ["agent-current", "actor-alias"], "roles": []},
+                "data": rows, "total": rows.len(), "truncated": false, "offset": 0, "limit": 1000,
+                "has_more": false, "snapshot": "a".repeat(64),
+            });
+            if own {
+                body["for"]["held"] = json!("own");
+            } else {
+                body["for"]["roles"] = json!(["platform-admin"]);
+            }
+            body
+        }
+
+        let mine = row("j-1", "Direct work", Some("agent-current"), "ready");
+        let alias = row("j-2", "Alias work", Some("actor-alias"), "ready");
+        let unassigned = row("j-3", "Available role work", None, "ready");
+        let mut peer = row("j-4", "Peer work", Some("agent-peer"), "active");
+        peer["run"] = json!({"state": "no-run"});
+        peer["priority"] = json!("urgent");
+        let own_page = page(&[mine.clone(), alias.clone()], true);
+        let personal = read_personal_assignments(
+            |_| std::future::ready(Ok(Some(own_page.clone()))),
+            "agent-current",
+        )
+        .await;
+        let needs = crate::top_board::needs_you_lines(&personal, &Default::default()).join("\n");
+        let body = personal.expect("the own read is valid");
+        let ids = crate::top_board::for_ids(&body);
+        let work = super::my_work_section(
+            Some(&ids),
+            body["data"].as_array().unwrap(),
+            &Default::default(),
+            &[],
+            chrono::DateTime::parse_from_rfc3339("2026-11-11T00:00:00Z")
+                .unwrap()
+                .to_utc(),
+        )
+        .join("\n");
+        for output in [needs, work] {
+            assert!(output.contains("2 ready/active step(s)"), "{output}");
+            assert!(
+                output.contains("Direct work") && output.contains("Alias work"),
+                "{output}"
             );
-            r["step"]["assignee_id"] = json!(holder);
-            r["step"]["metadata"] = json!({ "authority_role": role });
-            r
-        };
-        let rows = vec![
-            row(
-                "by-alias",
-                Some("claude@algedonic.dev"),
-                Some("platform-admin"),
-            ),
-            row("by-id", Some("agent-claude"), None),
-            row("theirs", Some("agent-claude-b"), Some("platform-admin")),
-            row("unheld-my-role", None, Some("platform-admin")),
-            row("unheld-other-role", None, Some("bookkeeper")),
-            row("unheld-no-audience", None, None),
-        ];
-        let ids = vec![
-            "agent-claude".to_string(),
-            "claude@algedonic.dev".to_string(),
-        ];
-        let roles = vec!["platform-admin".to_string()];
-        let kept: Vec<String> = callers_steps(&rows, &ids, &roles)
-            .iter()
-            .filter_map(|r| r.pointer("/step/id").and_then(Value::as_str))
-            .map(str::to_string)
-            .collect();
-        assert_eq!(kept, ["by-alias", "by-id", "unheld-my-role"]);
+            assert!(
+                !output.contains("STALLED") && !output.contains("Peer work"),
+                "{output}"
+            );
+            assert!(!output.contains("outranking regular order"), "{output}");
+        }
+
+        let role_page = page(&[mine, alias, unassigned, peer], false);
+        let role = crate::top_board::read_display_queue(
+            |_| std::future::ready(Ok(Some(role_page.clone()))),
+            "agent-current",
+            false,
+        )
+        .await;
+        let shared = shared_role_lines(&role, false).join("\n");
+        assert!(
+            shared.contains("1 unassigned role step(s), 1 active step(s) held by peers"),
+            "{shared}"
+        );
+        assert!(
+            shared.contains("Available role work") && shared.contains("active with agent-peer"),
+            "{shared}"
+        );
+        assert!(
+            !shared.contains("Direct work") && !shared.contains("Alias work"),
+            "{shared}"
+        );
+
+        let failed = crate::top_board::read_display_queue(
+            |_| std::future::ready(Err(anyhow::anyhow!("HTTP 503"))),
+            "agent-current",
+            false,
+        )
+        .await;
+        assert!(shared_role_lines(&failed, false)[0].contains("SHARED ROLE WORK — unread"));
+        for bad in [
+            ("agent-different", own_page.clone()),
+            ("agent-current", role_page),
+            ("agent-current", {
+                let mut unread = own_page.clone();
+                unread["snapshot"] = Value::Null;
+                unread
+            }),
+            ("agent-current", {
+                let mut cut = own_page.clone();
+                cut["total"] = json!(3);
+                cut["has_more"] = json!(true);
+                cut["truncated"] = json!(true);
+                cut
+            }),
+        ] {
+            let read =
+                read_personal_assignments(|_| std::future::ready(Ok(Some(bad.1.clone()))), bad.0)
+                    .await;
+            assert!(read.is_err(), "{read:?}");
+            assert!(
+                crate::top_board::needs_you_lines(&read, &Default::default())[0]
+                    .starts_with("  NEEDS YOU — unread:")
+            );
+        }
     }
 
     #[test]

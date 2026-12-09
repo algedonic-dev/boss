@@ -56,6 +56,29 @@ const LINT: &str = "infra/lint/workspace-declares-what-it-runs.sh";
 const PIN: &str = "crates/core/boss-testing/tests/a_declared_pin.rs";
 const PLAIN: &str = "crates/core/boss-testing/tests/a_plain_test.rs";
 
+/// A `cargo` body that answers a `--no-run` build the way cargo's JSON
+/// does: one test executable for every package and every target
+/// selector it was asked for — cargo applies `--lib`, `--bin` and
+/// `--test` across every `-p` it names — each a link to `pin-exe`
+/// (see `Tree::pin_exe`). Any other call it only records, so a pin run
+/// through cargo rather than from the build shows in `cargo.log` alone.
+const LISTING: &str = "case \" $* \" in *' --no-run '*) ;; *) exit 0 ;; esac\n\
+     exes=\"${0%/bin/cargo}/exe\"; mkdir -p \"$exes\"\n\
+     pkgs=() sels=()\n\
+     while [ $# -gt 0 ]; do case \"$1\" in\n\
+       -p) pkgs+=(\"$2\"); shift ;;\n\
+       --lib) sels+=(lib:lib) ;;\n\
+       --bin|--test) sels+=(\"${1#--}:$2\"); shift ;;\n\
+     esac; shift; done\n\
+     for p in \"${pkgs[@]}\"; do for s in \"${sels[@]}\"; do\n\
+       exe=\"$exes/$p--${s%%:*}--${s#*:}\"\n\
+       ln -sf \"${0%/bin/cargo}/pin-exe\" \"$exe\"\n\
+       printf '{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file://%s#%s@0.1.0\",\
+     \"manifest_path\":\"%s/Cargo.toml\",\"target\":{\"kind\":[\"%s\"],\"name\":\"%s\",\
+     \"src_path\":\"%s/src.rs\"},\"profile\":{\"test\":true},\"executable\":\"%s\"}\\n' \
+     \"$PWD\" \"$p\" \"$PWD\" \"${s%%:*}\" \"${s#*:}\" \"$PWD\" \"$exe\"\n\
+     done; done\n";
+
 /// A synthetic repository with this tree's gate.sh, one lint, one
 /// declared tree-wide pin, and a `cargo` that appends each invocation to
 /// `cargo.log` — exiting 1 for `cargo test` when `fail_tests` is set.
@@ -66,22 +89,33 @@ struct Tree {
 
 impl Tree {
     fn new(tag: &str, fail_tests: bool) -> Tree {
-        let fail = if fail_tests {
+        let body = if fail_tests {
             "[ \"$1\" = test ] && exit 1\n"
         } else {
-            ""
+            LISTING
         };
-        Tree::with(tag, &[PIN], fail)
+        Tree::with(tag, &[PIN], body)
     }
 
     /// The tree with `pins` declared, and a `cargo` that records its
-    /// argv and then runs `cargo_body`.
+    /// argv and then runs `cargo_body`. Every test executable a
+    /// `LISTING` build names is `pin-exe`, which passes (see `pin_exe`).
     fn with(tag: &str, pins: &[&str], cargo_body: &str) -> Tree {
         let dir = boss_testing::scratch_dir(&format!("preflight-tree-wide-{tag}"));
         let _ = std::fs::remove_dir_all(&dir);
         let tree = dir.join("tree");
         boss_testing::copy_lint_libs(&tree);
         boss_testing::copy_gate_sh(&tree);
+        // The tree-wide pins run their binaries the way the gate's wide
+        // test runner does (backlog e06ae1eb), so the runner and the
+        // helper it sources ride with the gate.
+        for rel in ["infra/cargo-test-wide.sh", "infra/lib/jq.sh"] {
+            boss_testing::write_exec(
+                &tree.join(rel),
+                &std::fs::read_to_string(repo_root().join(rel))
+                    .unwrap_or_else(|e| panic!("read {rel}: {e}")),
+            );
+        }
         boss_testing::write_file(&tree.join(LINT), "#!/usr/bin/env bash\nexit 0\n");
         boss_testing::create_dir(&tree.join("crates/core/boss-testing/tests"));
         for pin in pins {
@@ -122,7 +156,30 @@ impl Tree {
              echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'\n\
              for _ in \"$@\"; do echo '/dev/fake 1 1 943718400 1% /'; done\n",
         );
-        Tree { dir, tree }
+        let tree = Tree { dir, tree };
+        tree.pin_exe("");
+        tree
+    }
+
+    /// The one test executable every `LISTING` build names, linked once
+    /// per package and target as `exe/<package>--<kind>--<target>`. It
+    /// records each run in `runs.log`, runs `run_body` with the target's
+    /// name in `$pin`, then passes every libtest filter it was handed and
+    /// one test of its own.
+    fn pin_exe(&self, run_body: &str) {
+        boss_testing::write_exec(
+            &self.dir.join("pin-exe"),
+            &format!(
+                "#!/usr/bin/env bash\nself=${{0##*/}}; pin=${{self##*--}}\n\
+                 echo \"$self $*\" >> '{}'\n{run_body}\
+                 for a in \"$@\"; do echo \"test $a ... ok\"; done\necho 'test t ... ok'\n",
+                self.dir.join("runs.log").display()
+            ),
+        );
+    }
+
+    fn runs_log(&self) -> String {
+        std::fs::read_to_string(self.dir.join("runs.log")).unwrap_or_default()
     }
 
     fn run(&self, mode: &str) -> Output {
@@ -213,15 +270,22 @@ fn native_group_run(members: &[&str], grouping: &str, fault: &str) -> Output {
     } else {
         (fault, format!("exec '{}' \"$@\"\n", binary.display()))
     };
+    // A build lists the native binary as cargo's JSON would: a `whole`
+    // run starts it from that listing, not through cargo (e06ae1eb).
     boss_testing::write_exec(
         &tree.dir.join("bin/cargo"),
         &format!(
             "#!/usr/bin/env bash\n\
-             case \" $* \" in *' --no-run '*) exit 0 ;; esac\n\
+             case \" $* \" in *' --no-run '*) printf '%s\\n' \
+             '{{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///f#fixture@0.1.0\",\
+             \"manifest_path\":\"{dir}/Cargo.toml\",\"target\":{{\"kind\":[\"test\"],\
+             \"name\":\"group\",\"src_path\":\"{dir}/group.rs\"}},\"profile\":{{\"test\":true}},\
+             \"executable\":\"{bin}\"}}'; exit 0 ;; esac\n\
              while [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done\n\
              [ $# -eq 0 ] || shift\n\
-             case \" $* \" in *' --list '*) {list_fault}\nexec '{}' \"$@\" ;; esac\n{run}",
-            binary.display(),
+             case \" $* \" in *' --list '*) {list_fault}\nexec '{bin}' \"$@\" ;; esac\n{run}",
+            dir = tree.dir.display(),
+            bin = binary.display(),
         ),
     );
     let gate = std::fs::read_to_string(repo_root().join("infra/gate.sh")).expect("read gate");
@@ -247,6 +311,9 @@ fn native_group_run(members: &[&str], grouping: &str, fault: &str) -> Output {
     );
     Command::new("bash")
         .arg(script)
+        // The gate runs from its repo root, where a `whole` run finds
+        // infra/cargo-test-wide.sh; the tree carries it (`Tree::with`).
+        .current_dir(&tree.tree)
         .env(
             "PATH",
             format!(
@@ -345,8 +412,13 @@ fn lint_runs_every_declared_tree_wide_pin() {
         log.lines()
             .filter(|line| line.starts_with("test -p boss-testing"))
             .collect::<Vec<_>>(),
-        ["test -p boss-testing --test a_declared_pin --all-features"],
-        "one selector must build and run in one package-scoped Cargo command:\n{log}\n{t}"
+        [ONE_BUILD.replace("{sels}", "--test a_declared_pin")],
+        "the pin builds in the one Cargo build, with every feature its crate declares:\n{log}\n{t}"
+    );
+    assert_eq!(
+        tree.runs_log(),
+        "boss-testing--test--a_declared_pin \n",
+        "and its binary runs once, out of that build:\n{t}"
     );
     assert!(
         !log.contains("a_plain_test"),
@@ -354,10 +426,64 @@ fn lint_runs_every_declared_tree_wide_pin() {
     );
 }
 
+/// The one Cargo build of the tree-wide pins, as `cargo.log` records
+/// it: `{sels}` is where the package and target selectors go.
+const ONE_BUILD: &str = "test -p boss-testing {sels} --all-features --no-fail-fast --no-run \
+     --message-format json-render-diagnostics";
+
+/// ONE BUILD, IN ONE FEATURE RESOLUTION (backlog e06ae1eb). Measured
+/// 2026-11-27 over 11 retained gate logs: a scoped car gate's tree-wide
+/// pins took 5-10 min against about 1 on a train, because each pin
+/// package was its own `cargo test -p <crate> --all-features`, and Cargo
+/// unifies features over the packages ONE command names — so every
+/// package's command resolved the shared core crates differently and
+/// rebuilt them (boss-core 4 times in 13 commands on gate e60e7563).
+/// Now one `--no-run` names every pin package and target, and each
+/// pin's binary runs out of that build: no second `cargo test`, which
+/// would resolve for its one package and build again.
+#[test]
+fn the_tree_wide_pins_build_once_in_one_feature_resolution() {
+    let tree = Tree::with("one-resolution", &[PIN], LISTING);
+    let other = tree.tree.join("crates/core/other");
+    boss_testing::create_dir(&other.join("src"));
+    boss_testing::write_file(&other.join("Cargo.toml"), "[package]\nname = \"other\"\n");
+    boss_testing::write_file(
+        &other.join("src/lib.rs"),
+        "#[cfg(test)]\nmod tests {\n    // tree-wide pin — it reads a tree\n    #[test]\n    \
+         fn reads_a_tree() {}\n}\n",
+    );
+    commit_all(&tree.tree, "a second package with a src pin");
+    let out = tree.run("--lint");
+    let t = text(&out);
+    let log = tree.cargo_log();
+    assert_eq!(out.status.code(), Some(0), "{t}\n{log}");
+    let tests: Vec<_> = log.lines().filter(|l| l.starts_with("test ")).collect();
+    assert_eq!(
+        tests,
+        [ONE_BUILD.replace("{sels}", "-p other --lib --test a_declared_pin")],
+        "every pin package and target in ONE build, and no cargo test after it:\n{log}\n{t}"
+    );
+    let mut runs: Vec<_> = tree.runs_log().lines().map(str::to_string).collect();
+    runs.sort();
+    assert_eq!(
+        runs,
+        [
+            "boss-testing--test--a_declared_pin ",
+            "other--lib--lib reads_a_tree",
+        ],
+        "each pin runs from that build, the src pin by its filter — and a target the \
+         build made only because Cargo applies a selector to every package runs nothing:\n{t}"
+    );
+    assert!(
+        t.contains("one feature resolution"),
+        "the log says the pins were built once, together:\n{t}"
+    );
+}
+
 #[test]
 fn grouped_pins_build_and_run_once_without_selecting_a_plain_test() {
     let second = "crates/core/boss-testing/tests/another_pin.rs";
-    let tree = Tree::with("grouped", &[PIN, second], "");
+    let tree = Tree::with("grouped", &[PIN, second], LISTING);
     let crate_dir = tree.tree.join("crates/core/boss-testing");
     boss_testing::create_dir(&crate_dir.join("tests/groups"));
     boss_testing::write_file(
@@ -391,8 +517,13 @@ fn grouped_pins_build_and_run_once_without_selecting_a_plain_test() {
         .collect();
     assert_eq!(
         invocations,
-        ["test -p boss-testing --test group --all-features"],
-        "the two pins share one Cargo selector, so it builds and runs once: {log}"
+        [ONE_BUILD.replace("{sels}", "--test group")],
+        "the two pins share one Cargo selector, so it builds once: {log}"
+    );
+    assert_eq!(
+        tree.runs_log(),
+        "boss-testing--test--group \n",
+        "and its binary runs once: {log}"
     );
     assert!(!log.contains("a_plain_test"), "{log}");
     let rendered = text(&out);
@@ -1162,17 +1293,14 @@ fn lint_installs_then_runs_the_web_unit_suite() {
 const PASSING: &str = "crates/core/boss-testing/tests/passing_pin.rs";
 const FAILING: &str = "crates/core/boss-testing/tests/failing_pin.rs";
 
-/// A `cargo` whose test RUN waits up to 10 s for a second pin's run to
-/// start, and fails as `ran alone` if none does — so a runner that runs
-/// the pins one after another reds here instead of passing slowly. The
-/// build (`--no-run`) answers at once. `then` runs after the wait, with
-/// the pin's name in `$pin`.
-fn concurrent_cargo(then: &str) -> String {
+/// A pin binary (`Tree::pin_exe`) that waits up to 10 s for a second
+/// pin's run to start, and fails as `ran alone` if none does — so a
+/// runner that runs the pins one after another reds here instead of
+/// passing slowly. The build (`LISTING`) answers at once. `then` runs
+/// after the wait, with the pin's name in `$pin`.
+fn concurrent_run(then: &str) -> String {
     format!(
-        "case \" $* \" in *' --no-run '*) exit 0 ;; esac\n\
-         [ \"$1\" = test ] || exit 0\n\
-         argv=\"$*\"; pin=${{argv##*--test }}; pin=${{pin%% *}}\n\
-         started=\"${{0%/bin/cargo}}/started\"\n\
+        "started=\"${{0%/exe/*}}/started\"\n\
          mkdir -p \"$started\" && : > \"$started/$pin\"\n\
          for _ in $(seq 100); do set -- \"$started\"/*; [ $# -ge 2 ] && break; sleep 0.1; done\n\
          set -- \"$started\"/*\n\
@@ -1187,7 +1315,8 @@ fn concurrent_cargo(then: &str) -> String {
 /// binaries one after another.
 #[test]
 fn the_tree_wide_pins_run_at_the_same_time() {
-    let tree = Tree::with("parallel", &[PIN, PASSING], &concurrent_cargo(""));
+    let tree = Tree::with("parallel", &[PIN, PASSING], LISTING);
+    tree.pin_exe(&concurrent_run(""));
     let out = tree.run("--lint");
     let log = tree.cargo_log();
     let t = text(&out);
@@ -1211,13 +1340,10 @@ fn the_tree_wide_pins_run_at_the_same_time() {
 /// output somewhere above.
 #[test]
 fn a_failing_pin_run_in_parallel_still_fails_the_check_by_name() {
-    let tree = Tree::with(
-        "parallel-fails",
-        &[PASSING, FAILING],
-        &concurrent_cargo(
-            "[ \"$pin\" = failing_pin ] && { echo 'test t ... FAILED'; exit 101; }\n",
-        ),
-    );
+    let tree = Tree::with("parallel-fails", &[PASSING, FAILING], LISTING);
+    tree.pin_exe(&concurrent_run(
+        "[ \"$pin\" = failing_pin ] && { echo 'test t ... FAILED'; exit 101; }\n",
+    ));
     let out = tree.run("--lint");
     let t = text(&out);
     assert_eq!(

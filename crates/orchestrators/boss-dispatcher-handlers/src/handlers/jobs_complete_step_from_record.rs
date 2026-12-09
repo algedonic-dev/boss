@@ -122,7 +122,7 @@
 //! wins the same way.
 
 use super::common::{
-    api_client, complete_step, dispatcher_actor_header, get_json, sim_origin_value, write_json,
+    api_client, complete_step, dispatcher_actor_header, get_row, sim_origin_value, write_json,
 };
 use super::jobs_complete_linked_step::{is_open, is_unset, step_by_slug, template_arg};
 use async_trait::async_trait;
@@ -590,7 +590,7 @@ impl Handler for JobsCompleteStepFromRecord {
             return Ok(());
         };
         let step_id = payload.get("step_id").and_then(|v| v.as_str());
-        let job = get_json(
+        let job = get_row(
             &self.client,
             &format!("{}/api/jobs/{job_id}", self.base()),
             &ctx.rule_name,

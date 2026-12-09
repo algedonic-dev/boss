@@ -473,10 +473,16 @@ impl JobsReleaseOnReview {
                 format!("GET {url} returned {status}: {text}"),
             ));
         }
-        resp.json()
+        let body = resp
+            .json()
             .await
+            .map_err(|e| HandlerError::Downstream(format!("GET {url} is not JSON: {e}")))?;
+        // Every read here is one packet: a 200 that is not one is a bad
+        // answer, never "a car with no held review" (backlog 602640e1).
+        // Only the 404 above means absent.
+        super::common::row_or_refuse(body, &format!("GET {url}"))
             .map(Some)
-            .map_err(|e| HandlerError::Downstream(format!("GET {url} is not JSON: {e}")))
+            .map_err(HandlerError::Downstream)
     }
 
     /// THE HOLD WAKE (backlog 60993cda). A verdict the dispatched reviewer

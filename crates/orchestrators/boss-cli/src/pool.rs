@@ -256,9 +256,15 @@ pub async fn request(name: &str, path: &std::path::Path) -> Result<()> {
 }
 
 /// Where the row lives in the tree — the path the write-back car edits
-/// and the path the publish verb holds the signature to.
+/// and the path the publish verb holds the signature to. The name's `:`
+/// is spelled `+` there, as the loader reads it (backlog c3f7f0e4).
 pub(crate) fn tree_path(name: &str) -> String {
-    format!("infra/platform/pools/{name}.toml")
+    format!("infra/platform/pools/{}", tree_file(name))
+}
+
+/// The row's file name, `host+w-1.toml` for `host:w-1`.
+fn tree_file(name: &str) -> String {
+    format!("{}.toml", boss_jobs::pools::pool_file_stem(name))
 }
 
 /// The live row against the file's row, one line per key that differs,
@@ -364,10 +370,10 @@ pub(crate) async fn request_on(
     name: &str,
     path: &std::path::Path,
 ) -> Result<String> {
-    if !path.is_file() || path.file_name().and_then(|f| f.to_str()) != Some(&format!("{name}.toml"))
-    {
+    let file = tree_file(name);
+    if !path.is_file() || path.file_name().and_then(|f| f.to_str()) != Some(file.as_str()) {
         bail!(
-            "{} is not {name}.toml: a request names ONE row file, the one {} holds in the tree, \
+            "{} is not {file}: a request names ONE row file, the one {} holds in the tree, \
              so the bytes signed are the bytes the write-back car writes",
             path.display(),
             tree_path(name)
@@ -529,7 +535,7 @@ mod door_tests {
     async fn a_bumped_file_publishes_and_the_lineage_is_read_back() {
         let (pools, wire) = seeded().await;
         let dir = boss_testing::scratch_dir("boss-cli-pool-publish");
-        let file = dir.join("robots:door.toml");
+        let file = dir.join("robots+door.toml");
         write(&file, 2, 6, "");
         let out = publish_on(&wire, "robots:door", &file, false, None)
             .await
@@ -555,7 +561,7 @@ mod door_tests {
     async fn a_file_the_live_lineage_has_passed_refuses_before_writing() {
         let (pools, wire) = seeded().await;
         let dir = boss_testing::scratch_dir("boss-cli-pool-stale");
-        let file = dir.join("robots:door.toml");
+        let file = dir.join("robots+door.toml");
         write(&file, 1, 6, "");
         let err = format!(
             "{:#}",
@@ -574,7 +580,7 @@ mod door_tests {
     async fn a_dry_run_and_a_lint_failure_write_nothing() {
         let (pools, wire) = seeded().await;
         let dir = boss_testing::scratch_dir("boss-cli-pool-dry");
-        let file = dir.join("robots:door.toml");
+        let file = dir.join("robots+door.toml");
         write(&file, 2, 6, "");
         let out = publish_on(&wire, "robots:door", &file, true, None)
             .await
@@ -600,7 +606,7 @@ mod door_tests {
         let base = serve(pools.clone()).await;
         let unnamed = crate::steps::Wire::at(base, None).unwrap();
         let dir = boss_testing::scratch_dir("boss-cli-pool-unnamed");
-        let file = dir.join("robots:door.toml");
+        let file = dir.join("robots+door.toml");
         write(&file, 2, 6, "");
         let err = format!(
             "{:#}",
@@ -617,7 +623,7 @@ mod door_tests {
     #[test]
     fn a_file_without_the_named_row_names_what_it_declares() {
         let dir = boss_testing::scratch_dir("boss-cli-pool-missing");
-        let file = dir.join("robots:door.toml");
+        let file = dir.join("robots+door.toml");
         write(&file, 2, 6, "");
         let err = format!("{:#}", row_from("robots:other", &file).unwrap_err());
         assert!(
@@ -637,7 +643,7 @@ mod door_tests {
     async fn a_publish_asked_over_a_moved_lineage_refuses_before_writing() {
         let (pools, wire) = seeded().await;
         let dir = boss_testing::scratch_dir("boss-cli-pool-over");
-        let file = dir.join("robots:door.toml");
+        let file = dir.join("robots+door.toml");
         write(&file, 3, 6, "");
         let err = format!(
             "{:#}",
@@ -734,7 +740,9 @@ mod door_tests {
             md["spec_sha256"],
             hex_sha256(md["row_toml"].as_str().unwrap().as_bytes())
         );
-        assert_eq!(md["spec_path"], "infra/platform/pools/robots:door.toml");
+        // The path signed is the file the tree holds: `:` spelled `+`,
+        // the one spelling Windows can check out (backlog c3f7f0e4).
+        assert_eq!(md["spec_path"], "infra/platform/pools/robots+door.toml");
 
         let subject = boss_core::job::Subject::new("custom", "robots:door");
         let steps = boss_jobs::registry::materialize_steps(
@@ -839,7 +847,7 @@ mod door_tests {
         use boss_jobs::JobsRepository;
         let (pools, _) = seeded().await;
         let dir = boss_testing::scratch_dir("boss-cli-pool-request");
-        let file = dir.join("robots:door.toml");
+        let file = dir.join("robots+door.toml");
         write(&file, 2, 6, "");
 
         let mut v1 = tree_row();
@@ -906,7 +914,18 @@ mod door_tests {
                 .map(|_| ())
                 .unwrap_err()
         );
-        assert!(err.contains("is not robots:door.toml"), "{err}");
+        assert!(err.contains("is not robots+door.toml"), "{err}");
+        // The colon spelling is no longer the row's file: refused too.
+        let colon = dir.join("robots:door.toml");
+        write(&colon, 2, 6, "");
+        let err = format!(
+            "{:#}",
+            request_on(&wire, "robots:door", &colon)
+                .await
+                .map(|_| ())
+                .unwrap_err()
+        );
+        assert!(err.contains("is not robots+door.toml"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

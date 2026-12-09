@@ -40,8 +40,10 @@
 //! or name the lead member.
 
 use anyhow::{Context, Result, anyhow, bail};
+use boss_core::job::Job;
 use boss_jobs::item_bundle;
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 use crate::block::{Wrote, read, write_guarded};
 use crate::steps::Wire;
@@ -70,20 +72,130 @@ pub enum Cmd {
         #[arg(long)]
         why_file: Option<std::path::PathBuf>,
     },
+    /// Suggest bundles from an analyst's evidence and the current ready build steps.
+    ///
+    /// Each JSON array entry names a full packet UUID in `id`, the
+    /// `crate_name`, `door` and `invariant` it shares, and an
+    /// `estimated_lines` count. The command prints advisory JSON.
+    BundleSuggest {
+        /// JSON file with at most 64 candidates and 64 KiB of evidence.
+        #[arg(long)]
+        evidence_file: std::path::PathBuf,
+    },
 }
 
 pub async fn dispatch(cmd: Cmd, now: chrono::DateTime<chrono::Utc>) -> Result<()> {
     let wire = Wire::live()?;
-    let Cmd::Bundle {
-        parent,
-        members,
-        why,
-        why_file,
-    } = cmd;
-    let why = crate::prose::text_or_file("--why", "--why-file", why, why_file.as_deref())?;
-    let out = bundle_items(&wire, &parent, &members, &why, &now.to_rfc3339()).await?;
-    println!("{out}");
+    match cmd {
+        Cmd::Bundle {
+            parent,
+            members,
+            why,
+            why_file,
+        } => {
+            let why = crate::prose::text_or_file("--why", "--why-file", why, why_file.as_deref())?;
+            let out = bundle_items(&wire, &parent, &members, &why, &now.to_rfc3339()).await?;
+            println!("{out}");
+        }
+        Cmd::BundleSuggest { evidence_file } => {
+            use tokio::io::AsyncReadExt;
+
+            let file_type = tokio::fs::metadata(&evidence_file).await?.file_type();
+            if !file_type.is_file() {
+                bail!("bundle evidence must be a regular file");
+            }
+            let file = tokio::fs::File::open(&evidence_file).await?;
+            let mut evidence = Vec::new();
+            file.take(MAX_EVIDENCE_BYTES as u64 + 1)
+                .read_to_end(&mut evidence)
+                .await?;
+            let out = suggest_from_evidence(&wire, &evidence).await?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+    }
     Ok(())
+}
+
+const MAX_EVIDENCE_BYTES: usize = 64 * 1024;
+const MAX_CANDIDATES: usize = 64;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnalystEvidence {
+    id: uuid::Uuid,
+    crate_name: String,
+    door: String,
+    invariant: String,
+    estimated_lines: u32,
+}
+
+async fn suggest_from_evidence(wire: &Wire, input: &[u8]) -> Result<Value> {
+    if input.len() > MAX_EVIDENCE_BYTES {
+        bail!("bundle evidence exceeds {MAX_EVIDENCE_BYTES} bytes");
+    }
+    let evidence: Vec<AnalystEvidence> = serde_json::from_slice(input)
+        .context("expected a JSON array of bundle candidate evidence")?;
+    if evidence.len() > MAX_CANDIDATES || evidence.iter().any(|entry| entry.id.is_nil()) {
+        bail!("bundle evidence must name at most {MAX_CANDIDATES} candidates with non-nil UUIDs");
+    }
+
+    let mut items = Vec::with_capacity(evidence.len());
+    for entry in &evidence {
+        let id = entry.id.to_string();
+        let row = read(wire, &id).await?;
+        let mut build_steps = row
+            .get("steps")
+            .and_then(Value::as_array)
+            .with_context(|| format!("packet {id} did not provide its steps"))?
+            .iter()
+            .filter(|step| text(step, "spec_slug") == "build");
+        if build_steps
+            .next()
+            .is_none_or(|step| text(step, "status") != "ready")
+            || build_steps.next().is_some()
+        {
+            bail!("packet {id} must have one ready build step");
+        }
+        let item: Job = serde_json::from_value(row)
+            .with_context(|| format!("packet {id} is unreadable as a job"))?;
+        if item.id != boss_core::job::JobId::from_uuid(entry.id) {
+            bail!("packet {id} read back as {}", item.id);
+        }
+        items.push(item);
+    }
+
+    let candidates: Vec<_> = items
+        .iter()
+        .zip(&evidence)
+        .map(|(item, entry)| item_bundle::BundleCandidate {
+            item,
+            affinity: item_bundle::BundleAffinity {
+                crate_name: &entry.crate_name,
+                door: &entry.door,
+                invariant: &entry.invariant,
+            },
+            estimated_lines: entry.estimated_lines,
+        })
+        .collect();
+    let suggestions = item_bundle::suggest_bundles(&candidates).map_err(|why| anyhow!(why))?;
+    Ok(Value::Array(
+        suggestions
+            .into_iter()
+            .map(|suggestion| {
+                json!({
+                    "members": suggestion.item_ids,
+                    "area": suggestion.area,
+                    "trust_area": suggestion.trust_area,
+                    "affinity": {
+                        "crate_name": suggestion.affinity.crate_name,
+                        "door": suggestion.affinity.door,
+                        "invariant": suggestion.affinity.invariant
+                    },
+                    "estimated_lines": suggestion.estimated_lines
+                })
+            })
+            .collect(),
+    ))
 }
 
 /// Record the bundle, refusing what must not be recorded, and read every
@@ -397,6 +509,74 @@ mod tests {
         jobs.get_job(&id(s)).await.unwrap().unwrap().metadata
     }
 
+    fn evidence(ids: &[&str]) -> Vec<u8> {
+        serde_json::to_vec(
+            &ids.iter()
+                .map(|id| {
+                    json!({
+                        "id": id,
+                        "crate_name": "boss-jobs",
+                        "door": "job read",
+                        "invariant": "bounded browse",
+                        "estimated_lines": 12
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    }
+
+    async fn ready(jobs: &boss_jobs::InMemoryJobs, packet: &str) {
+        use boss_core::job::{Step, StepStatus};
+        let mut job = jobs.get_job(&id(packet)).await.unwrap().unwrap();
+        job.metadata["area"] = json!("jobs");
+        jobs.update_job(&job).await.unwrap();
+        let mut step = Step::new(job.id, "task", "Build the change", 0);
+        step.spec_slug = Some("build".into());
+        step.status = StepStatus::Ready;
+        jobs.add_step(&step).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bundle_suggest_reads_ready_packets_in_evidence_order_without_writes() {
+        let (wire, jobs) = serve(json!({})).await;
+        ready(&jobs, A).await;
+        ready(&jobs, B).await;
+        let suggestions = suggest_from_evidence(&wire, &evidence(&[B, A]))
+            .await
+            .unwrap();
+        assert_eq!(
+            suggestions,
+            json!([{
+                "members": [B, A],
+                "area": "jobs",
+                "trust_area": null,
+                "affinity": {
+                    "crate_name": "boss-jobs",
+                    "door": "job read",
+                    "invariant": "bounded browse"
+                },
+                "estimated_lines": 24
+            }])
+        );
+        assert_eq!(md(&jobs, A).await, json!({"area": "jobs"}));
+        assert_eq!(md(&jobs, B).await, json!({"area": "jobs"}));
+    }
+
+    #[tokio::test]
+    async fn bundle_suggest_refuses_stale_or_duplicate_candidates() {
+        let (wire, jobs) = serve(json!({})).await;
+        ready(&jobs, A).await;
+        let stale = suggest_from_evidence(&wire, &evidence(&[A, B]))
+            .await
+            .unwrap_err();
+        assert!(stale.to_string().contains("ready build step"), "{stale}");
+        let duplicate = suggest_from_evidence(&wire, &evidence(&[A, A]))
+            .await
+            .unwrap_err();
+        assert!(duplicate.to_string().contains("named twice"), "{duplicate}");
+    }
+
     /// The item the station pull would hand out of `ids`, each read off
     /// the store with one ready step at the station.
     async fn pulled(jobs: &boss_jobs::InMemoryJobs, ids: &[&str]) -> Option<String> {
@@ -670,6 +850,44 @@ mod tests {
         assert_eq!(md(&jobs, PARENT).await, json!({}));
         assert_eq!(md(&jobs, A).await, json!({}));
         assert_eq!(md(&jobs, B).await, b_md);
+    }
+
+    /// A MEMBER THE PILOT STAMPED BY HAND IS REFUSED BEFORE ANY WRITE. The
+    /// credentials pilot of 2026-11-26 wrote `bundled_into` as an object
+    /// naming its bundle by title (copied from item 737b72f8 on
+    /// 2026-12-04). Read as no bundle at all, it let this verb write the
+    /// parent's record and block the member, then its own first write of
+    /// `bundled_into` refused against the stamp, and every rerun stopped
+    /// at the same place: a parent naming a member that never named it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hand_stamped_member_is_refused_before_any_write() {
+        let stamp = json!({
+            item_bundle::BUNDLED_INTO: {
+                "builder": "agent-codex",
+                "bundle": "boss-gcp root-door deposits: audit and receivers",
+                "by": "agent-claude-b",
+                "position": 1,
+                "why": "David 2026-11-26 bundling pilot (5dd77f43 pilot_verdicts)"
+            }
+        });
+        let (wire, jobs) = serve(stamp.clone()).await;
+        let err = bundle_items(&wire, PARENT, &members(&[A, B]), "w", AT)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("nothing written"), "{err}");
+        assert!(
+            err.contains("f82a6534 already records a bundle, \"boss-gcp root-door deposits"),
+            "{err}"
+        );
+        assert!(!err.contains("stopped part way"), "{err}");
+        assert_eq!(md(&jobs, PARENT).await, json!({}), "no parent record");
+        assert_eq!(
+            md(&jobs, A).await,
+            json!({}),
+            "the free member is untouched"
+        );
+        assert_eq!(md(&jobs, B).await, stamp, "the stamped member is untouched");
     }
 
     /// A CYCLE THROUGH ANOTHER PACKET IS JUDGED BEFORE ANY WRITE (review

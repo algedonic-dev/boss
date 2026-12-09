@@ -1035,7 +1035,24 @@ pub struct BoardHold {
     /// the admission instead (`"the dock depth could not be read — the
     /// N-car threshold cannot be evaluated"`), because `None` here is
     /// read as a go-ahead and the read-model has no grounds for one.
+    ///
+    /// Ahead of every other line while a board is running — see
+    /// [`Self::board_in_progress`] — `"boarding in progress since HH:MMZ
+    /// (no outcome recorded yet)"`.
     pub held_because: Option<String>,
+    /// The newest board firing has no recorded outcome, fired within
+    /// [`BOARD_IN_PROGRESS_MINUTES`], and no train holds the track yet:
+    /// a board assembling its train (backlog 5b392fd4). The firing is
+    /// recorded before the train packet exists — measured 2026-09-26,
+    /// fired 19:42:02, packet opened 19:43:15 — and for that window the
+    /// block used to read as a finished board that produced no train
+    /// and spent its cooldown. `held_because` and `next_board` say so in
+    /// words; this is the same fact for a reader that branches on it.
+    /// It changes no other field: the cooldown minutes stand, because no
+    /// outcome still HOLDS the depth rule ([`cooldown_released`]).
+    /// Absent on the wire when false, so an older reader sees nothing new.
+    #[serde(default, skip_serializing_if = "crate::borders::is_false")]
+    pub board_in_progress: bool,
     /// Minutes until the DEPTH rule's board cooldown clears; `None` when
     /// none is running — never fired, elapsed, or released by a firing
     /// that boarded nothing. Measured on the depth rule's own last
@@ -1238,6 +1255,41 @@ fn cooldown_released(last: &LastFiring) -> bool {
     last.rc.is_some_and(|rc| rc != 0)
 }
 
+/// How long a board firing with no recorded outcome reads as a board
+/// still running ([`BoardHold::board_in_progress`], backlog 5b392fd4).
+///
+/// No outcome means in flight OR cut off, and the read-model cannot see
+/// the conductor's process to tell the two apart. A board runs for its
+/// lock wait (60 s, `REFRESH_LOCK_WAIT`) plus assembly and the consist
+/// check: 73 s measured 2026-09-26, "two or three minutes" in a940e83b.
+/// The cut-off claim is the common other case — the landing's converge
+/// rolls the conductor mid-board, and the claim keeps `rc: null` until
+/// the next firing, which on a shallow dock may be hours. So past this
+/// ceiling the firing is not called a board in progress, and the block
+/// says only the cooldown it holds, as it did before. Generous over the
+/// measured run on purpose: an over-long "in progress" is a minute of
+/// optimism, while saying it for a dead claim would be the same false
+/// reading this field exists to remove, pointed the other way.
+pub const BOARD_IN_PROGRESS_MINUTES: i64 = 15;
+
+/// The newest board firing, when it reads as a board still running —
+/// see [`BOARD_IN_PROGRESS_MINUTES`]. `None` whenever any input it rests
+/// on is missing: an unread record, no clock, or a train already on the
+/// track (whose own hold then names it).
+fn board_in_progress<'a>(
+    firings: BoardFirings<'a>,
+    on_track: usize,
+    now: Option<chrono::DateTime<chrono::Utc>>,
+    readings: BoardingReadings,
+) -> Option<&'a LastFiring> {
+    let now = now?;
+    (readings.cadence == Reading::Read && readings.last_board == Reading::Read && on_track == 0)
+        .then(|| firings.newest())
+        .flatten()
+        .filter(|f| f.rc.is_none())
+        .filter(|f| now - f.fired_at < chrono::Duration::minutes(BOARD_IN_PROGRESS_MINUTES))
+}
+
 /// The boarding decision for the queue-depth rule, as the conductor
 /// would make it on its next tick — see [`BoardHold`].
 ///
@@ -1346,11 +1398,32 @@ pub fn boarding_hold(
                     .first()
                     .map_or_else(|| admission.clone(), |(why, _, _)| why.clone()),
             ),
+            board_in_progress: false,
             cooldown_remaining_minutes: None,
             cooldown_rule: cooldown_rule.clone(),
             last_board_at,
             last_board_reading: readings.last_board,
             next_board: format!("cannot say — {}{admission}", held_by(&holds)),
+        };
+    }
+
+    // A board running now comes first (5b392fd4): the firing is recorded
+    // before its train exists, so the track hold cannot name it yet and
+    // the cooldown it started would read as a board that left nothing.
+    // Only the sentence changes — the cooldown minutes are the same
+    // number the arms below would serve, since no outcome still holds.
+    if let Some(running) = board_in_progress(firings, on_track, now, readings) {
+        return BoardHold {
+            held_because: Some(format!(
+                "boarding in progress since {} (no outcome recorded yet)",
+                running.fired_at.format("%H:%MZ")
+            )),
+            board_in_progress: true,
+            cooldown_remaining_minutes: cooldown_remaining,
+            cooldown_rule,
+            last_board_at,
+            last_board_reading: readings.last_board,
+            next_board: "when the board in progress records its outcome".to_string(),
         };
     }
 
@@ -1372,6 +1445,7 @@ pub fn boarding_hold(
         };
         return BoardHold {
             held_because: holds.first().map(|(why, _, _)| why.clone()),
+            board_in_progress: false,
             cooldown_remaining_minutes: None,
             cooldown_rule: cooldown_rule.clone(),
             last_board_at,
@@ -1552,6 +1626,7 @@ pub fn boarding_hold(
             .map(|(why, _, _)| why)
             .or_else(|| refused.map(|(_, why)| why))
             .or_else(|| admissions.first().map(|(_, line, _)| line.clone())),
+        board_in_progress: false,
         cooldown_remaining_minutes: cooldown_remaining,
         cooldown_rule,
         last_board_at,
@@ -1980,6 +2055,11 @@ pub struct PolicyThresholds {
     /// the door reads as unread, never as a bound.
     #[serde(default)]
     pub held_review_bound: Option<i32>,
+    /// Cars waiting for a gate bay under which the gates' buffer is short
+    /// (backlog 9dbac3e7). Read against the line as [`Gates::floor`].
+    /// Absent on an older payload → `None`: unread, never a floor.
+    #[serde(default)]
+    pub gate_queue_floor: Option<i32>,
 }
 
 pub fn policy_thresholds(policy: Option<&DeliveryPolicyRow>) -> PolicyThresholds {
@@ -1987,6 +2067,7 @@ pub fn policy_thresholds(policy: Option<&DeliveryPolicyRow>) -> PolicyThresholds
         stall_hours: policy.map(|p| p.stall_hours),
         max_red_trains: policy.map(|p| p.max_red_trains),
         held_review_bound: policy.map(|p| p.held_review_bound),
+        gate_queue_floor: policy.map(|p| p.gate_queue_floor),
     }
 }
 
@@ -2434,6 +2515,68 @@ pub struct Gates {
     /// drawing a wait from a constant.
     #[serde(default)]
     pub typical_seconds: Option<i64>,
+    /// The cars waiting against the delivery policy's floor
+    /// ([`gate_floor`], backlog 9dbac3e7). `None` when the policy was not
+    /// read, and on an older payload: a floor nobody read is not a floor.
+    #[serde(default)]
+    pub floor: Option<GateFloor>,
+}
+
+/// THE GATES' QUEUE FLOOR, READ BESIDE THE LINE (backlog 9dbac3e7;
+/// fb016721, David 2026-12-03: "we like to have at least a few cars always
+/// waiting" at the gates, and "the yard reports the floor beside the
+/// queue"). Read at 20:17Z that day, 2 of 3 bays ran with nothing queued
+/// while about 1,300 build steps were ready: the constraint starved while
+/// work waited, and nothing but an operator's eye said so.
+///
+/// A reading, not a reaction: it starts nothing. How many builds a
+/// shortfall asks for is [`crate::station_feed::builds_to_start`], which
+/// also counts the builds already on their way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateFloor {
+    /// The delivery policy's `gate_queue_floor`.
+    pub floor: i32,
+    /// Cars waiting for a bay: the open CAR gate-runs in the line. A gate
+    /// running in a bay is past the buffer, and a train's own gate or
+    /// main's full gate carries no builder's car (`is_train_gate`,
+    /// `is_main_gate`), so none of the three counts.
+    pub waiting: usize,
+    /// `waiting` is under `floor`: the buffer in front of the gates is short.
+    pub below: bool,
+    /// The line a surface prints, `queue N / floor F`.
+    pub reading: String,
+}
+
+/// The cars of `queued` (the line [`gates_with_acceptances`] built from
+/// `gate_runs`) against the policy's floor, or `None` when no policy was
+/// read. A queued run that cannot be found in `gate_runs`, or whose source
+/// cannot be read, counts as a car: counted short, the floor would ask for
+/// a build the line already holds.
+pub fn gate_floor(
+    policy: Option<&DeliveryPolicyRow>,
+    gate_runs: &[(Job, Vec<Step>)],
+    queued: &[QueuedGate],
+) -> Option<GateFloor> {
+    let floor = policy?.gate_queue_floor;
+    let waiting = queued
+        .iter()
+        .filter(|q| {
+            !gate_runs
+                .iter()
+                .find(|(g, _)| g.id.to_string() == q.packet_id)
+                .is_some_and(|(g, _)| {
+                    crate::stranded::is_train_gate(&g.metadata)
+                        || crate::full_gate_on_main::is_main_gate(&g.metadata)
+                })
+        })
+        .count();
+    let below = usize::try_from(floor).is_ok_and(|floor| waiting < floor);
+    Some(GateFloor {
+        floor,
+        waiting,
+        below,
+        reading: format!("queue {waiting} / floor {floor}"),
+    })
 }
 
 /// The instant a gate-run reported its verdict: the verdict step's
@@ -2785,6 +2928,9 @@ pub fn gates_with_acceptances(
         active,
         queued,
         typical_seconds,
+        // The policy is the status's input, not the line's: read against
+        // the line in [`build_status_for`].
+        floor: None,
     }
 }
 
@@ -2881,6 +3027,36 @@ pub fn settled_car_branches(cars: &[Job]) -> Vec<String> {
         .filter(|b| !b.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+/// Whether no lane awaits anything of this gate-run, judged off the row
+/// alone: it is closed, a car carries its branch (so it is no unparked
+/// green) and that branch is settled (so [`garage`] and [`limbo`] drop
+/// it). A run this answers `true` for can appear in no lane whatever its
+/// steps say, so its steps need not be read.
+///
+/// Why it matters (backlog e150d1aa): a held run keeps its `hold` marker
+/// for life, so the yard's held read is every run ever gated on hold —
+/// 4502 on 2026-12-01, 2768 of them no train's — and each one's verdict
+/// step carries the gate's whole receipt, 60-80 KB. Every status read and
+/// every map tick fetched all of it, about 180 MB, to name the three
+/// greens still held. Both branch words are asked, because the two
+/// readers differ: the garage reads the row's own `branch`, the unparked
+/// green its immutable source's. A row whose source cannot be read is no
+/// unparked green; one that names no branch is kept.
+///
+/// These runs were also in the median gate duration. Without them it is
+/// the recency window's, plus what still waits: 1958 s beside 2025 s.
+pub fn awaits_nothing(
+    gate_run: &Job,
+    claimed: &std::collections::HashSet<&str>,
+    settled: &std::collections::HashSet<&str>,
+) -> bool {
+    gate_run.status == JobStatus::Closed
+        && meta_str(&gate_run.metadata, "branch").is_some_and(|b| settled.contains(b))
+        && crate::gate_reservation::source_metadata(&gate_run.metadata).map_or(true, |source| {
+            meta_str(source, "branch").is_some_and(|b| claimed.contains(b.trim()))
+        })
 }
 
 /// The latest gate-run per branch, minus the branches whose car has
@@ -3370,6 +3546,11 @@ pub fn build_status_for(
         cars,
         converges,
     );
+    let gates = gates_with_acceptances(gate_runs, capacity, now, gate_acceptances);
+    let gates = Gates {
+        floor: gate_floor(policy, gate_runs, &gates.queued),
+        ..gates
+    };
     YardStatus {
         gate_queue_supervision: crate::gate_queue_observation::unknown(
             "resident supervision has not been read",
@@ -3381,7 +3562,7 @@ pub fn build_status_for(
         stranded: stranded_greens(gate_runs, car_branches),
         held: held_greens(gate_runs, car_branches),
         held_cars,
-        gates: gates_with_acceptances(gate_runs, capacity, now, gate_acceptances),
+        gates,
         garage: garage(gate_runs, settled_car_branches),
         limbo: limbo(gate_runs, settled_car_branches),
         policy: policy_thresholds(policy),
@@ -4258,7 +4439,8 @@ mod tests {
 
     /// A board that DEPARTED a train states no refusal, and neither does a
     /// firing still in flight or one recorded before the decision existed:
-    /// the block says what it said before 96f02540.
+    /// the departure says what it said before 96f02540, and the firing in
+    /// flight says it is boarding (5b392fd4), never a refusal.
     #[test]
     fn a_departure_or_an_unrecorded_tick_states_no_refusal() {
         use crate::board_decision::BoardDecision;
@@ -4281,8 +4463,13 @@ mod tests {
                 BoardingReadings::default(),
             );
             if last.rc.is_none() {
-                // In flight: the cooldown holds, as it always has.
-                assert!(h.held_because.is_some_and(|w| w.starts_with("cooldown")));
+                // In flight: named as the board it is, and the cooldown
+                // holds, as it always has.
+                assert!(
+                    h.held_because
+                        .is_some_and(|w| w.starts_with("boarding in progress since 02:47Z"))
+                );
+                assert_eq!(h.cooldown_remaining_minutes, Some(30));
             } else {
                 assert_eq!(h.held_because, None);
                 assert_eq!(h.next_board, "boards on the next tick");
@@ -4427,10 +4614,110 @@ mod tests {
         }
     }
 
+    /// Backlog 5b392fd4, measured 2026-09-26: the board fired 19:42:02
+    /// and its train packet opened 19:43:15, and for those 73 seconds the
+    /// yard read "cooldown — 30 min left" beside no train — a board that
+    /// produced nothing and spent the cooldown, which sent the operator
+    /// on an investigation. A firing with no outcome, young enough to be
+    /// running and with nothing yet on the track, is named as the board
+    /// it is. The cooldown minutes are kept exactly as before: no outcome
+    /// still HOLDS the depth rule (`cooldown_released`), and this only
+    /// changes the sentence.
+    #[test]
+    fn a_board_with_no_outcome_yet_reads_as_boarding_in_progress() {
+        let last = fired("2026-09-26T19:42:02Z", None);
+        let firings = BoardFirings {
+            depth: Some(&last),
+            clock: None,
+        };
+        let now = Some(at("2026-09-26T19:43:00Z"));
+        let h = boarding_hold(
+            &[board_rule(1, 30)],
+            firings,
+            Some(3),
+            0,
+            now,
+            BoardingReadings::default(),
+        );
+        assert_eq!(
+            h.held_because.as_deref(),
+            Some("boarding in progress since 19:42Z (no outcome recorded yet)")
+        );
+        assert_eq!(
+            h.next_board,
+            "when the board in progress records its outcome"
+        );
+        assert_eq!(h.cooldown_remaining_minutes, Some(30), "the hold is kept");
+        assert_eq!(h.last_board_at, Some(last.fired_at));
+        assert!(h.board_in_progress);
+
+        // Its train on the track: the track hold names it, as always.
+        let h = boarding_hold(
+            &[board_rule(1, 30)],
+            firings,
+            Some(3),
+            1,
+            now,
+            BoardingReadings::default(),
+        );
+        assert_eq!(
+            h.held_because.as_deref(),
+            Some("track occupied (1 open train)")
+        );
+        assert!(!h.board_in_progress);
+
+        // An unread firing says nothing about progress: no reading, no claim.
+        let h = boarding_hold(
+            &[board_rule(1, 30)],
+            firings,
+            Some(3),
+            0,
+            now,
+            BoardingReadings {
+                last_board: Reading::Unread,
+                ..BoardingReadings::default()
+            },
+        );
+        assert!(
+            !h.held_because
+                .as_deref()
+                .is_some_and(|w| w.starts_with("boarding in progress")),
+            "{h:?}"
+        );
+    }
+
+    /// The clock rule's board is a board too: its firing in flight is
+    /// named while the depth rule's older, finished one paces nothing new.
+    #[test]
+    fn a_clock_board_with_no_outcome_yet_reads_as_boarding_in_progress() {
+        let depth = fired("2026-09-28T01:00:00Z", Some(0));
+        let clock = fired("2026-09-28T06:05:40Z", None);
+        let h = boarding_hold(
+            &[board_rule(1, 30), clock_rule_row()],
+            BoardFirings {
+                depth: Some(&depth),
+                clock: Some(&clock),
+            },
+            Some(4),
+            0,
+            Some(at("2026-09-28T06:06:30Z")),
+            BoardingReadings::default(),
+        );
+        assert_eq!(
+            h.held_because.as_deref(),
+            Some("boarding in progress since 06:05Z (no outcome recorded yet)")
+        );
+        assert_eq!(h.cooldown_remaining_minutes, None);
+        assert_eq!(h.last_board_at, Some(clock.fired_at));
+    }
+
     #[test]
     fn a_board_with_no_outcome_yet_still_holds() {
         // rc == None is in flight, not released: re-firing under it would
         // double-board, so the conductor holds, and so does the reading.
+        // Past the in-progress ceiling it is a claim a restart cut off
+        // (a940e83b) rather than a board still running, so the yard says
+        // only the cooldown it holds, as it did before 5b392fd4.
         let last = fired("2026-09-07T20:00:00Z", None);
         let h = boarding_hold(
             &[board_rule(4, 45)],
@@ -4440,11 +4727,12 @@ mod tests {
             },
             Some(5),
             0,
-            Some(at("2026-09-07T20:05:00Z")),
+            Some(at("2026-09-07T20:20:00Z")),
             BoardingReadings::default(),
         );
-        assert_eq!(h.held_because.as_deref(), Some("cooldown — 40 min left"));
-        assert_eq!(h.cooldown_remaining_minutes, Some(40));
+        assert_eq!(h.held_because.as_deref(), Some("cooldown — 25 min left"));
+        assert_eq!(h.cooldown_remaining_minutes, Some(25));
+        assert!(!h.board_in_progress);
     }
 
     #[test]
@@ -5556,9 +5844,8 @@ mod tests {
         assert_eq!(dock_car(&job).title, "Narrow scope");
     }
 
-    #[test]
-    fn policy_thresholds_surface_the_registry_numbers() {
-        let policy = DeliveryPolicyRow {
+    fn train_conductor_policy() -> DeliveryPolicyRow {
+        DeliveryPolicyRow {
             name: "train-conductor".into(),
             version: 3,
             max_red_trains: 2,
@@ -5572,12 +5859,19 @@ mod tests {
             gate_queue_owner: crate::delivery::legacy_gate_queue_owner(),
             car_gate_age_bound_mins: crate::delivery::DEFAULT_CAR_GATE_AGE_BOUND_MINS,
             held_review_bound: crate::delivery::DEFAULT_HELD_REVIEW_BOUND,
+            gate_queue_floor: crate::delivery::DEFAULT_GATE_QUEUE_FLOOR,
             channels: serde_json::Value::Null,
-        };
+        }
+    }
+
+    #[test]
+    fn policy_thresholds_surface_the_registry_numbers() {
+        let policy = train_conductor_policy();
         let t = policy_thresholds(Some(&policy));
         assert_eq!(t.stall_hours, Some(6));
         assert_eq!(t.max_red_trains, Some(2));
         assert_eq!(t.held_review_bound, Some(10), "backlog 544984e5");
+        assert_eq!(t.gate_queue_floor, Some(3), "backlog 9dbac3e7");
         // None policy → all None, never a fabricated default.
         assert_eq!(
             policy_thresholds(None),
@@ -5585,8 +5879,82 @@ mod tests {
                 stall_hours: None,
                 max_red_trains: None,
                 held_review_bound: None,
+                gate_queue_floor: None,
             }
         );
+    }
+
+    /// Backlog 9dbac3e7 (fb016721, David 2026-12-03): the yard reports the
+    /// gates' floor beside the queue. A car waiting is an open CAR gate-run
+    /// queued for a bay: a running gate is in a bay, and a train's gate and
+    /// main's full gate carry no builder's car.
+    #[test]
+    fn the_yard_reads_the_gate_queue_floor_beside_the_cars_waiting() {
+        let mut train = queued_run("train/20261203-2200", "2026-12-03T22:00:00Z");
+        train.metadata["train_gate"] = json!(true);
+        let mut main = queued_run("main", "2026-12-03T22:01:00Z");
+        main.metadata[crate::full_gate_on_main::MARK] = json!(true);
+        let runs = vec![
+            (
+                queued_run("feat/waiting", "2026-12-03T22:02:00Z"),
+                vec![in_flight_step()],
+            ),
+            (train, vec![in_flight_step()]),
+            (main, vec![in_flight_step()]),
+            (gate_run_on("feat/running", 2), vec![in_flight_step()]),
+        ];
+        let line = gates(&runs, 3, None).queued;
+        assert_eq!(line.len(), 3, "the line itself still lists all three");
+        let mut policy = train_conductor_policy();
+        assert_eq!(
+            gate_floor(Some(&policy), &runs, &line),
+            Some(GateFloor {
+                floor: 3,
+                waiting: 1,
+                below: true,
+                reading: "queue 1 / floor 3".into(),
+            })
+        );
+        policy.gate_queue_floor = 1;
+        let at = gate_floor(Some(&policy), &runs, &line).expect("a policy read");
+        assert_eq!(
+            (at.below, at.reading.as_str()),
+            (false, "queue 1 / floor 1")
+        );
+        // No policy read, no floor: never a fabricated default.
+        assert_eq!(gate_floor(None, &runs, &line), None);
+    }
+
+    /// The status the yard serves carries the floor on its gates, read off
+    /// the same policy as `policy.gate_queue_floor`.
+    #[test]
+    fn the_yard_status_serves_the_floor_on_its_gates() {
+        let runs = vec![(
+            queued_run("feat/waiting", "2026-12-03T22:02:00Z"),
+            vec![in_flight_step()],
+        )];
+        let policy = train_conductor_policy();
+        let status = build_status_for(
+            YardInputs {
+                policy: Some(&policy),
+                gate_runs: &runs,
+                ..YardInputs::default()
+            },
+            Reading::Read,
+            BoardingReadings::default(),
+        );
+        let wire = serde_json::to_value(&status).expect("serializes");
+        assert_eq!(wire["gates"]["floor"]["reading"], "queue 1 / floor 3");
+        assert_eq!(wire["policy"]["gate_queue_floor"], 3);
+        let unread = build_status_for(
+            YardInputs {
+                gate_runs: &runs,
+                ..YardInputs::default()
+            },
+            Reading::Read,
+            BoardingReadings::default(),
+        );
+        assert!(serde_json::to_value(&unread).expect("serializes")["gates"]["floor"].is_null());
     }
 
     // ---- stranded greens ----
@@ -7454,6 +7822,7 @@ mod tests {
             gate_queue_owner: crate::delivery::legacy_gate_queue_owner(),
             car_gate_age_bound_mins: crate::delivery::DEFAULT_CAR_GATE_AGE_BOUND_MINS,
             held_review_bound: crate::delivery::DEFAULT_HELD_REVIEW_BOUND,
+            gate_queue_floor: crate::delivery::DEFAULT_GATE_QUEUE_FLOOR,
             channels: serde_json::Value::Null,
         };
 
@@ -7540,6 +7909,7 @@ mod tests {
             gate_queue_owner: crate::delivery::legacy_gate_queue_owner(),
             car_gate_age_bound_mins: crate::delivery::DEFAULT_CAR_GATE_AGE_BOUND_MINS,
             held_review_bound: crate::delivery::DEFAULT_HELD_REVIEW_BOUND,
+            gate_queue_floor: crate::delivery::DEFAULT_GATE_QUEUE_FLOOR,
             channels: serde_json::Value::Null,
         };
         let status = |gate_bays| {
@@ -7583,6 +7953,7 @@ mod tests {
             gate_queue_owner: crate::delivery::legacy_gate_queue_owner(),
             car_gate_age_bound_mins: crate::delivery::DEFAULT_CAR_GATE_AGE_BOUND_MINS,
             held_review_bound: crate::delivery::DEFAULT_HELD_REVIEW_BOUND,
+            gate_queue_floor: crate::delivery::DEFAULT_GATE_QUEUE_FLOOR,
             channels: serde_json::Value::Null,
         };
         let status = build_status(YardInputs {
@@ -8263,6 +8634,71 @@ mod resident_queue_tests {
             job: row.clone(),
         };
         (row, receipt)
+    }
+
+    /// A run judged to await nothing is in no lane, whatever its steps
+    /// say; and everything that could be in one is kept (backlog
+    /// e150d1aa). Asked over both owners of a run's branch word.
+    #[test]
+    fn a_run_that_awaits_nothing_is_in_no_lane_whatever_its_steps_say() {
+        use std::collections::HashSet;
+        let (mut resident, _) = accepted("feat/settled", "2026-10-16T10:00:00Z");
+        resident.status = JobStatus::Closed;
+        let mut legacy = resident.clone();
+        legacy.metadata = json!({"branch":"feat/settled","hold":"waits"});
+        let settled = ["feat/settled".to_string()];
+        let verdict = |v: &str| {
+            let mut step = Step::new(resident.id, "task", "Verdict", 0);
+            step.status = boss_core::job::StepStatus::Completed;
+            step.metadata = json!({"verdict":v});
+            step
+        };
+        let lanes = |runs: &[(Job, Vec<Step>)]| {
+            let gates = gates_with_acceptances(runs, 3, None, &[]);
+            json!([
+                stranded_greens(runs, &settled),
+                held_greens(runs, &settled),
+                garage(runs, &settled),
+                limbo(runs, &settled),
+                gates.active,
+                gates.queued
+            ])
+        };
+        let set: HashSet<&str> = settled.iter().map(String::as_str).collect();
+        let empty = HashSet::new();
+        for run in [&resident, &legacy] {
+            assert!(awaits_nothing(run, &set, &set));
+            for v in [
+                "green",
+                "failed",
+                "lost",
+                "unreadable",
+                "refused",
+                "withdrawn",
+            ] {
+                assert_eq!(lanes(&[(run.clone(), vec![verdict(v)])]), lanes(&[]), "{v}");
+            }
+            // Each half of the rule, taken away, keeps the run.
+            assert!(!awaits_nothing(run, &empty, &set), "no car carries it");
+            assert!(!awaits_nothing(run, &set, &empty), "its car is open");
+            let mut open = run.clone();
+            open.status = JobStatus::Open;
+            assert!(!awaits_nothing(&open, &set, &set), "it still runs");
+        }
+        // The row's branch word moved off its immutable source's: the
+        // source cannot be read, so the run is nobody's unparked green,
+        // and the settled word keeps it out of the garage.
+        let (mut moved, _) = accepted("feat/unclaimed", "2026-10-16T10:00:00Z");
+        moved.status = JobStatus::Closed;
+        moved.metadata["branch"] = json!("feat/settled");
+        assert!(awaits_nothing(&moved, &set, &set));
+        assert_eq!(lanes(&[(moved, vec![verdict("green")])]), lanes(&[]));
+        // A source that names a branch no car carries keeps its run.
+        let (mut unclaimed, _) = accepted("feat/unclaimed", "2026-10-16T10:00:00Z");
+        unclaimed.status = JobStatus::Closed;
+        assert!(!awaits_nothing(&unclaimed, &set, &set));
+        legacy.metadata = json!({"hold":"waits"});
+        assert!(!awaits_nothing(&legacy, &set, &set), "no branch is no word");
     }
 
     #[test]

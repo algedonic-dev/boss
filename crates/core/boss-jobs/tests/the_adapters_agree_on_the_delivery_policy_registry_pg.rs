@@ -107,6 +107,7 @@ fn row(name: &str, version: i32) -> DeliveryPolicyRow {
         gate_queue_owner: boss_jobs::delivery::legacy_gate_queue_owner(),
         car_gate_age_bound_mins: boss_jobs::delivery::DEFAULT_CAR_GATE_AGE_BOUND_MINS,
         held_review_bound: boss_jobs::delivery::DEFAULT_HELD_REVIEW_BOUND,
+        gate_queue_floor: boss_jobs::delivery::DEFAULT_GATE_QUEUE_FLOOR,
         channels: serde_json::Value::Null,
     }
 }
@@ -127,6 +128,7 @@ fn ones(name: &str) -> DeliveryPolicyRow {
         gate_queue_owner: boss_jobs::delivery::legacy_gate_queue_owner(),
         car_gate_age_bound_mins: 1,
         held_review_bound: 1,
+        gate_queue_floor: 1,
         channels: serde_json::Value::Null,
     }
 }
@@ -144,6 +146,7 @@ fn with(mut r: DeliveryPolicyRow, column: &str, value: i32) -> DeliveryPolicyRow
         "ci_host_floor_gb" => &mut r.ci_host_floor_gb,
         "car_gate_age_bound_mins" => &mut r.car_gate_age_bound_mins,
         "held_review_bound" => &mut r.held_review_bound,
+        "gate_queue_floor" => &mut r.gate_queue_floor,
         other => panic!("{other} is not a budget of DeliveryPolicyRow"),
     };
     *slot = value;
@@ -546,8 +549,8 @@ async fn table_admits(pool: &sqlx::PgPool, r: &DeliveryPolicyRow) -> bool {
         "INSERT INTO delivery_policy (name, version, status, max_red_trains, stall_hours, \
          consist_budget_secs, consist_output_budget, consist_files_named, \
          skip_reason_file_budget, blip_cause_budget, ci_host_floor_gb, gate_queue_owner, \
-         car_gate_age_bound_mins, held_review_bound) \
-         VALUES ($1, 1, 'active', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+         car_gate_age_bound_mins, held_review_bound, gate_queue_floor) \
+         VALUES ($1, 1, 'active', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
     )
     .bind(&r.name)
     .bind(r.max_red_trains)
@@ -561,6 +564,7 @@ async fn table_admits(pool: &sqlx::PgPool, r: &DeliveryPolicyRow) -> bool {
     .bind(&r.gate_queue_owner)
     .bind(r.car_gate_age_bound_mins)
     .bind(r.held_review_bound)
+    .bind(r.gate_queue_floor)
     .execute(&mut *tx)
     .await;
     tx.rollback().await.expect("rollback");

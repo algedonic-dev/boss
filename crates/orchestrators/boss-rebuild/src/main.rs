@@ -221,6 +221,15 @@ async fn main() -> Result<()> {
         "assets",
         boss_assets::PgAssets::new(pool.clone()).rebuild_projection()
     );
+    // An asset's Parts — its software config and attached accessories —
+    // folded from their two facts in audit_log. After `assets`, which
+    // both tables reference. Nothing replayed those facts until backlog
+    // bf2ca00a, so a log-rooted rebuild left both tables empty.
+    step!("asset-parts", async {
+        boss_assets::asset_parts::rebuild_parts(&pool)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))
+    });
     // products: catalog + finished_product_inventory. Lands after
     // boss_inventory so any FK-shaped cross-references resolve in
     // the canonical dep order even though products is otherwise

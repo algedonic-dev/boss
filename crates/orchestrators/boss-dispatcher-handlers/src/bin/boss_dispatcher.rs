@@ -69,6 +69,7 @@ use boss_dispatcher_handlers::handlers::{
     jobs_release_executor_refused::JobsReleaseExecutorRefused,
     jobs_release_on_review::JobsReleaseOnReview,
     jobs_reoffer_waiting::JobsReofferWaiting,
+    jobs_retire_folded_cars::JobsRetireFoldedCars,
     jobs_retract_matching::JobsRetractMatching,
     jobs_return_stranded_review::JobsReturnStrandedReview,
     jobs_run_car_probes::JobsRunCarProbes,
@@ -97,6 +98,7 @@ use boss_dispatcher_handlers::handlers::{
     ops_judge::OpsJudge,
     ops_queue_alarm::OpsQueueAlarm,
     packaging_allocate::PackagingAllocate,
+    packet_budget_cohort::PacketBudgetPoll,
     people_hire::PeopleHire,
     people_terminate::PeopleTerminate,
     policy_check_refusals_alarm::PolicyCheckRefusalsAlarm,
@@ -441,6 +443,9 @@ async fn main() -> Result<()> {
             // or item that ends before any gate ends the car built for
             // it, through `abandoned`.
             handlers.register(JobsEndUnlaunchedCar::new(cfg.jobs_api_url.clone()));
+            // A folded car's end (design 2f75d67d D2, backlog 6e6ab9ac): its
+            // carrier's train arrived, so it retires `landed-twin`.
+            handlers.register(JobsRetireFoldedCars::new(cfg.jobs_api_url.clone()));
             // The week's retros (design 3613f0af, backlog 1dffde5d):
             // one department-retro per department the departments
             // registry holds, read at fire time through
@@ -1080,6 +1085,7 @@ async fn main() -> Result<()> {
                     platform_owner.clone(),
                 ));
             }
+            handlers.register(PacketBudgetPoll::new(cfg.jobs_api_url.clone()));
             // Packaging allocation — splits a produced batch across formats by
             // demand and writes the packaged quantities, so the whole batch
             // always packages (WIP → FG, never dumped).

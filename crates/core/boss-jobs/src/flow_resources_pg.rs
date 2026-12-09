@@ -433,6 +433,7 @@ pub(crate) async fn reserve_flow_vector_in_tx(
         workflow_kind: workflow.kind,
         workflow_version: workflow.version,
         bill,
+        account_pool: None,
         allocations,
         observed: demands,
         claimed_at: Some(now),

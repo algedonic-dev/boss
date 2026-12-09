@@ -266,6 +266,7 @@ pub(crate) fn prepare(
         workflow_kind: workflow.kind.clone(),
         workflow_version: workflow.version,
         bill,
+        account_pool: None,
         allocations,
         observed: demands,
         claimed_at: Some(now),

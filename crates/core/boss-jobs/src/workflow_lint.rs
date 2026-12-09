@@ -124,6 +124,7 @@ fn validate_workflow_against(
     if let Err(why) = crate::packet_translation::declaration::read(spec, registry) {
         errs.push(err(spec, "", why));
     }
+    check_station_return_contract(spec, &mut errs);
     // Phase 0 — metadata default value shapes.
     for step in &spec.steps {
         check_field_types_are_known(spec, step, &mut errs);
@@ -679,6 +680,47 @@ fn err(spec: &WorkflowSpec, step: &str, reason: impl Into<String>) -> WorkflowLi
         workflow: spec.kind.clone(),
         step: step.to_string(),
         reason: reason.into(),
+    }
+}
+
+fn check_station_return_contract(spec: &WorkflowSpec, errs: &mut Vec<WorkflowLintError>) {
+    let contract = match crate::station_returns::ReturnContract::read(spec) {
+        Ok(Some(contract)) => contract,
+        Ok(None) => return,
+        Err(why) => {
+            errs.push(err(spec, "", why));
+            return;
+        }
+    };
+    for step in &spec.steps {
+        let Some(terminal) = &step.terminal else {
+            continue;
+        };
+        let Some(outcome) = contract
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.outcome == terminal.outcome)
+        else {
+            errs.push(err(
+                spec,
+                &step.title,
+                format!(
+                    "metadata.returns does not declare terminal outcome `{}`",
+                    terminal.outcome
+                ),
+            ));
+            continue;
+        };
+        // A required field on a completed step belongs to that step, not
+        // to the packet. Until the packet-output contract is declared
+        // and proven, the publication gate cannot credit any producer.
+        for field in &outcome.required_fields {
+            errs.push(err(
+                spec,
+                &step.title,
+                format!("metadata.returns requires packet field `{field}` without a guaranteed packet output"),
+            ));
+        }
     }
 }
 
@@ -3203,6 +3245,75 @@ mod tests {
         boss_core::job::StepField {
             required: true,
             ..boss_core::job::StepField::new(name, "string")
+        }
+    }
+
+    #[test]
+    fn station_return_contract_allows_legacy_rows_and_declared_outcomes() {
+        let reg = StepRegistry::v1();
+        let mut spec = viable_spec("station-return");
+        let baseline = validate_workflow(&spec, &reg);
+        assert!(baseline.is_empty(), "{baseline:?}");
+        spec.metadata["returns"] = json!({
+            "version": 1, "outcomes": [{"outcome": "done", "required_fields": []}]
+        });
+        assert_eq!(validate_workflow(&spec, &reg), baseline);
+    }
+
+    #[test]
+    fn station_return_contract_names_the_terminal_with_an_undeclared_outcome() {
+        let reg = StepRegistry::v1();
+        let mut spec = viable_spec("station-return");
+        spec.metadata["returns"] = json!({
+            "version": 1, "outcomes": [{"outcome": "refused", "required_fields": []}]
+        });
+        assert!(
+            validate_workflow(&spec, &reg)
+                .iter()
+                .any(|e| e.step == "finish"
+                    && e.reason.contains("done")
+                    && e.reason.contains("returns"))
+        );
+    }
+
+    #[test]
+    fn station_return_contract_does_not_credit_step_metadata_as_packet_output() {
+        let reg = StepRegistry::v1();
+        let mut spec = viable_spec("station-return");
+        spec.steps[1].fields.push(required("result"));
+        spec.metadata["returns"] = json!({
+            "version": 1, "outcomes": [{"outcome": "done", "required_fields": ["result"]}]
+        });
+        assert!(
+            validate_workflow(&spec, &reg)
+                .iter()
+                .any(|e| e.step == "finish"
+                    && e.reason.contains("result")
+                    && e.reason.contains("packet"))
+        );
+    }
+
+    #[test]
+    fn station_return_contract_refuses_malformed_metadata() {
+        let reg = StepRegistry::v1();
+        let mut spec = viable_spec("station-return");
+        for invalid in [
+            Value::Null,
+            json!({"version": 0, "outcomes": [{"outcome": "completed"}]}),
+            json!({"version": 1, "outcomes": []}),
+            json!({"version": 1, "outcomes": [{"outcome": "completed"}, {"outcome": "completed"}]}),
+            json!({"version": 1, "outcomes": [{"outcome": "completed", "required_fields": ["result", "result"]}]}),
+            json!({"version": 1, "outcomes": [{"outcome": "completed", "required_fields": ["scratch.result"]}]}),
+            json!({"version": 1, "outcomes": [{"outcome": "completed", "fields": ["result"]}]}),
+        ] {
+            spec.metadata["returns"] = invalid;
+            assert!(
+                validate_workflow(&spec, &reg)
+                    .iter()
+                    .any(|e| e.step.is_empty() && e.reason.contains("metadata.returns")),
+                "accepted {}",
+                spec.metadata["returns"],
+            );
         }
     }
 

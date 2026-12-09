@@ -19,6 +19,12 @@ from contextlib import contextmanager
 
 MAX_INPUT = 16 * 1024 * 1024
 MAX_OUTPUT = 64 * 1024
+# dev-build retires a builder it could not admit after 300 s, so a
+# builder's wait is judged by this bound, never the caller's minutes when
+# those are longer (43b9e416: at ten minutes no builder was ever a
+# finding). A test holds it below dev-build's own deadline. 120 s is past
+# an ordinary placement and leaves three minutes of the wait to be read.
+WORKER_BOUND_SECONDS = 120
 READ_ERRORS = (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError)
 
 
@@ -252,13 +258,14 @@ def observe(data, node, minutes, sampled_at, completed_at):
             placed.append(identity)
             continue
         age = int((start - transitioned).total_seconds())
+        bound = min(minutes * 60, WORKER_BOUND_SECONDS) if category == "worker" else minutes * 60
         capacity = reason == "Unschedulable" and bool(re.search(r"\bInsufficient (cpu|memory)\b", message))
         wait = {**identity, "unscheduled_since": condition["lastTransitionTime"],
-                "unscheduled_seconds": age, "reason": reason, "message": message,
+                "unscheduled_seconds": age, "bound_seconds": bound, "reason": reason, "message": message,
                 "capacity_cause": capacity,
                 "message_scope": "scheduler aggregate refusal; not a per-node resource diagnosis"}
         waiting.append(wait)
-        if capacity and age > minutes * 60:
+        if capacity and age > bound:
             findings.append(wait)
     result = {"schema": 1, "status": "observed", "node": node, "node_uid": node_uid, "threshold_minutes": minutes,
               "sampled_at": sampled_at, "completed_at": completed_at, "clock_source": "forge-host-wall-clock",

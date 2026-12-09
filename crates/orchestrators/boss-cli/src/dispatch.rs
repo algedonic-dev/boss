@@ -2013,7 +2013,10 @@ where
         let id = car.get("id").and_then(Value::as_str).unwrap_or_default();
         match read_repair(id, fetch, forge).await {
             RepairRead::Owed(r)
-                if matches!(r.origin, RepairOrigin::Review | RepairOrigin::DockRed) =>
+                if matches!(
+                    r.origin,
+                    RepairOrigin::Review | RepairOrigin::DockRed | RepairOrigin::DockConflict
+                ) =>
             {
                 return Ok(Some((car.clone(), RepairRead::Owed(r))));
             }
@@ -2108,8 +2111,9 @@ fn in_flight_refusal_of(item_id: &str, car: &Value) -> String {
     format!(
         "this packet's fix is ALREADY A CAR: {id} ({branch}) is open and is not ready for \
          another build. Await its current gate, review or train; an unfinished car whose \
-         building run has ended, a current CHANGES verdict, or a dock re-gate garaged red is \
-         admitted as a repair (7b13c000, f76b7661).\n  \
+         building run has ended, a current CHANGES verdict, a dock re-gate garaged red, or a \
+         dock replay that conflicts with main is admitted as a repair (7b13c000, f76b7661, \
+         09530543).\n  \
          Dispatching an otherwise finished fix spends an agent run building it again (5cb6530a).\n    \
          boss dispatch {item} --force\n      \
          if the packet asks for MORE than that car carries, say so and build the rest"
@@ -2117,14 +2121,16 @@ fn in_flight_refusal_of(item_id: &str, car: &Value) -> String {
 }
 
 /// Why an existing car needs another build: a review sent it back, it
-/// never reached a gate, its gate returned non-green (7b13c000), or the
-/// dock garaged its re-gate red (f76b7661).
+/// never reached a gate, its gate returned non-green (7b13c000), the
+/// dock garaged its re-gate red (f76b7661), or the dock's replay of it
+/// onto main conflicted (09530543).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RepairOrigin {
     Review,
     Build,
     ReturnedGate,
     DockRed,
+    DockConflict,
 }
 
 impl RepairOrigin {
@@ -2134,6 +2140,7 @@ impl RepairOrigin {
             Self::Build => "build",
             Self::ReturnedGate => "returned-gate",
             Self::DockRed => "dock-red",
+            Self::DockConflict => "dock-conflict",
         }
     }
 }
@@ -2484,7 +2491,7 @@ pub(crate) enum RepairRead {
 /// them ([`changes_review`], then [`repair_at`] at one head). Unfinished
 /// cars need no invented review.
 /// Every review-path "not owed" goes on to the dock's own record
-/// ([`dock_red_or`]). Failed
+/// ([`dock_return_or`]: a garaged red, then a replay conflict). Failed
 /// or incomplete reads are Unread; only the completed judgement can
 /// establish NotOwed (review024e1227).
 async fn read_repair<F, Fut, G>(car_id: &str, fetch: F, forge: G) -> RepairRead
@@ -2580,7 +2587,7 @@ where
     // its dock re-gate garaged.
     let recorded = match changes_review(&car, &run) {
         Ok(recorded) => recorded,
-        Err(why) => return dock_red_or(&car, why),
+        Err(why) => return dock_return_or(&car, why, &forge),
     };
     let reviewed = recorded
         .get("reviewed_sha")
@@ -2614,7 +2621,7 @@ where
                 }
                 Err(why) => RepairRead::Unread(why),
             },
-            Err(why) => dock_red_or(&car, why),
+            Err(why) => dock_return_or(&car, why, &forge),
         };
     }
     // The forge, read twice, for a car whose green names another head or
@@ -2622,7 +2629,7 @@ where
     // the forge, the 8bd1bcf5 sequence) main's reading could not serve.
     let branch = match boss_jobs::car_release::branch_of(&car) {
         Ok(branch) => branch,
-        Err(why) => return dock_red_or(&car, format!("{why:#}")),
+        Err(why) => return dock_return_or(&car, format!("{why:#}"), &forge),
     };
     let head = match continuation_head(branch, &forge) {
         Ok(head) => head,
@@ -2633,7 +2640,7 @@ where
             repair.continuation_head = Some(head);
             RepairRead::Owed(repair)
         }
-        Err(not) => dock_red_or(&car, not),
+        Err(not) => dock_return_or(&car, not, &forge),
     }
 }
 
@@ -2731,6 +2738,93 @@ fn dock_red_or(car: &Value, not: String) -> RepairRead {
         continuation_head: None,
         review: String::new(),
         gate_run: red.gate_run,
+    })
+}
+
+/// The dock's own record, read after the review path found no repair
+/// (`not`): a garaged red ([`dock_red_or`]), else a replay conflict
+/// ([`dock_conflict_or`]).
+fn dock_return_or<G>(car: &Value, not: String, forge: G) -> RepairRead
+where
+    G: Fn(&str) -> Result<String>,
+{
+    match dock_red_or(car, not) {
+        RepairRead::NotOwed(not) => dock_conflict_or(car, not, forge),
+        read => read,
+    }
+}
+
+/// Is a repair owed on the dock's record of a replay that CONFLICTED with
+/// main (backlog 09530543, finish line 2)? Measured 2026-11-20: car
+/// de92ef9b conflicted with main on StationPage.svelte, and this door
+/// answered "ALREADY A CAR ... not ready for another build" until a
+/// re-gate the replay could never produce had garaged it; only `--force`
+/// passed, which also skips the duplicate guard. A conflict cannot be
+/// re-gated away: the dock replays the car onto each main that moves and
+/// is refused each time, so it is owed a build on its own branch now.
+///
+/// The dock's walk writes the conflict onto the car's stamp
+/// (`RegateStamp::with_refused_replay`, the main and head git could not
+/// merge), and it is owed only while BOTH forge refs still stand there
+/// and the car's receipt vouches for that head
+/// (`dock_regate::current_replay_conflict`, the qualifier orient reads):
+/// a branch or main that moved since is the dock's to replay again. Each
+/// ref is read twice ([`continuation_head`]), and a ref that cannot be
+/// read is Unread, never "not owed". A car carrying no conflict costs no
+/// read. The stamp is read as the garaged red is, off the car, without
+/// the audit attribution orient adds: that walk reads twelve events, and
+/// review 2da10700 measured a live conflict leaving that window in about
+/// an hour, so requiring it would refuse exactly the long-standing
+/// conflicts this exists for.
+fn dock_conflict_or<G>(car: &Value, not: String, forge: G) -> RepairRead
+where
+    G: Fn(&str) -> Result<String>,
+{
+    use crate::train::dock_regate::{RegateStamp, current_replay_conflict};
+    let Some(stamp) = RegateStamp::of(car).filter(|s| s.conflict.is_some()) else {
+        return RepairRead::NotOwed(not);
+    };
+    let (Some(id), Some(branch)) = (
+        car.get("id").and_then(Value::as_str),
+        car.pointer("/metadata/branch").and_then(Value::as_str),
+    ) else {
+        return RepairRead::NotOwed(not);
+    };
+    let main = match continuation_head("main", &forge) {
+        Ok(main) => main,
+        Err(why) => return RepairRead::Unread(why),
+    };
+    let head = match continuation_head(branch, &forge) {
+        Ok(head) => head,
+        Err(why) => return RepairRead::Unread(why),
+    };
+    let refs = std::collections::BTreeMap::from([("main", main.as_str()), (branch, head.as_str())]);
+    let Some(conflict) = current_replay_conflict(car, &refs) else {
+        let (was_main, was_head) = stamp.conflict.map(|c| (c.main, c.head)).unwrap_or_default();
+        // Its own line: `not` may end on a command to copy (22524c6e).
+        return RepairRead::NotOwed(format!(
+            "{not}\n  its dock replay of head {} onto main {} conflicted, and that is no longer \
+             current (the forge holds main {} and the branch at {}) — the dock replays it again \
+             on its next pass",
+            &was_head[..was_head.len().min(8)],
+            &was_main[..was_main.len().min(8)],
+            &main[..8],
+            &head[..8]
+        ));
+    };
+    RepairRead::Owed(Repair {
+        origin: RepairOrigin::DockConflict,
+        car: id.to_string(),
+        branch: branch.to_string(),
+        findings: format!(
+            "The dock replayed this car at head {} onto main {}, and git stopped on a conflict: \
+             {}",
+            conflict.head, conflict.main, stamp.refused
+        ),
+        head: conflict.head,
+        continuation_head: Some(head),
+        review: String::new(),
+        gate_run: String::new(),
     })
 }
 
@@ -2840,6 +2934,18 @@ pub(crate) fn in_flight_door(
                     &r.car[..r.car.len().min(8)],
                     r.branch,
                     &r.gate_run[..r.gate_run.len().min(8)],
+                    &r.head[..r.head.len().min(12)]
+                );
+                return Ok((Some(r), Some(said)));
+            }
+            if r.origin == RepairOrigin::DockConflict {
+                let said = format!(
+                    "boss dispatch: car {} ({}) cannot ride: the dock's replay of its head {} \
+                     onto main hit a conflict, and both forge refs still stand there — \
+                     dispatched as that car's REPAIR on its own branch, not a second build \
+                     (09530543)",
+                    &r.car[..r.car.len().min(8)],
+                    r.branch,
                     &r.head[..r.head.len().min(12)]
                 );
                 return Ok((Some(r), Some(said)));
@@ -2983,6 +3089,32 @@ pub(crate) fn repair_section(r: &Repair) -> String {
             r.branch,
             r.head,
             r.gate_run,
+            r.origin.as_str(),
+            r.findings,
+        );
+    }
+    if r.origin == RepairOrigin::DockConflict {
+        let car = car8;
+        return format!(
+            "== REPAIR — this packet's car cannot ride: the dock's replay of it onto main hit a \
+             conflict; repair it on its own branch ==\n\n\
+             car:       {}\n\
+             branch:    {}\n\
+             head:      {}   (the car's head, which git could not replay onto main)\n\
+             origin:    {}\n\n\
+             What the dock recorded:\n\n{}\n\n\
+             This run REPAIRS car {car}; it does not build the fix again (backlog 09530543). \
+             So rule 1's branch-from-origin/main does not apply: {adopt}; and confirm its head \
+             is the head above. If it is not, the branch moved after the replay: build nothing \
+             and report what you found. {receipt}. Then `git -C <your worktree> fetch origin` \
+             and `git -C <your worktree> merge origin/main` (a normal merge commit; trains \
+             squash), resolve the conflict keeping both sides' intent, run targeted checks and \
+             the pre-flight, push, and re-gate with `boss gate --rebase --park-*` (and the \
+             `--hold` the TRUST BOUNDARY section prints when there is one), so the green \
+             refreshes this car in place.\n",
+            r.car,
+            r.branch,
+            r.head,
             r.origin.as_str(),
             r.findings,
         );
@@ -3665,10 +3797,19 @@ async fn dispatch_filing(
                         );
                     }
                 }
-                (Verdict::Unread(why), _) => bail!(
-                    "boss dispatch: the urgent-first door could not judge this dispatch ({why}) \
-                     — refused; nothing claimed, nothing filed (c4153946)"
-                ),
+                (Verdict::Unread(why), _) => {
+                    // A native pull already holds a claim. Its handback
+                    // reports whether the claim was released or retained.
+                    let no_claim_note = if native_claim.is_none() {
+                        "; nothing claimed, nothing filed"
+                    } else {
+                        ""
+                    };
+                    bail!(
+                        "boss dispatch: the urgent-first door could not judge this dispatch ({why}) \
+                         — refused{no_claim_note} (c4153946)"
+                    );
+                }
                 (
                     Verdict::Holding {
                         who,
@@ -4039,8 +4180,8 @@ async fn dispatch_filing(
             // step — a car at `proven` and `landed-review` claimed the
             // review and briefed the proof.
             // Additional packet reads use the caller's scope. A launched
-            // reviewer under a different actor gets only the car's links.
-            let review_evidence = crate::brief::review_evidence_sections(
+            // actor under a different identity gets member links only.
+            let packet_evidence = crate::brief::packet_evidence_sections(
                 Some(&claimed),
                 &settings.profile,
                 run_agent == actor,
@@ -4057,7 +4198,7 @@ async fn dispatch_filing(
                 prior.as_ref(),
                 repair.as_ref(),
             )?;
-            legacy.push_str(&review_evidence);
+            legacy.push_str(&packet_evidence);
             // WHICH CONTRACT (design e72dc7c9): the one the packet's PINNED
             // Workflow version declares. Declaring none is the legacy
             // whole START, exactly as before; a malformed declaration is a
@@ -4082,7 +4223,7 @@ async fn dispatch_filing(
                         repair.as_ref(),
                         Some(&crate::start_inputs::listed(&eval)),
                     )?;
-                    head.push_str(&review_evidence);
+                    head.push_str(&packet_evidence);
                     bounded = Some(BoundedInputs {
                         snapshot: String::from_utf8(raw).with_context(|| {
                             format!("the packet snapshot is not UTF-8 — {}", needs_releasing())
@@ -4749,10 +4890,10 @@ where
 /// source claim, the delivery rule, the reclaim) then loses the first
 /// run while that run still holds its slot.
 ///
-/// The way through is ending the run, never a flag past it: a run that
-/// is working finishes, and one that is dead is ended on the record,
-/// which frees its slot and lets the next dispatch in. A red gate already
-/// ends its run `refused`, so the fresh run a red restarts as passes.
+/// A run waiting on its gate retains the source step after building has
+/// finished. A red gate ends its run `refused`, so the fresh run a red
+/// restarts as passes. An open building run must finish or be ended on
+/// the record before the same step can be dispatched again.
 pub(crate) fn open_run_refusal(packet: &str, slug: &str, run: &Value) -> Option<String> {
     let status = run.get("status").and_then(Value::as_str).unwrap_or("?");
     if matches!(status, "closed" | "cancelled") {
@@ -4765,6 +4906,15 @@ pub(crate) fn open_run_refusal(packet: &str, slug: &str, run: &Value) -> Option<
              rather than assume it is terminal (883936f1). Nothing was claimed and nothing \
              was filed. Establish that this edge is stale before clearing it:\n  \
              boss step release {packet} --step {slug} --why 'its run {run_id} is independently confirmed stale'"
+        ));
+    }
+    if awaiting_verdict(run) {
+        return Some(format!(
+            "`{slug}` on {} already carries run {run_id}, which is waiting on its gate verdict \
+             after its `{BUILDING_SLUG}` step finished. A second run on this source step is refused. \
+             Nothing was claimed and nothing was filed. Take other eligible work while the gate \
+             records its verdict.",
+            &packet[..8.min(packet.len())]
         ));
     }
     let building = crate::envelope::steps(run)
@@ -6495,19 +6645,25 @@ pub(crate) const BUILDING_SLUG: &str = boss_jobs::car_release::BUILDING_SLUG;
 pub(crate) fn run_outcome(run: &Value) -> Option<&'static str> {
     if let Some(terminal) = run_terminal(run) {
         return match terminal {
-            "landed" | "unreported" => Some("success"),
+            "landed" | "unreported" | EVIDENCE_TERMINAL => Some("success"),
             "refused" => Some("cancelled"),
             "died" => Some("failed"),
             _ => None,
         };
     }
+    // `evidence-only` is the building result that routes to
+    // EVIDENCE_TERMINAL (backlog 7fece209, gate 4e3b36a1): read in the
+    // window before that terminal completes, it is the same success the
+    // terminal arm above records, as an analyst's `delivered` is.
     match building_result(run)? {
-        "gated" | "delivered" => Some("success"),
+        "gated" | "delivered" | EVIDENCE_RESULT => Some("success"),
         "refused" => Some("cancelled"),
         "died" => Some("failed"),
         _ => None,
     }
 }
+
+pub(crate) use boss_jobs::agent_runs::evidence_only::{EVIDENCE_RESULT, EVIDENCE_TERMINAL};
 
 /// The terminal a run reached: the slug of its completed `outcome`
 /// step, or `None` while it has reached none (design da8b2b9d). Read
@@ -10606,6 +10762,50 @@ mod tests {
         }
     }
 
+    /// THE READER BEFORE THE WRITER (backlog dd49f300, design a0951d90).
+    /// The design gives an evidence-only run its own `evidence-recorded`
+    /// terminal in an agent-run version published after compatible
+    /// readers land, so `landed` keeps meaning a car or a gate exists
+    /// (run c09aa899 closed `landed` on a report saying no car, no gate).
+    /// The packet render reads that terminal already (car abca29cd);
+    /// this match did not, so the first run to reach it would read as
+    /// "no terminal reached" and post no `agent_runs` row — its spend
+    /// missing from the table the claim door reads. An evidence run did
+    /// its work and recorded it: `success`, as an analyst's `delivered`.
+    #[test]
+    fn an_evidence_recorded_terminal_is_an_outcome_before_its_version_publishes() {
+        let packet = json!({
+            "id": "c09aa899-0000-4000-8000-000000000001",
+            "kind": RUN_KIND,
+            "steps": [
+                { "spec_slug": BUILDING_SLUG, "kind": "task", "status": "completed",
+                  "metadata": {} },
+                { "spec_slug": "landed", "kind": "outcome", "status": "skipped",
+                  "metadata": { "outcome_kind": "completed" } },
+                { "spec_slug": EVIDENCE_TERMINAL, "kind": "outcome", "status": "completed",
+                  "metadata": { "outcome_kind": "completed" } },
+            ],
+        });
+        assert_eq!(EVIDENCE_TERMINAL, "evidence-recorded");
+        assert_eq!(run_terminal(&packet), Some(EVIDENCE_TERMINAL));
+        assert_eq!(run_outcome(&packet), Some("success"));
+
+        // Before the terminal completes, the staged `evidence-only`
+        // building result alone reads the same success (backlog 7fece209:
+        // gate 4e3b36a1 went red when the protocol admitted it first).
+        let reported = json!({
+            "id": "c09aa899-0000-4000-8000-000000000001",
+            "kind": RUN_KIND,
+            "steps": [
+                { "spec_slug": BUILDING_SLUG, "kind": "task", "status": "completed",
+                  "metadata": { "result": "evidence-only" } },
+            ],
+        });
+        assert_eq!(EVIDENCE_RESULT, "evidence-only");
+        assert_eq!(run_terminal(&reported), None);
+        assert_eq!(run_outcome(&reported), Some("success"));
+    }
+
     /// A RUN ENDED AT DISPATCH READS ITS TERMINAL (backlog c1d9eacf,
     /// design da8b2b9d). `end_run_refused` completes the `refused`
     /// terminal of a run no executor ever held, and that aborted outcome
@@ -12253,6 +12453,37 @@ pub(crate) mod wire_tests {
         let step = packet.lock().unwrap()["steps"][1].clone();
         assert_eq!(step["status"], "active", "left as found: {step:#}");
         assert_eq!(step["metadata"]["agent_run"], OPEN_RUN, "{step:#}");
+    }
+
+    #[tokio::test]
+    async fn a_handed_run_refuses_redispatch_without_blocking_other_work() {
+        let (base, log, packet, filed) = half_open_stub(row_with_block(), |m, p, _| {
+            (m == "GET" && p == format!("/api/jobs/{OPEN_RUN}")).then(|| {
+                let mut handed = edge_run(OPEN_RUN, "open", "completed");
+                handed["steps"][0]["metadata"] = json!({"result": "handed"});
+                handed["steps"].as_array_mut().unwrap().push(json!({
+                    "spec_slug": "verdict", "status": "ready", "metadata": {}
+                }));
+                ("200 OK", handed.to_string())
+            })
+        })
+        .await;
+        carrying(&packet, OPEN_RUN, "active");
+
+        let err = dispatch_rendered(&base)
+            .await
+            .expect_err("same step refused");
+        let text = format!("{err:#}");
+        assert!(text.contains(OPEN_RUN), "{text}");
+        assert!(text.contains("waiting on its gate verdict"), "{text}");
+        assert!(text.contains("other eligible work"), "{text}");
+        assert!(!text.contains("boss step complete"), "{text}");
+        assert!(!asked(&log, "POST", "/claim"), "nothing claimed");
+        assert!(filed.lock().unwrap().is_none(), "no run filed");
+        assert_eq!(
+            packet.lock().unwrap()["steps"][1]["metadata"]["agent_run"],
+            OPEN_RUN
+        );
     }
 
     /// A STEP WHOSE RUN HAS ENDED IS DISPATCHED AS BEFORE. A red gate ends
@@ -14561,6 +14792,34 @@ pub(crate) mod wire_tests {
             "ready",
             "the unfiled native hold is released"
         );
+    }
+
+    #[tokio::test]
+    async fn an_unread_urgent_queue_reports_the_actual_claim_handback() {
+        let (base, log, packet, run) = half_open_stub(row_with_block(), |method, path, _| {
+            (method == "GET" && path == "/api/jobs/assignments")
+                .then(|| ("503 Service Unavailable", "urgent queue unavailable".into()))
+        })
+        .await;
+
+        let named = dispatch_to(&base)
+            .await
+            .expect_err("the urgent read failed");
+        let named = format!("{named:#}");
+        assert!(named.contains("urgent queue unavailable"), "{named}");
+        assert!(named.contains("nothing claimed, nothing filed"), "{named}");
+        assert!(wrote(&log).is_empty());
+
+        let pulled = native_claimed_pull(&packet);
+        let native = dispatch_native_pull(&base, &pulled)
+            .await
+            .expect_err("the same urgent read failed after the native claim");
+        let native = format!("{native:#}");
+        assert_eq!(packet.lock().unwrap()["steps"][1]["status"], "ready");
+        assert!(run.lock().unwrap().is_none());
+        assert!(native.contains("urgent queue unavailable"), "{native}");
+        assert!(native.contains("the claim is handed back"), "{native}");
+        assert!(!native.contains("nothing claimed"), "{native}");
     }
 
     #[tokio::test]
@@ -18596,6 +18855,118 @@ pub(crate) mod wire_tests {
         assert!(why.contains("dddddddd"), "{why}");
     }
 
+    /// BACKLOG 09530543, finish line (2). Car de92ef9b conflicted with main
+    /// on StationPage.svelte, and the repair door answered "ALREADY A CAR
+    /// ... not ready for another build" until a re-gate the replay could
+    /// never produce garaged it. Both halves are driven here: the stamp is
+    /// the one the dock's walk writes on a conflicting replay
+    /// (`RegateStamp::with_refused_replay` over git's `ReplayConflict`),
+    /// and the in-flight door admits the car's repair UNFORCED while both
+    /// forge refs still stand at the heads git witnessed. A branch or main
+    /// that moved since is the dock's to replay again, and a forge that
+    /// cannot be read judged nothing.
+    #[tokio::test]
+    async fn a_parked_car_whose_dock_replay_conflicts_is_a_repair_without_force() {
+        use crate::train::dock_regate::{BASE_REGATE, RegateStamp};
+        const BRANCH: &str = "fix/replay-conflict";
+        let (main, head) = ("a".repeat(40), "b".repeat(40));
+        let refused = anyhow::Error::new(crate::freshness::ReplayConflict::new(
+            main.clone(),
+            head.clone(),
+            "boss gate --rebase: REFUSED — replay hit a conflict in: StationPage.svelte".into(),
+        ));
+        let stamp = RegateStamp::for_main(&main, &["StationPage.svelte".to_string()])
+            .with_refused_replay(&refused)
+            .to_value(chrono::Utc::now());
+        let car = json!({"id": HELD_CAR, "kind": "ship-a-change", "status": "open",
+        "metadata": {"backlog_item": PACKET, "branch": BRANCH, BASE_REGATE: stamp},
+        "steps": [
+            {"spec_slug": "gate", "status": "completed", "metadata": {
+                "receipt": json!({"verdict": "green", "head": head}).to_string()}},
+            {"spec_slug": "review", "status": "ready", "metadata": {}}
+        ]});
+        let read = |forge_main: Option<String>, forge_head: String, force: bool| {
+            let car = car.clone();
+            async move {
+                let fetched = car.clone();
+                let read = read_repair(
+                    HELD_CAR,
+                    move |path| {
+                        let car = fetched.clone();
+                        async move {
+                            assert_eq!(path, format!("/api/jobs/{HELD_CAR}"));
+                            Ok(Some(car))
+                        }
+                    },
+                    move |reference: &str| match reference {
+                        "refs/heads/main" => forge_main.clone().ok_or_else(|| {
+                            anyhow::anyhow!("git ls-remote origin refs/heads/main: down")
+                        }),
+                        "refs/heads/fix/replay-conflict" => Ok(forge_head.clone()),
+                        other => bail!("unexpected ref {other}"),
+                    },
+                )
+                .await;
+                in_flight_door(PACKET, Some((car, read)), force)
+            }
+        };
+
+        // Both refs where git witnessed the conflict: a repair, unforced.
+        let (repair, said) = read(Some(main.clone()), head.clone(), false)
+            .await
+            .expect("a current dock replay conflict is a repair target without --force");
+        let repair = repair.expect("the builder must receive the car's branch");
+        assert_eq!(repair.origin, RepairOrigin::DockConflict);
+        assert_eq!(repair.car, HELD_CAR);
+        assert_eq!(repair.branch, BRANCH);
+        assert_eq!(repair.head, head, "the head git could not replay");
+        for want in ["aaaaaaaa", "bbbbbbbb", "StationPage.svelte"] {
+            assert!(
+                repair.findings.contains(want),
+                "{want}: {}",
+                repair.findings
+            );
+        }
+        assert_eq!(
+            repair.record(),
+            json!({"car": HELD_CAR, "branch": BRANCH, "head": head, "origin": "dock-conflict"})
+        );
+        let said = said.expect("the door says what it admitted");
+        assert!(
+            said.contains("ff1b7a35") && said.contains("conflict"),
+            "{said}"
+        );
+        let section = repair_section(&repair);
+        for want in ["merge origin/main", "--park-", BRANCH, "bbbbbbbb"] {
+            assert!(section.contains(want), "{want}: {section}");
+        }
+        assert!(!section.contains("went red"), "{section}");
+
+        // The branch moved since the replay: the dock replays it again on
+        // its next pass, so nothing is owed yet.
+        let why = read(Some(main.clone()), "c".repeat(40), false)
+            .await
+            .expect_err("a conflict at a head the branch has left is refused");
+        assert!(why.contains("not a repair"), "{why}");
+        assert!(why.contains("no longer current"), "{why}");
+
+        // Main moved since the replay: the same.
+        let why = read(Some("d".repeat(40)), head.clone(), false)
+            .await
+            .expect_err("a conflict against a main the forge has left is refused");
+        assert!(why.contains("no longer current"), "{why}");
+
+        // The forge could not be read: nothing was judged, so unforced it
+        // refuses and forced it is SAID, never a repair.
+        let why = read(None, head.clone(), false)
+            .await
+            .expect_err("an unread forge is not a repair");
+        assert!(why.contains("refs/heads/main"), "{why}");
+        let (repair, said) = read(None, head.clone(), true).await.expect("forced");
+        assert_eq!(repair, None);
+        assert!(said.is_some_and(|s| s.contains("NOT judged")));
+    }
+
     #[tokio::test]
     async fn an_unfinished_car_waits_for_its_current_build_run_to_end() {
         for lost in [false, true] {
@@ -20912,6 +21283,47 @@ pub(crate) mod wire_tests {
             assert!(legacy.contains("== THE PACKET — verbatim from the system of record"));
         }
 
+        /// THE HEADROOM A RULE'S AUTHOR READS BEFORE THE GATE (backlog
+        /// f99ef3bb). On 2026-11-16 a 571-byte builder rule took the START
+        /// above to 131,184 bytes, over its 131,072-byte bound, and its
+        /// author learned it from three red tests at gate 2c48eda4's test
+        /// step, after a full build: the pre-flight rendered no START. It
+        /// runs the src/ tests that READ a changed file by literal (gate.sh
+        /// `reader_tests`, 136d6b5b), and the renderer reads the profile
+        /// documents through a const, which ties no test to them. This
+        /// test reads builder-rules.md by name, so `--lint` runs it when
+        /// that file changes; over the bound, the admission's own refusal
+        /// names the START's bytes, its signed headroom and what fills it
+        /// by heading (`start_inputs::bound_refusal`). The boss-testing pin
+        /// a_rules_change_runs_the_bounded_start_check_in_the_preflight
+        /// holds it in the gate's reader map. It fails only on the existing
+        /// bound: no new threshold (design cc50af09).
+        #[tokio::test]
+        async fn a_builder_rules_change_reads_its_bounded_start_headroom_before_the_gate() {
+            let rules = std::fs::read(
+                boss_testing::repo_root().join("infra/platform/documents/builder-rules.md"),
+            )
+            .expect("the builder profile's rules document is authored")
+            .len();
+            let packet = classified(native_packet(), &history_names());
+            let (base, _, _) = bounded_stub(packet, declaring_row()).await;
+            let content = crate::attach::tests::store().await;
+            let start = match dispatch_bounded(&base, &content).await {
+                Ok(d) => d.prompt,
+                Err(e) => panic!(
+                    "the native-shaped builder START no longer fits its bound, so a live \
+                     dispatch of a packet this shape is REFUSED. builder-rules.md is {rules} \
+                     bytes of source. Growth here is a missing structure, not a trim and not \
+                     a higher bound (backlog f99ef3bb, design cc50af09). The refusal:\n{e:#}"
+                ),
+            };
+            assert!(
+                start.contains("== THE RULES — profile `builder`"),
+                "the START this measures carries the builder rules"
+            );
+            assert!(start.len() <= ei::START_BYTES, "{} bytes", start.len());
+        }
+
         /// UNCLASSIFIED IS REQUIRED, AND REQUIRED IS NEVER CLIPPED: the
         /// same packet with nothing classified is refused before anything
         /// is filed, naming the observation and its exact size.
@@ -20923,6 +21335,13 @@ pub(crate) mod wire_tests {
             assert!(err.contains("refusing rather than clipping"), "{err}");
             assert!(
                 err.contains("/metadata/observation_20261011 — 836752 bytes"),
+                "{err}"
+            );
+            // ...and its signed headroom and what fills it by heading, so a
+            // START pushed over by its rules says so too (f99ef3bb).
+            assert!(err.contains("headroom -"), "{err}");
+            assert!(
+                err.contains(" bytes  == THE RULES — profile `builder`"),
                 "{err}"
             );
             // The claim is answered by the caller now (883936f1): handed

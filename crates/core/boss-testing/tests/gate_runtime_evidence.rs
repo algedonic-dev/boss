@@ -728,9 +728,12 @@ fn final_observations_survive_every_receipt_verdict() {
     let dir = scratch_dir("runtime-verdicts");
     let journal = dir.join("samples.jsonl");
     let helper = repo_root().join("infra/gate-runner/runtime-evidence.py");
+    // A runner-finish sample reads the gate's Postgres when the process
+    // names one (4d3550a8); this test asks no server.
     let out = Command::new("python3")
         .arg(&helper)
         .args(["sample", journal.to_str().unwrap(), "runner-finish"])
+        .env_remove("BOSS_TEST_POSTGRES_ADMIN_URL")
         .output()
         .unwrap();
     assert!(out.status.success());

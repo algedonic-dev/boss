@@ -107,7 +107,6 @@
   --floor-age-2: #93C5FD;
   --floor-age-3: #FDBA74;
   --floor-age-4: #C2410C;
-  --floor-age-unread: #94A3B8;
 
   /* --- States are solid PLATES that always carry their word, so none is
      ever read by colour alone. Each plate names the ink its word is set
@@ -2786,6 +2785,15 @@ button.manual-tree-node {
   margin: 8px 0; padding: 10px 12px;
   border: 1px solid var(--border); border-radius: var(--radius); background: var(--card);
 }
+/* The exact-source full main gate sign-off.js draws above what a publish
+   approval's passkey signs (backlog 44db84f6, design 9370a31d). A known
+   red is bordered in the error colour so it cannot read as routine. */
+.step-source-gate {
+  margin: 8px 0; padding: 10px 12px;
+  border: 1px solid var(--border); border-radius: var(--radius); background: var(--card);
+}
+.step-source-gate[data-state='failed'] { border-color: var(--err); background: var(--err-wash); }
+.step-source-gate p, .step-source-gate ul { margin: 4px 0; }
 .step-signed-keys-head { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-dim); }
 .step-signed-keys-note { margin: 4px 0 8px; font-size: 12px; color: var(--text-dim); }
 .step-signed-keys dl { margin: 0; }

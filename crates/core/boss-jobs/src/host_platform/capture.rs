@@ -1,9 +1,15 @@
 //! Read provenance and node identity checks for the managed inventory adapter.
 
+use std::collections::BTreeMap;
+
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{ClockWindow, Unavailable, qualify_node_inventory, token};
+use super::pod_inventory::qualify_pod_inventory;
+use super::{
+    Classification, ClockWindow, ListCut, PodFact, SchedulerProfile, Unavailable,
+    qualify_node_inventory, token,
+};
 use crate::resource_occupancy::MAX_BYTES;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,7 +53,56 @@ pub struct CaptureTarget<'a> {
     pub window: ClockWindow,
 }
 
-/// Check that two trusted NodeList reads bracket a PodList read for this node.
+/// Evidence authenticated by the caller independently of the PodList payload.
+pub struct PodInventoryEvidence<'a> {
+    pub capture_id: Uuid,
+    pub read_id: Uuid,
+    pub profile: &'a SchedulerProfile,
+    /// Each Pod UID must have evidence of its bound Node UID for this read.
+    pub node_uids: &'a BTreeMap<Uuid, Uuid>,
+    pub classifications: &'a BTreeMap<Uuid, Classification>,
+}
+
+/// Qualify the PodList inside a trusted, same-incarnation NodeList bracket.
+/// A node name on a Pod and the bracket alone cannot establish its Node UID.
+/// The caller authenticates the receipts, per-pod Node UIDs, profile, and any
+/// classifications. This returns the PodList cut and facts for that read.
+pub fn qualify_captured_pod_inventory(
+    target: &CaptureTarget<'_>,
+    before: &InventoryRead<'_>,
+    pods: &InventoryRead<'_>,
+    after: &InventoryRead<'_>,
+    evidence: &PodInventoryEvidence<'_>,
+) -> Result<(ListCut, Vec<PodFact>), Unavailable> {
+    validate_capture_window(target, before, pods, after)?;
+    if evidence.capture_id != pods.capture_id || evidence.read_id != pods.read_id {
+        return Err(Unavailable::Identity);
+    }
+    let (cut, facts) = qualify_pod_inventory(
+        pods.bytes,
+        target.node,
+        target.node_uid,
+        pods.clock.latest,
+        evidence.profile,
+        evidence.classifications,
+    )?;
+    if evidence.node_uids.len() > facts.len() {
+        return Err(Unavailable::Identity);
+    }
+    for fact in &facts {
+        let node_uid = evidence
+            .node_uids
+            .get(&fact.uid)
+            .ok_or(Unavailable::Incomplete)?;
+        if *node_uid != target.node_uid {
+            return Err(Unavailable::Identity);
+        }
+    }
+    Ok((cut, facts))
+}
+
+/// Check that two trusted NodeList reads bracket a PodList read for this node
+/// and agree on its allocatable CPU and memory.
 ///
 /// The caller authenticates the receipts and supplies the expected capture,
 /// source and timing independently of the responses. This function checks the
@@ -103,8 +158,22 @@ pub fn validate_capture_window(
             return Err(Unavailable::Identity);
         }
     }
-    for read in [before, after] {
-        qualify_node_inventory(read.bytes, target.node, target.node_uid, read.clock.latest)?;
+    let (_, before_allocatable) = qualify_node_inventory(
+        before.bytes,
+        target.node,
+        target.node_uid,
+        before.clock.latest,
+    )?;
+    let (_, after_allocatable) = qualify_node_inventory(
+        after.bytes,
+        target.node,
+        target.node_uid,
+        after.clock.latest,
+    )?;
+    // A stable Node UID does not give a capacity value for a bracket whose
+    // endpoints disagree. Resource versions are opaque, even when they match.
+    if before_allocatable != after_allocatable {
+        return Err(Unavailable::Incomplete);
     }
     Ok(())
 }
@@ -124,13 +193,17 @@ mod tests {
     }
 
     fn node(uid: u128, revision: &str) -> Vec<u8> {
+        node_with_allocatable(uid, revision, "3", "4Gi")
+    }
+
+    fn node_with_allocatable(uid: u128, revision: &str, cpu: &str, memory: &str) -> Vec<u8> {
         serde_json::to_vec(&json!({
             "apiVersion": "v1",
             "kind": "NodeList",
             "metadata": {"resourceVersion": revision},
             "items": [{
                 "metadata": {"name": "w-1", "uid": Uuid::from_u128(uid)},
-                "status": {"allocatable": {"cpu": "3", "memory": "4Gi"}}
+                "status": {"allocatable": {"cpu": cpu, "memory": memory}}
             }]
         }))
         .unwrap()
@@ -190,6 +263,106 @@ mod tests {
         validate_capture_window(target, &before, &pods, &after)
     }
 
+    fn qualify(
+        target: &CaptureTarget<'_>,
+        [before, pods, after]: [InventoryRead<'_>; 3],
+        capture_id: Uuid,
+        read_id: Uuid,
+        node_uids: &BTreeMap<Uuid, Uuid>,
+    ) -> Result<(ListCut, Vec<PodFact>), Unavailable> {
+        let profile = SchedulerProfile::for_server(
+            "v1.36.2",
+            "24e2b02af5543d7910c2bb074c7264df5a8f0467",
+            "1.36",
+        )
+        .unwrap();
+        qualify_captured_pod_inventory(
+            target,
+            &before,
+            &pods,
+            &after,
+            &PodInventoryEvidence {
+                capture_id,
+                read_id,
+                profile: &profile,
+                node_uids,
+                classifications: &BTreeMap::new(),
+            },
+        )
+    }
+
+    #[test]
+    fn captured_pod_inventory_requires_exact_node_uid_evidence() {
+        let before = node(11, "rv-before");
+        let after = node(11, "rv-after");
+        let (target, reads) = fixture(&before, &after);
+        let uid = Uuid::from_u128(21);
+        let evidence = BTreeMap::from([(uid, target.node_uid)]);
+        let read_id = reads[1].read_id;
+        let (cut, pods) = qualify(&target, reads, target.id, read_id, &evidence).unwrap();
+        assert_eq!(cut.resource_version.as_deref(), Some("47"));
+        assert_eq!(cut.read_at, reads[1].clock.latest);
+        assert_eq!(pods.len(), 1);
+        assert_eq!(pods[0].uid, uid);
+        assert_eq!(pods[0].node_uid, target.node_uid);
+        assert!(pods[0].classification.is_none());
+
+        for (wrong, error) in [
+            (BTreeMap::new(), Unavailable::Incomplete),
+            (
+                BTreeMap::from([(uid, Uuid::from_u128(12))]),
+                Unavailable::Identity,
+            ),
+            (
+                BTreeMap::from([(Uuid::from_u128(22), target.node_uid)]),
+                Unavailable::Incomplete,
+            ),
+            (
+                BTreeMap::from([
+                    (uid, target.node_uid),
+                    (Uuid::from_u128(22), target.node_uid),
+                ]),
+                Unavailable::Identity,
+            ),
+        ] {
+            assert_eq!(
+                qualify(&target, reads, target.id, read_id, &wrong).unwrap_err(),
+                error,
+            );
+        }
+        for (capture, read) in [(target.id, reads[0].read_id), (Uuid::from_u128(9), read_id)] {
+            assert_eq!(
+                qualify(&target, reads, capture, read, &evidence).unwrap_err(),
+                Unavailable::Identity,
+            );
+        }
+    }
+
+    #[test]
+    fn captured_pod_inventory_rejects_partial_payload_and_replaced_node() {
+        let before = node(11, "rv-before");
+        let after = node(11, "rv-after");
+        let (target, mut reads) = fixture(&before, &after);
+        let evidence = BTreeMap::from([(Uuid::from_u128(21), target.node_uid)]);
+        let mut partial: serde_json::Value = serde_json::from_slice(reads[1].bytes).unwrap();
+        partial["metadata"]["continue"] = json!("next");
+        let partial = serde_json::to_vec(&partial).unwrap();
+        reads[1].bytes = &partial;
+        reads[1].response_sha256 = Sha256::digest(&partial).into();
+        assert_eq!(validate(&target, reads), Ok(()));
+        assert_eq!(
+            qualify(&target, reads, target.id, reads[1].read_id, &evidence).unwrap_err(),
+            Unavailable::Incomplete,
+        );
+
+        let replacement = node(12, "rv-replacement");
+        let (target, reads) = fixture(&before, &replacement);
+        assert_eq!(
+            qualify(&target, reads, target.id, reads[1].read_id, &evidence).unwrap_err(),
+            Unavailable::Identity,
+        );
+    }
+
     #[test]
     fn brackets_a_pod_list_with_distinct_same_incarnation_node_reads() {
         let before = node(11, "rv-before");
@@ -200,6 +373,24 @@ mod tests {
         let replacement = node(12, "rv-replacement");
         let (target, reads) = fixture(&before, &replacement);
         assert_eq!(validate(&target, reads), Err(Unavailable::Identity));
+    }
+
+    #[test]
+    fn refuses_allocatable_changes_within_the_same_node_incarnation() {
+        let before = node(11, "rv-before");
+        let equivalent = node_with_allocatable(11, "rv-equivalent", "3000m", "4096Mi");
+        let (target, reads) = fixture(&before, &equivalent);
+        assert_eq!(validate(&target, reads), Ok(()));
+
+        for (cpu, memory) in [("2", "4Gi"), ("3", "3Gi")] {
+            let after = node_with_allocatable(11, "rv-after", cpu, memory);
+            let (target, reads) = fixture(&before, &after);
+            let evidence = BTreeMap::from([(Uuid::from_u128(21), target.node_uid)]);
+            assert_eq!(
+                qualify(&target, reads, target.id, reads[1].read_id, &evidence).unwrap_err(),
+                Unavailable::Incomplete,
+            );
+        }
     }
 
     #[test]

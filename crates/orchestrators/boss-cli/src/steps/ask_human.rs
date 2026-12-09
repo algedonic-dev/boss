@@ -35,11 +35,16 @@
 //! `boss step nominate`. A step that already carries a different ask
 //! keeps it: the door does not overwrite protocol data.
 //!
-//! WHAT THIS CAR DOES NOT DO (the item's later cars). The server does
-//! not yet refuse an AGENT completing a step a person was asked for —
-//! today only `human_only` does that, and it brings passkey presence,
-//! which a runtime ask cannot introduce. And a design carrying founder
-//! questions is not yet routed through this door by itself.
+//! THE SERVER KEEPS THE ANSWER THE PERSON'S (the item's second car).
+//! While the ask stands — the step carries it, its nomination names the
+//! person, and the person holds it — the jobs API refuses a non-person
+//! completing or skipping it, moving it out of their queue, or writing
+//! their record on it (`boss_jobs::human_only::asked_person`). It is the
+//! roster half of the human-only rule: the passkey stays the protocol's,
+//! because a runtime ask cannot raise a step to presence.
+//!
+//! NOT YET: a design carrying founder questions is not routed through
+//! this door by itself.
 
 use std::path::PathBuf;
 
@@ -50,11 +55,11 @@ use super::{WAITING_STATUS, Wire, open_step, short, standing, status_of, step_af
 
 /// The key My Day reads the ask from — protocol data on a row, and the
 /// same key this door writes onto a running step.
-pub(crate) const PRESENTATION_KEY: &str = "human_presentation";
+pub(crate) const PRESENTATION_KEY: &str = boss_jobs::human_only::PRESENTATION_KEY;
 
 /// The record `boss step nominate` writes beside the assignee: who was
-/// asked for, why, by whom, when.
-pub(crate) const NOMINATION_KEY: &str = "nomination_requested";
+/// asked for, why, by whom, when — the key the server's guard reads.
+pub(crate) const NOMINATION_KEY: &str = boss_jobs::human_only::NOMINATION_KEY;
 
 /// One ask field's bound. The ask rides on a step every reader of the
 /// packet loads, so it is bounded before the write rather than after

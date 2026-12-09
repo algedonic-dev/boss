@@ -252,6 +252,13 @@ export type BoardingPredicate = Readonly<{
    *  trains, the dock). Null on an older server, with `next_board` null
    *  beside it; the page then states the rule and never a hold. */
   held_because: string | null;
+  /** A board is running now: its firing has no outcome yet and its train
+   *  is not on the track (backlog 5b392fd4). `held_because` then reads
+   *  "boarding in progress since HH:MMZ (…)" — a board at work, not a
+   *  hold, so it is drawn without the `held:` word. The server omits the
+   *  key when false, and an older server never sends it: both are false,
+   *  because nothing here says a board is running. */
+  board_in_progress: boolean;
   /** Minutes left of the DEPTH rule's cooldown — measured on that rule's
    *  own last firing, never on `last_board_at`. The server names the
    *  rule beside it (`cooldown_rule`, not parsed here: nothing renders
@@ -754,6 +761,7 @@ function parseBoarding(raw: unknown): BoardingPredicate {
     // is not there, and never a "boards on the next tick" the server did
     // not say.
     held_because: typeof o.held_because === 'string' ? o.held_because : null,
+    board_in_progress: o.board_in_progress === true,
     cooldown_remaining_minutes:
       typeof o.cooldown_remaining_minutes === 'number' ? o.cooldown_remaining_minutes : null,
     last_board_at: typeof o.last_board_at === 'string' ? o.last_board_at : null,
@@ -1225,8 +1233,13 @@ export function boardHold(b: BoardingPredicate): BoardHoldView | null {
         ? NOT_IN_SCOPE
         : clockText(b.last_board_at);
   if (b.held_because !== null) {
+    // A board in progress is the dock working, not held: the server's
+    // sentence stands alone (5b392fd4).
     return {
-      primary: { tone: unread ? 'muted' : null, text: `held: ${b.held_because}` },
+      primary: {
+        tone: unread ? 'muted' : null,
+        text: b.board_in_progress ? b.held_because : `held: ${b.held_because}`,
+      },
       next: b.next_board,
       lastBoard,
     };

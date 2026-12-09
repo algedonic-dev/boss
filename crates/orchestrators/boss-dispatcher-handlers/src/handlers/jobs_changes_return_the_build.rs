@@ -302,10 +302,15 @@ pub(crate) async fn read_job(
             HandlerError::Downstream(said)
         });
     }
-    resp.json()
+    let body = resp
+        .json()
         .await
+        .map_err(|e| HandlerError::Downstream(format!("GET {url} is not JSON: {e}")))?;
+    // A 200 that is not a job is a bad answer, never "the job" (backlog
+    // 602640e1); only the 404 above means absent.
+    super::common::row_or_refuse(body, &format!("GET {url}"))
         .map(Some)
-        .map_err(|e| HandlerError::Downstream(format!("GET {url} is not JSON: {e}")))
+        .map_err(HandlerError::Downstream)
 }
 
 /// What a return did with the item's build.

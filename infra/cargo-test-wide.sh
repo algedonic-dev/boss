@@ -84,17 +84,98 @@ set -uo pipefail
 
 usage() {
     echo "usage: $0 build|run <state-dir> cargo test <args…>" >&2
+    echo "       $0 exec <listing> <package> lib|bin:<name>|test:<name> [<libtest arg>…]" >&2
     exit 2
 }
 [ $# -ge 4 ] || usage
 mode=$1 state=$2
 shift 2
-case "$mode" in build|run) ;; *) usage ;; esac
+case "$mode" in build|run|exec) ;; *) usage ;; esac
 for a in "$@"; do
     # A `--` hands what follows to libtest; `--no-run` would land there.
     [ "$a" != -- ] || { echo "$0: harness arguments (after --) are not supported" >&2; exit 2; }
 done
 listing="$state/listing.json"
+
+# A package's name and version, read off cargo's package id in both of
+# its spellings (`name ver (source)` before cargo 1.77, `source#name@ver`
+# or `source#ver` after). A jq definition, prefixed to each program
+# that reads a listing.
+PKG_OF_ID='def pkg_of_id:
+    if test("^[^ ]+ [^ ]+ \\(") then split(" ") | [.[0], .[1]]
+    else split("#") as $p
+      | if ($p[1] | contains("@")) then ($p[1] | split("@"))
+        else [($p[0] | split("/") | last), $p[1]] end
+    end;'
+
+# Start one test binary exactly as `cargo test` would: in its package
+# root, with the variables cargo exports to a test it runs — what a test
+# reads of them at run time is pinned to this list by
+# the_wide_runner_sets_what_tests_read_of_cargo.rs. ONE copy, for `run`
+# and `exec` both (CLAUDE.md §9a). It execs, so call it in a subshell.
+real_cargo=$(command -v cargo || echo cargo)
+start_binary() { # <kind> <target> <exe> <package dir> <package> <version> [<arg>…]
+    local kind=$1 target=$2 exe=$3 dir=$4 package=$5 ver=$6 minor patch
+    shift 6
+    minor=${ver#*.}
+    patch=${minor#*.}
+    cd "$dir" || exit 2
+    export CARGO="$real_cargo" \
+        CARGO_MANIFEST_DIR="$dir" CARGO_MANIFEST_PATH="$dir/Cargo.toml" \
+        CARGO_PKG_NAME="$package" CARGO_PKG_VERSION="$ver" \
+        CARGO_PKG_VERSION_MAJOR="${ver%%.*}" CARGO_PKG_VERSION_MINOR="${minor%%.*}" \
+        CARGO_PKG_VERSION_PATCH="${patch%%[-+]*}" \
+        CARGO_CRATE_NAME="${target//-/_}" CARGO_PRIMARY_PACKAGE=1 \
+        LD_LIBRARY_PATH="$(dirname "$exe"):$(dirname "$(dirname "$exe")")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    [ "$kind" != bin ] || export CARGO_BIN_NAME="$target"
+    exec "$exe" "$@"
+}
+
+# ---- exec -----------------------------------------------------------
+# ONE test binary out of the listing a `--no-run` build wrote (cargo's
+# JSON on stdout), started as `run` starts each, with the arguments
+# after its selector handed to libtest (backlog e06ae1eb). The gate's
+# tree-wide pins are built by ONE cargo invocation naming every pin
+# package, so Cargo resolves features once; running a pin with its own
+# `cargo test -p <crate>` would resolve features for that one package
+# and rebuild the core crates under it — which is what took a scoped
+# car gate's pins 5-10 min (measured 2026-11-27, boss-core compiled 4
+# times in 13 commands on gate e60e7563). A selector this listing names
+# no binary for did not build, and is refused rather than read as a pass.
+if [ "$mode" = exec ]; then
+    package=$1 selector=$2
+    shift 2
+    command -v jq >/dev/null 2>&1 || { echo "$0: jq is needed to read cargo's target list" >&2; exit 2; }
+    if [ ! -s "$state" ]; then
+        echo "$0: no target list at $state — the build did not finish, so ${package} ${selector} did not run" >&2
+        exit 2
+    fi
+    if ! found=$(jq -r --arg pkg "$package" --arg sel "$selector" "$PKG_OF_ID"'
+        select(.reason == "compiler-artifact" and .profile.test == true and .executable != null)
+        | (.package_id | pkg_of_id) as $p
+        | .target.kind[0] as $k
+        | select($p[0] == $pkg)
+        | select((if $k == "bin" or $k == "test" then $k + ":" + .target.name
+                  elif $k == "example" or $k == "bench" then ""
+                  else "lib" end) == $sel)
+        | [$k, .target.name, .executable, .manifest_path, $p[1], .target.src_path] | @tsv' "$state"); then
+        echo "$0: cargo's target list at $state could not be read — ${package} ${selector} did not run" >&2
+        exit 2
+    fi
+    found=$(printf '%s\n' "$found" | sed '/^$/d' | sort -u)
+    case $(printf '%s\n' "$found" | sed '/^$/d' | wc -l | tr -d ' ') in
+        1) ;;
+        0) echo "$0: cargo's target list at $state names no test binary for ${package} ${selector} — it did not build, so it did not run" >&2
+           exit 2 ;;
+        *) echo "$0: cargo's target list at $state names more than one test binary for ${package} ${selector}:" >&2
+           printf '%s\n' "$found" | cut -f3 >&2
+           exit 2 ;;
+    esac
+    IFS=$'\t' read -r kind target exe manifest version src <<< "$found"
+    echo "     Running ${src#"$PWD"/} (${exe})"
+    ( start_binary "$kind" "$target" "$exe" "$(dirname "$manifest")" "$package" "$version" "$@" ) < /dev/null
+    exit $?
+fi
 
 if [ "$mode" = build ]; then
     mkdir -p "$state" || exit 2
@@ -155,9 +236,7 @@ case ${width:-empty} in empty|*[!0-9]*) echo "$0: BOSS_TEST_BINARIES_WIDE must b
 [ "$width" -ge 1 ] || width=1
 
 # One row per test binary: kind, target, executable, manifest, package,
-# version, source. The package's name and version are read off cargo's
-# package id, in both of its spellings (`name ver (source)` before cargo
-# 1.77, `source#name@ver` or `source#ver` after).
+# version, source; the package's name and version by `pkg_of_id`.
 weights="$(cd "$(dirname "$0")" && pwd)/gate-runner/test-binary-weights.json"
 . "$(dirname "$0")/lib/jq.sh"
 if ! jq_doc_file "$weights" || ! jq -e '
@@ -174,14 +253,9 @@ if ! jq_doc_file "$weights" || ! jq -e '
     echo "$0: unreadable or invalid scheduling weights at $weights — no test binary ran" >&2
     exit 2
 fi
-if ! rows=$(jq -r --slurpfile weights "$weights" '
+if ! rows=$(jq -r --slurpfile weights "$weights" "$PKG_OF_ID"'
     select(.reason == "compiler-artifact" and .profile.test == true and .executable != null)
-    | .package_id as $id
-    | (if ($id | test("^[^ ]+ [^ ]+ \\(")) then ($id | split(" ") | [.[0], .[1]])
-       else ($id | split("#")) as $p
-         | if ($p[1] | contains("@")) then ($p[1] | split("@"))
-           else [($p[0] | split("/") | last), $p[1]] end
-       end) as $pkg
+    | (.package_id | pkg_of_id) as $pkg
     | [.target.kind[0], .target.name, .executable, .manifest_path, $pkg[0], $pkg[1], .target.src_path] as $fields
     | (if (.target.src_path | test("(^|/)tests/groups/")) then "group" else .target.kind[0] end) as $scheduling_kind
     | ($weights[0].targets[($pkg[0] + ":" + .target.name)].seconds
@@ -214,7 +288,6 @@ fi
 logs="$state/logs"
 rm -rf "$logs"
 mkdir -p "$logs" || exit 2
-real_cargo=$(command -v cargo || echo cargo)
 
 now_ms() { local t; t=$(date +%s%N); echo $((t / 1000000)); }
 
@@ -228,26 +301,15 @@ job() { # <job> <cargo test argv…>
         "$@" --doc > "$logs/0.log" 2>&1 < /dev/null
         rc=$?
     else
-        local j=$((i - 1)) ver=${vers[$((i - 1))]}
-        local minor=${ver#*.}
-        local patch=${minor#*.}
+        local j=$((i - 1))
         # The braces' 2>/dev/null takes bash's own job notice for a child
-        # killed by a signal ("Killed ( cd … exec … )"), which named the
+        # killed by a signal ("Killed ( start_binary … )"), which named the
         # whole subshell rather than the binary and landed on stderr out
         # of order; the signal now rides on the binary's rerun line
         # (report, below), and the binary's own stderr is in its log.
         {
             (
-                cd "${dirs[j]}" || exit 2
-                export CARGO="$real_cargo" \
-                    CARGO_MANIFEST_DIR="${dirs[j]}" CARGO_MANIFEST_PATH="${dirs[j]}/Cargo.toml" \
-                    CARGO_PKG_NAME="${pkgs[j]}" CARGO_PKG_VERSION="$ver" \
-                    CARGO_PKG_VERSION_MAJOR="${ver%%.*}" CARGO_PKG_VERSION_MINOR="${minor%%.*}" \
-                    CARGO_PKG_VERSION_PATCH="${patch%%[-+]*}" \
-                    CARGO_CRATE_NAME="${names[j]//-/_}" CARGO_PRIMARY_PACKAGE=1 \
-                    LD_LIBRARY_PATH="$(dirname "${exes[j]}"):$(dirname "$(dirname "${exes[j]}")")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-                [ "${kinds[j]}" != bin ] || export CARGO_BIN_NAME="${names[j]}"
-                exec "${exes[j]}"
+                start_binary "${kinds[j]}" "${names[j]}" "${exes[j]}" "${dirs[j]}" "${pkgs[j]}" "${vers[j]}"
             ) > "$logs/$i.log" 2>&1 < /dev/null
         } 2>/dev/null
         rc=$?

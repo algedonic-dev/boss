@@ -372,9 +372,12 @@ main_unread() {
 }
 main_still() { REFUSED_EXIT=2 FAILED_EXIT=1 MOVED_NOTE=""; }
 main_moved() {
-    REFUSED_EXIT=3 FAILED_EXIT=3
+    REFUSED_EXIT=3 FAILED_EXIT=3 MAIN_CARRIES_SNAPSHOT=1
     MOVED_NOTE=" (exit 3: $MIRROR_SLUG main reads the approved snapshot, so packet ${job_id:0:8} stays open until its record follows — a merge-publish-pr request with for_publish=$job_id pushes nothing and proves it again)"
 }
+# Set only by main_moved: the publication already happened, so the
+# source-gate edge (1b) has nothing left to stop.
+MAIN_CARRIES_SNAPSHOT=0
 # From here on refuse and fail give 4 too, until main is read (C1).
 [ "$MODE" != merge ] || main_unread
 
@@ -1165,6 +1168,75 @@ if [ "$MODE" = merge ]; then
     say "approved by $approved_by with a passkey at $approved_at, over the measured tree $source_sha; merging the PR that carries it — the same signature, over the same tree"
 else
     say "approved by $approved_by with a passkey at $approved_at, over the measured tree $source_sha; publishing it as publish/$DATE-<snapshot>"
+fi
+
+# 1b. THE SOURCE'S OWN FULL MAIN GATE, read again at the publication
+#     edge (backlog 44db84f6; design 9370a31d Q1, decided 2026-11-26).
+#     Publish packet fbe2e977 measured source 1d371be5 at 04:16Z on
+#     2026-11-19. The conductor's full gate on main at that same sha,
+#     3a625365, closed FAILED at 04:52Z in a named gateway route test,
+#     and David's passkey approved the tree at 14:43Z with nothing on the
+#     packet saying so; the mirror's own full gate then failed on the PR.
+#     A passkey binds the tree a person saw, not the verdict our own gate
+#     had already recorded on it, so this edge asks the record itself,
+#     through the one classifier the tree's CLI carries (`boss job
+#     read-publish-source-gate`, boss_jobs::publish_source_gate) — never
+#     a second copy of it here:
+#
+#       - a KNOWN FAILURE (a recorded red no newer judged attempt has
+#         superseded) refuses: a tree our own full gate judged red never
+#         leaves by machine, approved or not;
+#       - UNAVAILABLE evidence (a denied, unreachable, malformed or
+#         uncontrolled read) refuses too: an unread verdict is not a pass;
+#       - green, a pending attempt, an infrastructure refusal and a
+#         controlled absence are no known failure, and go on, named.
+#
+#     The reader's exit AND its one JSON answer must both say no known
+#     failure; either alone refuses. It reads as this verb's own actor
+#     (BOSS_ACTOR), the viewer every other read here carries. An empty
+#     cohort is trusted only beside a same-door positive control — the
+#     same list door, viewer and filters finding a gate known to exist —
+#     and the control is the incident's own gate, 3a625365 at 1d371be5,
+#     a closed full main gate history does not move. Should it ever stop
+#     answering, every absence reads unavailable and every publish is
+#     refused naming it, which is the safe way for it to fail.
+#
+#     --merge reads it again before main moves, so a red recorded after
+#     the PR opened still stops the fast-forward (exit 2, merge-refused).
+#     Once main already carries the snapshot nothing is left to stop and
+#     the settlement is not held on it. The completed approval is never
+#     touched: a refused tree takes the ordinary road, a fresh packet
+#     measured on a newer source.
+SOURCE_GATE_CONTROL_SHA=1d371be53b8cccb1a001d07b8b376dadfcb6a1c9
+SOURCE_GATE_CONTROL_GATE=3a625365-ac4b-44d1-ae97-0185b2e2e55b
+if [ "$MAIN_CARRIES_SNAPSHOT" = 0 ]; then
+    command -v boss >/dev/null 2>&1 \
+        || refuse "the boss CLI is not on PATH, so the full main gate of source $source_sha cannot be read, and an unread verdict is not a pass; nothing was pushed"
+    gate_rc=0
+    BOSS_ACTOR="$ACTOR" boss job read-publish-source-gate "$source_sha" \
+        --control-sha "$SOURCE_GATE_CONTROL_SHA" --control-gate "$SOURCE_GATE_CONTROL_GATE" \
+        > "$workdir/source-gate" 2> "$workdir/source-gate-err" || gate_rc=$?
+    gate_unread=0
+    gate_line=$(jq -r -s '
+        if length == 1 then .[0] else empty end
+        | select(type == "object")
+        | .source_gate_check as $c | .source_gate as $g
+        | select(($c | type) == "string" and ($g | type) == "object")
+        | "\($c) — state \($g.state // "none"), \($g.reason // "no reason")"
+          + (if ($g.gate_run // null) != null then ", gate-run \($g.gate_run)" else "" end)
+          + (if (($g.named_failures // []) | length) > 0
+             then ", failed: \($g.named_failures | map(tostring) | join("; "))" else "" end)
+          + (if ($g.read_error // null) != null then ", read error: \($g.read_error)" else "" end)
+        ' "$workdir/source-gate" 2>/dev/null) || gate_unread=1
+    if [ "$gate_unread" -ne 0 ] || [ -z "$gate_line" ]; then
+        refuse "the full main gate of source $source_sha could not be read: boss job read-publish-source-gate exited $gate_rc without its one JSON answer ($(head -c 300 "$workdir/source-gate-err" | tr '\n' ' ')), and an unread verdict is not a pass; nothing was pushed"
+    fi
+    gate_check=$(jq -r -s '.[0].source_gate_check' "$workdir/source-gate") \
+        || refuse "the full main gate answer for source $source_sha could not be read twice the same way; nothing was pushed"
+    if [ "$gate_rc" -ne 0 ] || [ "$gate_check" != no_known_failure ]; then
+        refuse "the full main gate of source $source_sha does not clear it for publication (reader exit $gate_rc): $gate_line. A tree our own full gate judged red, or whose verdict could not be read, never leaves by machine, approved or not; the approval stands as signed, and a fresh packet measures a newer source. Nothing was pushed"
+    fi
+    say "the source's own full main gate: $gate_line"
 fi
 
 # THE TOKEN, as functions (backlog 602fe95f): a publish renders it at

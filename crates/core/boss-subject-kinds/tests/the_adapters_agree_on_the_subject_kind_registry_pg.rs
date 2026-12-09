@@ -22,13 +22,9 @@
 //! the double holds only what it is handed, so every unfiltered read is
 //! judged over `suite-` kinds. Instants are whole seconds.
 //!
-//! What is NOT compared: the ORDER of `list_active` and `children_of`.
-//! The port promises none. Both adapters happen to sort — by
-//! `(sort_order, kind)` and by `kind` — but Postgres breaks a tie in
-//! `kind` by the database's locale and the double by bytes, so the two
-//! can disagree on a hyphenated tie; each answer is sorted here before
-//! it is compared, and that latent difference is reported on the item
-//! rather than turned into a promise by a test.
+//! The Postgres fixture uses an English collation on the kind column
+//! so a hyphenated tie distinguishes byte order from locale order
+//! even if the test server's default collation is `C` (2987fb2d).
 
 use boss_core::actor::ActorId;
 use boss_core::publisher::EventStamp;
@@ -123,6 +119,13 @@ boss_testing::adapters_agree! {
         in_memory => (InMemory(InMemorySubjectKinds::new(rows())), ()),
         postgres => {
             let db = boss_testing::TestDb::new().await;
+            sqlx::raw_sql(
+                "CREATE COLLATION suite_kind_locale (provider = icu, locale = 'en-u-ka-shifted');
+                 ALTER TABLE subject_kinds ALTER COLUMN kind TYPE text COLLATE suite_kind_locale;",
+            )
+                .execute(&db.pool)
+                .await
+                .expect("use a locale that puts suite-ab before suite-a-z");
             seed(&db.pool).await;
             let world = Postgres { repo: PgSubjectKinds::new(db.pool.clone()), pool: db.pool.clone() };
             (world, db)
@@ -165,7 +168,7 @@ fn retired(mut k: SubjectKind) -> SubjectKind {
     k
 }
 
-/// The suite's rows: two top-level kinds, a parent with two live
+/// The suite's rows: two top-level kinds, a parent with four live
 /// children, one retired child and one grandchild, a retired top-level
 /// kind, and a kind carrying the reserved `birth` flag.
 fn rows() -> Vec<SubjectKind> {
@@ -177,6 +180,8 @@ fn rows() -> Vec<SubjectKind> {
     vec![
         kind("suite-asset", None, 10),
         account,
+        kind("suite-ab", Some("suite-account"), 30),
+        kind("suite-a-z", Some("suite-account"), 30),
         kind("suite-clinic", Some("suite-account"), 30),
         kind("suite-wholesale", Some("suite-account"), 30),
         retired(kind("suite-lapsed", Some("suite-account"), 30)),
@@ -204,16 +209,12 @@ fn patch(v: Value) -> Map<String, Value> {
     v.as_object().cloned().expect("a patch is an object")
 }
 
-/// The suite kinds among `rows`, sorted by code — the order is not the
-/// port's to promise (see the file header).
+/// The suite kinds among `rows`, in the adapter's order.
 fn codes(rows: Vec<SubjectKind>) -> Vec<String> {
-    let mut out: Vec<String> = rows
-        .into_iter()
+    rows.into_iter()
         .map(|k| k.kind)
         .filter(|k| k.starts_with("suite-"))
-        .collect();
-    out.sort();
-    out
+        .collect()
 }
 
 // ----- cases -----------------------------------------------------------------
@@ -258,14 +259,16 @@ async fn exists_active_is_true_only_for_a_live_kind<W: World>(w: &W, adapter: &s
     }
 }
 
-/// `list_active` is every live kind, whole, and no retired one.
+/// `list_active` is every live kind, whole, by sort order then kind bytes.
 async fn list_active_is_every_live_kind_and_no_retired_one<W: World>(w: &W, adapter: &str) {
     let listed = w.repo().list_active().await.expect("list_active answers");
     assert_eq!(
         codes(listed.clone()),
         vec![
-            "suite-account",
             "suite-asset",
+            "suite-account",
+            "suite-a-z",
+            "suite-ab",
             "suite-clinic",
             "suite-grandchild",
             "suite-wholesale",
@@ -289,7 +292,7 @@ async fn children_of_walks_one_level_of_live_children<W: World>(w: &W, adapter: 
         .expect("children_of answers");
     assert_eq!(
         codes(kids.clone()),
-        vec!["suite-clinic", "suite-wholesale"],
+        vec!["suite-a-z", "suite-ab", "suite-clinic", "suite-wholesale"],
         "{adapter}"
     );
     for k in &kids {

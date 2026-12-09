@@ -756,3 +756,50 @@ fn fixture_tree(case: &str) -> PathBuf {
     }
     tree
 }
+
+/// Backlog f280dd01 item 3: a failed read of the manifests' secret keys
+/// was swallowed into "no keys", so boss-secrets passed its key check
+/// with nothing to check and boss-oidc was created with NO keys — a
+/// converge acting on an input it never read. Planted with a KM whose
+/// render fails, under the runner's own `set -euo pipefail`
+/// (cluster-deploy-runner.sh): the two that consult the keys are named
+/// `cannot` and nothing is created from them; the rest, which never
+/// read the keys, are provisioned as before.
+#[test]
+fn a_failed_manifest_key_read_creates_nothing_that_needed_the_keys() {
+    require_jq();
+    let c = Case::new("keys-unread");
+    c.present(&[]);
+    let km = c.root.join("kubectl-render-fails");
+    write_exec(
+        &km,
+        "#!/usr/bin/env bash\necho 'error: the server could not find the requested resource' >&2\nexit 1\n",
+    );
+    let (rc, out, err) = c.run(
+        &format!(
+            r#"set -o pipefail; provision_instance_secrets "$K" "$K" "$KM" boss-x "$M" boss "{ALL_SIX}""#
+        ),
+        &[("KM", km.to_str().unwrap())],
+    );
+    assert_eq!(rc, 0, "the line is the verdict: {err}");
+    for name in ["boss-secrets", "boss-oidc"] {
+        assert!(
+            out.contains(&format!(
+                "{name} (the rendered manifests' secret keys could not be read"
+            )),
+            "{name} is named cannot, not created from an unread input: {out}"
+        );
+    }
+    let created = c.created_names();
+    assert!(
+        !created
+            .iter()
+            .any(|n| n == "boss-secrets" || n == "boss-oidc"),
+        "created from keys never read: {created:?}"
+    );
+    assert!(
+        out.contains("minted boss-session-key")
+            && out.contains("copied forgejo-registry, resend from boss"),
+        "the Secrets that never read the keys are unaffected: {out}"
+    );
+}

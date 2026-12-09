@@ -465,20 +465,7 @@ pub(super) async fn execute_work(
             let observation = if dry {
                 json!({"contract_version":1,"state":"unknown","reason":"dry run did not execute resident supervision"})
             } else {
-                crate::gate::supervise_queue(
-                    &conductor.http,
-                    &conductor.cfg.jobs,
-                    std::path::Path::new(&conductor.cfg.clone),
-                    &conductor.cfg.gate_namespace,
-                    // The conductor's own ceiling: the same env > gates
-                    // bays > compiled chain every gate launch takes; the
-                    // pass then holds it to the bays it reads strictly
-                    // (item 0a78f8f8 — it was the policy's
-                    // gate_max_concurrent).
-                    crate::gate::max_concurrent(&conductor.http).await?,
-                    now,
-                )
-                .await
+                conductor.supervise_line(now).await?
             };
             if let Err(error) =
                 crate::cadence::observations::handback(&json!({"gate_queue":observation}))

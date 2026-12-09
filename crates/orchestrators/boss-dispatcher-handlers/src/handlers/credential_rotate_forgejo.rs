@@ -699,6 +699,10 @@ impl CredentialRotateForgejo {
             .json()
             .await
             .map_err(|e| HandlerError::Downstream(format!("{url}: {e}")))?;
+        // A body that is not a job is a bad answer, refused before it
+        // is judged (backlog 602640e1).
+        let body = super::common::row_or_refuse(body, &format!("GET {url}"))
+            .map_err(HandlerError::Downstream)?;
         judge_packet(&body, credential_id)?;
         let mut out = std::collections::HashMap::new();
         for s in body

@@ -206,6 +206,11 @@ fn whole(name: &str) -> StationSpec {
     s.feed_limit = Some(6);
     s.feeds = vec!["suite-gates".into(), "suite-deploy".into()];
     s.flow = Some(crossing_marks());
+    s.still_bound = Some(boss_jobs::stations::StillBound {
+        waiting_hours: Some(72),
+        held_hours: None,
+        quiet_hours: Some(12),
+    });
     s.lens = Some(StationLens {
         eyebrow: Some("Suite · Stations".into()),
         title: "Every field".into(),

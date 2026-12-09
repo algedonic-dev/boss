@@ -59,6 +59,10 @@ pub struct Obstacle {
     /// reports all of them; `convertibility_for_packet` uses this to ask
     /// whether THIS packet, at ITS position, is actually affected.
     pub bites: Bites,
+    /// The required field a "required field added" obstacle names, so a
+    /// completed row that already collected it can answer it
+    /// ([`StoredPacket::collected`], 3b0e241a). `None` for every other.
+    pub field: Option<String>,
 }
 
 /// When an obstacle bites, given where a packet actually stands.
@@ -108,6 +112,7 @@ impl Obstacle {
             step: None,
             reason: reason.into(),
             bites: Bites::Always,
+            field: None,
         }
     }
     /// Structural — bites wherever the packet stands.
@@ -116,6 +121,7 @@ impl Obstacle {
             step: Some(slug.to_string()),
             reason: reason.into(),
             bites: Bites::Always,
+            field: None,
         }
     }
     /// Retroactive evidence: harmless until the step is completed.
@@ -228,6 +234,56 @@ pub fn convertibility_for_packet(
     to: &WorkflowSpec,
     at: &BTreeMap<String, StepStatus>,
 ) -> Convertibility {
+    convertibility_for_stored_packet(from, to, at, &StoredPacket::default())
+}
+
+/// What the packet's own rows prove, beyond each step's status. Read at
+/// the call site off the stored rows, so this module stays a judgment
+/// over data and never reads a database (3b0e241a). The default proves
+/// nothing, and then the verdict is exactly [`convertibility_for_packet`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StoredPacket {
+    /// Steps whose TARGET `ready_when` holds on the packet as stored —
+    /// the engine's own pairing, context and evaluation
+    /// ([`crate::registry::read_step`]), with the target spec.
+    pub target_holds: BTreeSet<String>,
+    /// For each step, the target's required fields its row already
+    /// satisfies, judged by the completion validator itself
+    /// ([`crate::step_registry::StepRegistry::validate_authored_fields`]).
+    pub collected: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// [`convertibility_for_packet`], with what the packet's rows prove.
+///
+/// David, 2026-11-26 (backlog 3b0e241a): 86 of 87 open backlog items
+/// were refused a move to v22, each for a change this check could not
+/// prove harmless though the packet's record proved it. Two judgments
+/// read that record, and nothing else here does:
+///
+/// A CHANGED PREDICATE ON A STEP THAT HAS OPENED ([`Bites::IfPastPending`],
+/// [`Bites::IfCompletedOrMissing`]) bites because the predicate that
+/// opened it is the old one. When the target's own predicate holds on
+/// the packet as stored, the target would open that step too, so it
+/// stands where it is. That reading is of the packet BEFORE the move, so
+/// it counts only when every step the target predicate reads is
+/// COMPLETED: the move leaves a completed row exactly as it ran, while
+/// it re-projects an unfinished one and creates an inserted one, either
+/// of which could change what the predicate reads.
+///
+/// A NEW REQUIRED FIELD ON A COMPLETED STEP is retroactive evidence only
+/// when the row never collected it. Measured on the nine design-reviews
+/// refused for `answer`: every one already holds an `answer`, because
+/// the kind they completed under required it.
+///
+/// Every other obstacle — a changed completion contract, a kind change,
+/// sign-offs, assurance, terminals, structure, authority — is judged as
+/// before: the record answers neither of those questions.
+pub fn convertibility_for_stored_packet(
+    from: &WorkflowSpec,
+    to: &WorkflowSpec,
+    at: &BTreeMap<String, StepStatus>,
+    stored: &StoredPacket,
+) -> Convertibility {
     let done: BTreeSet<&str> = at
         .iter()
         .filter(|(_, s)| **s == StepStatus::Completed)
@@ -256,19 +312,53 @@ pub fn convertibility_for_packet(
         )
     };
 
+    // The target opens this step on the packet as stored, reading only
+    // completed rows, which the move does not touch. This check uses the
+    // current packet state independently of when each input completed
+    // relative to the step opening.
+    let target_agrees = |slug: &str| -> bool {
+        at.contains_key(slug)
+            && stored.target_holds.contains(slug)
+            && to
+                .steps
+                .iter()
+                .find(|s| s.title == slug)
+                .and_then(|s| boss_expr::parse(&s.ready_when).ok())
+                .is_some_and(|expr| {
+                    boss_expr::references(&expr)
+                        .iter()
+                        .filter(|path| path.first().is_some_and(|p| p == "steps"))
+                        .all(|path| {
+                            path.get(1)
+                                .is_some_and(|read| at.get(read) == Some(&StepStatus::Completed))
+                        })
+                })
+    };
+    let collected = |slug: &str, field: &str| -> bool {
+        stored
+            .collected
+            .get(slug)
+            .is_some_and(|fields| fields.contains(field))
+    };
+
     let biting: Vec<Obstacle> = convertibility(from, to)
         .obstacles()
         .iter()
         .filter(|o| match (&o.step, o.bites) {
             // Workflow-level, and anything structural, always bites.
             (None, _) | (_, Bites::Always) => true,
-            (Some(slug), Bites::IfDone) => done.contains(slug.as_str()),
+            (Some(slug), Bites::IfDone) => {
+                done.contains(slug.as_str())
+                    && !o.field.as_deref().is_some_and(|f| collected(slug, f))
+            }
             (Some(slug), Bites::IfNotDone) => !done.contains(slug.as_str()),
             (Some(slug), Bites::IfPacketPast) => past(slug),
-            (Some(slug), Bites::IfPastPending) => past_pending(slug),
-            (Some(slug), Bites::IfCompletedOrMissing) => {
-                matches!(at.get(slug), None | Some(StepStatus::Completed))
-            }
+            (Some(slug), Bites::IfPastPending) => past_pending(slug) && !target_agrees(slug),
+            (Some(slug), Bites::IfCompletedOrMissing) => match at.get(slug) {
+                None => true,
+                Some(StepStatus::Completed) => !target_agrees(slug),
+                Some(_) => false,
+            },
         })
         .cloned()
         .collect();
@@ -530,10 +620,13 @@ pub fn convertibility(from: &WorkflowSpec, to: &WorkflowSpec) -> Convertibility 
         // Required completion fields. Adding one asks for evidence that
         // a completed step never collected.
         for added in required_fields(t).difference(&required_fields(f)) {
-            obstacles.push(Obstacle::step_if_done(
-                slug,
-                format!("required field `{added}` added — completed steps never collected it"),
-            ));
+            obstacles.push(Obstacle {
+                field: Some((*added).to_string()),
+                ..Obstacle::step_if_done(
+                    slug,
+                    format!("required field `{added}` added — completed steps never collected it"),
+                )
+            });
         }
 
         // Terminals name the outcome stamped on close. Changing or
@@ -576,8 +669,10 @@ fn readiness_change_obstacle(before: &StepSpec, after: &StepSpec) -> Option<(Bit
         boss_expr::parse(&before.ready_when),
         boss_expr::parse(&after.ready_when),
     ) {
-        // P -> P OR X OR Y evaluates the old tree first (c58d87bd).
-        if has_left_prefix(&new, &old, BinaryOp::Or) {
+        // P -> P OR X OR Y evaluates the old tree first (c58d87bd), and
+        // A OR B -> A OR X OR B OR Y keeps it too when X cannot fail
+        // (3b0e241a).
+        if or_widens(&old, &new) {
             return None;
         }
         // P AND X AND Y -> P keeps the exact evaluated prefix
@@ -598,6 +693,85 @@ fn readiness_change_obstacle(before: &StepSpec, after: &StepSpec) -> Option<(Bit
         Bites::IfPastPending,
         "this check does not prove one predicate implies the other, so it refers rather than assumes",
     ))
+}
+
+/// Does `new` hold on every packet where `old` holds?
+///
+/// An OR evaluates its arms left to right (`boss_expr::eval`): an arm
+/// that fails ends it as an error, an arm that is not a bool is a type
+/// error, the first true arm ends it as true, and nesting changes none
+/// of that, so both predicates are read as their flat arm sequence.
+/// When `old` held, its arms before the deciding one each read false
+/// and the deciding one true. `new` proves the same when it carries the
+/// old arms, structurally equal and in the same order, and every arm it
+/// inserts AHEAD of the last of them cannot fail: such an arm either
+/// decides `new` true itself or reads false and hands on to the next.
+/// An arm after the last old arm is never reached when `old` held, so
+/// it may be anything — the appended case c58d87bd proved.
+///
+/// backlog-item v21 -> v22 inserted the measure arm BETWEEN the triage
+/// and design-review arms of `build`, and 34 packets were referred over
+/// it (3b0e241a). A dropped, reordered or fallible arm is still referred.
+fn or_widens(old: &Expr, new: &Expr) -> bool {
+    let mut owed = or_arms(old).into_iter().peekable();
+    for arm in or_arms(new) {
+        match owed.peek() {
+            None => return true,
+            Some(next) if *next == arm => {
+                owed.next();
+            }
+            Some(_) if cannot_fail(arm) => {}
+            Some(_) => return false,
+        }
+    }
+    owed.peek().is_none()
+}
+
+fn or_arms(expression: &Expr) -> Vec<&Expr> {
+    match expression {
+        Expr::BinaryOp(BinaryOp::Or, left, right) => {
+            let mut arms = or_arms(left);
+            arms.extend(or_arms(right));
+            arms
+        }
+        arm => vec![arm],
+    }
+}
+
+/// An arm that evaluates, on every packet, to a value an OR reads as a
+/// bool, without error. Conservative: anything not shown here fails.
+///
+/// - `steps.<slug>.done` is a JSON bool for every step the packet
+///   carries and absent for one it does not (`registry::build_context`
+///   writes it; pinned by `a_done_flag_is_a_bool_on_every_packet`), and
+///   absent reads false. Any other identifier may hold a string or a
+///   number, which an OR refuses.
+/// - `=` and `!=` never fail over operands that never fail, and an
+///   identifier never fails to resolve: a missing path is absent.
+/// - A helper call may fail (no helper is registered for readiness), and
+///   an ordering comparison fails across kinds.
+fn cannot_fail(expression: &Expr) -> bool {
+    match expression {
+        Expr::Literal(boss_expr::Value::Bool(_)) => true,
+        Expr::Identifier(path) => path.len() == 3 && path[0] == "steps" && path[2] == "done",
+        Expr::UnaryOp(boss_expr::UnaryOp::Not, inner) => cannot_fail(inner),
+        Expr::BinaryOp(BinaryOp::And | BinaryOp::Or, left, right) => {
+            cannot_fail(left) && cannot_fail(right)
+        }
+        Expr::BinaryOp(BinaryOp::Eq | BinaryOp::Neq, left, right) => {
+            resolves(left) && resolves(right)
+        }
+        _ => false,
+    }
+}
+
+/// An operand that evaluates to SOME value on every packet.
+fn resolves(expression: &Expr) -> bool {
+    match expression {
+        Expr::Literal(_) | Expr::Identifier(_) => true,
+        Expr::List(items) => items.iter().all(resolves),
+        other => cannot_fail(other),
+    }
 }
 
 /// Walk the exact left chain. An insertion, reorder or parse failure
@@ -1074,14 +1248,25 @@ mod tests {
         let before = wf(vec![build.clone()]);
         build.ready_when = format!("{triage} OR {review} OR {measure} OR {draft}");
         let appended = wf(vec![build.clone()]);
+        // backlog-item v21 -> v22, exactly (3b0e241a): the measure arm
+        // sits BETWEEN the two original arms.
         build.ready_when = format!("{triage} OR {measure} OR {review} OR {draft}");
-        let interleaved = wf(vec![build]);
+        let interleaved = wf(vec![build.clone()]);
+        // The same position, an arm that CAN fail: a bare metadata value
+        // in boolean position is a type error unless it is a bool.
+        build.ready_when = format!("{triage} OR job.metadata.route OR {review} OR {draft}");
+        let interleaved_fallible = wf(vec![build]);
 
         for status in [StepStatus::Ready, StepStatus::Active, StepStatus::Completed] {
             let at = standing(&[("build", status)]);
+            assert_eq!(
+                convertibility_for_packet(&before, &interleaved, &at),
+                Convertibility::Automatic,
+                "an interleaved arm that cannot fail only adds a way to be true, for {status:?}"
+            );
             assert!(
-                !convertibility_for_packet(&before, &interleaved, &at).is_automatic(),
-                "an interleaved arm can run before an original arm"
+                !convertibility_for_packet(&before, &interleaved_fallible, &at).is_automatic(),
+                "an interleaved arm that can fail can stop the original arm being reached"
             );
             assert_eq!(
                 convertibility_for_packet(&before, &appended, &at),
@@ -1188,6 +1373,10 @@ mod tests {
         for predicate in [
             "((steps.triage.done AND job.metadata.route = \"build\")) OR steps.measure.done",
             "( steps.triage.done  AND  job.metadata.route = \"build\" ) OR unknown_helper()",
+            // A done flag is always a bool or absent, so an arm before
+            // the original cannot stop it being reached (3b0e241a).
+            "steps.measure.done OR (steps.triage.done AND job.metadata.route = \"build\")",
+            "NOT (job.metadata.lane = [\"a\", job.metadata.b]) OR (steps.triage.done AND job.metadata.route = \"build\")",
         ] {
             let mut widened = original.clone();
             widened.ready_when = predicate.into();
@@ -1197,7 +1386,12 @@ mod tests {
             );
         }
         for predicate in [
-            "steps.measure.done OR (steps.triage.done AND job.metadata.route = \"build\")",
+            // Each prepended arm CAN fail on some packet, so it can stop
+            // the original arm being reached: referred.
+            "job.metadata.flag OR (steps.triage.done AND job.metadata.route = \"build\")",
+            "steps.measure.metadata.done OR (steps.triage.done AND job.metadata.route = \"build\")",
+            "job.metadata.n > 2 OR (steps.triage.done AND job.metadata.route = \"build\")",
+            "unknown_helper() = true OR (steps.triage.done AND job.metadata.route = \"build\")",
             "(steps.triage.done AND job.metadata.route = \"build\") AND steps.measure.done",
             "(steps.triage.done AND job.metadata.route = \"design\") OR steps.measure.done",
             "(steps.other.done AND job.metadata.route = \"build\") OR steps.measure.done",
@@ -1348,6 +1542,203 @@ mod tests {
             assert!(
                 !convertibility_for_packet(&before, &after, at).is_automatic(),
                 "removal must bite at every position"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // The packet as stored: what its record proves (3b0e241a).
+    // -----------------------------------------------------------------
+
+    /// An arm is matched only in order, and a dropped or reordered
+    /// original arm is never proven, whatever the inserted arms are.
+    #[test]
+    fn an_original_arm_dropped_or_moved_is_still_referred() {
+        let mut build = step("build");
+        build.ready_when = "steps.a.done OR steps.b.done".into();
+        let before = wf(vec![build.clone()]);
+        for predicate in [
+            "steps.a.done OR steps.m.done",
+            "steps.b.done OR steps.a.done",
+            "steps.a.done",
+        ] {
+            build.ready_when = predicate.into();
+            assert!(
+                !convertibility(&before, &wf(vec![build.clone()])).is_automatic(),
+                "{predicate}"
+            );
+        }
+    }
+
+    /// backlog-item v16 -> v22's `design-review`, reduced: the target
+    /// adds a conjunct, which no structural check can prove implied.
+    fn design_review_gains_a_conjunct() -> (WorkflowSpec, WorkflowSpec) {
+        let draft = step("draft-design");
+        let mut review = step("design-review");
+        review.ready_when = "steps.draft-design.done AND NOT \
+             (steps.draft-design.metadata.disposition = \"duplicate\")"
+            .into();
+        let before = wf(vec![draft.clone(), review.clone()]);
+        review.ready_when = format!(
+            "{} AND NOT (steps.draft-design.metadata.disposition = \"recorded\")",
+            review.ready_when
+        );
+        (before, wf(vec![draft, review]))
+    }
+
+    fn target_holds(slugs: &[&str]) -> StoredPacket {
+        StoredPacket {
+            target_holds: slugs.iter().map(|s| s.to_string()).collect(),
+            ..StoredPacket::default()
+        }
+    }
+
+    #[test]
+    fn a_narrowed_predicate_the_target_holds_on_the_packet_as_stored_is_not_referred() {
+        let (before, after) = design_review_gains_a_conjunct();
+        for review in [StepStatus::Ready, StepStatus::Active, StepStatus::Completed] {
+            let at = standing(&[
+                ("draft-design", StepStatus::Completed),
+                ("design-review", review),
+            ]);
+            assert!(
+                !convertibility_for_packet(&before, &after, &at).is_automatic(),
+                "{review:?}: the pair alone cannot prove a narrowing"
+            );
+            assert_eq!(
+                convertibility_for_stored_packet(
+                    &before,
+                    &after,
+                    &at,
+                    &target_holds(&["design-review"])
+                ),
+                Convertibility::Automatic,
+                "{review:?}: the target's own predicate holds on this packet"
+            );
+            let refused = convertibility_for_stored_packet(
+                &before,
+                &after,
+                &at,
+                &target_holds(&["draft-design"]),
+            );
+            assert!(
+                refused.obstacles().iter().any(|o| {
+                    o.step.as_deref() == Some("design-review") && o.reason.contains("ready_when")
+                }),
+                "{review:?}: a narrowing the target does not hold is still referred: {refused:?}"
+            );
+        }
+    }
+
+    /// The reading is of the packet BEFORE the move. It stands only when
+    /// every step the target reads is completed, which the move leaves
+    /// as it ran; an unfinished row is re-projected, an inserted one is
+    /// created, so what the target reads there can still change.
+    #[test]
+    fn a_target_that_reads_an_unfinished_or_missing_step_is_still_referred() {
+        let (before, after) = design_review_gains_a_conjunct();
+        for draft in [
+            StepStatus::Pending,
+            StepStatus::Ready,
+            StepStatus::Active,
+            StepStatus::Skipped,
+        ] {
+            let at = standing(&[
+                ("draft-design", draft),
+                ("design-review", StepStatus::Active),
+            ]);
+            assert!(
+                !convertibility_for_stored_packet(
+                    &before,
+                    &after,
+                    &at,
+                    &target_holds(&["design-review"])
+                )
+                .is_automatic(),
+                "draft-design is {draft:?}"
+            );
+        }
+        let at = standing(&[("design-review", StepStatus::Completed)]);
+        assert!(
+            !convertibility_for_stored_packet(
+                &before,
+                &after,
+                &at,
+                &target_holds(&["design-review"])
+            )
+            .is_automatic(),
+            "a step the packet does not carry"
+        );
+    }
+
+    /// RETROACTIVE EVIDENCE, read off the record: a newly required field
+    /// is a lie on a completed step only when the row never collected it.
+    #[test]
+    fn a_required_field_the_completed_row_already_collected_is_not_retroactive() {
+        let before = wf(vec![step("scope"), step("design-review")]);
+        let mut tighter = step("design-review");
+        tighter.fields = vec![field("answer", true)];
+        let after = wf(vec![step("scope"), tighter]);
+        let at = done(&["scope", "design-review"]);
+        let collected = |slug: &str, name: &str| StoredPacket {
+            collected: BTreeMap::from([(slug.to_string(), BTreeSet::from([name.to_string()]))]),
+            ..StoredPacket::default()
+        };
+        assert_eq!(
+            convertibility_for_stored_packet(
+                &before,
+                &after,
+                &at,
+                &collected("design-review", "answer")
+            ),
+            Convertibility::Automatic,
+            "the completed row holds the field the target requires"
+        );
+        for stored in [
+            StoredPacket::default(),
+            collected("design-review", "verdict"),
+            collected("scope", "answer"),
+        ] {
+            assert!(
+                !convertibility_for_stored_packet(&before, &after, &at, &stored).is_automatic(),
+                "{stored:?}"
+            );
+        }
+    }
+
+    /// The record clears only the two judgments it can answer. A changed
+    /// completion contract, a kind change, a removed step and an
+    /// authority narrowing stand whatever the packet holds.
+    #[test]
+    fn the_packet_record_never_clears_a_contract_kind_structural_or_authority_obstacle() {
+        let everything = StoredPacket {
+            target_holds: ["build", "scope"].iter().map(|s| s.to_string()).collect(),
+            collected: BTreeMap::from([(
+                "build".to_string(),
+                ["answer", "completion_contract"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+            )]),
+        };
+        let before = wf(vec![step("scope"), step("build")]);
+        let at = done(&["scope", "build"]);
+
+        let mut contract = step("build");
+        contract.metadata_defaults = serde_json::json!({"completion_contract": "c-v1"});
+        let mut kind = step("build");
+        kind.kind = "answer-question".into();
+        let mut narrowed = step("build");
+        narrowed.authority_role = Some("cto".into());
+        for after in [
+            wf(vec![step("scope"), contract]),
+            wf(vec![step("scope"), kind]),
+            wf(vec![step("scope"), narrowed]),
+            wf(vec![step("scope")]),
+        ] {
+            assert!(
+                !convertibility_for_stored_packet(&before, &after, &at, &everything).is_automatic(),
+                "{after:?}"
             );
         }
     }

@@ -86,6 +86,7 @@ use boss_jobs::cadence::{CadenceRuleSpec, PgCadence};
 use boss_jobs::cadence_seed::{cadence_beside, seed_cadence_rules};
 use boss_jobs::delivery::{DeliveryPolicySpec, PgDeliveryPolicy};
 use boss_jobs::delivery_policy_seed::{delivery_policy_beside, seed_delivery_policies};
+use boss_jobs::operating_rule_seed::{baseline_dir, load_baselines, seed_baselines};
 use boss_jobs::pools::{
     PgPools, PoolSpec, load_pools, pools_beside, seed_pools, validate_pool_stations,
     validate_step_declarations,
@@ -99,7 +100,7 @@ use boss_jobs::station_seed::{seed_stations, stations_beside};
 use boss_jobs::step_executor::{Declarations, RoleVocabulary, declares_a_role, live_role_codes};
 use boss_jobs::step_plugin_seed::{seed_step_plugins, step_plugins_beside};
 use boss_jobs::workflow_seed::seed_workflows;
-use boss_jobs::{PgStations, PgStepPlugins, StationSpec, StepPluginSpec};
+use boss_jobs::{PgJobs, PgStations, PgStepPlugins, StationSpec, StepPluginSpec};
 use clap::Parser;
 use std::path::{Path, PathBuf};
 
@@ -140,6 +141,11 @@ struct Cli {
     /// (`infra/platform/cadence` for the in-tree default).
     #[arg(long)]
     cadence_path: Option<PathBuf>,
+
+    /// Operating-rule baselines. Defaults to rules/ beside the workflow bundle
+    /// when that bundle is present.
+    #[arg(long)]
+    operating_rules_path: Option<PathBuf>,
 
     /// The delivery-policy bundle: a directory of `<name>.toml` files.
     /// Defaults to the `delivery-policy` directory BESIDE `--seed-path`
@@ -384,6 +390,24 @@ async fn main() -> Result<()> {
                 .join("\n")
         );
     }
+    let failures: Vec<_> = declared_stations
+        .iter()
+        .filter_map(|station| {
+            let kind = station.admits_with.as_deref()?;
+            let owner = boss_jobs::stations::declared_admission_owner(kind, &specs);
+            boss_jobs::stations::validate_admission_protocol(station, owner).err()
+        })
+        .collect();
+    if !failures.is_empty() {
+        anyhow::bail!(
+            "station admission protocol lint failed before any publish:\n{}",
+            failures
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
     // A station's placement overlaps no sibling's on its parent's floor
     // (backlog e3a927c3), refused here for the reason an edge is: this
     // seed is the one door a platform station row is published through,
@@ -415,6 +439,9 @@ async fn main() -> Result<()> {
     }
     let step_plugins = load_step_plugin_bundle(&cli)?;
     let cadence = load_cadence_bundle(&cli)?;
+    let operating_rules = baseline_dir(&cli.seed_path, cli.operating_rules_path.as_deref())?
+        .map(|path| load_baselines(&path).map(|rows| (path, rows)))
+        .transpose()?;
     let delivery_policy = load_delivery_policy_bundle(&cli)?;
     let automations = load_automations_bundle(&cli)?;
     if specs.is_empty() {
@@ -613,6 +640,15 @@ async fn main() -> Result<()> {
                 Err(e) => not_seeded.push(refusal("delivery-policy", &dir, e)),
             }
         }
+    }
+
+    if let Some((dir, rows)) = operating_rules {
+        let registry = PgJobs::new(pool.clone());
+        if let Err(error) = seed_baselines(&registry, &rows, &actor, cli.dry_run).await {
+            not_seeded.push(refusal("operating rules", &dir, format!("{error:#}")));
+        }
+    } else {
+        println!("platform-operating-rule-seed: no declared baseline directory");
     }
 
     // Insert-if-absent and nothing else (the agents registry's posture,

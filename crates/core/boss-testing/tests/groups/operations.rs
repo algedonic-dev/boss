@@ -13,6 +13,10 @@ mod check_suspended_chores_sh;
 mod chore_suspend_sh;
 #[path = "../drill_gcs_restore_sh.rs"]
 mod drill_gcs_restore_sh;
+#[path = "../forge_arp_sysctl_sh.rs"]
+mod forge_arp_sysctl_sh;
+#[path = "../gate_seed_trial_sh.rs"]
+mod gate_seed_trial_sh;
 #[path = "../gcp_root_paths_resolve_through_the_kernel.rs"]
 mod gcp_root_paths_resolve_through_the_kernel;
 #[path = "../gcp_root_tree_sh.rs"]
@@ -21,6 +25,8 @@ mod gcp_root_tree_sh;
 mod host_check_sh;
 #[path = "../join_a_node_verbs_sh.rs"]
 mod join_a_node_verbs_sh;
+#[path = "../journal_read_sh.rs"]
+mod journal_read_sh;
 #[path = "../node_maintenance_verbs_sh.rs"]
 mod node_maintenance_verbs_sh;
 #[path = "../node_reboot_sh.rs"]

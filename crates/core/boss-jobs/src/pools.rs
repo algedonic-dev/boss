@@ -598,6 +598,17 @@ pub fn platform_pools_path() -> &'static str {
     concat!(env!("CARGO_MANIFEST_DIR"), "/../../../infra/platform/pools")
 }
 
+/// The stem of the file a pool's row lives in: the name with each `:`
+/// spelled `+`, so `host:w-1` lives in `host+w-1.toml`. Windows refuses a
+/// colon in a file name, and fifteen colon-named pool files made the
+/// public mirror impossible to check out there (backlog c3f7f0e4). A `+`
+/// is outside the pool-name alphabet (`validate`), so no two names share
+/// a stem. The loader, `boss pool request` and infra/gcp/publish-pool.sh
+/// all spell it this way; the publish-pool pin holds the script to it.
+pub fn pool_file_stem(name: &str) -> String {
+    name.replace(':', "+")
+}
+
 pub fn load_pools(path: impl AsRef<Path>) -> Result<Vec<PoolSpec>, SeedLoaderError> {
     fn file(path: &Path) -> Result<Vec<PoolSpec>, SeedLoaderError> {
         #[derive(Deserialize)]
@@ -656,7 +667,14 @@ pub fn load_pools(path: impl AsRef<Path>) -> Result<Vec<PoolSpec>, SeedLoaderErr
     }
     let path = path.as_ref();
     if path.is_dir() {
-        crate::seed_loader::load_bundle_dir(path, "pool", "name", file, |p| &p.name)
+        crate::seed_loader::load_bundle_dir_spelled(
+            path,
+            "pool",
+            "name",
+            file,
+            |p| &p.name,
+            pool_file_stem,
+        )
     } else {
         file(path)
     }
@@ -749,7 +767,7 @@ impl BundleRegistry for dyn PoolRegistry + '_ {
     type Spec = PoolSpec;
     type Error = PoolError;
     const LABEL: &'static str = "platform-pool-seed";
-    const BUNDLE: &'static str = "infra/platform/pools/<name>.toml";
+    const BUNDLE: &'static str = "infra/platform/pools/<name, : spelled +>.toml";
     const VERSIONED: bool = true;
     async fn live_versions(&self, name: &str) -> Result<Vec<PoolSpec>, PoolError> {
         self.list_versions(name).await
@@ -1386,6 +1404,54 @@ impl PgPools {
                 ))),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod file_name_tests {
+    use super::*;
+
+    /// Backlog c3f7f0e4: a pool's NAME keeps its colon (`host:w-1`), and
+    /// its FILE spells the colon as a plus (`host+w-1.toml`), because
+    /// Windows refuses a colon in a file name and a clone of the public
+    /// mirror there could not check the tree out. One spelling only: the
+    /// old colon file is refused by name, so two files cannot both hold
+    /// one pool.
+    #[test]
+    fn a_pool_file_spells_its_colon_as_a_plus_so_windows_can_check_it_out() {
+        assert_eq!(pool_file_stem("robots:opus"), "robots+opus");
+        assert_eq!(pool_file_stem("vcpu"), "vcpu");
+        let row = |name: &str| {
+            format!(
+                "[[pool]]\nname='{name}'\nversion=1\nstatus='active'\nunit='slot'\n\
+                 kind='flow'\ncapacity={{state='unknown'}}\n"
+            )
+        };
+        let directory = tempfile::tempdir().expect("own temp dir");
+        let dir = directory.path();
+        std::fs::write(dir.join("host+w-9.toml"), row("host:w-9")).expect("write fixture");
+        std::fs::write(dir.join("vcpu.toml"), row("vcpu")).expect("write fixture");
+        let names: Vec<String> = load_pools(dir)
+            .expect("a plus-spelled file loads its colon-named pool")
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(names, ["host:w-9", "vcpu"]);
+
+        std::fs::write(dir.join("host+w-8.toml"), row("host:w-9")).expect("write fixture");
+        let e = load_pools(dir).unwrap_err().to_string();
+        assert!(
+            e.contains("host+w-8.toml") && e.contains("spelled [\"host+w-9\"]"),
+            "a file holding another pool is refused, naming both spellings: {e}"
+        );
+        std::fs::remove_file(dir.join("host+w-8.toml")).expect("remove fixture");
+
+        std::fs::write(dir.join("host:w-7.toml"), row("host:w-7")).expect("write fixture");
+        let e = load_pools(dir).unwrap_err().to_string();
+        assert!(
+            e.contains("host:w-7.toml") && e.contains("spelled [\"host+w-7\"]"),
+            "the colon spelling is refused, naming the one that loads: {e}"
+        );
     }
 }
 

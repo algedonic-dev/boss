@@ -25,6 +25,7 @@
 //! the rule the IT map keeps for every such record; anyone narrower is
 //! told they were withheld.
 
+use super::regions::Lap;
 use super::*;
 
 use crate::yard;
@@ -37,9 +38,22 @@ use yard::GATE_RUN_WINDOW;
 /// in-flight trains.
 const RECENT_TRAIN_DAYS: i64 = 14;
 
+/// What a caller may ask of the status beyond the live yard.
+#[derive(Deserialize)]
+pub(super) struct YardStatusQuery {
+    /// Carry every history row the supervision reading was judged from.
+    /// Off by default (backlog e150d1aa): measured 2026-12-01 those rows
+    /// were all but 31 KB of a 996 KB answer, and nothing that polls it
+    /// reads one. They are the reconcile's evidence, kept whole for
+    /// whoever asks.
+    #[serde(default)]
+    supervision_reads: bool,
+}
+
 pub(super) async fn yard_status<R: JobsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<JobsApiState<R, B>>>,
     CurrentUser(user): CurrentUser,
+    axum::extract::Query(query): axum::extract::Query<YardStatusQuery>,
 ) -> Response {
     // The same job read gate the other lenses use: an unreadable caller
     // gets an empty yard, not a 403; a scoped one sees exactly their
@@ -77,26 +91,90 @@ pub(super) async fn yard_status<R: JobsRepository + 'static, B: EventBus + 'stat
     };
     let now = boss_clock_client::now_from(&state.clock).await;
     let YardRead {
-        status,
+        mut status,
         dock_reading,
         health,
         gate_runs_truncated,
+        rules,
+        cadence_reading,
+        mut lap,
         ..
     } = match read_yard(&state, &user, scope, firings, now).await {
         Ok(read) => read,
         Err(resp) => return resp,
     };
+    // The resident supervision, read HERE and not in `read_yard`: the map
+    // and the mover share that pass and read none of it, and each paid
+    // for these history pages on every tick (backlog e150d1aa).
+    status.gate_queue_supervision = gate_supervision(
+        &state,
+        &rules,
+        cadence_reading,
+        firings,
+        now,
+        query.supervision_reads,
+    )
+    .await;
+    lap.mark("supervision");
     // The held cars carry what their release rests on, judged by the
     // release door's own rule (backlog ed8e5c85).
     let status = with_release_decisions(&state, &user, status).await;
-    Json(with_read_scope(
+    lap.mark("release_decisions");
+    lap.report_if_slow();
+    let mut answer = with_read_scope(
         with_gate_run_window(
             with_dock_source(with_conductor(with_now(status, now), health), dock_reading),
             gate_runs_truncated,
         ),
         whole,
-    ))
-    .into_response()
+    );
+    // WHERE THE SECONDS WENT, on the answer itself (backlog e150d1aa):
+    // the read took 15-41 s on 2026-12-01 and its split was a guess,
+    // because the only account was a log line on the map's pass.
+    if let Some(obj) = answer.as_object_mut() {
+        obj.insert("read_ms".to_string(), lap.phases_ms());
+    }
+    Json(answer).into_response()
+}
+
+/// The resident's latest supervision and its last qualified success, as
+/// one value. Judged only from a cadence that was READ for a caller the
+/// firings are not withheld from; anything less is `unknown`.
+async fn gate_supervision<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &JobsApiState<R, B>,
+    rules: &[crate::cadence::CadenceRuleRow],
+    cadence_reading: yard::Reading,
+    firings: Firings,
+    now: chrono::DateTime<chrono::Utc>,
+    reads: bool,
+) -> serde_json::Value {
+    let readable = cadence_reading == yard::Reading::Read && firings == Firings::Read;
+    let Some(repo) = state.cadence.as_ref().filter(|_| readable) else {
+        let mut unread = crate::gate_queue_observation::project(rules, &[], false, Some(now));
+        unread["last_successful"] = serde_json::json!({"state":"unknown","reason":"cadence history is unreadable or withheld"});
+        return unread;
+    };
+    let mut latest = Vec::new();
+    let mut latest_readable = true;
+    for rule in rules
+        .iter()
+        .filter(|r| crate::gate_queue_observation::participates(&r.verb))
+    {
+        match repo.last_firing(&rule.name).await {
+            Ok(Some(row)) => latest.push((rule.name.clone(), row)),
+            Ok(None) => {}
+            Err(_) => latest_readable = false,
+        }
+    }
+    let mut supervision =
+        crate::gate_queue_observation::project(rules, &latest, latest_readable, Some(now));
+    let history = crate::gate_queue_observation::history(repo.as_ref(), rules, now, 50, 20).await;
+    supervision["last_successful"] = if reads {
+        history
+    } else {
+        crate::gate_queue_observation::without_rows(history)
+    };
+    supervision
 }
 
 /// Which slice of the record every lane above was read from, stated on
@@ -134,6 +212,12 @@ pub(super) struct YardRead {
     /// (`regions::train_gate_unfiled`) is a fact on the job's metadata
     /// that the status does not carry.
     pub open_trains: Vec<(boss_core::job::Job, Vec<boss_core::job::Step>)>,
+    /// The cadence rows this pass read and whether it read them, so the
+    /// supervision reading is judged over the SAME rows the status is.
+    pub rules: Vec<crate::cadence::CadenceRuleRow>,
+    pub cadence_reading: yard::Reading,
+    /// Where this pass's time went, read by read.
+    pub lap: Lap,
 }
 
 /// Whether [`read_yard`] reads the cadence record's FIRINGS — the board
@@ -163,6 +247,7 @@ pub(super) async fn read_yard<R: JobsRepository + 'static, B: EventBus + 'static
     firings: Firings,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<YardRead, Response> {
+    let mut lap = Lap::start();
     // Trains: two reads, because one cannot hold both. The in-flight
     // trains are read whole — `status=open`, a handful at most — and the
     // recent tail through the retention window. They used to be ONE
@@ -257,6 +342,7 @@ pub(super) async fn read_yard<R: JobsRepository + 'static, B: EventBus + 'static
     };
     let open_trains: Vec<_> = open_rows.into_iter().map(&mut attach).collect();
     let closed_trains: Vec<_> = recent_rows.into_iter().map(attach).collect();
+    lap.mark("trains");
 
     // Every scoped car, including closed ones: absence from this set
     // means a gate never became a car, not that its car fell out of a
@@ -288,6 +374,8 @@ pub(super) async fn read_yard<R: JobsRepository + 'static, B: EventBus + 'static
     // from the read we already did rather than a second query.
     let settled_car_branches: Vec<String> = yard::settled_car_branches(&cars);
 
+    lap.mark("cars");
+
     // The dock, via the station registry — the one authoritative path,
     // the same one the departure board uses. `None` when the row cannot
     // be read: the dock is then UNREAD, which the payload says rather
@@ -300,6 +388,7 @@ pub(super) async fn read_yard<R: JobsRepository + 'static, B: EventBus + 'static
     // because each lived in the file the other change held (backlog
     // 2cb91534). One value cannot disagree with itself (CLAUDE.md §9a).
     let dock_reading = yard::Reading::of(&dock_read);
+    lap.mark("dock");
 
     // The cadence rows and the delivery policy — read straight from the
     // repositories this process holds. A read failure degrades to
@@ -401,6 +490,8 @@ pub(super) async fn read_yard<R: JobsRepository + 'static, B: EventBus + 'static
         None => None,
     };
 
+    lap.mark("cadence");
+
     // The stranded cross-ref: recent gate-runs (open and closed), each
     // with its steps so the green verdict can be read.
     //
@@ -451,6 +542,7 @@ pub(super) async fn read_yard<R: JobsRepository + 'static, B: EventBus + 'static
                 )
                     .into_response()
             })?;
+    lap.mark("held_runs");
     // Resident requests do not expire with a client heartbeat or recency window.
     let open_runs = crate::list_every::list_every(
         state.jobs.as_ref(),
@@ -462,6 +554,8 @@ pub(super) async fn read_yard<R: JobsRepository + 'static, B: EventBus + 'static
     )
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
+    let claimed = car_branches.iter().map(String::as_str).collect();
+    let settled = settled_car_branches.iter().map(String::as_str).collect();
     let gate_runs = {
         let mut rows: Vec<boss_core::job::Job> =
             Vec::with_capacity(recent_runs.len() + held_runs.len());
@@ -471,10 +565,12 @@ pub(super) async fn read_yard<R: JobsRepository + 'static, B: EventBus + 'static
         // carries a hold too (128b5496) and is excluded from every lane
         // this set feeds, so its steps are not fetched: measured
         // 2026-09-15, 43 of the 44 held runs on record were train gates.
+        // Nor are those of a run whose car settled (`yard::awaits_nothing`).
         for job in recent_runs.into_iter().chain(open_runs).chain(
             held_runs
                 .into_iter()
-                .filter(|j| !crate::stranded::is_train_gate(&j.metadata)),
+                .filter(|j| !crate::stranded::is_train_gate(&j.metadata))
+                .filter(|j| !yard::awaits_nothing(j, &claimed, &settled)),
         ) {
             if rows.iter().any(|seen| seen.id == job.id) {
                 continue;
@@ -498,6 +594,8 @@ pub(super) async fn read_yard<R: JobsRepository + 'static, B: EventBus + 'static
                     .into_response()
             })?
     };
+
+    lap.mark("gate_runs");
 
     // The arrived population the in-flight ETA is measured against — a
     // read of its OWN, narrowed in SQL on `metadata.outcome`.
@@ -539,21 +637,18 @@ pub(super) async fn read_yard<R: JobsRepository + 'static, B: EventBus + 'static
     // reading of "not yet"). See [`converge_window`] for why the window
     // is read whole or not at all.
     let converges = converge_window(state, &scope).await.unwrap_or_default();
+    lap.mark("arrived_and_converges");
     let mut gate_acceptances = Vec::new();
-    for (job, _) in &gate_runs {
-        if let Ok(Some(submission)) = crate::gate_reservation::submission(&job.metadata)
-            && let Ok(Some(receipt)) = state
-                .jobs
-                .conditional_job_metadata_receipt(
-                    &job.id,
-                    &submission.submitted_by,
-                    submission.command,
-                )
-                .await
+    for (job, submission) in acceptances_read(&gate_runs) {
+        if let Ok(Some(receipt)) = state
+            .jobs
+            .conditional_job_metadata_receipt(&job, &submission.submitted_by, submission.command)
+            .await
         {
             gate_acceptances.push(receipt);
         }
     }
+    lap.mark("acceptances");
 
     // Every read that can fail QUIETLY states whether it answered: the
     // dock from the `Option` `dock_cars` already returns, the cadence
@@ -561,7 +656,7 @@ pub(super) async fn read_yard<R: JobsRepository + 'static, B: EventBus + 'static
     // the gate-runs are not here because a train read failing returns
     // 500 rather than an empty board (above) — the posture this seam
     // exists to extend to the rest.
-    let mut status = yard::build_status_for(
+    let status = yard::build_status_for(
         yard::YardInputs {
             open_trains: &open_trains,
             closed_trains: &closed_trains,
@@ -588,43 +683,7 @@ pub(super) async fn read_yard<R: JobsRepository + 'static, B: EventBus + 'static
             last_board: last_board_reading,
         },
     );
-    let mut supervision_firings = Vec::new();
-    let mut supervision_readable =
-        cadence_reading == yard::Reading::Read && firings == Firings::Read;
-    if supervision_readable {
-        match state.cadence.as_ref() {
-            Some(repo) => {
-                for rule in rules
-                    .iter()
-                    .filter(|r| crate::gate_queue_observation::participates(&r.verb))
-                {
-                    match repo.last_firing(&rule.name).await {
-                        Ok(Some(row)) => supervision_firings.push((rule.name.clone(), row)),
-                        Ok(None) => {}
-                        Err(_) => supervision_readable = false,
-                    }
-                }
-            }
-            None => supervision_readable = false,
-        }
-    }
-    status.gate_queue_supervision = crate::gate_queue_observation::project(
-        &rules,
-        &supervision_firings,
-        supervision_readable,
-        Some(now),
-    );
-    status.gate_queue_supervision["last_successful"] = match (
-        state.cadence.as_ref(),
-        cadence_reading == yard::Reading::Read && firings == Firings::Read,
-    ) {
-        (Some(repo), true) => {
-            crate::gate_queue_observation::history(repo.as_ref(), &rules, now, 50, 20).await
-        }
-        _ => {
-            serde_json::json!({"state":"unknown","reason":"cadence history is unreadable or withheld"})
-        }
-    };
+    lap.mark("build");
     // The VERB the heartbeat rule runs (`reconcile`), read from its row.
     // This used to pass the rule's NAME, so `last_verb` said
     // `train-reconcile` — a label that was not the fact it named.
@@ -644,7 +703,32 @@ pub(super) async fn read_yard<R: JobsRepository + 'static, B: EventBus + 'static
         health,
         gate_runs_truncated,
         open_trains,
+        rules,
+        cadence_reading,
+        lap,
     })
+}
+
+/// The gate-runs whose acceptance receipt this pass reads: the OPEN ones
+/// carrying a readable submission. The line for a bay is the receipts'
+/// one reader (`yard::gates_with_acceptances`, whose queue is open runs
+/// with no verdict), and each is a storage read of its own. Until backlog
+/// e150d1aa it was every run in hand: measured 2026-12-01, 1331 of the
+/// 2768 non-train held runs carry a submission, so one status read asked
+/// for 1331 receipts in turn to place a line of two.
+fn acceptances_read(
+    gate_runs: &[(boss_core::job::Job, Vec<boss_core::job::Step>)],
+) -> Vec<(boss_core::job::JobId, crate::gate_reservation::Submission)> {
+    gate_runs
+        .iter()
+        .filter(|(job, _)| job.status == JobStatus::Open)
+        .filter_map(|(job, _)| {
+            crate::gate_reservation::submission(&job.metadata)
+                .ok()
+                .flatten()
+                .map(|submission| (job.id, submission))
+        })
+        .collect()
 }
 
 /// Whether the recency lanes were cut, stated on the payload beside the
@@ -861,4 +945,84 @@ fn with_now(status: yard::YardStatus, now: chrono::DateTime<chrono::Utc>) -> ser
 fn empty_status() -> serde_json::Value {
     let status = yard::build_status(yard::YardInputs::default());
     serde_json::to_value(status).unwrap_or_else(|_| serde_json::json!({}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conditional_metadata::{Command, Expected};
+    use crate::gate_reservation::{LaunchIntent, SUBMISSION, Submission};
+    use serde_json::{Value, json};
+
+    fn submitted(status: JobStatus) -> boss_core::job::Job {
+        let mut row = boss_core::job::Job::new(
+            "gate-run",
+            boss_core::job::Subject::new("custom", "fixture"),
+            "A gate",
+            "agent-test",
+            boss_core::job::Priority::Standard,
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+        );
+        row.status = status;
+        row.metadata = json!({"branch":"feat/a","sha":"0123456789abcdef0123456789abcdef01234567"});
+        let command = uuid::Uuid::new_v4();
+        let source = Submission {
+            contract_version: 1,
+            command,
+            submitted_by: "agent-test".into(),
+            supervisor: "automation:train-conductor".into(),
+            intent: LaunchIntent {
+                contract_version: 1,
+                packet: row.id.to_string(),
+                namespace: "fixture".into(),
+                name: "fixture".into(),
+                head: "0123456789abcdef0123456789abcdef01234567".into(),
+                mode: "full".into(),
+                transition_generation: None,
+                file_id: "request".into(),
+                sha256: "a".repeat(64),
+                size_bytes: 1,
+            },
+            source: row.metadata.as_object().unwrap().clone(),
+        };
+        Command {
+            contract_version: 2,
+            idempotency_key: command,
+            expected: std::collections::BTreeMap::from([(
+                SUBMISSION.into(),
+                Expected {
+                    present: false,
+                    value: Value::Null,
+                },
+            )]),
+            patch: serde_json::Map::from_iter([(
+                SUBMISSION.into(),
+                serde_json::to_value(source).unwrap(),
+            )]),
+            immutable_keys: vec![SUBMISSION.into()],
+            guarded_keys: vec![],
+        }
+        .apply(&row)
+        .unwrap()
+    }
+
+    /// A receipt is one storage read, and the line for a bay is made of
+    /// open runs (backlog e150d1aa: 1331 settled runs were asked for).
+    #[test]
+    fn only_an_open_run_with_a_submission_has_its_receipt_read() {
+        let open = submitted(JobStatus::Open);
+        let mut legacy = submitted(JobStatus::Open);
+        legacy.metadata = json!({"branch":"feat/b","queued_at":"2026-12-01T00:00:00Z"});
+        let runs = [
+            (submitted(JobStatus::Closed), vec![]),
+            (open.clone(), vec![]),
+            (submitted(JobStatus::Cancelled), vec![]),
+            (legacy, vec![]),
+        ];
+        let read: Vec<_> = acceptances_read(&runs)
+            .into_iter()
+            .map(|(id, submission)| (id, submission.submitted_by))
+            .collect();
+        assert_eq!(read, [(open.id, "agent-test".to_string())]);
+    }
 }

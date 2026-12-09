@@ -1,0 +1,84 @@
+# Backlog be33c405, part (d): the agent CLI pin is compared with its
+# published release every week, so a model cutoff becomes a filed item
+# before it stops a session.
+#
+# WHY. On 2026-11-10 ~23:00Z Codex in the dev pod stopped: the API
+# refused "The 'gpt-6.1-sol' model requires a newer version of Codex"
+# while the installed CLI was codex-cli 0.159.3, and only a hand upgrade
+# (and then its managed app-server daemon, by `--from-cli`) brought it
+# back. Nothing had compared the installed CLI with a release since it
+# was installed.
+#
+# ONE PIN. The version is read from the registry row the managed-agent
+# image is built from, `required_binary_version` in
+# infra/platform/agent-controllers/codex-exec.toml (infra/agent/
+# image-witness.py reads it into the image build). The procedure below
+# names that row and types no version, and
+# crates/core/boss-jobs/tests/platform_bundle_agent_cli_version_review.rs
+# refuses a version written into it: a second copy is CLAUDE.md §9a's
+# defect. Gemini has no pin row yet; the review records what is
+# installed beside the release, and the item it files says so.
+#
+# WHAT IT DOES NOT DO. It installs nothing, updates no daemon, edits no
+# row and opens no car: a pin behind its release becomes a backlog item,
+# whose build is the one-line data car that raises the row. `owner` is
+# Engineering, the station whose agents run on these CLIs; `department`
+# stays beside it for the department join (infra/platform/workflows/
+# README.md).
+
+[[workflow]]
+kind = "agent-cli-version-review"
+label = "Agent CLI version review"
+category = "platform"
+subject_kinds = ["custom"]
+metadata = { owner = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5", department = "it", owner_role = "platform-admin" }
+description = "A weekly comparison of the agent CLI pin, the registry row the managed-agent image is built from, with the latest published release and with what the dev pod actually runs, filed about agent-cli-versions. A pin behind its release becomes a backlog item, so a model cutoff is filed work before it stops a session. It installs and edits nothing."
+
+[[workflow.step]]
+title = "opened"
+kind = "trigger"
+ready_when = "true"
+title_template = "Agent CLI version review opened"
+metadata_defaults = { trigger_kind = "periodic", trigger_name = "weekly-agent-cli-version-review" }
+
+[[workflow.step]]
+title = "compare"
+kind = "task"
+ready_when = "steps.opened.done"
+title_template = "Compare the agent CLI pin with its latest release"
+audience = { role = "platform-admin" }
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 1, effort = "medium" }
+fields = [
+  { name = "pinned", field_type = "non-empty-string", required = true },
+  { name = "latest", field_type = "non-empty-string", required = true },
+  { name = "installed", field_type = "non-empty-string", required = true },
+  { name = "route", field_type = "current|behind", required = true },
+  { name = "filed_items", field_type = "array", required = true },
+]
+[workflow.step.metadata_defaults]
+human_only = false
+procedure = '''
+Read the pin from the record, never from memory: run `git fetch origin`, then `git show origin/main:infra/platform/agent-controllers/codex-exec.toml` and take its `required_binary_version`. Record it in `pinned` with the origin/main sha you read it at.
+
+Read the latest published release with `npm view @openai/codex version`, and `npm view @google/gemini-cli version` beside it, and record both in `latest` with the time you read them (`date -u`). An npm read that fails or answers nothing is unknown, not current: record the failure and leave this step open.
+
+Read what the dev pod runs: `codex --version`, `codex app-server daemon version` (its appServerVersion and managedCodexVersion; a daemon that is not running says so, and that is an answer), and `gemini --version`. Record each in `installed`. The daemon makes the model calls, so a CLI that matches while the daemon does not is not current (handoffs of be33c405, 2026-11-10).
+
+Route `current` when the pinned Codex version equals the latest release and the CLI and daemon both run it; `filed_items` is then empty. Otherwise route `behind`: before filing, read the open backlog items (page with `offset=` until the rows you hold equal `.total`) for one that already raises this pin, and cite it rather than file a twin. Else file one with `boss job file` whose title names the pinned and the latest version and whose description carries this step's three readings verbatim; its build raises `required_binary_version` in that row. Gemini has no pin row yet: name its installed and latest versions in the item, and do not invent a pin. Record the item ids in `filed_items`. Install nothing, update no daemon and edit no row from this step.
+'''
+
+[[workflow.step]]
+title = "current"
+kind = "outcome"
+ready_when = "steps.compare.done AND steps.compare.metadata.route = \"current\""
+title_template = "The agent CLI pin is the latest release"
+metadata_defaults = { outcome_kind = "completed" }
+terminal = { outcome = "current" }
+
+[[workflow.step]]
+title = "behind"
+kind = "outcome"
+ready_when = "steps.compare.done AND NOT (steps.compare.metadata.route = \"current\")"
+title_template = "The agent CLI pin is behind its release; the raise is filed"
+metadata_defaults = { outcome_kind = "completed" }
+terminal = { outcome = "behind" }

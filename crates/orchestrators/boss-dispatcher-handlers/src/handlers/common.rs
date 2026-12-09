@@ -419,12 +419,22 @@ pub(crate) async fn post_json_minted_id(
         .json()
         .await
         .map_err(|e| HandlerError::Downstream(format!("POST {url} answer not JSON: {e}")))?;
-    created
-        .get("id")
-        .or_else(|| created.get("data").and_then(|d| d.get("id")))
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .ok_or_else(|| HandlerError::Downstream(format!("POST {url} answered no id: {created}")))
+    // The id is read bare. A `data.id` fallback hedged for an envelope
+    // `POST /api/jobs` never sends — its 201 and its idempotent replay
+    // both answer `{"id": …}` at the top (boss-jobs http/jobs.rs
+    // `create_job`, `answer_the_packet_that_exists`) — so it was dead
+    // code that would have read a guess as the minted id (backlog
+    // 602640e1, part 3).
+    let row = row_or_refuse(created, &format!("POST {url}")).map_err(HandlerError::Downstream)?;
+    Ok(text_of(&row, "id"))
+}
+
+/// A row's string field, for a row [`row_or_refuse`] has already judged.
+fn text_of(row: &Value, key: &str) -> String {
+    row.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// The `direct` inbox message that carries a machine-filed alarm to the
@@ -739,6 +749,27 @@ pub(crate) fn row_or_refuse(body: Value, what: &str) -> Result<Value, String> {
     ))
 }
 
+/// GET one row — a job at `/api/jobs/{id}` above all — and refuse a 200
+/// body that is not one: [`get_json`] then [`row_or_refuse`], the pair
+/// every single-job read in this crate takes.
+///
+/// WHY THIS EXISTS (backlog 602640e1). f2eac973 cured the single-row
+/// reads that unwrapped a `data` envelope; about twenty more on
+/// 2026-09-27, and forty-odd by 2026-12-01, read the body with no
+/// judgement at all, so a body that is not a job failed the handler's
+/// own kind or status check and the handler returned `Ok(())` — work
+/// skipped without a word. The pin
+/// `tests/a_job_is_read_only_through_row_or_refuse.rs` holds every such
+/// read to this helper or to `row_or_refuse` at its call site.
+pub(crate) async fn get_row(
+    client: &boss_core::machine_token::Client,
+    url: &str,
+    rule_name: &str,
+) -> Result<Value, HandlerError> {
+    let body = get_json(client, url, rule_name).await?;
+    row_or_refuse(body, &format!("GET {url}")).map_err(HandlerError::Downstream)
+}
+
 /// Every open Job of `kind`, steps inline, paged on the list's `total`
 /// so a packet sorted past one page is still found — a capped page is
 /// a false negative that grows with the board's age.
@@ -837,7 +868,18 @@ async fn walk_jobs(
             rule_name,
         )
         .await?;
-        let total = body.get("total").and_then(Value::as_u64).unwrap_or(0) as usize;
+        // A page with no `total` is no answer either: read as 0 it ended
+        // the walk after one page and returned a SHORT board as if it
+        // were the whole one (backlog 602640e1, part 2). The jobs API's
+        // list envelope always carries it (boss-jobs
+        // the_list_envelope_holds_what_its_readers_assume).
+        let total = body.get("total").and_then(Value::as_u64).ok_or_else(|| {
+            HandlerError::Downstream(
+                "GET /api/jobs answered no numeric `total`, so the walk cannot tell \
+                     a whole board from its first page"
+                    .to_string(),
+            )
+        })? as usize;
         // A page with no `data` array is no answer, and reading it as
         // zero rows broke the loop below on `got == 0` and returned an
         // EMPTY BOARD to every rule that walks it (backlog 833e2d0a).
@@ -893,6 +935,74 @@ pub(crate) async fn write_json_expecting(
     rule_name: &str,
 ) -> Result<Judged, HandlerError> {
     send_json(client, method, url, body, rule_name, Some(expect), None).await
+}
+
+/// Merge `patch` into packet `id`'s metadata while every key in `judged`
+/// still reads as it does on `row`, through the jobs API's conditional
+/// door (`boss_jobs::conditional_metadata`): the packet open and each
+/// key as read, judged and written in one transaction. A 409 is
+/// [`Judged::Moved`] — nothing landed, and the caller reads again.
+pub(crate) async fn merge_while_unchanged(
+    client: &boss_core::machine_token::Client,
+    jobs_base: &str,
+    row: &Value,
+    judged: &[&str],
+    patch: serde_json::Map<String, Value>,
+    rule_name: &str,
+) -> Result<Judged, HandlerError> {
+    use boss_jobs::conditional_metadata::{Command, Expected};
+    let id = row
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            HandlerError::Downstream("a conditional merge needs the packet id".into())
+        })?;
+    let expected = judged
+        .iter()
+        .map(|key| {
+            let value = row["metadata"].get(*key);
+            (
+                key.to_string(),
+                Expected {
+                    present: value.is_some(),
+                    value: value.cloned().unwrap_or(Value::Null),
+                },
+            )
+        })
+        .collect();
+    let command = Command {
+        contract_version: 1,
+        idempotency_key: uuid::Uuid::new_v4(),
+        expected,
+        patch,
+        immutable_keys: Vec::new(),
+        guarded_keys: Vec::new(),
+    };
+    let url = format!(
+        "{}/api/jobs/{id}/metadata/conditional",
+        jobs_base.trim_end_matches('/')
+    );
+    let resp = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .header("x-boss-user", dispatcher_actor_header(rule_name))
+        .header("x-sim-origin", sim_origin_value())
+        .json(&command)
+        .send()
+        .await
+        .map_err(|e| HandlerError::Downstream(format!("POST {url}: {e}")))?;
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(Judged::Written);
+    }
+    if status == reqwest::StatusCode::CONFLICT {
+        return Ok(Judged::Moved);
+    }
+    let text = resp.text().await.unwrap_or_default();
+    Err(HandlerError::Downstream(format!(
+        "POST {url} returned {status}: {text}"
+    )))
 }
 
 async fn send_json(
@@ -2033,6 +2143,76 @@ mod tests {
             .expect_err("a page with no `data` array is a refusal");
         assert!(matches!(why, HandlerError::Downstream(_)), "{why:?}");
         assert!(format!("{why:?}").contains("no `data` array"), "{why:?}");
+    }
+
+    /// Backlog 602640e1, part 2: a page with rows and no `total` was read
+    /// as total 0, so the walk stopped after one page and handed every
+    /// caller a SHORT board as if it were whole. It refuses now.
+    #[tokio::test]
+    async fn a_board_page_with_no_total_refuses_rather_than_ending_the_walk() {
+        let why = board_from(json!({ "data": [{ "id": "a" }] }))
+            .await
+            .expect_err("a page with no `total` is a refusal");
+        assert!(matches!(why, HandlerError::Downstream(_)), "{why:?}");
+        assert!(format!("{why:?}").contains("no numeric `total`"), "{why:?}");
+        let board = board_from(json!({ "data": [{ "id": "a" }], "total": 1 }))
+            .await
+            .expect("a page that says it is whole is the board");
+        assert_eq!(board.len(), 1);
+    }
+
+    /// One stubbed answer at `path`, for GET and POST alike.
+    async fn answering(path: &'static str, answer: Value) -> String {
+        use axum::{Json as AxJson, Router, routing::get};
+        let reply = move || {
+            let answer = answer.clone();
+            async move { AxJson(answer) }
+        };
+        let app = Router::new().route(path, get(reply.clone()).post(reply));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    /// Backlog 602640e1, part 1: the single-job GET every handler takes
+    /// refuses a 200 body that is not a job, naming the read and what
+    /// the body carried — and hands a job back whole.
+    #[tokio::test]
+    async fn get_row_refuses_a_body_that_is_not_a_job() {
+        let base = answering("/api/jobs/j-1", json!({ "error": "forbidden" })).await;
+        let url = format!("{base}/api/jobs/j-1");
+        let why = get_row(&api_client(), &url, "r")
+            .await
+            .expect_err("a body with no row id is a refusal");
+        assert!(matches!(why, HandlerError::Downstream(_)), "{why:?}");
+        assert!(format!("{why:?}").contains("GET http://"), "{why:?}");
+        assert!(format!("{why:?}").contains("keys [error]"), "{why:?}");
+        let job = json!({ "id": "j-1", "kind": "k", "steps": [] });
+        let base = answering("/api/jobs/j-1", job.clone()).await;
+        let url = format!("{base}/api/jobs/j-1");
+        assert_eq!(get_row(&api_client(), &url, "r").await.unwrap(), job);
+    }
+
+    /// Backlog 602640e1, part 3: `POST /api/jobs` answers its id at the
+    /// top, so a `data.id` envelope is not read as the minted id.
+    #[tokio::test]
+    async fn a_minted_id_is_read_bare_and_an_envelope_refuses() {
+        let body = json!({ "kind": "k" });
+        let base = answering("/api/jobs", json!({ "id": "minted" })).await;
+        let url = format!("{base}/api/jobs");
+        assert_eq!(
+            post_json_minted_id(&api_client(), &url, &body, "r")
+                .await
+                .unwrap(),
+            "minted"
+        );
+        let base = answering("/api/jobs", json!({ "data": { "id": "guess" } })).await;
+        let url = format!("{base}/api/jobs");
+        let why = post_json_minted_id(&api_client(), &url, &body, "r")
+            .await
+            .expect_err("an envelope is not the answer POST /api/jobs gives");
+        assert!(format!("{why:?}").contains("no row"), "{why:?}");
     }
 
     /// THE FLOOR, stated once: a roster read that answers zero rows is

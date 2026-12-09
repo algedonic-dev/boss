@@ -24,14 +24,15 @@
 //                  pile in four age bands whose thickness grows with
 //                  depth, and the open claims in the working slots.
 //   Stillness      every station and token says how long it has been
-//                  still, and turns orange past its bound (`STILL_BOUND`).
+//                  still, and turns orange past its bound (`boundOf`).
 //   Now only       current activity, no replay: the moves are the live
 //                  events stream's, this page session only.
 //
 // THE READS, EACH SAID WHEN IT FAILS: the tree (GET /api/stations?under=),
-// the load, each drawn part's queue (GET /api/stations/{name}/queue), the
-// open claims, the flow (GET /api/stations/flow) and the live events
-// stream (GET /api/events/stream).
+// the load, each drawn part's queue in summary (GET
+// /api/stations/{name}/queue/summary, backlog c66a9009), the open claims,
+// the flow (GET /api/stations/flow) and the live events stream (GET
+// /api/events/stream).
 //
 // WHAT NO READ STATES IS NOT DRAWN AS A NUMBER. The flow read counts
 // arrivals and departures PER STATION over its window; no read counts a
@@ -40,8 +41,9 @@
 // onto). So a route carries no count of its own: it is drawn from the
 // rows' declared `edges`, DASHED when its source recorded no departure
 // in the window — nothing can have crossed it — and each station says its
-// own in and out per day. A bound is no row's yet (no read carries a
-// step's budget), so the page's own bound is stated in the legend.
+// own in and out per day. A stillness bound is the station row's own
+// (backlog f54fa212), and the page's default, said to be one in the
+// legend, where no row up the tree declares it.
 //
 // Pure functions of the reads, pinned in station-floor.test.ts;
 // StationFloor.svelte owns the strokes, the stream and the timing.
@@ -50,7 +52,7 @@ import { readFailed, type Remote } from '../../data/remote';
 import type { StationFlowEnvelope, StationLoadRow } from '../marshalling/marshalling';
 import { ageWords } from './station-answer';
 import { HOLDER_MARK, stationHref, type HeldClaim, type PageClaims } from './station-page';
-import { jobHref, seatsOf, subtree, type StationTree, type TreeNode } from './station-tree';
+import { jobHref, seatsOf, subtree, type StationTree, type StillKind, type TreeNode } from './station-tree';
 
 type Obj = Record<string, unknown>;
 const obj = (v: unknown): Obj | null => (v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Obj) : null);
@@ -61,44 +63,61 @@ const DAY = 86_400_000;
 // The queue read.
 // ---------------------------------------------------------------------
 
-/** One member of a station's queue, as much as a token reads of it. */
+/** One listed member of a station's queue, as much as a token reads. */
 export type Member = Readonly<{
   id: string;
   title: string;
   priority: string | null;
-  /** When the packet opened: its age, not its time in this queue. */
-  openedAt: string | null;
-  /** The packet's last recorded move: its newest step completion when
-   *  the read carries its steps, else when it opened. */
+  /** The packet's last recorded move: its newest step completion, else
+   *  its opening. */
   movedAt: string | null;
 }>;
 
-export type QueueRead = Readonly<{ total: number; members: ReadonlyArray<Member> }>;
+/** The ids of every member of one age. The server decides the bands
+ *  (station_summary.rs `BANDS`); a band is drawn by its place here. */
+export type AgeBand = Readonly<{ label: string; ids: ReadonlyArray<string> }>;
+
+export type QueueRead = Readonly<{
+  total: number;
+  /** The newest recorded move of any member. */
+  movedAt: string | null;
+  /** The first members in the station's own order, and every member
+   *  being worked, wherever it stands in it. */
+  members: ReadonlyArray<Member>;
+  /** Every member, listed or not, youngest band first. */
+  bands: ReadonlyArray<AgeBand>;
+}>;
 
 const at = (s: string | null): number | null => {
   if (s === null) return null;
   const t = Date.parse(s);
   return Number.isFinite(t) ? t : null;
 };
-const latest = (xs: ReadonlyArray<string | null>): string | null =>
-  xs.reduce<string | null>((a, b) => ((at(b) ?? -Infinity) > (at(a) ?? -Infinity) ? b : a), null);
 
-/** GET /api/stations/{name}/queue (station_queue.rs `StationQueue`): the
- *  members in the station's own discipline order. A wrong shape throws:
- *  an empty list here would draw a quiet station. */
+/** How many age bands a queue is read in, and drawn in. */
+export const BANDS = 4;
+
+/** GET /api/stations/{name}/queue/summary (station_summary.rs
+ *  `QueueSummary`), the members in the station's own discipline order. A
+ *  wrong shape throws: an empty list here would draw a quiet station. */
 export function parseQueue(raw: unknown): QueueRead {
   const o = obj(raw);
-  if (o === null || !Array.isArray(o.data)) throw new Error('queue read: expected {data: [...]}');
-  const steps = obj(o.steps) ?? {};
-  const members = o.data.flatMap((j): Member[] => {
-    const row = obj(j);
+  if (o === null || typeof o.total !== 'number' || !Array.isArray(o.rows) || !Array.isArray(o.age_bands) || o.age_bands.length !== BANDS) {
+    throw new Error(`queue read: expected {total, rows: [...], age_bands: [${BANDS}]}`);
+  }
+  const members = o.rows.map((r): Member => {
+    const row = obj(r);
     const id = str(row?.id);
-    if (row === null || id === null) return [];
-    const openedAt = str(row.opened_at) ?? (str(row.opened_on) === null ? null : `${str(row.opened_on)!.slice(0, 10)}T00:00:00Z`);
-    const done = (Array.isArray(steps[id]) ? (steps[id] as unknown[]) : []).map((s) => str(obj(s)?.completed_at));
-    return [{ id, title: str(row.title) ?? id, priority: str(row.priority), openedAt, movedAt: latest([openedAt, ...done]) }];
+    if (row === null || id === null) throw new Error('queue read: a row with no id');
+    return { id, title: str(row.title) ?? id, priority: str(row.priority), movedAt: str(row.moved_at) };
   });
-  return { total: typeof o.total === 'number' ? o.total : members.length, members };
+  const bands = o.age_bands.map((b): AgeBand => {
+    const band = obj(b);
+    const label = str(band?.label);
+    if (band === null || label === null || !Array.isArray(band.ids)) throw new Error('queue read: an age band with no label or no ids');
+    return { label, ids: band.ids.filter((id): id is string => typeof id === 'string') };
+  });
+  return { total: o.total, movedAt: str(o.moved_at), members, bands };
 }
 
 // ---------------------------------------------------------------------
@@ -110,15 +129,9 @@ export const HEAD_MAX = 4;
 /** How many working slots a station draws before it counts the rest. */
 export const SLOTS_MAX = 6;
 
-/** The pile's four age bands (David, on the canvas): under a day, one to
- *  seven days, eight to thirty, over thirty. Ages are the packet's. */
-export const AGE_BANDS = ['under a day', '1 to 7 days', '8 to 30 days', 'over 30 days'] as const;
-
 export type Pile = Readonly<{
-  /** Members per band, in AGE_BANDS order. */
-  bands: readonly [number, number, number, number];
-  /** Members whose age the read does not carry. */
-  unaged: number;
+  /** Members per age band, youngest first. */
+  bands: ReadonlyArray<Readonly<{ label: string; count: number }>>;
   total: number;
   /** The pile's thickness in px: grows with depth, bounded. */
   thickness: number;
@@ -128,32 +141,42 @@ export type Pile = Readonly<{
 /** Thicker with depth, on a log scale so a pile of 900 still fits. */
 export const pileThickness = (n: number): number => (n <= 0 ? 0 : Math.max(8, Math.min(40, Math.round(6 * Math.log2(n + 1)))));
 
-export function pileOf(rest: ReadonlyArray<Member>, now: number): Pile | null {
-  if (rest.length === 0) return null;
-  const bands: [number, number, number, number] = [0, 0, 0, 0];
-  let unaged = 0;
-  for (const m of rest) {
-    const t = at(m.openedAt);
-    if (t === null) { unaged += 1; continue; }
-    const days = (now - t) / DAY;
-    bands[days < 1 ? 0 : days < 8 ? 1 : days <= 30 ? 2 : 3] += 1;
-  }
-  const said = [bands[3] > 0 ? `${bands[3]} over 30 days` : null, bands[2] > 0 ? `${bands[2]} at 8 to 30 days` : null, unaged > 0 ? `${unaged} of unread age` : null]
-    .filter((s): s is string => s !== null);
+/** Every member that is drawn nowhere on the floor, by age. */
+export function pileOf(read: ReadonlyArray<AgeBand>, drawn: (id: string) => boolean): Pile | null {
+  const bands = read.map((b) => ({ label: b.label, count: b.ids.filter((id) => !drawn(id)).length }));
+  const total = bands.reduce((n, b) => n + b.count, 0);
+  if (total === 0) return null;
+  const old = bands.slice(2).filter((b) => b.count > 0).reverse().map((b) => `${b.label}: ${b.count}`);
   return {
     bands,
-    unaged,
-    total: rest.length,
-    thickness: pileThickness(rest.length),
-    words: `${rest.length} behind the head${said.length === 0 ? '' : `: ${said.join(', ')}`}`,
+    total,
+    thickness: pileThickness(total),
+    words: `${total} behind the head${old.length === 0 ? '' : ` (${old.join('; ')})`}`,
   };
 }
 
-/** Past this long still, a token or a station turns orange. No station
- *  row declares a bound yet, so these are the page's, stated in its
- *  legend: a packet waiting past a week has reached the pile's orange
- *  bands; a claim held, or a station holding work, unmoved past a day. */
-export const STILL_BOUND = { waiting: 7 * DAY, working: DAY, station: DAY } as const;
+/** Past this long still, a token or a station turns orange where no
+ *  station row up the tree declares a bound of its own: a packet waiting
+ *  past a week; a claim held, or a station holding work, unmoved past a
+ *  day. The legend says these are the page's defaults. */
+export const STILL_DEFAULT: Readonly<Record<StillKind, number>> = { waiting: 7 * DAY, held: DAY, quiet: DAY };
+
+export type Bound = Readonly<{ ms: number; /** The station whose row declares it; null: the page's default. */ from: string | null }>;
+
+/** How long work may stand still at `station`: its row's own bound, else
+ *  the nearest station's up its parents, else the page's default. */
+export function boundOf(tree: StationTree, station: string, kind: StillKind): Bound {
+  let node: TreeNode | null = tree.byName.get(station) ?? null;
+  for (let i = 0; node !== null && i <= tree.nodes.length; i += 1) {
+    const ms = node.still[kind];
+    if (ms !== null) return { ms, from: node.name };
+    node = parentOf(tree, node);
+  }
+  return { ms: STILL_DEFAULT[kind], from: null };
+}
+
+/** A bound in words. */
+export const boundWords = (ms: number): string => (ms >= 2 * DAY && ms % DAY === 0 ? `${ms / DAY} d` : `${ms / 3_600_000} h`);
 
 export type Still = Readonly<{ ms: number | null; words: string; past: boolean }>;
 
@@ -578,7 +601,14 @@ export type FloorModel = Readonly<{
   onFloor: ReadonlyMap<string, string>;
   /** What the claims read cannot place: said beside the floor. */
   notes: ReadonlyArray<string>;
+  /** The stillness bounds the rows declare for this floor's parts, each
+   *  naming the station that declares it. */
+  bounds: ReadonlyArray<string>;
+  /** The age bands' names, oldest last, off the first queue that answered. */
+  ageBands: ReadonlyArray<string>;
 }>;
+
+const STILL_KINDS: ReadonlyArray<StillKind> = ['waiting', 'held', 'quiet'];
 
 const shortHolder = (h: string | null): string => (h === null ? 'holder not recorded' : h.replace(/^(automation|agent):/, ''));
 
@@ -633,7 +663,7 @@ export function floorModel(tree: StationTree, name: string, reads: FloorReads, n
         href: jobHref(c.jobId!),
         place: 'working',
         meta: `${c.holderKind === null ? '?' : HOLDER_MARK[c.holderKind]} ${shortHolder(c.holder)}`,
-        still: stillOf(c.since, now, STILL_BOUND.working),
+        still: stillOf(c.since, now, boundOf(tree, c.station ?? p, 'held').ms),
         moving: recent(reads.movedJobs.get(c.jobId!)),
         x: slot.x, y: slot.y,
       });
@@ -645,14 +675,15 @@ export function floorModel(tree: StationTree, name: string, reads: FloorReads, n
       q === undefined ? (reads.load.kind === 'ready' ? { kind: 'empty' } : reads.load.kind === 'loading' ? { kind: 'loading' } : { kind: 'unread', why: `the load read ${readFailed(reads.load)}: ${reads.load.error}` })
       : q.kind === 'loading' ? { kind: 'loading' }
       : q.kind === 'failed' ? { kind: 'unread', why: `the queue read ${readFailed(q)}: ${q.error}` }
-      : q.data.members.length === 0 ? { kind: 'empty' } : { kind: 'ready', total: q.data.total };
+      : q.data.total === 0 ? { kind: 'empty' } : { kind: 'ready', total: q.data.total };
     // A packet held anywhere on this floor is drawn where it is held, so
     // it waits in no queue's head or pile.
     const members = q?.kind === 'ready' ? q.data.members.filter((m) => !drawn.has(m.id) && !heldHere.has(m.id)) : [];
     const head = members.slice(0, HEAD_MAX);
+    const waitingBound = boundOf(tree, p, 'waiting').ms;
     head.forEach((m, i) => {
       drawn.add(m.id);
-      const still = stillOf(m.movedAt, now, STILL_BOUND.waiting);
+      const still = stillOf(m.movedAt, now, waitingBound);
       tokens.push({
         key: m.id, label: m.title, title: `${m.title} — waiting at ${p}${m.priority === null ? '' : `, ${m.priority}`}`,
         href: jobHref(m.id), place: 'waiting',
@@ -661,7 +692,7 @@ export function floorModel(tree: StationTree, name: string, reads: FloorReads, n
         x: box.x + 8 + (i % cols) * (TOKEN.w + 8), y: box.y + HEAD_TOP + Math.floor(i / cols) * (TOKEN.h + TOKEN.gap),
       });
     });
-    const pile = pileOf(members.slice(HEAD_MAX), now);
+    const pile = q?.kind === 'ready' ? pileOf(q.data.bands, (id) => drawn.has(id) || heldHere.has(id)) : null;
     const headRows = Math.ceil(head.length / cols);
 
     // Stillness: the newest recorded move of anything here — a claim
@@ -670,12 +701,12 @@ export function floorModel(tree: StationTree, name: string, reads: FloorReads, n
     const streamAt = [...reads.movedStations.entries()].filter(([s]) => inside.has(s)).map(([, t]) => t);
     const lastAt = Math.max(
       ...held.map((c) => at(c.since) ?? -Infinity),
-      ...(q?.kind === 'ready' ? q.data.members.map((m) => at(m.movedAt) ?? -Infinity) : []),
+      (q?.kind === 'ready' ? at(q.data.movedAt) : null) ?? -Infinity,
       ...streamAt,
       -Infinity,
     );
-    const still = lastAt === -Infinity ? { ms: null, words: 'no move recorded', past: false } : stillOf(new Date(lastAt).toISOString(), now, STILL_BOUND.station);
-    const holding = held.length > 0 || (load?.depth ?? 0) > 0 || members.length > 0;
+    const still = lastAt === -Infinity ? { ms: null, words: 'no move recorded', past: false } : stillOf(new Date(lastAt).toISOString(), now, boundOf(tree, p, 'quiet').ms);
+    const holding = held.length > 0 || (load?.depth ?? 0) > 0 || head.length > 0 || pile !== null;
     const f = flowOf(p);
     const fr = reads.flow.kind === 'ready' ? reads.flow.data.rows.find((r) => r.station === p) : undefined;
     const perDay = (n: number) => (reads.flow.kind === 'ready' && reads.flow.data.windowHours !== null && reads.flow.data.windowHours !== 24 ? `${n} in ${reads.flow.data.windowHours} h` : `${n}/d`);
@@ -709,7 +740,7 @@ export function floorModel(tree: StationTree, name: string, reads: FloorReads, n
     : reads.load.kind === 'failed' ? `the load read ${readFailed(reads.load)}: ${reads.load.error}`
     : own === undefined ? 'one edge in: every job enters here' : `${own.depth} admitted · one edge in`;
   const ownAt = [...reads.movedStations.entries()].filter(([s]) => s === name).map(([, t]) => t);
-  const admissionStill: Still = ownAt.length === 0 ? { ms: null, words: 'no move seen this session', past: false } : stillOf(new Date(Math.max(...ownAt)).toISOString(), now, STILL_BOUND.station);
+  const admissionStill: Still = ownAt.length === 0 ? { ms: null, words: 'no move seen this session', past: false } : stillOf(new Date(Math.max(...ownAt)).toISOString(), now, boundOf(tree, name, 'quiet').ms);
 
   const placeless = claims === null ? 0 : claims.filter((c) => c.station === null).length;
   // A claim held at the station itself stands in none of its parts, so it
@@ -726,6 +757,11 @@ export function floorModel(tree: StationTree, name: string, reads: FloorReads, n
   const onFloor = new Map<string, string>();
   for (const t of tokens) onFloor.set(t.key, t.label);
   for (const [id, title] of titles) if (!onFloor.has(id)) onFloor.set(id, title);
+  // A member past the head is on the floor too: its move asks for the
+  // reads again, and its departure is recorded. The summary gives it no
+  // title.
+  const answered = [...reads.queues.values()].flatMap((q) => (q.kind === 'ready' ? [q.data] : []));
+  for (const id of answered.flatMap((q) => q.bands.flatMap((b) => b.ids))) if (!onFloor.has(id)) onFloor.set(id, 'a packet behind the head');
 
   return {
     layout,
@@ -736,6 +772,11 @@ export function floorModel(tree: StationTree, name: string, reads: FloorReads, n
     peers: [...layout.peers.entries()].map(([p, box]) => ({ name: p, title: tree.byName.get(p)?.title ?? p, href: stationHref(p), box })),
     onFloor,
     notes,
+    bounds: parts.flatMap((p) => STILL_KINDS.flatMap((kind) => {
+      const b = boundOf(tree, p, kind);
+      return b.from === null ? [] : [`${p} ${kind} over ${boundWords(b.ms)}${b.from === p ? '' : ` (${b.from}'s)`}`];
+    })),
+    ageBands: answered[0]?.bands.map((b) => b.label) ?? [],
   };
 }
 
@@ -751,3 +792,20 @@ export function queuesToRead(tree: StationTree, name: string, load: Remote<Reado
   if (load.kind === 'failed') return parts;
   return parts.filter((p) => (load.data.get(p)?.depth ?? 0) > 0 || (tree.byName.get(p)?.children.length ?? 0) > 0);
 }
+
+/** The most rows a summary read may ask for (station_summary.rs
+ *  `HEAD_LIMIT`, which refuses more). */
+const HEAD_LIMIT = 100;
+
+/** One part's queue read. It asks for enough of the head that each part
+ *  still fills its own when the parts before it drew some of the same
+ *  packets. */
+export const queuePath = (part: string, parts: number): string =>
+  `/api/stations/${encodeURIComponent(part)}/queue/summary?head=${Math.min(HEAD_LIMIT, HEAD_MAX * Math.max(1, parts))}`;
+
+/** The reads kept once `asked` are the parts to read: a part no longer
+ *  asked for is never read again, so its last answer would stand for work
+ *  that has left (backlog 5fce708d). One still asked for keeps its last
+ *  answer until the next one lands. */
+export const keepAsked = <T>(queues: ReadonlyMap<string, T>, asked: ReadonlyArray<string>): ReadonlyMap<string, T> =>
+  new Map([...queues].filter(([name]) => asked.includes(name)));

@@ -11,9 +11,9 @@
 
 use super::*;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use axum::extract::Path;
+use axum::extract::{Path, Query};
 
 use crate::JobsError;
 use crate::station_projection::derived_stations;
@@ -252,19 +252,11 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
             let kinds = state.kind_registry.as_ref().ok_or_else(|| {
                 JobsError::SelectionConflict("tree selection protocol owner unavailable".into())
             })?;
-            let pins: std::collections::BTreeSet<_> = packets
+            let pins = packets
                 .iter()
                 .map(|(job, _)| (job.kind.clone(), job.workflow_version))
                 .collect();
-            let mut protocols = Vec::with_capacity(pins.len());
-            for (kind, version) in pins {
-                protocols.push(
-                    kinds
-                        .get_version(&kind, version)
-                        .await
-                        .map_err(|error| JobsError::SelectionConflict(error.to_string()))?,
-                );
-            }
+            let protocols = prepare_tree_protocols(kinds.as_ref(), pins).await?;
             let executor = if let Some(observation) = &native_authority {
                 observation.pull_executor()
             } else {
@@ -359,6 +351,22 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
         Some(context),
     )
     .await
+}
+
+async fn prepare_tree_protocols(
+    kinds: &dyn WorkflowRegistry,
+    pins: BTreeSet<(String, i32)>,
+) -> Result<Vec<WorkflowSpec>, JobsError> {
+    let mut protocols = Vec::with_capacity(pins.len());
+    for (kind, version) in pins {
+        match kinds.get_version(&kind, version).await {
+            Ok(protocol) => protocols.push(protocol),
+            // A known missing exact version leaves its packets ineligible.
+            Err(WorkflowError::NotFound(_)) => {}
+            Err(error) => return Err(JobsError::SelectionConflict(error.to_string())),
+        }
+    }
+    Ok(protocols)
 }
 
 /// THE RECEIPT DOOR — what the store holds for one station pull's request
@@ -1602,20 +1610,74 @@ pub(super) async fn station_queue<R: JobsRepository + 'static, B: EventBus + 'st
     CurrentUser(user): CurrentUser,
     Path(name): Path<String>,
 ) -> Response {
-    let reg = match stations_or_503(&state) {
-        Ok(r) => r,
+    let read = match evaluate_queue(&state, &user, &name).await {
+        Ok(read) => read,
         Err(r) => return r,
     };
+    let role_steps = role_queue_steps(&read.spec, &read.queue, &read.steps, &state.step_registry);
+    let held_for_resources = held_steps(&read.queue, &read.steps);
+    Json(QueueRead {
+        queue: &read.queue,
+        role_steps,
+        held_for_resources,
+    })
+    .into_response()
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct SummaryQuery {
+    head: Option<usize>,
+}
+
+/// `GET /api/stations/{name}/queue/summary?head=N` — the same queue, in
+/// what a floor draws of it ([`crate::station_summary`], backlog
+/// c66a9009): the whole read was 7.1 MB for the build station's 1366
+/// packets on 2026-12-01, and the floor took one per part after every
+/// burst of moves. The same membership, order, scope and refusals.
+pub(super) async fn station_queue_summary<R: JobsRepository + 'static, B: EventBus + 'static>(
+    State(state): State<Arc<JobsApiState<R, B>>>,
+    CurrentUser(user): CurrentUser,
+    Path(name): Path<String>,
+    Query(query): Query<SummaryQuery>,
+) -> Response {
+    use crate::station_summary::{HEAD_DEFAULT, HEAD_LIMIT, summarize};
+    let head = query.head.unwrap_or(HEAD_DEFAULT);
+    if head > HEAD_LIMIT {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("head={head}: a summary's head is at most {HEAD_LIMIT} members"),
+        )
+            .into_response();
+    }
+    match evaluate_queue(&state, &user, &name).await {
+        Ok(read) => Json(summarize(&read.queue, &read.steps, head, read.now)).into_response(),
+        Err(r) => r,
+    }
+}
+
+/// One station's queue as this caller reads it: its members in order, and
+/// each member's steps as recorded, where the station reads steps.
+struct EvaluatedQueue {
+    spec: StationSpec,
+    queue: StationQueue,
+    steps: BTreeMap<String, Vec<boss_core::job::Step>>,
+    now: chrono::DateTime<chrono::Utc>,
+}
+
+async fn evaluate_queue<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &JobsApiState<R, B>,
+    user: &boss_policy_client::User,
+    name: &str,
+) -> Result<EvaluatedQueue, Response> {
+    let reg = stations_or_503(state)?;
     // Authored first, then the projection. A station that /api/stations
     // lists must have a queue that answers, or the registry advertises
     // doors that open onto nothing — so the lookup consults exactly the
     // same two sources the listing does, in the same order, through the
     // one resolver the claim door also uses.
-    let row = match station_by_name(&state, reg, &name).await {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
-    let today = boss_clock_client::now_from(&state.clock).await.date_naive();
+    let row = station_by_name(state, reg, name).await?;
+    let now = boss_clock_client::now_from(&state.clock).await;
+    let today = now.date_naive();
 
     // Bind the self placeholder ONCE, here, before any packet is
     // compared — a per-actor station is one registry row whose queue
@@ -1625,32 +1687,26 @@ pub(super) async fn station_queue<R: JobsRepository + 'static, B: EventBus + 'st
     // `data` and a 200 — the same bytes as "you have filed nothing",
     // a claim about the caller the server cannot make (backlog
     // c11e9d3c). It still never falls back to the unbound row.
-    let Some(spec) = row.bind_self(self_id(&user)) else {
-        return (
+    let Some(spec) = row.bind_self(self_id(user)) else {
+        return Err((
             StatusCode::UNAUTHORIZED,
             format!(
                 "station {name} is per-actor (@me) and this request names no actor to bind it to"
             ),
         )
-            .into_response();
+            .into_response());
     };
 
     // One policy path with /api/jobs: scope predicate → JobScope,
     // pushed into the adapter query — and a scope that admits nothing
     // is refused, not evaluated into an empty queue.
-    let predicate = match readable_predicate(&state, &user).await {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    let scope = JobScope::from_predicate(&user, &predicate);
+    let predicate = readable_predicate(state, user).await?;
+    let scope = JobScope::from_predicate(user, &predicate);
 
     // Tree stations hold addressed work as well as their declared
     // predicate queue. A container's legacy tag never described its
     // protocol steps (5a2556fe), so it cannot narrow this read in SQL.
-    let inside = match tree_addresses(reg, &spec).await {
-        Ok(inside) => inside,
-        Err(r) => return r,
-    };
+    let inside = tree_addresses(reg, &spec).await?;
 
     // EVERY page of every read, to the total: this read once took one
     // MAX_LIMIT page and dropped the total, so past 1000 candidates the
@@ -1664,7 +1720,9 @@ pub(super) async fn station_queue<R: JobsRepository + 'static, B: EventBus + 'st
                 page.into_iter()
                     .filter(|job| seen.insert(job.id.to_string())),
             ),
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            Err(e) => {
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response());
+            }
         }
     }
 
@@ -1681,7 +1739,7 @@ pub(super) async fn station_queue<R: JobsRepository + 'static, B: EventBus + 'st
     // 47 page-audit packets sat three days absent from the agent
     // station). One registry read per queue, only when steps are read.
     let active = if needs_steps {
-        active_rows(&state).await
+        active_rows(state).await
     } else {
         BTreeMap::new()
     };
@@ -1700,14 +1758,14 @@ pub(super) async fn station_queue<R: JobsRepository + 'static, B: EventBus + 'st
             let steps = match state.jobs.list_steps(&job.id).await {
                 Ok(s) => s,
                 Err(e) => {
-                    return (
+                    return Err((
                         StatusCode::INTERNAL_SERVER_ERROR,
                         format!(
                             "cannot evaluate station {name} — steps of packet {} unreadable: {e}",
                             job.id
                         ),
                     )
-                        .into_response();
+                        .into_response());
                 }
             };
             let resolved = crate::agent_spec::resolved_steps(&steps, active.get(&job.kind));
@@ -1717,10 +1775,8 @@ pub(super) async fn station_queue<R: JobsRepository + 'static, B: EventBus + 'st
             Vec::new()
         };
         // The claim door asks this same function (1e7f5372).
-        match at_station(&state, &spec, inside.as_ref(), &job, &steps, &mut protocols).await {
-            Ok(true) => packets.push((job, steps)),
-            Ok(false) => {}
-            Err(r) => return r,
+        if at_station(state, &spec, inside.as_ref(), &job, &steps, &mut protocols).await? {
+            packets.push((job, steps));
         }
     }
 
@@ -1729,19 +1785,17 @@ pub(super) async fn station_queue<R: JobsRepository + 'static, B: EventBus + 'st
     let mut membership = spec.clone();
     membership.predicate = Default::default();
     let mut queue = evaluate_station(&membership, packets, today);
-    for (id, steps) in queue.steps.iter_mut() {
-        if let Some(as_recorded) = recorded.remove(id) {
-            *steps = as_recorded;
+    for (id, steps) in &mut queue.steps {
+        if let Some(as_recorded) = recorded.get(id) {
+            steps.clone_from(as_recorded);
         }
     }
-    let role_steps = role_queue_steps(&spec, &queue, &recorded, &state.step_registry);
-    let held_for_resources = held_steps(&queue, &recorded);
-    Json(QueueRead {
-        queue: &queue,
-        role_steps,
-        held_for_resources,
+    Ok(EvaluatedQueue {
+        spec,
+        queue,
+        steps: recorded,
+        now,
     })
-    .into_response()
 }
 
 #[derive(serde::Serialize)]
@@ -1906,9 +1960,17 @@ pub(super) async fn validate_station<R: JobsRepository + 'static, B: EventBus + 
         Ok(ids) => ids,
         Err(e) => return station_err_response(e),
     };
-    let problems = crate::stations::gate_publish(&spec, &active, &registered)
+    let mut problems = crate::stations::gate_publish(&spec, &active, &registered)
         .err()
         .unwrap_or_default();
+    if let Some(kind) = spec.admits_with.as_deref() {
+        let owner = match reg.active_admission_owner(kind).await {
+            Ok(owner) => owner,
+            Err(e) => return station_err_response(e),
+        };
+        problems
+            .extend(crate::stations::validate_admission_protocol(&spec, owner.as_deref()).err());
+    }
     (StatusCode::OK, Json(lint_result_json(&problems))).into_response()
 }
 
@@ -2104,6 +2166,34 @@ fn metadata_containment(
             .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
             .collect(),
     ))
+}
+
+#[cfg(test)]
+mod tree_pull_pin_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn preparation_skips_an_absent_exact_version_but_refuses_an_unreadable_registry() {
+        let kinds = crate::registry::InMemoryWorkflows::for_fixture();
+        let active = WorkflowSpec::platform_seed("fixture", "Fixture", "test", vec![], vec![]);
+        kinds.seed(active.clone()).unwrap();
+        let pins = BTreeSet::from([
+            (active.kind.clone(), active.version),
+            (active.kind.clone(), active.version + 1),
+        ]);
+        assert_eq!(
+            prepare_tree_protocols(&kinds, pins.clone()).await.unwrap(),
+            vec![active.clone()],
+        );
+
+        // The same second pin now answers a storage error, after the
+        // first one was successfully read. That is a refused preparation.
+        kinds.fail_version_read_after(&active.kind, 1);
+        assert!(matches!(
+            prepare_tree_protocols(&kinds, pins).await,
+            Err(JobsError::SelectionConflict(error)) if error.contains("unreadable")
+        ));
+    }
 }
 
 #[cfg(test)]

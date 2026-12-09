@@ -192,6 +192,151 @@ fn change(id: u128, invocation: u128, generation: u64) -> OwnershipChange {
     }
 }
 
+fn work_session(id: JobId, actor: &str, opened_at: DateTime<Utc>) -> boss_core::job::Job {
+    use boss_core::job::{Job, JobStatus, Priority, Subject};
+
+    let mut job = Job::new(
+        "work-session",
+        Subject::new("custom", "fixture-session"),
+        "Fixture work session",
+        "emp-fixture",
+        Priority::Standard,
+        opened_at.date_naive(),
+    )
+    .with_id(id);
+    job.status = JobStatus::Open;
+    job.opened_at = Some(opened_at);
+    job.metadata = serde_json::json!({"actor": actor});
+    job
+}
+
+#[tokio::test]
+async fn a_resumed_root_reads_its_bound_session_even_with_a_newer_session_for_its_actor() {
+    use crate::{InMemoryJobs, port::JobsRepository};
+
+    let roots = Memory::default();
+    let jobs = InMemoryJobs::new();
+    let initial = request(100, 1, 0);
+    let root = &initial.binding;
+    let agents = [fixture_agent("agent-fixture", &["fixture@example.test"])];
+    let caller = CanonicalRootActor::from_registry(&agents, "agent-fixture").unwrap();
+    let bound = work_session(root.work_session, "fixture@example.test", time());
+    let newer_at = time() + Duration::seconds(1);
+    let now = newer_at + Duration::seconds(1);
+    let newer = work_session(
+        JobId::from_uuid(Uuid::from_u128(11)),
+        "agent-fixture",
+        newer_at,
+    );
+    jobs.create_job_at(&bound, time(), &[]).await.unwrap();
+    jobs.create_job_at(&newer, newer_at, &[]).await.unwrap();
+    record(
+        &roots,
+        &Native { barrier: None },
+        &root.actor,
+        &initial,
+        time(),
+        window(),
+    )
+    .await
+    .unwrap();
+
+    let session = read_bound_work_session(&roots, &jobs, &agents, &caller, root, 1, now)
+        .await
+        .unwrap();
+    assert_eq!(session.id, bound.id);
+    assert_eq!(jobs.job_reads(&newer.id), 0);
+
+    let mut other_binding = root.clone();
+    other_binding.work_session = newer.id;
+    assert_eq!(
+        read_bound_work_session(&roots, &jobs, &agents, &caller, &other_binding, 1, now).await,
+        Err(OwnershipError::Occupied {
+            work_session: bound.id,
+            invocation: root.invocation,
+            generation: 1,
+        })
+    );
+    assert_eq!(jobs.job_reads(&newer.id), 0);
+
+    let renewal = request(101, 1, 1);
+    record(
+        &roots,
+        &Native { barrier: None },
+        &root.actor,
+        &renewal,
+        time(),
+        window(),
+    )
+    .await
+    .unwrap();
+    let bound_reads = jobs.job_reads(&bound.id);
+    assert_eq!(
+        read_bound_work_session(&roots, &jobs, &agents, &caller, root, 1, now).await,
+        Err(OwnershipError::GenerationChanged)
+    );
+    assert_eq!(jobs.job_reads(&bound.id), bound_reads);
+}
+
+#[tokio::test]
+async fn a_bound_session_read_distinguishes_absence_invalid_packets_and_storage_failure() {
+    use crate::{InMemoryJobs, port::JobsRepository};
+    use boss_core::{job::JobStatus, partition::Partition};
+
+    let roots = Memory::default();
+    let jobs = InMemoryJobs::new();
+    let initial = request(100, 1, 0);
+    let root = &initial.binding;
+    let agents = [
+        fixture_agent("agent-fixture", &[]),
+        fixture_agent("agent-other", &[]),
+    ];
+    let caller = CanonicalRootActor::from_registry(&agents, "agent-fixture").unwrap();
+    assert_eq!(
+        read_bound_work_session(&roots, &jobs, &agents, &caller, root, 1, time()).await,
+        Err(OwnershipError::OwnershipMissing)
+    );
+    assert_eq!(jobs.job_reads(&root.work_session), 0);
+    record(
+        &roots,
+        &Native { barrier: None },
+        &root.actor,
+        &initial,
+        time(),
+        window(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_bound_work_session(&roots, &jobs, &agents, &caller, root, 1, time()).await,
+        Err(OwnershipError::WorkSessionMissing)
+    );
+
+    let valid = work_session(root.work_session, "agent-fixture", time());
+    let mut wrong_kind = valid.clone();
+    wrong_kind.kind = "agent-run".into();
+    let mut closed = valid.clone();
+    closed.status = JobStatus::Closed;
+    let mut shadow = valid.clone();
+    shadow.partition = Partition::Shadow;
+    let wrong_actor = work_session(root.work_session, "agent-other", time());
+    for invalid in [wrong_kind, closed, shadow, wrong_actor] {
+        let jobs = InMemoryJobs::new();
+        jobs.create_job(&invalid).await.unwrap();
+        assert_eq!(
+            read_bound_work_session(&roots, &jobs, &agents, &caller, root, 1, time()).await,
+            Err(OwnershipError::WorkSessionMismatch)
+        );
+    }
+
+    jobs.create_job(&valid).await.unwrap();
+    jobs.fail_job_read(&root.work_session);
+    assert_eq!(
+        read_bound_work_session(&roots, &jobs, &agents, &caller, root, 1, time()).await,
+        Err(OwnershipError::Unavailable)
+    );
+}
+
 #[test]
 fn initial_admission_renews_one_explicit_conversation_and_replays_identically() {
     let first = change(100, 1, 0);

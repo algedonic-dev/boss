@@ -21,8 +21,10 @@ const SEVERITY: Readonly<Record<Alarming, number>> = { troubled: 0, attention: 1
 
 const NO_READING = 'the server answered no reading for this region';
 
-/** A region's name as words: `shop-floor` reads "shop floor". */
-export const alarmLabel = (name: string): string => name.replace(/-/g, ' ');
+/** The yard aggregate keeps its delivery-region key while the station
+ *  protocol takes the Marshalling name (00fa31bf). */
+export const alarmLabel = (name: string): string =>
+  name === 'marshalling' ? 'station waits' : name.replace(/-/g, ' ');
 
 /** Every region that is neither clear nor full, with the server's own
  *  why — troubled first, then attention, each in the declared order,

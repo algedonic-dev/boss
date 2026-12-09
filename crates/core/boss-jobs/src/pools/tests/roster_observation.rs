@@ -74,6 +74,7 @@ impl Backend {
             workflow_kind: "pool-fixture-only".into(),
             workflow_version: 1,
             bill: ResourceBill::default(),
+            account_pool: None,
             observed: vec![demand.clone()],
             allocations: flow::plan(&[demand]).unwrap(),
             claimed_at: None,

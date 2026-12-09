@@ -382,9 +382,13 @@ impl JobsCompleteLinkedStep {
                 "GET {url} returned {status}: {body}"
             )));
         }
-        resp.json()
+        let body = resp
+            .json()
             .await
-            .map_err(|e| HandlerError::Downstream(format!("GET {url} response not JSON: {e}")))
+            .map_err(|e| HandlerError::Downstream(format!("GET {url} response not JSON: {e}")))?;
+        // A body that is not a job is a bad answer, not a job to
+        // judge (backlog 602640e1).
+        super::common::row_or_refuse(body, &format!("GET {url}")).map_err(HandlerError::Downstream)
     }
 }
 
@@ -1567,7 +1571,7 @@ const FAILURE_MARKERS: [&str; 2] = ["FAILED", "REFUSED"];
 /// verdict out of it. A second notion of failure in any of the three
 /// is the fact that lives twice.
 pub(crate) fn verb_failure(closing: &serde_json::Value) -> Option<VerbFailure> {
-    use boss_jobs::ops_execution::{Effect, Execution, classify};
+    use boss_jobs::ops_execution::{Effect, Execution, of_packet};
     // The family judges ops-requests; another kind's `execute` step is
     // not a runner's execution record, and is not read as one.
     if closing
@@ -1577,13 +1581,25 @@ pub(crate) fn verb_failure(closing: &serde_json::Value) -> Option<VerbFailure> {
     {
         return None;
     }
-    let meta = step_by_slug(closing, super::ops_judge::REPORT_STEP)?.get("metadata")?;
     // HOW THE VERB ENDED IS READ BY THE ONE CLASSIFIER (design b7bb1625,
     // backlog 50a1578f), which every other reader of the record shares.
     // Until it, an answered execute with no exit, or a null one, read
     // here as NO failure — the linked step completed on a verb whose
     // result nobody recorded.
-    let exit = match classify(meta) {
+    //
+    // AND ONLY ONCE THE VERB HAS RUN (backlog 26da8a5c): `of_packet` is
+    // `None` while `execute` is absent or not completed, because the
+    // runner lands its keys before the status (2aa2b19e). This read
+    // `classify` on the step whatever its status, so a tenant-reviewer's
+    // `review` completing ahead of approval read the empty execute as
+    // INDETERMINATE: the delivery rule troubled run e3a608c3 instead of
+    // delivering it and filed "merge-tenant-main FAILED" 17 minutes
+    // before the verb ran clean (ops-request 9d9034b4). `ops.judge` and
+    // `maintenance.sweep.judge` read answered requests, whose execute
+    // has completed, and see no change.
+    let execution = of_packet(closing)?;
+    let meta = step_by_slug(closing, super::ops_judge::REPORT_STEP)?.get("metadata")?;
+    let exit = match execution {
         // AN EXIT 0 IS NOT AN EFFECT (backlog fdbb447e part 1): the
         // runner judged the verb's declared effect on this run and
         // recorded that it was NOT shown. That is a verb that did not do
@@ -1731,6 +1747,38 @@ mod verb_failure_tests {
         let f = verb_failure(&answered("-1", "moving\n")).expect("a malformed exit is no success");
         assert_eq!(f.exit, "-1");
         assert!(f.line.starts_with("INDETERMINATE — "), "{}", f.line);
+    }
+
+    /// A VERB THAT HAS NOT RUN HAS NOT FAILED (backlog 26da8a5c). The
+    /// rule `agent-run-delivers-when-its-step-is-done` hands this judge
+    /// whatever packet hosts the completed step, and for a
+    /// tenant-reviewer that is an ops-request whose `review` completed
+    /// while `execute` still waited on approval. An execute that is not
+    /// completed holds no answer — the runner lands its keys before the
+    /// status (2aa2b19e) — so it is no failure, whatever its keys say:
+    /// read as INDETERMINATE it filed an urgent "merge-tenant-main
+    /// FAILED" 17 minutes before the verb ran, and left run e3a608c3
+    /// undelivered. `of_packet` has refused it since it was written.
+    #[test]
+    fn an_execute_not_yet_completed_is_no_failure() {
+        for status in ["pending", "ready", "active"] {
+            let mut waiting = answered("0", "");
+            waiting["status"] = json!("open");
+            waiting["steps"][0]["status"] = json!(status);
+            waiting["steps"][0]["metadata"] = json!({});
+            assert_eq!(verb_failure(&waiting), None, "an empty {status} execute");
+            // The runner's keys land before its status: a half-written
+            // record is still no answer.
+            waiting["steps"][0]["metadata"] = json!({ "disposition": "answered" });
+            assert_eq!(
+                verb_failure(&waiting),
+                None,
+                "a half-written {status} execute"
+            );
+        }
+        let mut none = answered("0", "");
+        none["steps"] = json!([{ "id": "r-review", "spec_slug": "review", "status": "completed" }]);
+        assert_eq!(verb_failure(&none), None, "a packet with no execute step");
     }
 
     /// The runner records 124 when it kills a verb at its timeout — the
@@ -3972,6 +4020,63 @@ mod tests {
             "the evidence names WHICH step delivered — one packet hosts a run per step"
         );
         assert_eq!(body["metadata"]["delivered"]["car"], PACKET);
+        assert!(
+            patches.lock().unwrap().is_empty(),
+            "nothing to note: the obligation acted"
+        );
+    }
+
+    /// THE CASE THAT FILED 26da8a5c. A tenant-reviewer run's `review`
+    /// completes on the ops-request it reviews, while that request's
+    /// `execute` still waits on approval. The verb has not run, so there
+    /// is no failure to read: the run is delivered like any analyst's.
+    /// Before the fix the empty execute read INDETERMINATE, the rule took
+    /// its failure arm, troubled `building` instead of completing it and
+    /// filed an urgent "merge-tenant-main FAILED (exit unrecorded)" — 17
+    /// minutes before the verb ran and landed (ops-request 9d9034b4, run
+    /// e3a608c3).
+    #[tokio::test]
+    async fn a_reviewer_on_an_ops_request_is_delivered_before_its_verb_runs() {
+        let request = json!({
+            "id": PACKET,
+            "kind": "ops-request",
+            "title": "merge-tenant-main prod",
+            "status": "open",
+            "subject": { "subject_kind": "custom", "id": "bosspipeline" },
+            "metadata": { "verb": "merge-tenant-main" },
+            "steps": [
+                { "id": MEASURE_STEP, "spec_slug": "review", "status": "completed",
+                  "metadata": { "agent_run": RUN } },
+                { "id": "s-approve", "spec_slug": "approve", "status": "ready", "metadata": {} },
+                { "id": "s-execute", "spec_slug": "execute", "status": "pending", "metadata": {} },
+            ],
+        });
+        let mut reviewer = run("active");
+        reviewer["metadata"]["profile"] = json!("tenant-reviewer");
+        reviewer["metadata"]["step"] = json!("review");
+        let (base, puts, patches) = mock_jobs(vec![request, reviewer]).await;
+        let h = JobsCompleteLinkedStep::with_client(
+            crate::handlers::common::api_client(),
+            base,
+            test_owner(),
+        );
+        let mut marker = step_done_marker(json!({ "agent_run": RUN }));
+        marker["workflow_kind"] = json!("ops-request");
+        marker["spec_slug"] = json!("review");
+        h.invoke(&delivery_args(), &step_ctx(marker))
+            .await
+            .expect("a review completed before its verb ran is a delivery");
+
+        let puts = puts.lock().unwrap().clone();
+        assert_eq!(puts.len(), 1, "the run's building completed: {puts:?}");
+        let (step_id, body) = &puts[0];
+        assert_eq!(step_id, "r-building");
+        assert_eq!(body["status"], "completed");
+        assert_eq!(body["metadata"]["result"], "delivered");
+        assert!(
+            body["metadata"].get("failed").is_none(),
+            "an unrun verb is not a failed one: {body}"
+        );
         assert!(
             patches.lock().unwrap().is_empty(),
             "nothing to note: the obligation acted"

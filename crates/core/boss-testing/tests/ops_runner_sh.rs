@@ -3221,6 +3221,102 @@ fn effect_fixture(case: &str, body: &str, spec_extra: &str) -> (PathBuf, PathBuf
     (root, verbs)
 }
 
+// Finish-line fixture for 50a1578f: observe invocation, retain the
+// runner's actual record, then give that record to the shared reader.
+// Unknown exits are damaged records, never a claim that a process can
+// return no exit status. No live verb, transport or credential is used.
+#[test]
+fn the_execution_finish_line_conserves_invocation_result_and_effect() {
+    use boss_jobs::ops_execution::classify;
+    needs_jq!();
+    for (name, code, extra, printed, succeeds, not_yet) in [
+        ("clean", 0, "", "", true, false),
+        ("failed", 1, "", "", false, false),
+        ("waiting", 75, "", "", false, true),
+        (
+            "shown",
+            0,
+            r#","effect":"^acts: read-back present$""#,
+            "acts: read-back present",
+            true,
+            false,
+        ),
+        (
+            "unproven",
+            0,
+            r#","effect":"^acts: read-back present$""#,
+            "",
+            false,
+            false,
+        ),
+        (
+            "unread",
+            0,
+            r#","effect_unread":"fixture declares no read-back""#,
+            "",
+            true,
+            false,
+        ),
+    ] {
+        let (root, verbs) = effect_fixture(
+            &format!("finish-line-{name}"),
+            &format!(
+                "#!/bin/sh\necho invoked >> \"$0.invocations\"\necho '{printed}'\nexit {code}\n"
+            ),
+            extra,
+        );
+        let (out, payload) = run(&root, &verbs, &[]);
+        let md = payload.unwrap_or_else(|| panic!("no record for {name}: {out}"));
+        assert_eq!(
+            std::fs::read_to_string(root.join("acts.sh.invocations")).unwrap(),
+            "invoked\n"
+        );
+        assert_eq!(md["disposition"], "answered", "{name}: {md}");
+        assert_eq!(md["exit_code"], code.to_string(), "{name}: {md}");
+        let result = classify(&md);
+        assert_eq!(result.succeeded(), succeeds, "{name}: {md}");
+        assert_eq!(result.not_yet(), not_yet, "{name}: {md}");
+        if name == "shown" {
+            assert_eq!(md["effect"], printed);
+        }
+        if name == "unproven" {
+            assert!(
+                md["effect_unproven"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            );
+        }
+        if name == "unread" {
+            assert_eq!(md["effect_unread"], "fixture declares no read-back");
+        }
+        // Missing/malformed capture can only say unknown, never success
+        // or nothing-ran. Preserve the executed disposition as evidence.
+        if name == "clean" {
+            for exit in [serde_json::Value::Null, serde_json::json!("abc")] {
+                let mut damaged = md.clone();
+                damaged["exit_code"] = exit;
+                assert!(matches!(
+                    classify(&damaged),
+                    boss_jobs::ops_execution::Execution::Indeterminate { .. }
+                ));
+            }
+        }
+        std::fs::remove_file(root.join("acts.sh.invocations")).unwrap();
+        packet(&root, "not-in-the-allowlist", "[]");
+        let (out, payload) = run(&root, &verbs, &[]);
+        let refused = payload.unwrap_or_else(|| panic!("no refusal: {out}"));
+        assert!(
+            !root.join("acts.sh.invocations").exists(),
+            "refused verb invoked: {out}"
+        );
+        assert!(refused["exit_code"].is_null(), "{refused}");
+        assert!(matches!(
+            classify(&refused),
+            boss_jobs::ops_execution::Execution::Refused { .. }
+        ));
+    }
+}
+
 const EFFECT_RE: &str =
     r#","effect":"^acts: (deleted [0-9]+, re-listed [0-9]+ left|dry run: would delete [0-9]+)$""#;
 

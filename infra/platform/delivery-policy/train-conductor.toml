@@ -204,6 +204,30 @@
 # column came in with migration 20261126003000 at the same default, so
 # v15 read 10 in place; every other column is v15's.
 #
+# Version 17 (backlog 9dbac3e7; fb016721, David 2026-12-03: "we like to
+# have at least a few cars always waiting" at the gates, 3 to start, his
+# to tune): DECLARES gate_queue_floor = 3, bumped from the LIVE newest
+# (v16, read off /api/delivery/policy/train-conductor at 2026-12-03
+# 22:33Z; versions/17 answered null). Read at 20:17Z that day, 2 of 3 gate
+# bays ran with nothing queued while about 1,300 build steps were ready.
+# The yard serves it as `policy.gate_queue_floor` and against the cars
+# waiting for a bay as `gates.floor`. The conductor does not read it, and
+# nothing starts a build by it yet. The column came in with migration
+# 20261203230000 at the same default, so v16 read 3 in place; every other
+# column is v16's.
+#
+# Version 18 (backlog 6986138a, design a1ccfebb D1/D2, 2026-12-04):
+# re-pins the infra/oss-quickstart/Dockerfile guard, bumped from the
+# LIVE newest (v17 above, read off /api/delivery/policy/train-conductor
+# at 2026-12-04 16:53Z with guard ee92dbcd; versions/18 answered null,
+# versions/17 answered as the control). The one change to the file is a
+# rust-build-stage COPY of infra/platform/trust-areas.toml, which
+# boss-jobs trust_areas.rs now `include_str!`s so the jobs API serves the
+# one trust-area list compiled in. No lighter rule names that path, so a
+# change to the list keeps image delivery and the compiled copy is
+# rebuilt with it; the image still carries no repository prose a lighter
+# rule could skip. Every other column is v17's.
+#
 # The compiled fallback in delivery_policy.rs is held equal to this
 # file by `the_bundle_equals_the_compiled_fallback` (boss-cli): the
 # conductor runs on these numbers whether or not the registry answers,
@@ -214,7 +238,7 @@
 
 [[delivery_policy]]
 name = "train-conductor"
-version = 16
+version = 18
 status = "active"
 # THE HOLD: red trains a car may be released from before boarding
 # leaves it behind until a human looks.
@@ -243,6 +267,10 @@ car_gate_age_bound_mins = 120
 # owed on a car outranks urgent builds at the urgent-first door. Read by
 # `boss dispatch`, not by the conductor. Version 16, backlog 544984e5.
 held_review_bound = 10
+# THE GATES' QUEUE FLOOR: cars waiting for a gate bay under which the
+# buffer in front of the gates is short. Served by the yard beside the
+# line, not read by the conductor. Version 17, backlog 9dbac3e7.
+gate_queue_floor = 3
 # WHO HOLDS A QUEUED GATE'S PLACE: `resident` since v10 — the gate-run
 # packet, launched by the conductor's supervisor — not the waiter
 # process (`legacy`). See the v10 note in the header.
@@ -263,7 +291,7 @@ enabled = true
 # this guard; a directory label alone never grants an image skip.
 [[delivery_policy.channels.guards]]
 path = "infra/oss-quickstart/Dockerfile"
-sha256 = "ee92dbcd8fb4227fafc5165572bd4cb925a225d44cb4ccde17f447c390f19bf5"
+sha256 = "0194e7df07dd42130793cda91fcf993906fe1ebb83620dd1c282369bd441f693"
 
 [[delivery_policy.channels.rules]]
 prefix = "docs/"

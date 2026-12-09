@@ -135,7 +135,7 @@
 //! carries.
 
 use super::common::{
-    api_client, complete_step as common_complete_step, get_json, open_jobs_of_kind,
+    api_client, complete_step as common_complete_step, get_row, open_jobs_of_kind,
 };
 use super::jobs_complete_linked_step::{is_open, is_unset, step_by_slug, template_arg};
 use async_trait::async_trait;
@@ -199,7 +199,7 @@ impl JobsCompleteStepMatching {
             return Ok(None);
         };
         if closing.is_none() {
-            let job = get_json(
+            let job = get_row(
                 &self.client,
                 &format!("{}/api/jobs/{job_id}", self.base()),
                 &ctx.rule_name,

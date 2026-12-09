@@ -56,10 +56,58 @@ pub fn released_from(metadata: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+/// The actor a step's nomination — the record `boss step nominate`
+/// leaves beside the assignee it PUTs, under `nomination_key` — still
+/// names, or `None` when there is none, it names nobody, or a hand
+/// release ([`KEY`]) came after it.
+///
+/// THE KEY IS THE CALLER'S SPELLING, NOT A CONSTANT HERE (review
+/// b729d875 of car a1707620, B2). In boss-jobs the key is spelled once,
+/// as the jobs API's `NOMINATION_REQUESTED` (`http/steps.rs`), and open
+/// car ea9d24f4 (2026-12-04) re-points that one line at a public home of
+/// its own, `human_only::NOMINATION_KEY`. A second public constant
+/// declared here collided with that car on that line and, once both
+/// landed, would have been the fact living twice (§9a). Handed the
+/// API's own constant, this reading follows whichever home it has.
+///
+/// ONE READING, TWO READERS (CLAUDE.md §9a; item 740b25b2). The jobs
+/// API refuses an automatic assignment to anyone but this actor
+/// (`http/steps.rs`, [`AUTOMATIC_ASSIGNMENT_SUPERSEDED`]), and the
+/// dispatcher's run-close release hands a step back to it; if the two
+/// read "still stands" differently, a released step is either handed to
+/// an intent the API has retired or left to nobody while the API keeps
+/// everyone else off it — the second is what happened to 00fa31bf and
+/// dbcc0fed on 2026-12-03. An undated nomination or release cannot be
+/// ordered, so the nomination stands: dropping an intent is the act
+/// that needs a record. The actor is returned as recorded, untrimmed,
+/// because the API compares it to the assignee exactly.
+pub fn standing_nomination<'a>(metadata: &'a Value, nomination_key: &str) -> Option<&'a str> {
+    let requested = metadata.get(nomination_key)?;
+    let actor = requested
+        .get("assignee_id")?
+        .as_str()
+        .filter(|id| !id.trim().is_empty())?;
+    let date = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+    };
+    match (
+        date(requested.get("at")),
+        date(metadata.get(KEY).and_then(|r| r.get("at"))),
+    ) {
+        (Some(requested), Some(released)) if requested < released => None,
+        _ => Some(actor),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The jobs API's spelling of the nomination record, as a caller
+    /// hands it in.
+    const NOMINATION: &str = "nomination_requested";
 
     #[test]
     fn the_holder_a_step_was_released_from_is_read_off_its_metadata() {
@@ -77,5 +125,68 @@ mod tests {
         assert_eq!(released_from(&json!({})), None);
         assert_eq!(released_from(&json!({ KEY: { FROM: "  " } })), None);
         assert_eq!(released_from(&json!({ KEY: { FROM: null } })), None);
+    }
+
+    /// A nomination stands until a LATER hand release retires it; one
+    /// naming nobody is no intent, and one that cannot be ordered
+    /// against its release stands.
+    #[test]
+    fn a_nomination_stands_until_a_later_release_retires_it() {
+        let nominated = |at: Value, released: Option<&str>| {
+            let mut md = json!({ NOMINATION: { "assignee_id": "agent-codex", "at": at } });
+            if let Some(r) = released {
+                md[KEY] = json!({ "at": r, FROM: "agent-codex" });
+            }
+            md
+        };
+        let at = json!("2026-12-03T04:32:00Z");
+        assert_eq!(
+            standing_nomination(&nominated(at.clone(), None), NOMINATION),
+            Some("agent-codex")
+        );
+        // The release came first: the nomination is the newer word.
+        assert_eq!(
+            standing_nomination(
+                &nominated(at.clone(), Some("2026-12-02T19:54:33Z")),
+                NOMINATION
+            ),
+            Some("agent-codex")
+        );
+        assert_eq!(
+            standing_nomination(
+                &nominated(at.clone(), Some("2026-12-03T04:32:00Z")),
+                NOMINATION
+            ),
+            Some("agent-codex"),
+            "a release at the same instant does not retire it"
+        );
+        assert_eq!(
+            standing_nomination(&nominated(at, Some("2026-12-03T05:00:00Z")), NOMINATION),
+            None,
+            "a later release retires it"
+        );
+        assert_eq!(
+            standing_nomination(
+                &nominated(Value::Null, Some("2026-12-03T05:00:00Z")),
+                NOMINATION
+            ),
+            Some("agent-codex"),
+            "an undated nomination cannot be ordered, so it stands"
+        );
+        assert_eq!(
+            standing_nomination(&json!({ NOMINATION: { "assignee_id": " " } }), NOMINATION),
+            None
+        );
+        assert_eq!(
+            standing_nomination(&json!({ NOMINATION: null }), NOMINATION),
+            None
+        );
+        assert_eq!(standing_nomination(&json!({}), NOMINATION), None);
+        // The record is read under the key the caller names, and only
+        // there: the same record under another key is no nomination.
+        assert_eq!(
+            standing_nomination(&nominated(json!("2026-12-03T04:32:00Z"), None), "other"),
+            None
+        );
     }
 }

@@ -1983,3 +1983,200 @@ describe('sign-off — a value that scrolls in its box says so', () => {
     expect(byClass(c, 'step-signed-overflow').map(nodeText).filter((t) => t !== '')).toEqual([]);
   });
 });
+
+// ---------------------------------------------------------------------
+// Backlog 44db84f6, design 9370a31d. Publish packet fbe2e977 measured
+// source 1d371be5 and David approved it at 14:43:40Z on 2026-11-19, ten
+// hours after our own full main gate 3a625365 had failed on that exact
+// sha — and nothing on the approve step said so. The collector
+// (boss_jobs::publish_source_gate) writes one bounded observation as the
+// step's `source_gate`; this surface draws it where the passkey is asked.
+// Anything not tied to the step's exact source and a full-mode receipt
+// for that head reads as unavailable, never as passed.
+describe('sign-off — the exact-source full main gate is drawn before the passkey', () => {
+  const SOURCE = '1d371be53b8cccb1a001d07b8b376dadfcb6a1c9';
+  const GATE = '3a625365-ac4b-44d1-ae97-0185b2e2e55b';
+  const FAILING =
+    'test: routing_tests::a_readings_template_keeps_its_literal_suffix_in_the_route_probe';
+
+  // The publish approve step as the protocol declares it: presence,
+  // one platform-admin signature, the measured shas on the step.
+  const approveStep = (sourceGate?: unknown) => {
+    const metadata: Record<string, unknown> = {
+      authority_role: 'platform-admin',
+      source_sha: SOURCE,
+      scanned_sha: SOURCE,
+    };
+    if (sourceGate !== undefined) metadata.source_gate = sourceGate;
+    return {
+      id: 'step-approve',
+      kind: 'sign-off',
+      title: 'Approve publishing to the public mirror',
+      status: 'ready',
+      assurance_required: 'presence',
+      sign_offs_required: ['platform-admin'],
+      sign_offs: [],
+      fields: [
+        {
+          name: 'decision',
+          field_type: 'pending|approved|rejected|changes-requested',
+          required: true,
+        },
+        { name: 'source_sha', field_type: 'string', required: false },
+        { name: 'scanned_sha', field_type: 'string', required: false },
+      ],
+      metadata,
+    };
+  };
+
+  // The collector's serialised SourceGateObservation, field for field.
+  const observation = (over: Readonly<Record<string, unknown>>) => ({
+    source_ref: 'origin/main',
+    source_sha: SOURCE,
+    observed_at: '2026-11-19T16:55:00Z',
+    state: 'green',
+    reason: '',
+    gate_run: GATE,
+    verdict_step: '7d0c1f8e-58f4-4d8f-9a55-2a8b0b3c2e11',
+    receipt_sha256: 'e'.repeat(64),
+    recorded_verdict: 'green',
+    receipt_verdict: 'green',
+    executed_mode: 'full',
+    verified_head: SOURCE,
+    named_failures: [],
+    failures_omitted: false,
+    read_error: null,
+    control_sha: null,
+    control_gate: null,
+    ...over,
+  });
+
+  const drawn = (sourceGate?: unknown, status = 'ready') => {
+    const { mount } = loadBundle(() => undefined);
+    const c = new FakeNode();
+    mount(c, { step: { ...approveStep(sourceGate), status }, jobId: 'job-1', onUpdate() {} });
+    const boxes = byClass(c, 'step-source-gate');
+    return { c, boxes, text: boxes.map(nodeText).join('\n') };
+  };
+
+  test('2026-11-19 replayed: the known red, its gate and its failing test are on the approve step', () => {
+    const { c, boxes, text } = drawn(
+      observation({
+        state: 'failed',
+        reason: 'full main gate recorded branch failures; no newer attempt judged the tree',
+        recorded_verdict: 'failed',
+        receipt_verdict: 'failed',
+        named_failures: [FAILING],
+        failures_omitted: true,
+      }),
+    );
+    expect(boxes.length).toBe(1);
+    expect(text).toContain('Failed');
+    expect(text).toContain(SOURCE);
+    expect(text).toContain(GATE);
+    expect(text).toContain(FAILING);
+    expect(text).toContain('More failures than these are in the gate record');
+    expect(text).not.toContain('Passed');
+    // A reading of a signed key, never the record: the key itself is
+    // still drawn in the signing block, byte for byte.
+    expect(signedBlock(c).has('source_gate')).toBe(true);
+  });
+
+  test('a full-mode green on the exact head reads Passed', () => {
+    const { text } = drawn(observation({}));
+    expect(text).toContain('Passed');
+    expect(text).toContain(GATE);
+  });
+
+  test('no full gate on this source says so, with the control the absence rests on', () => {
+    const { text } = drawn(
+      observation({
+        state: 'missing',
+        reason: 'no qualifying full main gate for this source',
+        gate_run: null,
+        verdict_step: null,
+        receipt_sha256: null,
+        recorded_verdict: null,
+        receipt_verdict: null,
+        executed_mode: null,
+        verified_head: null,
+        control_sha: 'c'.repeat(40),
+        control_gate: '8d42b17d-0000-4000-8000-000000000000',
+      }),
+    );
+    expect(text).toContain('No full main gate has run on this exact source');
+    expect(text).toContain('no qualifying full main gate for this source');
+    expect(text).toContain('8d42b17d-0000-4000-8000-000000000000');
+    expect(text).not.toContain('Passed');
+  });
+
+  for (const [name, over, label] of [
+    [
+      'pending',
+      { state: 'pending', reason: 'gate verdict is not yet recorded', recorded_verdict: null },
+      'Pending',
+    ],
+    [
+      'an infrastructure refusal',
+      { state: 'infrastructure_refused', reason: 'the gate refused before any check ran' },
+      'Refused by infrastructure',
+    ],
+    [
+      'an unreadable read',
+      {
+        state: 'unreadable',
+        reason: 'gate read unavailable',
+        gate_run: null,
+        read_error: 'HTTP 503 Service Unavailable',
+      },
+      'HTTP 503 Service Unavailable',
+    ],
+  ] as const) {
+    test(`${name} is named, and never as passed`, () => {
+      const { text } = drawn(observation(over));
+      expect(text).toContain(label);
+      expect(text).not.toContain('Passed');
+    });
+  }
+
+  for (const [name, gate] of [
+    ['a green for another head', observation({ verified_head: 'b'.repeat(40) })],
+    ['a green from a scoped run', observation({ executed_mode: 'scoped' })],
+    ['a red with no gate named', observation({ state: 'failed', gate_run: null })],
+    ['an observation for another source', observation({ source_sha: 'b'.repeat(40) })],
+    ['an observation for another ref', observation({ source_ref: 'origin/feat/x' })],
+    ['a state nobody defined', observation({ state: 'probably-fine' })],
+    ['a value that is not an observation', 'green'],
+    ['an empty value', null],
+  ] as const) {
+    test(`${name} reads as unavailable, never as passed`, () => {
+      const { text } = drawn(gate);
+      expect(text).toContain('Evidence unavailable');
+      expect(text).not.toContain('Passed');
+    });
+  }
+
+  test('a step whose source names no full sha reads as unavailable', () => {
+    const { mount } = loadBundle(() => undefined);
+    const step = approveStep(observation({}));
+    step.metadata.source_sha = 'none';
+    const c = new FakeNode();
+    mount(c, { step, jobId: 'job-1', onUpdate() {} });
+    const text = byClass(c, 'step-source-gate').map(nodeText).join('\n');
+    expect(text).toContain('Evidence unavailable');
+    expect(text).not.toContain('Passed');
+  });
+
+  test('a step carrying no observation draws no gate section — this surface does not guess one', () => {
+    expect(drawn(undefined).boxes.length).toBe(0);
+  });
+
+  test('the record stays readable once the step is done', () => {
+    const { boxes, text } = drawn(
+      observation({ state: 'failed', named_failures: [FAILING] }),
+      'completed',
+    );
+    expect(boxes.length).toBe(1);
+    expect(text).toContain(FAILING);
+  });
+});

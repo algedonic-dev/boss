@@ -1233,14 +1233,14 @@ const SLOW_MAP_READ: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Each phase of one map pass and its elapsed milliseconds — the
 /// per-read profile the slow-read line carries.
-struct Lap {
+pub(super) struct Lap {
     started: std::time::Instant,
     last: std::time::Instant,
     phases: Vec<(&'static str, u128)>,
 }
 
 impl Lap {
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         let now = std::time::Instant::now();
         Self {
             started: now,
@@ -1249,14 +1249,29 @@ impl Lap {
         }
     }
 
-    fn mark(&mut self, phase: &'static str) {
+    pub(super) fn mark(&mut self, phase: &'static str) {
         let now = std::time::Instant::now();
         self.phases
             .push((phase, now.duration_since(self.last).as_millis()));
         self.last = now;
     }
 
-    fn report_if_slow(&self) {
+    /// The profile as a payload carries it: every phase's milliseconds
+    /// by name, and the `total` so far.
+    pub(super) fn phases_ms(&self) -> serde_json::Value {
+        let mut out: serde_json::Map<String, serde_json::Value> = self
+            .phases
+            .iter()
+            .map(|(phase, ms)| ((*phase).to_string(), serde_json::json!(*ms as u64)))
+            .collect();
+        out.insert(
+            "total".into(),
+            serde_json::json!(self.started.elapsed().as_millis() as u64),
+        );
+        serde_json::Value::Object(out)
+    }
+
+    pub(super) fn report_if_slow(&self) {
         let total = self.started.elapsed();
         if total >= SLOW_MAP_READ {
             tracing::warn!(
@@ -1667,6 +1682,9 @@ fn empty_read() -> super::yard::YardRead {
         health: yard::conductor_health(None, None, None, None, None),
         gate_runs_truncated: false,
         open_trains: Vec::new(),
+        rules: Vec::new(),
+        cadence_reading: yard::Reading::Read,
+        lap: Lap::start(),
     }
 }
 

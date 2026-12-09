@@ -39,10 +39,11 @@ Reading a host is an **ops-request**, never ssh: `boss ops <host>
 and boss-gcp's journals are also readable over HTTP on `:19531`
 (`infra/forge/OPERATIONS.md` §Reading the host from the pod).
 
-### Count open packets near the packet budget
+### Count open and closed packets near the packet budget
 
 ```sh
 boss-api GET '/api/jobs?budget_cohort=true&kind=work-session&partition=real&order=oldest'
+boss-api GET '/api/jobs?budget_cohort=true&status=closed&kind=work-session&partition=real&order=oldest'
 ```
 
 The response reports three disjoint counts. `warning_band` covers rows
@@ -55,8 +56,10 @@ and the packet's partition, using the outbox encoder. The reported
 thresholds and counts apply to that measurement. A future write can carry
 a different row or envelope.
 
-The normal job list read scope and filters apply. The endpoint measures
-one open-job page of up to 32 rows. Use `page.examined` and `page.has_more`
+The normal job list read scope and kind filters apply. The endpoint
+measures one page of up to 32 rows for the requested status. It defaults
+to `open` and reports the selected status in the response. Use
+`page.examined` and `page.has_more`
 to read the coverage. An offset of zero with `has_more: false` covers
 every matching visible row at the time of the page read. Use `limit` and
 `offset` for further pages. Separate requests observe separate snapshots,

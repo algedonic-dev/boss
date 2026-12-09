@@ -976,6 +976,27 @@ echo "credential-render: rendered"
                 token = FIXTURE_TOKEN,
             ),
         );
+        // `boss`: the tree's own CLI, standing in for its exact-source
+        // full-main-gate reader (backlog 44db84f6). It answers what a case
+        // planted as `_source_gate.json` with the exit in `_source_gate.rc`,
+        // else a green gate on the source, exit 0 — and logs its argv and
+        // the actor it was handed, so a case can say what it was asked.
+        boss_testing::write_exec(
+            &stubs.join("boss"),
+            &format!(
+                r#"#!/bin/sh
+echo "BOSS_ACTOR=$BOSS_ACTOR $*" >> '{log}'
+if [ -f '{root}/_source_gate.json' ]; then
+    cat '{root}/_source_gate.json'
+    exit "$(cat '{root}/_source_gate.rc')"
+fi
+printf '%s\n' '{green}'
+"#,
+                log = root.join("boss.log").display(),
+                root = root.display(),
+                green = source_gate_answer("no_known_failure", "green", &[]),
+            ),
+        );
 
         Run {
             root,
@@ -1138,6 +1159,35 @@ echo "credential-render: rendered"
     fn render_plants(&self, marker: &str) {
         boss_testing::write_file(&self.root.join(marker), "");
     }
+
+    /// What the stub CLI's source-gate reader prints, and its exit.
+    fn source_gate_answers(&self, stdout: &str, rc: i32) {
+        boss_testing::write_file(&self.root.join("_source_gate.json"), stdout);
+        boss_testing::write_file(&self.root.join("_source_gate.rc"), &rc.to_string());
+    }
+
+    fn boss_log(&self) -> String {
+        std::fs::read_to_string(self.root.join("boss.log")).unwrap_or_default()
+    }
+}
+
+/// The source-gate reader's one-line answer, in the shape
+/// `boss job read-publish-source-gate` prints (boss_jobs::
+/// publish_source_gate::SourceGateApprovalEvidence), trimmed to the
+/// fields the verb reads.
+fn source_gate_answer(check: &str, state: &str, failures: &[&str]) -> String {
+    serde_json::json!({
+        "source_gate_check": check,
+        "source_gate": {
+            "source_ref": "origin/main",
+            "state": state,
+            "reason": format!("fixture: {state}"),
+            "gate_run": "3a625365-ac4b-44d1-ae97-0185b2e2e55b",
+            "named_failures": failures,
+            "read_error": null,
+        }
+    })
+    .to_string()
 }
 
 /// The one `publish/<PUBLISH_DATE>-<snapshot>` branch in `repo`, with
@@ -3038,6 +3088,176 @@ fn a_publish_whose_scan_cannot_run_publishes_nothing() {
         "the refusal must say the scan could not run: {out}"
     );
     run.assert_nothing_published(&out);
+}
+
+// ---------------------------------------------------------------------
+// THE SOURCE'S OWN FULL MAIN GATE, at the publication edge (backlog
+// 44db84f6, design 9370a31d Q1). Publish packet fbe2e977 measured source
+// 1d371be5 at 04:16Z on 2026-11-19; full main gate 3a625365 on that same
+// sha closed FAILED at 04:52Z naming a gateway route test, and David's
+// passkey approved the tree at 14:43Z with nothing on the packet saying
+// so. These cases plant what the CLI's reader answers and hold the verb
+// to it: a known failure and an unread verdict publish nothing.
+// ---------------------------------------------------------------------
+
+/// One source-gate refusal: the stub reader prints `stdout` and exits
+/// `rc`, and the run must refuse naming `names`, having published
+/// nothing and rendered no token.
+fn refused_by_source_gate(case: &str, stdout: &str, rc: i32, names: &str) {
+    if !have_real_jq() {
+        eprintln!("publish_github_pr_sh: SKIPPED — the run path needs a real jq");
+        return;
+    }
+    let run = Run::new(case);
+    run.packet(&Packet::signed(&run.forge_main()));
+    run.source_gate_answers(stdout, rc);
+    let (ok, out) = run.go();
+    assert!(
+        !ok,
+        "{case}: the verb published over {stdout:?} (exit {rc}): {out}"
+    );
+    assert!(
+        out.contains("REFUSED") && out.contains(names),
+        "{case}: the refusal must say `{names}`: {out}"
+    );
+    run.assert_nothing_published(&out);
+    assert!(
+        !run.render_log().contains("--request"),
+        "{case}: a refused publish rendered its token: {}",
+        run.render_log()
+    );
+}
+
+/// THE INCIDENT: the approved tree's own full main gate recorded red.
+/// The refusal names the gate-run and the failing test, so whoever reads
+/// it has the verdict without re-deriving it.
+#[test]
+fn a_tree_its_own_full_main_gate_failed_publishes_nothing() {
+    let failing =
+        "test: routing_tests::a_readings_template_keeps_its_literal_suffix_in_the_route_probe";
+    refused_by_source_gate(
+        "source-gate-red",
+        &source_gate_answer("known_failure", "failed", &[failing]),
+        1,
+        failing,
+    );
+    refused_by_source_gate(
+        "source-gate-red-names-the-gate",
+        &source_gate_answer("known_failure", "failed", &[failing]),
+        1,
+        "3a625365-ac4b-44d1-ae97-0185b2e2e55b",
+    );
+}
+
+/// No evidence is not a pass: a denied, unreachable or uncontrolled read
+/// is refused like a red, and so is an answer that is not the reader's
+/// one JSON object, or a reader that exits non-zero over a clean word.
+#[test]
+fn an_unread_source_gate_verdict_publishes_nothing() {
+    refused_by_source_gate(
+        "source-gate-unavailable",
+        &source_gate_answer("unavailable", "unreadable", &[]),
+        1,
+        "unavailable",
+    );
+    refused_by_source_gate("source-gate-silent", "", 0, "could not be read");
+    refused_by_source_gate(
+        "source-gate-garbage",
+        "Error: the jobs API answered HTML\n",
+        1,
+        "could not be read",
+    );
+    refused_by_source_gate(
+        "source-gate-two-answers",
+        &format!(
+            "{}\n{}\n",
+            source_gate_answer("no_known_failure", "green", &[]),
+            source_gate_answer("known_failure", "failed", &["test"])
+        ),
+        0,
+        "could not be read",
+    );
+    refused_by_source_gate(
+        "source-gate-exit-disagrees",
+        &source_gate_answer("no_known_failure", "green", &[]),
+        1,
+        "exit 1",
+    );
+}
+
+/// The positive half: a green gate publishes, says so, and the reader was
+/// asked about the SIGNED source, beside the same-door positive control,
+/// as the verb's own actor — never as nobody-in-particular.
+#[test]
+fn a_tree_with_no_known_gate_failure_publishes_and_names_its_gate() {
+    if !have_real_jq() {
+        eprintln!("publish_github_pr_sh: SKIPPED — the run path needs a real jq");
+        return;
+    }
+    let run = Run::new("source-gate-green");
+    let source = run.forge_main();
+    run.packet(&Packet::signed(&source));
+    let (ok, out) = run.go();
+    assert!(ok, "a signed tree with a green source gate refused: {out}");
+    assert!(run.pushed(), "nothing was published: {out}");
+    assert!(
+        out.contains("source's own full main gate: no_known_failure"),
+        "the run must say what the gate read: {out}"
+    );
+    let asked = run.boss_log();
+    assert!(
+        asked.contains(&format!("job read-publish-source-gate {source} "))
+            && asked.contains("--control-sha 1d371be53b8cccb1a001d07b8b376dadfcb6a1c9")
+            && asked.contains("--control-gate 3a625365-ac4b-44d1-ae97-0185b2e2e55b")
+            && asked.contains("BOSS_ACTOR=automation:publish-github-pr "),
+        "the reader was not asked about the signed source, controlled, as the verb: {asked}"
+    );
+}
+
+/// The edge re-reads at the merge too: a red recorded after the PR
+/// opened still stops main moving, with the exit (2) that closes the
+/// packet merge-refused. Once main already carries the snapshot there is
+/// nothing left to stop, so the settlement re-run does not ask.
+#[test]
+fn a_merge_reads_the_source_gate_again_before_main_moves() {
+    let failing = "test: a_red_after_the_pr_opened";
+    merge_refused_when(
+        "merge-source-gate-red",
+        |m| {
+            m.run.source_gate_answers(
+                &source_gate_answer("known_failure", "failed", &[failing]),
+                1,
+            )
+        },
+        failing,
+    );
+    merge_refused_when(
+        "merge-source-gate-unread",
+        |m| m.run.source_gate_answers("", 1),
+        "could not be read",
+    );
+
+    if !have_real_jq() {
+        return;
+    }
+    let m = Merge::new("merge-source-gate-settled");
+    let (ok, out) = m.go(&[]);
+    assert!(ok, "the merge refused a green, signed publish: {out}");
+    assert_eq!(m.main(), m.snapshot, "{out}");
+    let _ = std::fs::remove_file(m.run.root.join("boss.log"));
+    m.run
+        .source_gate_answers(&source_gate_answer("known_failure", "failed", &["test"]), 1);
+    let (ok, out) = m.go(&[]);
+    assert!(
+        ok,
+        "a settlement over a main that already moved refused: {out}"
+    );
+    assert!(out.contains("already reads"), "{out}");
+    assert!(
+        m.run.boss_log().is_empty(),
+        "the settlement asked the source gate again: {}",
+        m.run.boss_log()
+    );
 }
 
 /// THE POSITIVE HALF, and the one that makes "bound to what was

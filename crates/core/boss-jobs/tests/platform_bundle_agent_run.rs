@@ -26,6 +26,9 @@
 //! the SAME `reported` step as `gated`, because an analyst's handback
 //! is the work.
 
+use boss_jobs::agent_runs::evidence_only::{
+    ACCEPTANCE_CONTRACT, EVIDENCE_RESULT, EVIDENCE_TERMINAL,
+};
 use boss_jobs::registry::{StepSpec, WorkflowSpec, platform_bundle_path};
 use boss_jobs::seed_loader::load_workflows;
 use serde_json::json;
@@ -134,7 +137,8 @@ fn the_run_has_the_decided_steps_in_order() {
             "landed",
             "unreported",
             "refused",
-            "died"
+            "died",
+            "evidence-recorded",
         ]
     );
     assert_eq!(step(&run, "claimed").kind, "trigger");
@@ -165,7 +169,10 @@ fn building_says_how_it_ended_and_every_value_routes_once() {
         .find(|f| f.name == "result")
         .expect("building declares `result`");
     assert!(field.required);
-    assert_eq!(field.field_type, "gated|delivered|handed|refused|died");
+    assert_eq!(
+        field.field_type,
+        "gated|delivered|handed|refused|died|evidence-only"
+    );
 
     let outcomes: Vec<(&str, &str)> = run
         .steps
@@ -182,22 +189,56 @@ fn building_says_how_it_ended_and_every_value_routes_once() {
             ("landed", "landed"),
             ("unreported", "unreported"),
             ("refused", "refused"),
-            ("died", "died")
+            ("died", "died"),
+            ("evidence-recorded", "evidence-recorded"),
         ]
     );
 
-    for value in ["gated", "delivered", "handed", "refused", "died"] {
+    for value in [
+        "gated",
+        "delivered",
+        "handed",
+        "refused",
+        "died",
+        EVIDENCE_RESULT,
+    ] {
         let md = json!({ "result": value });
-        let reached: Vec<&str> = ["verdict", "reported", "refused", "died"]
-            .into_iter()
-            .filter(|t| reaches(&run, t, md.clone(), false))
-            .collect();
+        let reached: Vec<&str> = [
+            "verdict",
+            "reported",
+            "refused",
+            "died",
+            "evidence-recorded",
+        ]
+        .into_iter()
+        .filter(|t| reaches(&run, t, md.clone(), false))
+        .collect();
         let want = match value {
             "gated" | "delivered" => "reported",
             "handed" => "verdict",
+            EVIDENCE_RESULT => EVIDENCE_TERMINAL,
             other => other,
         };
         assert_eq!(reached, vec![want], "result = {value}");
+    }
+}
+
+#[test]
+fn the_evidence_terminal_declares_a_required_receipt_and_protects_both_completions() {
+    let run = bundled("agent-run");
+    let terminal = step(&run, EVIDENCE_TERMINAL);
+    let receipt = terminal
+        .fields
+        .iter()
+        .find(|field| field.name == "evidence_receipt")
+        .expect("the terminal retains the issued evidence receipt");
+    assert!(receipt.required);
+    assert_eq!(receipt.field_type, "object");
+    for title in ["building", EVIDENCE_TERMINAL] {
+        assert_eq!(
+            step(&run, title).metadata_defaults["completion_contract"],
+            ACCEPTANCE_CONTRACT
+        );
     }
 }
 

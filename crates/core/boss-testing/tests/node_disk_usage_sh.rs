@@ -36,7 +36,9 @@ const GIB: u64 = 1_073_741_824;
 /// `node-<n>.json` the Node (absent answers NotFound), `summary-<n>.json`
 /// the kubelet's /stats/summary, `lhnode-<n>.json` the Longhorn node
 /// (absent answers NotFound), `replicas.longhorn.io.json` and
-/// `volumes.longhorn.io.json` Longhorn's lists. Switches:
+/// `volumes.longhorn.io.json` Longhorn's lists, `orphans.json` the server's
+/// own OrphanList body behind `get --raw` (absent answers a complete empty
+/// list). Switches:
 /// STUB_SUMMARY_FAIL=1 (the summary read cannot look), STUB_SUMMARY_EMPTY=1
 /// (it answers exit 0 and no bytes), STUB_LONGHORN_FAIL=1 (every Longhorn
 /// read cannot look).
@@ -57,6 +59,12 @@ case "$1 $2" in
     [ -f "$S/node-$3.json" ] || { echo "Error from server (NotFound): nodes \"$3\" not found" >&2; exit 1; }
     cat "$S/node-$3.json"; exit 0 ;;
 "get --raw")
+    if [ "$3" = /apis/longhorn.io/v1beta2/namespaces/longhorn-system/orphans ]; then
+        lh_fail orphans.longhorn.io
+        f="$S/orphans.json"
+        [ -f "$f" ] || echo '{"apiVersion":"longhorn.io/v1beta2","kind":"OrphanList","metadata":{"resourceVersion":"1"},"items":[]}' > "$f"
+        cat "$f"; exit 0
+    fi
     n=$(printf '%s' "$3" | sed -n 's#^/api/v1/nodes/\([^/]*\)/proxy/stats/summary$#\1#p')
     [ -n "$n" ] || { echo "stub: unexpected raw path: $3" >&2; exit 2; }
     [ -n "${STUB_SUMMARY_FAIL:-}" ] && { echo 'Error from server (ServiceUnavailable): the server is currently unable to handle the request' >&2; exit 1; }
@@ -209,6 +217,7 @@ impl Estate {
                 "metadata": {"name": "w-2", "namespace": "longhorn-system"},
                 "spec": {"disks": {"default-disk-0804": {"path": "/var/lib/longhorn/", "storageReserved": 33 * GIB}}},
                 "status": {"diskStatus": {"default-disk-0804": {
+                    "diskUUID": "disk-uuid-1",
                     "storageMaximum": 110 * GIB, "storageScheduled": 40 * GIB, "storageAvailable": 31 * GIB
                 }}}
             })
@@ -450,6 +459,279 @@ fn node_disk_usage_says_so_when_longhorn_holds_no_such_node() {
         "{out}"
     );
     assert!(out.contains("replica pvc-a-r-3"), "{out}");
+}
+
+fn orphan(name: &str, node: &str, kind: &str, params: Value, deleting: bool) -> Value {
+    let mut o = json!({
+        "apiVersion": "longhorn.io/v1beta2", "kind": "Orphan",
+        "metadata": {"namespace": "longhorn-system", "name": name,
+                     "uid": format!("{name}-uid"), "resourceVersion": "40"},
+        "spec": {"nodeID": node, "orphanType": kind, "parameters": params},
+        "status": {"ownerID": node, "conditions": []}
+    });
+    if deleting {
+        o["metadata"]["deletionTimestamp"] = json!("2026-11-10T00:00:00Z");
+    }
+    o
+}
+
+fn orphan_list(items: Vec<Value>, meta: Value) -> String {
+    json!({"apiVersion": "longhorn.io/v1beta2", "kind": "OrphanList", "metadata": meta, "items": items})
+        .to_string()
+}
+
+/// Backlog 7aeae95b (2026-11-10, still true 2026-11-23): cp-1's nodefs
+/// held about 106 GiB that no section of this read named, and the
+/// candidate the packet named — Longhorn replica data no live replica
+/// owns — is what Longhorn records as `orphans.longhorn.io`, which this
+/// read never asked for. Design 3627da44 decides the shape: name each
+/// orphan on the node with its type, its disk joined to the disks the
+/// Longhorn node declares, and its identity; never present a count as
+/// bytes (an Orphan carries no size); and treat a partial list as unread,
+/// never as an empty one.
+///
+/// The review of car 499b43cc (run f6c42e2f, 2026-12-04) found two things
+/// this test now pins. Each row prints the orphan's OWN DiskName and
+/// DiskPath, as data: the path is what ties an orphan's bytes to nodefs
+/// (/var/lib/longhorn) rather than to a separate Longhorn disk, and an
+/// orphan whose UUID the node no longer declares had no location at all.
+/// And the list's resourceVersion — the store's revision, which moves with
+/// every write anywhere in the cluster — rides on stderr, never stdout,
+/// so two reads of one node's state stay byte-identical. The fixtures use
+/// orphanType "replica", the value Longhorn v1.11.3 emits for replica data
+/// (remove-longhorn-disk.sh cites orphan.go).
+#[test]
+fn node_disk_usage_names_the_longhorn_orphans_on_the_node() {
+    let e = Estate::new("node-disk-usage-orphans");
+    let disk = |uuid: &str, data: &str| {
+        json!({"DiskName": "default-disk-0804", "DiskUUID": uuid,
+               "DiskPath": "/var/lib/longhorn/", "DataName": data})
+    };
+    e.state(
+        "orphans.json",
+        &orphan_list(
+            vec![
+                orphan(
+                    "orphan-b",
+                    "w-2",
+                    "replica",
+                    json!({"DiskName": "disk-before-reregister", "DiskUUID": "disk-uuid-gone",
+                           "DiskPath": "/var/mnt/longhorn-old/", "DataName": "pvc-old-r-2"}),
+                    true,
+                ),
+                orphan(
+                    "orphan-a",
+                    "w-2",
+                    "replica",
+                    disk("disk-uuid-1", "pvc-old-r-1"),
+                    false,
+                ),
+                orphan(
+                    "orphan-c",
+                    "w-2",
+                    "engine-instance",
+                    json!({"InstanceName": "pvc-x-e-0"}),
+                    false,
+                ),
+                orphan(
+                    "orphan-elsewhere",
+                    "w-1",
+                    "replica",
+                    disk("disk-uuid-9", "pvc-y-r-1"),
+                    false,
+                ),
+            ],
+            json!({"resourceVersion": "456"}),
+        ),
+    );
+    let orphans_456 = std::fs::read_to_string(e.dir.join("state").join("orphans.json")).unwrap();
+    let o = e.run(&["w-2"], &[]);
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+    let stdout = String::from_utf8_lossy(&o.stdout).to_string();
+    assert_eq!(
+        section(&stdout, "longhorn orphans on w-2"),
+        vec![
+            "orphan orphan-a: replica, disk default-disk-0804 (disk-uuid-1), reported disk name default-disk-0804 path /var/lib/longhorn/, data pvc-old-r-1, uid orphan-a-uid",
+            "orphan orphan-b: replica, disk disk-uuid-gone (not a disk nodes.longhorn.io declares on w-2), reported disk name disk-before-reregister path /var/mnt/longhorn-old/, data pvc-old-r-2, uid orphan-b-uid, DELETING since 2026-11-10T00:00:00Z",
+            "orphan orphan-c: engine-instance, disk unreported, reported location none, instance pvc-x-e-0, uid orphan-c-uid",
+            "by disk: disk default-disk-0804 (disk-uuid-1) 1; disk disk-uuid-gone (not a disk nodes.longhorn.io declares on w-2) 1; disk unreported 1",
+            "an Orphan object carries no size: this names what holds data, not how much",
+        ]
+    );
+    assert!(
+        stdout.contains("== longhorn orphans on w-2 (3 of 4 in longhorn-system) =="),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("; 3 longhorn orphan(s), unsized\n"),
+        "the closing line counts them, and says it is a count: {stdout}"
+    );
+    // The list's revision is provenance, on stderr; stdout carries none of
+    // it, so a cluster write elsewhere cannot change this node's answer.
+    let stderr = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(
+        stderr.contains("orphans.longhorn.io read as one complete list at resourceVersion 456"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("456"), "{stdout}");
+    e.state(
+        "orphans.json",
+        &orphans_456.replace(
+            "\"resourceVersion\":\"456\"",
+            "\"resourceVersion\":\"81234599\"",
+        ),
+    );
+    let moved = e.run(&["w-2"], &[]);
+    assert!(moved.status.success(), "{}", text(&moved));
+    assert!(
+        String::from_utf8_lossy(&moved.stderr).contains("resourceVersion 81234599"),
+        "the fixture moved the list's revision: {}",
+        text(&moved)
+    );
+    assert_eq!(
+        o.stdout, moved.stdout,
+        "two reads of one node's state, the cluster's revision moved between them"
+    );
+    // The orphan list is the server's own body, read with one fixed GET;
+    // a path an orphan reports is printed (above), never followed.
+    let calls = e.calls();
+    assert!(calls.iter().all(|c| c.starts_with("get ")), "{calls:?}");
+    assert!(
+        calls.iter().any(|c| c
+            == "get --raw /apis/longhorn.io/v1beta2/namespaces/longhorn-system/orphans --request-timeout=20s"),
+        "{calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|c| c.contains("/var/lib/longhorn")),
+        "{calls:?}"
+    );
+
+    // An orphan on a node Longhorn holds no node object for keeps its disk
+    // UUID, unjoined — and a node with none says none, off a complete list.
+    let quiet = e.run(&["w-1"], &[]);
+    let q = String::from_utf8_lossy(&quiet.stdout).to_string();
+    assert!(quiet.status.success(), "{}", text(&quiet));
+    assert!(
+        q.contains("orphan orphan-elsewhere: replica, disk disk-uuid-9 (unjoined: nodes.longhorn.io holds no w-1), reported disk name default-disk-0804 path /var/lib/longhorn/, data pvc-y-r-1"),
+        "{q}"
+    );
+    e.state(
+        "orphans.json",
+        &orphan_list(vec![], json!({"resourceVersion": "457"})),
+    );
+    let none = e.run(&["w-2"], &[]);
+    assert!(none.status.success(), "{}", text(&none));
+    assert_eq!(
+        section(
+            &String::from_utf8_lossy(&none.stdout),
+            "longhorn orphans on w-2"
+        ),
+        vec!["none"]
+    );
+
+    // A partial list is unread, never empty: a continue token, remaining
+    // items, no resourceVersion, a generic List or no list at all.
+    for (label, body) in [
+        (
+            "continue",
+            orphan_list(
+                vec![],
+                json!({"resourceVersion": "458", "continue": "next"}),
+            ),
+        ),
+        (
+            "remaining",
+            orphan_list(
+                vec![],
+                json!({"resourceVersion": "458", "remainingItemCount": 3}),
+            ),
+        ),
+        ("no rv", orphan_list(vec![], json!({}))),
+        (
+            "generic",
+            json!({"apiVersion": "v1", "kind": "List", "metadata": {"resourceVersion": ""}, "items": []})
+                .to_string(),
+        ),
+        ("empty", String::new()),
+    ] {
+        e.state("orphans.json", &body);
+        let o = e.run(&["w-2"], &[]);
+        let out = text(&o);
+        assert_eq!(o.status.code(), Some(1), "{label}: {out}");
+        assert!(out.contains("CANNOT ANSWER"), "{label}: {out}");
+        assert!(out.contains("orphans.longhorn.io"), "{label}: {out}");
+        assert!(
+            out.contains("longhorn orphans unread"),
+            "{label}: the closing line says so: {out}"
+        );
+        assert!(
+            out.contains("replica pvc-a-r-1"),
+            "{label}: the other sections still print: {out}"
+        );
+    }
+
+    // A value an orphan reports is free text, some of it made on the host
+    // (a directory name, a path). One carrying a control character could
+    // print as a second row, or as "none", so the section is unread rather
+    // than printed (review f6c42e2f, finding 4).
+    e.state(
+        "orphans.json",
+        &orphan_list(
+            vec![orphan(
+                "orphan-a",
+                "w-2",
+                "replica",
+                disk("disk-uuid-1", "pvc-old-r-1\norphan forged: replica"),
+                false,
+            )],
+            json!({"resourceVersion": "459"}),
+        ),
+    );
+    let forged = e.run(&["w-2"], &[]);
+    let fo = text(&forged);
+    assert_eq!(forged.status.code(), Some(1), "{fo}");
+    assert!(fo.contains("CANNOT ANSWER"), "{fo}");
+    assert!(fo.contains("longhorn orphans unread"), "{fo}");
+    assert!(!fo.contains("\norphan forged"), "{fo}");
+
+    // Bounded: fifty rows are named, the rest counted, the count complete.
+    let many: Vec<Value> = (0..57)
+        .map(|i| {
+            orphan(
+                &format!("orphan-{i:03}"),
+                "w-2",
+                "replica",
+                disk("disk-uuid-1", &format!("pvc-z-r-{i}")),
+                false,
+            )
+        })
+        .collect();
+    e.state(
+        "orphans.json",
+        &orphan_list(many, json!({"resourceVersion": "500"})),
+    );
+    let o = e.run(&["w-2"], &[]);
+    assert!(o.status.success(), "{}", text(&o));
+    let lines = section(
+        &String::from_utf8_lossy(&o.stdout),
+        "longhorn orphans on w-2",
+    );
+    assert_eq!(
+        lines.iter().filter(|l| l.starts_with("orphan ")).count(),
+        50
+    );
+    assert!(
+        lines.contains(
+            &"... 7 more orphan(s) on w-2, not listed; the count above and by disk is complete"
+                .to_string()
+        ),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"by disk: disk default-disk-0804 (disk-uuid-1) 57".to_string()),
+        "{lines:?}"
+    );
 }
 
 #[test]

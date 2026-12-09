@@ -77,6 +77,9 @@
 //!   named steps exist, needs other rows and is
 //!   [`crate::stations::validate_station_flow_marks`]'s and
 //!   [`crate::stations::validate_flow_mark_steps`]'s question.
+//! - **A still bound no floor could read** (backlog f54fa212). A bound of
+//!   no hours or over a year, a declaration that names none, or one on a
+//!   row outside the tree, which no floor draws.
 //!
 //! Runs at author time (`POST /api/stations/_validate`) and at publish
 //! time (inside `StationRegistry::publish`, in BOTH adapters, against
@@ -148,6 +151,7 @@ pub fn validate_station(spec: &StationSpec) -> Vec<StationLintError> {
     check_placement(spec, &mut errs);
     check_feed(spec, &mut errs);
     check_flow(spec, &mut errs);
+    check_still_bound(spec, &mut errs);
     errs
 }
 
@@ -725,6 +729,50 @@ fn check_flow(spec: &StationSpec, errs: &mut Vec<StationLintError>) {
     }
 }
 
+/// The longest a still bound may be, a year: past that it says nothing.
+const STILL_HOURS_MAX: u32 = 8760;
+
+/// A still bound the row alone proves no floor could read (backlog
+/// f54fa212).
+fn check_still_bound(spec: &StationSpec, errs: &mut Vec<StationLintError>) {
+    let Some(bound) = spec.still_bound else {
+        return;
+    };
+    let declared = [
+        ("waiting_hours", bound.waiting_hours),
+        ("held_hours", bound.held_hours),
+        ("quiet_hours", bound.quiet_hours),
+    ];
+    if spec.id.is_none() {
+        errs.push(err(
+            spec,
+            "still_bound",
+            "declares `still_bound` but no `id`; a row with no id stands outside the station \
+             tree, where no floor draws it",
+        ));
+    }
+    if declared.iter().all(|(_, hours)| hours.is_none()) {
+        errs.push(err(
+            spec,
+            "still_bound",
+            "names no bound; declare `waiting_hours`, `held_hours` or `quiet_hours`, or drop \
+             `still_bound`",
+        ));
+    }
+    for (key, hours) in declared {
+        if let Some(hours) = hours.filter(|h| !(1..=STILL_HOURS_MAX).contains(h)) {
+            errs.push(err(
+                spec,
+                "still_bound",
+                format!(
+                    "declares a `{key}` of {hours}; a bound is at least one hour and at most \
+                     {STILL_HOURS_MAX}, a year"
+                ),
+            ));
+        }
+    }
+}
+
 /// A station that rolls up into itself.
 fn check_rollup(spec: &StationSpec, errs: &mut Vec<StationLintError>) {
     if spec.rollup_parent.as_deref() == Some(spec.name.as_str()) {
@@ -1088,6 +1136,41 @@ mod tests {
             edit(&mut spec);
             let errs = validate_station(&spec);
             assert_eq!(reasons(&errs), vec![field], "{errs:?}");
+            assert!(errs[0].reason.contains(says), "{says}: {errs:?}");
+        }
+    }
+
+    // -- the stillness bound (backlog f54fa212) ---------------------------
+
+    #[test]
+    fn a_still_bound_no_floor_could_read_is_refused() {
+        let with = |of: StationSpec, bound: serde_json::Value| -> StationSpec {
+            let mut wire = serde_json::to_value(of).unwrap();
+            wire["still_bound"] = bound;
+            serde_json::from_value(wire).unwrap()
+        };
+        for ok in [
+            serde_json::json!({"held_hours": 1}),
+            serde_json::json!({"waiting_hours": 8760, "held_hours": 24, "quiet_hours": 48}),
+        ] {
+            assert_eq!(validate_station(&with(tree_row(), ok)), Vec::new());
+        }
+        for (of, bound, says) in [
+            (tree_row(), serde_json::json!({}), "names no bound"),
+            (
+                tree_row(),
+                serde_json::json!({"waiting_hours": 0}),
+                "`waiting_hours` of 0",
+            ),
+            (
+                tree_row(),
+                serde_json::json!({"quiet_hours": 8761}),
+                "`quiet_hours` of 8761",
+            ),
+            (equipment(), serde_json::json!({"held_hours": 4}), "no `id`"),
+        ] {
+            let errs = validate_station(&with(of, bound));
+            assert_eq!(reasons(&errs), vec!["still_bound"], "{errs:?}");
             assert!(errs[0].reason.contains(says), "{says}: {errs:?}");
         }
     }

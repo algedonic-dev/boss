@@ -89,9 +89,18 @@ read). What it cannot read is UNCERTAINTY, counted and named, and every
 unknown retains. The tree's policy grants no action: activation is a
 change to that file, through a held car (see its header).
 
-Exit: 0 written; 64 the policy or arguments were refused (nothing
-written); 65 the report was written and the action was refused or met a
-conflict a person must read; 73 the report or ring could not be written.
+THE GROWTH READING (`--growth HOURS --ring PATH`). The hourly pass
+appends one totals line per pass to the ring; this reads it back as each
+family's growth over the declared window, naming every sample that
+cannot be trusted rather than smoothing over it (growth(), below). It
+writes nothing:
+  python3 -I infra/cluster/dev-artifact-inventory.py --growth 168 \
+    --ring /work/telemetry/artifact-inventory/growth.jsonl
+
+Exit: 0 written (or, for --growth, read); 64 the policy or arguments were
+refused (nothing written); 65 the report was written and the action was
+refused or met a conflict a person must read; 66 --growth could not read
+the ring; 73 the report or ring could not be written.
 """
 import argparse
 import base64
@@ -118,6 +127,7 @@ from urllib.parse import urlsplit, urlunsplit
 from pathlib import Path, PurePosixPath
 
 SCHEMA = "artifact-inventory/2"
+GROWTH_SCHEMA = "artifact-growth/1"
 FIELDS = {
     "name": str,
     "root": str,
@@ -206,6 +216,10 @@ CONTROLLER_SESSION = re.compile(r"dev-build-[0-9a-f]{16}")
 CONTROLLER_RUN = re.compile(r"run-worker-([0-9a-f-]{36})\.json")
 EXEC_FILE = re.compile(r"(dev-build-[0-9a-f]{16})\.exec-([0-9a-f]{32})(\.started)?\.json")
 OBS_FILE = re.compile(r"(dev-build-[0-9a-f]{16})\.observation-[0-9a-f]{32}\.json")
+# The controller writes a session's observations under observations/<session>/
+# (dev-build.py observation_shard, backlog ca0349c1); the test that pins this
+# join takes the shard from that writer's own helper.
+OBSERVATION_SHARDS = "observations"
 
 
 class PolicyError(ValueError):
@@ -481,9 +495,23 @@ def inventory_root(work_mount, relative):
         raise
 
 
-def controller_owner(directory, name, planned, index, joins):
+def interpretable_controller_path(parts):
+    """A flat store record, or an observation inside the shard its own name
+    names (observations/<session>/<session>.observation-*.json). Any other
+    nested file is counted but never acquires an ownership interpretation.
+    """
+    if len(parts) == 1:
+        return True
+    observation = OBS_FILE.fullmatch(parts[-1]) if len(parts) == 3 and parts[0] == OBSERVATION_SHARDS else None
+    return observation is not None and observation[1] == parts[1]
+
+
+def controller_owner(root, directory, name, planned, index, joins):
     """Affiliation only. Native execution judgment stays with the published
     receipt reader; this inventory never reconstructs a competing outcome.
+    `root` is the store, where the binding and owner records live;
+    `directory` holds `name`, which is the store itself except for a sharded
+    observation (interpretable_controller_path).
     """
     binding_name = CONTROLLER_RUN.fullmatch(name)
     execution, observation = EXEC_FILE.fullmatch(name), OBS_FILE.fullmatch(name)
@@ -504,8 +532,8 @@ def controller_owner(directory, name, planned, index, joins):
     binding = json.loads(row[0])
     def still_bound():
         try:
-            return (receipt_signature(os.stat(row[1], dir_fd=directory, follow_symlinks=False)) == tuple(json.loads(row[2]))
-                    and receipt_signature(os.stat(session + ".run-owner.json", dir_fd=directory, follow_symlinks=False))
+            return (receipt_signature(os.stat(row[1], dir_fd=root, follow_symlinks=False)) == tuple(json.loads(row[2]))
+                    and receipt_signature(os.stat(session + ".run-owner.json", dir_fd=root, follow_symlinks=False))
                     == tuple(binding["owner_signature"]))
         except OSError:
             return False
@@ -626,8 +654,9 @@ def walk_controller_family(fam, work_mount, live, now, seen, uncertainty, record
                 else:
                     seen.add(key)
                     allocated = st.st_blocks * 512
-                if fam["inventory_join"] == "controller-receipts" and trusted and len(parts) == 1:
-                    join, kind, outcome = controller_owner(directory, name, st, seen, joins)
+                if (fam["inventory_join"] == "controller-receipts" and trusted
+                        and interpretable_controller_path(parts)):
+                    join, kind, outcome = controller_owner(root_fd, directory, name, st, seen, joins)
             stable = receipt_signature(os.stat(name, dir_fd=directory, follow_symlinks=False)) == receipt_signature(st)
             if not stable:
                 join, kind = None, "changed-during-read"
@@ -2121,6 +2150,11 @@ def ring_line(report):
     a = report.get("act", {})
     return json.dumps({
         "observed_at": report["observed_at"],
+        # Whether this sample counted every byte: an incomplete pass reads
+        # SMALLER, and without the flag a growth reading cannot tell that
+        # from a family shrinking (backlog 25022367; measured 2026-12-03,
+        # 720 samples carried none while the latest report said False).
+        "accounting_complete": report.get("accounting_complete"),
         "policy_sha256": report["policy"]["sha256"],
         "files": t["files"],
         "allocated_bytes": t["allocated_bytes"],
@@ -2133,10 +2167,87 @@ def ring_line(report):
     }, sort_keys=True)
 
 
+def growth(lines, hours, now):
+    """The growth reading over the ring: each family's allocated bytes
+    between its first and last sample in the window `hours` long ending
+    at `now`. Backlog 25022367 owes "measure growth over a defined
+    window", and design 195276f0 says how: "with censored/unknown samples
+    explicit". So nothing here is smoothed or dropped in silence. A
+    sample whose accounting was incomplete (or that predates the flag)
+    censors a reading it bounds, a policy change between a reading's two
+    ends censors it (a root or unit may have moved), a family carried by
+    fewer than two samples is UNKNOWN rather than zero, a line that does
+    not parse is counted, and the largest gap between samples is named.
+    It reads the ring and writes nothing."""
+    start = now - hours * 3600
+    unreadable, samples = 0, []
+    for line in lines:
+        try:
+            row = json.loads(line)
+            at = datetime.strptime(row["observed_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+            policy, fams = row["policy_sha256"], row["families"]
+            if not isinstance(policy, str) or not all(type(v) is int for v in fams.values()):
+                raise ValueError("not a ring sample")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            unreadable += 1
+            continue
+        if start <= at <= now:
+            flag = row.get("accounting_complete")
+            censor = None if flag is True else "accounting-incomplete" if flag is False else "accounting-unrecorded"
+            samples.append((at, policy, fams, censor))
+    samples.sort(key=lambda s: s[0])
+    censored = {}
+    for s in samples:
+        if s[3]:
+            censored[s[3]] = censored.get(s[3], 0) + 1
+    gaps = [b[0] - a[0] for a, b in zip(samples, samples[1:])]
+    policies = []
+    for at, policy, _, _ in samples:
+        if policy not in (p["sha256"] for p in policies):
+            policies.append({"sha256": policy, "first_at": iso(at)})
+    families = {}
+    for name in sorted({n for s in samples for n in s[2]}):
+        have = [s for s in samples if name in s[2]]
+        out = {"samples": len(have), "absent_from": len(samples) - len(have)}
+        families[name] = out
+        if len(have) < 2:
+            out.update(growth_allocated_bytes=None, unknown="fewer than two samples in the window carry it")
+            continue
+        first, last = have[0], have[-1]
+        censored_by = ([f"from: {first[3]}"] if first[3] else []) + ([f"to: {last[3]}"] if last[3] else []) \
+            + (["policy-changed"] if first[1] != last[1] else [])
+        delta, span = last[2][name] - first[2][name], last[0] - first[0]
+        out.update({"from": iso(first[0]), "to": iso(last[0]),
+                    "from_allocated_bytes": first[2][name], "to_allocated_bytes": last[2][name],
+                    "growth_allocated_bytes": delta,
+                    "per_day_allocated_bytes": round(delta * 86400 / span) if span > 0 else None,
+                    "basis": "censored" if censored_by else "complete", "censored_by": censored_by})
+    head = f"artifact growth over {hours} h to {iso(now)}: "
+    if not samples:
+        says = head + "no samples in the window"
+    else:
+        says = (head + f"{len(samples)} samples, {sum(1 for s in samples if not s[3])} complete"
+                + "".join(f", {v} censored {k}" for k, v in sorted(censored.items()))
+                + f"; largest gap {round(max(gaps) / 3600, 2) if gaps else 'unknown'} h; {len(policies)} policies; "
+                + "; ".join(
+                    f"{n} unknown ({f['unknown']})" if f["growth_allocated_bytes"] is None else
+                    f"{n} {'+' if f['growth_allocated_bytes'] >= 0 else ''}{gib(f['growth_allocated_bytes'])}"
+                    f" ({'rate unknown' if f['per_day_allocated_bytes'] is None else gib(f['per_day_allocated_bytes']) + '/day'},"
+                    f" {f['basis']})"
+                    for n, f in families.items()))
+    if unreadable:
+        says += f"; {unreadable} unreadable lines"
+    return {"schema": GROWTH_SCHEMA, "window": {"hours": hours, "from": iso(start), "to": iso(now)},
+            "samples": len(samples), "complete_samples": sum(1 for s in samples if not s[3]),
+            "censored": censored, "unreadable_lines": unreadable,
+            "largest_gap_hours": round(max(gaps) / 3600, 2) if gaps else None,
+            "policies": policies, "families": families, "says": says}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="The artifact lifecycle: account, join, archive, restore.")
     parser.add_argument("--policy")
-    parser.add_argument("--work-mount", required=True)
+    parser.add_argument("--work-mount", help="required except for --growth, which reads only the ring")
     parser.add_argument("--proc-root", default="/proc")
     parser.add_argument("--reserve-gb", type=int, default=0)
     parser.add_argument("--report")
@@ -2154,8 +2265,25 @@ def main(argv=None):
     parser.add_argument("--via", dest="curl", default="curl",
                         help="the curl to read the record through (the pass hands its boss-api-curl.sh)")
     parser.add_argument("--restore", metavar="PATH", help="restore one archived file at its plain path")
+    parser.add_argument("--growth", metavar="HOURS", type=int,
+                        help="read the --ring's growth over the HOURS ending at --now; writes nothing")
     args = parser.parse_args(argv)
     now = time.time() if args.now is None else args.now
+    if args.growth is not None:
+        if args.growth < 1 or not args.ring:
+            print("artifact-inventory: --growth needs a positive window in hours and the --ring to read")
+            return 64
+        try:
+            lines = Path(args.ring).read_text().splitlines()
+        except (OSError, UnicodeDecodeError) as error:
+            # An unread ring is not a ring with no growth in it.
+            print(f"artifact-inventory: the ring could not be read, so no growth is known: {error}")
+            return 66
+        print(json.dumps(growth(lines, args.growth, now), indent=1, sort_keys=True))
+        return 0
+    if not args.work_mount:
+        print("artifact-inventory: --work-mount is required")
+        return 64
     if args.restore:
         if not args.manifest:
             print("artifact-inventory: --restore needs --manifest")

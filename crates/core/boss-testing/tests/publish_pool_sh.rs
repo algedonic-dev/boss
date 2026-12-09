@@ -206,7 +206,13 @@ fn signed_packet() -> serde_json::Value {
              "metadata": {
                  "human_only": true, "decision": "approved",
                  "registry": "pool", "row_name": POOL,
-                 "spec_path": format!("infra/platform/pools/{POOL}.toml"),
+                 // The path the filer signs, spelled by the one
+                 // definition: a script that spelled the file any other
+                 // way refuses this packet (backlog c3f7f0e4).
+                 "spec_path": format!(
+                     "infra/platform/pools/{}.toml",
+                     boss_jobs::pools::pool_file_stem(POOL)
+                 ),
                  "spec_sha256": sha256(ROW), "live_version": "2", "tree_sha": "0".repeat(40),
                  "dry_run": "boss pool: robots:opus v3 lints clean (capacity 6 -> 8)",
                  "diff": "capacity.amount: live 6 -> row 8",
@@ -266,15 +272,15 @@ fn the_verb_file_declares_one_pool_arg_its_script_and_its_approvers() {
             .status()
             .is_ok_and(|st| st.success())
     };
-    // Every pool the tree ships is a name the verb admits — derived from
-    // the bundle directory, not listed here.
-    let shipped: Vec<String> = std::fs::read_dir(repo_root().join("infra/platform/pools"))
-        .expect("the pools bundle")
-        .filter_map(|e| {
-            let name = e.ok()?.file_name().to_string_lossy().to_string();
-            name.strip_suffix(".toml").map(str::to_string)
-        })
-        .collect();
+    // Every pool the tree ships is a name the verb admits — read from the
+    // bundle's rows by the seed's own loader, not listed here. Not from
+    // the file names: those spell `:` as `+` (backlog c3f7f0e4).
+    let shipped: Vec<String> =
+        boss_jobs::pools::load_pools(repo_root().join("infra/platform/pools"))
+            .expect("the pools bundle loads")
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
     assert!(shipped.len() > 5, "the bundle read found {shipped:?}");
     for ok in &shipped {
         assert!(

@@ -1,0 +1,71 @@
+# A CLAIM LIVES NO LONGER THAN ITS RUN (design 834c9d5e D1, item
+# 740b25b2; asked for by David on 2026-12-02: "the fundamental issue is
+# actually cleaning up when a cell's work is complete").
+#
+# WHAT HAPPENED. Read 2026-12-01 23:46Z: `GET /api/claims` listed 56
+# open claims against 4 open `agent-run` packets. Every claim names the
+# run it was taken for, and about 50 of them named a run that had
+# already closed — landed, refused or died — while their steps stayed
+# `active` under a holder no longer working them: agent-codex 28 at
+# build, agent-claude-b 15, agent-claude 7 at review. Nobody else could
+# take those steps, the station queues did not list them as waiting,
+# and every reader showed them as work in progress. The returns that
+# existed each covered one ending: `refused` every fifteen minutes,
+# `died` two hours after the death; a run that LANDED and left a claim
+# behind had none.
+#
+# WHAT IT DOES. On the run's own close, the steps the run was dispatched
+# for that it still holds are released in the same act: `ready`,
+# unassigned, the `agent_run` edge cleared, and `released_on_run_close`
+# on the step naming the run, its actor, how it ended and the run's
+# bounded `report`, so the next executor's brief starts from why the
+# last one stopped. A step whose standing nomination names the actor
+# that held the claim goes back `ready` to that NOMINEE, as `boss step
+# nominate` left it, unless the run ended `refused` (item 740b25b2,
+# 2026-12-03: two sliced builds released to nobody kept a nomination
+# that refused everyone else, until a hand re-nominated them).
+#
+# EVERY OUTCOME BUT `landed`, AND WHY THAT ONE WAITS. A run lands on the
+# same gate green that files its car (`agent-run-lands-on-gate-green`
+# and `auto-park-on-gate-green` react to one green in no fixed order),
+# so at the instant a run lands the car carrying its work may not exist
+# yet, and the open-car guard below would read "no car" and free a step
+# a car is about to carry. A landed run's leftovers are the sweep's,
+# once its close is fifteen minutes old (`after_hours = 0.25` there).
+#
+# WHAT IT LEAVES, each with its reason in the handler
+# (`jobs_reclaim_abandoned_step.rs`, the closed mode):
+#   - a step whose edge names another run: that run's work;
+#   - a run whose packet does not read closed: the close is the run's
+#     own word, and only the run's packet can say it;
+#   - a step a newer OPEN run names by packet and step: a re-dispatch
+#     files its run before it writes the edge;
+#   - a step whose packet an OPEN CAR names (as its item, a partial item
+#     or an also-answers): the run's work is riding that car, a station
+#     offering the item again would offer what a car already carries,
+#     and the dock's own rules (red, changes verdict, merged) move that
+#     step;
+#   - a step the fresh read shows has moved since it was judged.
+#
+# Its twin, `a-closed-runs-leftover-claims-are-released-every-fifteen-
+# minutes`, is the same judgement swept over the open board, for the
+# claims that stood when this landed (D4) and for a close event missed.
+[[rule]]
+name = "a-closed-run-releases-its-unfinished-claims"
+why = """
+A CROSS-PROTOCOL REACTOR: an `agent-run` packet's close frees the step
+the run claimed on ANOTHER packet (the item, the car under review), so
+no single Workflow definition can declare it. Measured 2026-12-01
+23:46Z (design 834c9d5e): about 50 of 56 open claims named a run that
+had closed, and a run that landed had no return at all. The step
+returns to `ready` at its own station, the state the claim took it
+from: assigned to its nominee when the step's standing nomination names
+the actor that held the claim and the run did not end `refused` (item
+740b25b2, 2026-12-03), otherwise unassigned.
+"""
+version = 1
+on_event = "jobs.job.closed"
+when = 'kind = "agent-run" AND (outcome = "refused" OR outcome = "died" OR outcome = "unreported")'
+[[rule.do]]
+handler = "jobs.reclaim_abandoned_step"
+args = { ended = "\"closed\"", run_kind = "\"agent-run\"", link = "\"agent_run\"", evidence_key = "\"released_on_run_close\"", carry_run = "\"report\"", after_hours = "\"0\"" }

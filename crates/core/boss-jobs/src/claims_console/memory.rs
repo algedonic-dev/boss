@@ -77,7 +77,7 @@ mod legacy_pool_tests {
                     payload: payload.to_string(),
                     original_group: None,
                 };
-                let rows = super::projected_rows(&fact, None, None, None, None)
+                let rows = super::projected_rows(&fact, None, None, None, None, None)
                     .unwrap_or_else(|why| panic!("legacy {class} {kind} must fold: {why}"));
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0].body["declaration"]["name"], payload["name"]);
@@ -87,6 +87,179 @@ mod legacy_pool_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod runless_expiry_tests {
+    use super::*;
+    use chrono::TimeZone;
+    use serde_json::json;
+
+    const JOB: &str = "00000000-0000-4000-8000-000000000001";
+    const STEP: &str = "00000000-0000-4000-8000-000000000002";
+    const STATION: &str = "00000000-0000-4000-8000-000000000003";
+    const CLAIM: &str = "00000000-0000-4000-8000-000000000004";
+    const HOLDER: &str = "agent-builder";
+
+    fn started() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap()
+    }
+
+    fn row(kind: &str, key: &str, body: Value) -> Row {
+        Row {
+            kind: kind.into(),
+            key: key.into(),
+            seq: 8,
+            at: started(),
+            body,
+        }
+    }
+
+    fn activation() -> Vec<Row> {
+        vec![
+            row("job", JOB, json!({"status": "open"})),
+            row(
+                "step",
+                STEP,
+                json!({
+                    "job_id": JOB, "status": "active", "holder": HOLDER, "since": started(),
+                    "executor_kind": "robot", "activation_seq": 7, "run": null,
+                    "resource_claim": null
+                }),
+            ),
+            row(
+                "station-claim",
+                STEP,
+                json!({
+                    "job_id": JOB, "holder": HOLDER, "activation_seq": 7, "claim": null,
+                    "station": "build", "station_id": STATION
+                }),
+            ),
+        ]
+    }
+
+    fn acquisition(rows: &mut Vec<Row>, bind_identity: bool) {
+        let claim = json!({
+            "version": 2, "id": CLAIM, "step_id": STEP, "job_id": JOB,
+            "generation": 1, "holder": HOLDER, "workflow_kind": "fixture", "workflow_version": 1,
+            "bill": {"vcpu": "1"}, "allocations": [{"pool": "vcpu", "version": 1, "amount": "1"}],
+            "observed": [{"pool": "vcpu", "version": 1, "amount": "1", "held": "0",
+                "capacity": {"state": "configured", "amount": "2"}, "stock": false}],
+            "claimed_at": started(), "resolved_duration_ms": 3_600_000,
+            "lease_until": started() + chrono::TimeDelta::hours(2)
+        });
+        rows[1].body["resource_claim"] = claim.clone();
+        rows[2].body["claim"] = claim.clone();
+        let binding = bind_identity.then(|| {
+            json!({
+                "acquisition": CLAIM, "generation": 1,
+                "identity": {"namespace": "fixture", "job_uid": uuid::Uuid::from_u128(9),
+                    "pvc_uid": uuid::Uuid::from_u128(10), "run_id": uuid::Uuid::from_u128(11)}
+            })
+        });
+        rows.push(row(
+            "acquisition",
+            CLAIM,
+            json!({"claim": claim, "active": true, "binding": binding}),
+        ));
+    }
+
+    fn claim(rows: Vec<Row>, at: DateTime<Utc>) -> Value {
+        let cursor = ProjectionCursor {
+            generation: 1,
+            through: 8,
+        };
+        let view = reading(
+            rows,
+            cursor.through,
+            at,
+            24,
+            at + chrono::TimeDelta::hours(1),
+            projection_basis(cursor, None, None),
+        )
+        .unwrap();
+        assert_eq!(view.claims.len(), 1);
+        serde_json::to_value(&view.claims[0]).unwrap()
+    }
+
+    #[test]
+    fn runless_expiry_uses_the_audit_cut_and_names_the_exact_activation() {
+        let age_deadline = started() + chrono::TimeDelta::hours(24);
+        let before = claim(activation(), age_deadline - chrono::TimeDelta::seconds(1));
+        assert!(before["runless_claim_expiry"].is_null());
+        assert!(claim(activation(), age_deadline)["runless_claim_expiry"].is_null());
+        let due = claim(activation(), age_deadline + chrono::TimeDelta::seconds(1));
+        assert_eq!(
+            due["runless_claim_expiry"],
+            json!({"activation_seq": 7, "station_id": STATION})
+        );
+
+        let mut billed = activation();
+        acquisition(&mut billed, false);
+        let lease_end = started() + chrono::TimeDelta::hours(2);
+        assert!(claim(billed.clone(), lease_end - chrono::TimeDelta::seconds(1))
+            ["runless_claim_expiry"].is_null());
+        assert_eq!(
+            claim(billed, lease_end)["runless_claim_expiry"],
+            json!({"activation_seq": 7, "station_id": STATION})
+        );
+    }
+
+    #[test]
+    fn runless_expiry_does_not_infer_or_reuse_missing_activation_evidence() {
+        let at = started() + chrono::TimeDelta::hours(25);
+        let mut non_robot = activation();
+        non_robot[1].body["executor_kind"] = json!("automaton");
+        let mut inferred = activation();
+        inferred[1].body["executor_kind"] = Value::Null;
+        let mut older_receipt = activation();
+        older_receipt[2].body["activation_seq"] = json!(6);
+        let mut native_identity = activation();
+        acquisition(&mut native_identity, true);
+        for (why, rows) in [
+            ("recorded automaton", non_robot),
+            ("inferred robot", inferred),
+            ("older station receipt", older_receipt),
+            ("native identity-bound acquisition", native_identity),
+        ] {
+            let read = claim(rows, at);
+            assert!(read["runless_claim_timing"].is_null(), "{why}: {read}");
+            assert!(read["runless_claim_expiry"].is_null(), "{why}: {read}");
+        }
+
+        let mut unnamed_station = activation();
+        unnamed_station[2].body["station_id"] = Value::Null;
+        let read = claim(unnamed_station, at);
+        assert!(read["runless_claim_timing"].is_object());
+        assert!(read["runless_claim_expiry"].is_null());
+
+        let mut linked_run = activation();
+        linked_run[1].body["run"] = json!("00000000-0000-4000-8000-000000000008");
+        let read = claim(linked_run, at);
+        assert!(read["runless_claim_timing"].is_null());
+        assert!(read["runless_claim_expiry"].is_null());
+    }
+}
+
+fn runless_expiry_evidence(
+    timing: RunlessClaimTiming,
+    activation_seq: Option<i64>,
+    station_id: Option<&str>,
+    cut: i64,
+    at: DateTime<Utc>,
+) -> Option<RunlessClaimExpiry> {
+    let elapsed = match timing {
+        RunlessClaimTiming::ResourceLease(deadline) => deadline <= at,
+        RunlessClaimTiming::ClaimAgeFallback(deadline) => deadline < at,
+    };
+    if !elapsed {
+        return None;
+    }
+    Some(RunlessClaimExpiry {
+        activation_seq: activation_seq.filter(|seq| (1..=cut).contains(seq))?,
+        station_id: station_id.filter(|id| !id.trim().is_empty())?.to_owned(),
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Row {
     pub kind: String,
@@ -186,6 +359,7 @@ fn executor_kind_of(
 
 pub(super) fn projected_rows(
     fact: &SequencedFact,
+    old_job: Option<&Row>,
     old_step: Option<&Row>,
     old_claim: Option<&Row>,
     old_pool: Option<&Row>,
@@ -238,7 +412,10 @@ pub(super) fn projected_rows(
                 serde_json::json!({"declaration":pool,"capacity_since":capacity_since}),
             )])
         }
-        "jobs.job.created" | "jobs.job.updated" => {
+        // A close too large to carry its row (backlog 0dae5378) is a delta:
+        // its status is the packet's, and the opening it does not carry
+        // stays the one an earlier state event recorded.
+        "jobs.job.created" | "jobs.job.updated" | crate::events::JOB_CLOSED_OVER_BOUND => {
             let value: Value =
                 serde_json::from_str(&fact.payload).map_err(|e| unread(e.to_string()))?;
             let id = value["id"]
@@ -247,10 +424,15 @@ pub(super) fn projected_rows(
             let status = value["status"]
                 .as_str()
                 .ok_or_else(|| unread("job fact has no status"))?;
+            let opened_at = if fact.kind == crate::events::JOB_CLOSED_OVER_BOUND {
+                old_job.map_or(Value::Null, |old| old.body["packet_opened_at"].clone())
+            } else {
+                value["opened_at"].clone()
+            };
             Ok(vec![make(
                 "job",
                 id.into(),
-                serde_json::json!({"status":status,"packet_opened_at":value["opened_at"]}),
+                serde_json::json!({"status":status,"packet_opened_at":opened_at}),
             )])
         }
         "jobs.step.created" | "jobs.step.updated" => {
@@ -400,7 +582,14 @@ pub(super) fn projected_rows(
             let mut claimed = fact.clone();
             claimed.kind = crate::events::STEP_UPDATED.into();
             claimed.payload = serde_json::to_string(step).map_err(|e| unread(e.to_string()))?;
-            let mut rows = projected_rows(&claimed, old_step, old_claim, old_pool, old_unknown)?;
+            let mut rows = projected_rows(
+                &claimed,
+                old_job,
+                old_step,
+                old_claim,
+                old_pool,
+                old_unknown,
+            )?;
             rows.push(make(
                 "station-claim",
                 id.into(),
@@ -846,6 +1035,8 @@ pub(super) fn reading(
                         .map_err(|e| unread(e.to_string()))
                 })
                 .transpose()?;
+            let station_id =
+                matched_station.and_then(|receipt| receipt.body["station_id"].as_str());
             let missing = |body: &Value, key: &str| {
                 if body.get(key).is_some() {
                     "not-recorded"
@@ -857,6 +1048,36 @@ pub(super) fn reading(
             let holder = row.body["holder"].as_str().map(str::to_owned);
             let (executor_kind, executor_kind_basis) =
                 executor_kind_of(&row.body, holder.as_deref())?;
+            let since: DateTime<Utc> = serde_json::from_value(row.body["since"].clone())
+                .map_err(|e| unread(e.to_string()))?;
+            // Use the receipt already bound to this activation. Older rows
+            // without a recorded run or acquisition field leave timing unread.
+            let runless_claim_timing = if row.body.get("run").is_some_and(Value::is_null)
+                && holder.is_some()
+                && executor_kind == Some(boss_core::actor::ExecutorKind::Robot)
+                && executor_kind_basis.as_deref() == Some("recorded")
+                && matched_station.is_some()
+                && binding.is_none()
+            {
+                match &acquisition {
+                    Some(claim) => claim.lease_until.map(RunlessClaimTiming::ResourceLease),
+                    None if row.body.get("resource_claim").is_some_and(Value::is_null) => since
+                        .checked_add_signed(chrono::TimeDelta::hours(24))
+                        .map(RunlessClaimTiming::ClaimAgeFallback),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let runless_claim_expiry = runless_claim_timing.and_then(|timing| {
+                runless_expiry_evidence(
+                    timing,
+                    row.body["activation_seq"].as_i64(),
+                    station_id,
+                    cut,
+                    at,
+                )
+            });
             claims.push(OpenClaim {
                 step_id: row.key.clone(),
                 job_id: job.into(),
@@ -865,6 +1086,10 @@ pub(super) fn reading(
                 executor_kind_basis,
                 run_unavailable: run.is_none().then(|| missing(&row.body, "run")),
                 run,
+                // The read fills it from the run packets (design 834c9d5e D3).
+                run_open: None,
+                runless_claim_timing,
+                runless_claim_expiry,
                 station_unavailable: station.is_none().then(|| {
                     if station_receipt.is_some() {
                         "unmatched-claim-receipt".to_owned()
@@ -873,8 +1098,7 @@ pub(super) fn reading(
                     }
                 }),
                 station,
-                station_id: matched_station
-                    .and_then(|receipt| receipt.body["station_id"].as_str().map(str::to_owned)),
+                station_id: station_id.map(str::to_owned),
                 station_resolution: matched_station.and_then(|receipt| {
                     receipt.body["station_resolution"]
                         .as_str()
@@ -895,8 +1119,7 @@ pub(super) fn reading(
                     .map(|c| c.allocations.clone())
                     .unwrap_or_default(),
                 resource_acquisition: acquisition,
-                since: serde_json::from_value(row.body["since"].clone())
-                    .map_err(|e| unread(e.to_string()))?,
+                since,
                 lease_remaining: remaining,
                 lease_unavailable: if remaining.is_some() {
                     String::new()
@@ -1398,6 +1621,10 @@ impl InMemoryClaimsHistory {
                 value["id"].as_str().unwrap_or("").to_owned(),
             );
             let old = overrides.get(&key).or_else(|| state.current.get(&key));
+            let job_key = ("job".to_owned(), key.1.clone());
+            let old_job = overrides
+                .get(&job_key)
+                .or_else(|| state.current.get(&job_key));
             let claim_key = ("acquisition".to_owned(), acquisition_key(&value));
             let old_claim = overrides
                 .get(&claim_key)
@@ -1413,7 +1640,7 @@ impl InMemoryClaimsHistory {
             let old_unknown = overrides
                 .get(&unknown_key)
                 .or_else(|| state.current.get(&unknown_key));
-            for row in projected_rows(fact, old, old_claim, old_pool, old_unknown)? {
+            for row in projected_rows(fact, old_job, old, old_claim, old_pool, old_unknown)? {
                 let key = (row.kind.clone(), row.key.clone());
                 if row.kind == "refusal"
                     && overrides

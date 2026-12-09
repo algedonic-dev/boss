@@ -42,6 +42,7 @@ struct Reported<'a> {
     verdict: &'a str,
     raw: &'a str,
     run: &'a str,
+    packet: &'a Value,
     at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
@@ -115,7 +116,16 @@ fn is_lint_delta(raw: &str) -> bool {
 /// before saying anything, so there is no evidence either way, and
 /// "we don't know" must not read as "fine". At one head, the newest real
 /// verdict decides ([`newest_word`]), and a red refusal names its run.
-pub(crate) fn receipt_for(packets: &[Value], branch: &str, head_now: &str) -> Result<Receipt> {
+#[cfg(test)]
+fn receipt_for(packets: &[Value], branch: &str, head_now: &str) -> Result<Receipt> {
+    selected_receipt(packets, branch, head_now).map(|(receipt, _)| receipt)
+}
+
+pub(crate) fn selected_receipt<'a>(
+    packets: &'a [Value],
+    branch: &str,
+    head_now: &str,
+) -> Result<(Receipt, &'a Value)> {
     // Every reported gate for this branch, in the order the API gave them.
     let mut reported: Vec<Reported> = Vec::new();
     let mut seen_branch = false;
@@ -155,6 +165,7 @@ pub(crate) fn receipt_for(packets: &[Value], branch: &str, head_now: &str) -> Re
                     verdict,
                     raw,
                     run,
+                    packet: p,
                     at,
                 });
             }
@@ -216,7 +227,11 @@ pub(crate) fn receipt_for(packets: &[Value], branch: &str, head_now: &str) -> Re
     };
 
     let Some(&Reported {
-        verdict, raw, run, ..
+        verdict,
+        raw,
+        run,
+        packet,
+        ..
     }) = chosen
     else {
         let heads: Vec<String> = reported
@@ -293,11 +308,14 @@ pub(crate) fn receipt_for(packets: &[Value], branch: &str, head_now: &str) -> Re
         );
     }
 
-    Ok(Receipt {
-        raw: raw.to_string(),
-        head,
-        mode,
-    })
+    Ok((
+        Receipt {
+            raw: raw.to_string(),
+            head,
+            mode,
+        },
+        packet,
+    ))
 }
 
 /// Resolve a job id that may have been given as a short prefix.
@@ -572,25 +590,149 @@ fn routed_line(verb: &str, item: &Value) -> String {
     )
 }
 
-/// THE PROOF A HAND PARK CARRIES, OR ITS REFUSAL (backlog 031a3ca9).
-/// This verb has no probe flag: what it can carry is the proof intent
-/// the green it copies stated (`park_probe` / `park_expect` /
-/// `park_proof_event`, read by the same function `boss rerail --finish`
-/// reads), and what the car it lands on (`existing`, parked or opened at
-/// build start; `None` when this park files one) already carries. When
-/// neither holds a probe or an event, the car could never be proven, so
-/// the park is refused with the text every park door says.
-pub(crate) fn proof_for_park(
-    gate_runs: &[Value],
+/// Read the proof carried by the same gate packet as the selected receipt.
+pub(crate) fn proof_from_gate(
+    gate_run: &Value,
     branch: &str,
-    receipt_raw: &str,
-    existing: Option<&Value>,
 ) -> Result<serde_json::Map<String, Value>> {
-    let proof = crate::rerail::proof_carried(gate_runs, branch, receipt_raw);
+    let gate_metadata = gate_run.get("metadata").unwrap_or(&Value::Null);
+    // Use the launcher’s bound input for the exact gate whose receipt
+    // we copy. Validate it before the shared hold reader can interpret
+    // an unreadable source as having no hold (review 64469172).
+    let source = boss_jobs::gate_reservation::source_metadata(gate_metadata)
+        .map_err(|why| anyhow::anyhow!("boss park: {branch}: cannot read gate source: {why}"))?;
+    Ok(source
+        .as_object()
+        .map(boss_jobs::car::proof_intent_of_park)
+        .unwrap_or_default())
+}
+
+/// THE PROOF A HAND PARK CARRIES, OR ITS REFUSAL (backlog 031a3ca9).
+/// A green or an existing car can state its proof already. A park file
+/// fills missing proof without changing the intent recorded by those doors.
+fn proof_for_park(
+    gate_run: &Value,
+    branch: &str,
+    existing: Option<&Value>,
+    requested: &serde_json::Map<String, Value>,
+) -> Result<serde_json::Map<String, Value>> {
+    use boss_jobs::car::{PROOF_EVENT, PROOF_EXPECT, PROOF_PROBE, PROOF_PROBE_UNPRODUCED};
+    let mut proof = proof_from_gate(gate_run, branch)?;
+    if !requested.is_empty() {
+        let gate_metadata = gate_run.get("metadata").unwrap_or(&Value::Null);
+        if boss_jobs::stranded::hold_reason(gate_metadata).is_some() {
+            bail!("boss park: {branch}: the gate is held and cannot be parked with file proof");
+        }
+        if !proof.is_empty()
+            && [PROOF_PROBE, PROOF_EXPECT, PROOF_EVENT]
+                .into_iter()
+                .any(|key| proof.get(key) != requested.get(key))
+        {
+            bail!("boss park: {branch}: the gate receipt already names a different proof");
+        }
+        let recorded: serde_json::Map<String, Value> = existing
+            .and_then(|car| car.get("metadata"))
+            .into_iter()
+            .flat_map(|metadata| {
+                [PROOF_PROBE, PROOF_EXPECT, PROOF_EVENT]
+                    .into_iter()
+                    .filter_map(|key| {
+                        metadata
+                            .get(key)
+                            .filter(|value| !value.is_null())
+                            .map(|value| (key.to_string(), value.clone()))
+                    })
+            })
+            .collect();
+        if !recorded.is_empty() && &recorded != requested {
+            bail!("boss park: {branch}: the car already names a different proof");
+        }
+        if proof.is_empty() && recorded.is_empty() {
+            if let Some(car) = existing
+                && parked_car_for(std::slice::from_ref(car), branch).is_some()
+            {
+                bail!("boss park: {branch}: an already parked car cannot acquire file proof");
+            }
+            proof = requested.clone();
+            proof.insert(PROOF_PROBE_UNPRODUCED.to_string(), Value::Null);
+        }
+    }
     match boss_jobs::car::unproven_park(existing, &proof) {
         Some(why) => bail!("boss park: {branch}: {why}"),
         None => Ok(proof),
     }
+}
+
+fn park_patch_command(
+    car: &Value,
+    patch: serde_json::Map<String, Value>,
+) -> boss_jobs::conditional_metadata::Command {
+    use boss_jobs::car::{
+        BACKLOG_ITEM, PARTIAL_ITEM, PROOF_EVENT, PROOF_EXPECT, PROOF_PROBE, PROOF_PROBE_UNPRODUCED,
+    };
+    use boss_jobs::conditional_metadata::{Command, Expected};
+
+    let metadata = car.get("metadata").unwrap_or(&Value::Null);
+    let expected = [
+        "branch",
+        "regate_receipt",
+        BACKLOG_ITEM,
+        PARTIAL_ITEM,
+        PROOF_PROBE,
+        PROOF_EXPECT,
+        PROOF_EVENT,
+        PROOF_PROBE_UNPRODUCED,
+    ]
+    .into_iter()
+    .map(|key| {
+        let value = metadata.get(key);
+        (
+            key.to_string(),
+            Expected {
+                present: value.is_some(),
+                value: value.cloned().unwrap_or(Value::Null),
+            },
+        )
+    })
+    .collect();
+    Command {
+        contract_version: 2,
+        idempotency_key: uuid::Uuid::new_v4(),
+        expected,
+        patch,
+        immutable_keys: Vec::new(),
+        guarded_keys: Vec::new(),
+    }
+}
+
+/// Write a park's car metadata: a plain merge, or, when `guard` holds the
+/// car as this park read it, the conditional door, so file proof never
+/// lands over an intent another writer changed after the read.
+async fn merge_park_metadata(
+    door: &dyn crate::car_retire::Door,
+    car: &str,
+    guard: Option<&Value>,
+    patch: Value,
+) -> Result<()> {
+    let (method, path, body) = if let Some(as_read) = guard {
+        let Value::Object(fields) = patch else {
+            bail!("boss park: conditional metadata needs an object");
+        };
+        let command = park_patch_command(as_read, fields);
+        (
+            reqwest::Method::POST,
+            format!("/api/jobs/{car}/metadata/conditional"),
+            serde_json::to_value(command)?,
+        )
+    } else {
+        (
+            reqwest::Method::PATCH,
+            format!("/api/jobs/{car}/metadata"),
+            patch,
+        )
+    };
+    door.send(method, &path, Some(body)).await?;
+    Ok(())
 }
 
 /// What a refresh whose hold moved left behind.
@@ -690,6 +832,12 @@ async fn hold_unproven_carrier(
 /// said why. Only where the re-gate hands back no review hold: a car held
 /// for a review keeps that hold, moved to this head, and no release lifts
 /// it while the carriage is unproven.
+///
+/// A REFRESH CARRYING FILE PROOF WRITES ONLY OVER THE CAR IT READ
+/// (backlog 031a3ca9, car 1d27486b): `guard` is the car as the park read
+/// it, and the receipt then lands through the conditional door
+/// ([`merge_park_metadata`]), refused if the branch, receipt, item or
+/// proof changed since. A bare refresh passes `None` and merges as before.
 pub(crate) async fn refresh_in_place(
     door: &dyn crate::car_retire::Door,
     car: &Value,
@@ -697,6 +845,7 @@ pub(crate) async fn refresh_in_place(
     note: &str,
     delivery_channel: Option<&str>,
     extra: serde_json::Map<String, Value>,
+    guard: Option<&Value>,
 ) -> Result<()> {
     let id = car.get("id").and_then(Value::as_str).unwrap_or_default();
     let id8 = &id[..8.min(id.len())];
@@ -728,13 +877,7 @@ pub(crate) async fn refresh_in_place(
     if let Some(m) = patch.as_object_mut() {
         m.extend(extra);
     }
-    door.send(
-        reqwest::Method::PATCH,
-        &format!("/api/jobs/{id}/metadata"),
-        Some(patch),
-    )
-    .await
-    .with_context(|| {
+    let context = || {
         if placed.is_empty() {
             format!("refreshing car {id8}'s receipt")
         } else {
@@ -743,22 +886,50 @@ pub(crate) async fn refresh_in_place(
                  again to refresh the receipt"
             )
         }
-    })?;
+    };
+    merge_park_metadata(door, id, guard, patch)
+        .await
+        .with_context(context)?;
     Ok(())
 }
 
 /// File a car for `branch` and fill it up to `review`.
 pub(crate) async fn run(
     branch: &str,
-    summary: &str,
-    excludes: &str,
-    test: &str,
-    verified: &str,
+    prose: crate::prose::ParkProse,
     backlog_item: Option<String>,
     dry: bool,
     // The operator's now, taken once at the CLI entry point.
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
+    if prose.waits_on.is_some() {
+        bail!("boss park: [waits_on] is a gate submission field; use boss gate --park-file");
+    }
+    let intent = crate::gate::ParkIntent {
+        summary: prose.summary,
+        excludes: prose.excludes,
+        test: prose.test,
+        verified: prose.verified,
+        probe: prose.probe,
+        expect: prose.expect,
+        proof_event: prose.proof_event,
+        ..Default::default()
+    };
+    let (Some(summary), Some(excludes), Some(test), Some(verified)) = (
+        intent.summary.as_deref(),
+        intent.excludes.as_deref(),
+        intent.test.as_deref(),
+        intent.verified.as_deref(),
+    ) else {
+        bail!("boss park: --park-file must name summary, excludes, test and verified");
+    };
+    intent.require_complete()?;
+    let requested_proof = boss_jobs::car::proof_intent(
+        intent.probe.as_deref(),
+        intent.expect.as_deref(),
+        intent.proof_event.as_deref(),
+    );
+    let file_proof = !requested_proof.is_empty();
     // Judge the receipt's repository before any system-of-record read
     // or client is needed; a wrong target is a local refusal (8456a6cc).
     let head_now = crate::gate::resolve_sha(branch)?;
@@ -775,7 +946,7 @@ pub(crate) async fn run(
         )
         .await?,
     )?;
-    let receipt = receipt_for(&open, branch, &head_now)?;
+    let (receipt, gate_run) = selected_receipt(&open, branch, &head_now)?;
     // A CAR THAT TOUCHES A MUTATING VERB IS NOT PARKED BY A VERB THAT
     // CANNOT HOLD IT (backlog fdbb447e part 3): this one files and
     // refreshes cars unheld, so such a car would board before its
@@ -876,13 +1047,41 @@ pub(crate) async fn run(
     // The car this park lands on, parked or opened at build start, must
     // end up carrying a proof — refused here, before any write, a dry
     // run included (backlog 031a3ca9).
-    let proof = proof_for_park(
-        &open,
-        branch,
-        &receipt.raw,
-        parked_car_for(&parked, branch).or_else(|| building_car_for(&parked, branch)),
-    )?;
-    if let Some(car) = parked_car_for(&parked, branch) {
+    let parked_car = parked_car_for(&parked, branch);
+    let existing = parked_car.or_else(|| building_car_for(&parked, branch));
+    let proof = proof_for_park(gate_run, branch, existing, &requested_proof)?;
+    if file_proof || parked_car.is_none() {
+        // A manual park cannot place a pre-board hold. Every first
+        // park checks the named item and any item an early car carries
+        // (design 543c7ee1 Q1), including when proof came from the gate.
+        let mut items = std::collections::BTreeSet::new();
+        items.extend(backlog_item.as_deref());
+        for field in ["backlog_item", "partial_item"] {
+            if let Some(id) = existing
+                .and_then(|car| car.get("metadata"))
+                .and_then(|metadata| metadata.get(field))
+                .and_then(Value::as_str)
+            {
+                items.insert(id);
+            }
+        }
+        for id in items {
+            let id = uuid::Uuid::parse_str(id)
+                .map_err(|_| anyhow::anyhow!("boss park: invalid linked item id {id}"))?;
+            let item = crate::sor_client::api(
+                &http,
+                reqwest::Method::GET,
+                &format!("/api/jobs/{id}"),
+                None,
+            )
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("boss park: could not read linked item {id}"))?;
+            if crate::trust_boundary::declared(&item).is_some() {
+                bail!("boss park: linked item {id} requires a hold and independent review");
+            }
+        }
+    }
+    if let Some(car) = parked_car {
         let id = car
             .get("id")
             .and_then(Value::as_str)
@@ -942,6 +1141,8 @@ pub(crate) async fn run(
             &note,
             dc.as_deref(),
             extra,
+            // File proof writes only over the car this park read.
+            file_proof.then_some(car),
         )
         .await?;
         println!(
@@ -1010,19 +1211,17 @@ pub(crate) async fn run(
         None => {
             let owner =
                 crate::owner::for_filing_at(&crate::sor_client::resolve_jobs_base(None)?).await;
-            let created = crate::sor_client::api(
-                &http,
-                reqwest::Method::POST,
-                "/api/jobs",
-                Some(car_body(
-                    branch,
-                    summary,
-                    backlog_item.as_deref(),
-                    None,
-                    &owner,
-                )),
-            )
-            .await?;
+            let mut body = car_body(branch, summary, backlog_item.as_deref(), None, &owner);
+            if file_proof {
+                for (key, value) in &proof {
+                    if !value.is_null() {
+                        body["metadata"][key.as_str()] = value.clone();
+                    }
+                }
+            }
+            let created =
+                crate::sor_client::api(&http, reqwest::Method::POST, "/api/jobs", Some(body))
+                    .await?;
             created
                 .as_ref()
                 .and_then(|c| c.get("data").unwrap_or(c).get("id"))
@@ -1036,12 +1235,12 @@ pub(crate) async fn run(
     // as the auto-park adopt writes it, so the car never stands at review
     // without it (backlog 031a3ca9). A bare green on a car that already
     // carries one writes nothing.
-    if !proof.is_empty() {
-        crate::sor_client::api(
-            &http,
-            reqwest::Method::PATCH,
-            &format!("/api/jobs/{car}/metadata"),
-            Some(Value::Object(proof)),
+    if !proof.is_empty() && (building.is_some() || !file_proof) {
+        merge_park_metadata(
+            &crate::car_retire::Http(&http),
+            &car,
+            building.as_ref().filter(|_| file_proof),
+            Value::Object(proof),
         )
         .await?;
     }
@@ -1175,7 +1374,7 @@ mod tests {
             mode: "full".into(),
         };
         let extra = boss_jobs::car::regate_prose("now does x", "", "", "");
-        let answer = refresh_in_place(&wire, car, &receipt, "re-gated", None, extra).await;
+        let answer = refresh_in_place(&wire, car, &receipt, "re-gated", None, extra, None).await;
         let after = crate::car_retire::read_via(&wire, &car_id).await.unwrap();
         (answer, after)
     }
@@ -1203,6 +1402,77 @@ mod tests {
                 .contains(REFRESHED_TO)
         );
         assert_eq!(car["metadata"]["regate_summary"], "now does x");
+    }
+
+    /// A park carrying file proof refreshes the car through the conditional
+    /// door, so another writer's proof landed after the park's read is never
+    /// overwritten (backlog 031a3ca9). Car 1d27486b's guard, kept when main's
+    /// hold-carrying refresh (34d62912) moved this write into
+    /// [`refresh_in_place`]: a merge that kept main's plain PATCH dropped it.
+    /// The control is the same guarded refresh with no race: it lands.
+    #[tokio::test]
+    async fn a_file_proof_refresh_refuses_a_car_whose_proof_moved_after_the_read() {
+        use crate::car_retire::Door;
+        use boss_jobs::car::PROOF_EXPECT;
+        async fn guarded(race: Option<Value>) -> (Result<()>, Value) {
+            let (base, car_id, _) = crate::rerail::tests::served_held_car(json!({})).await;
+            let wire = crate::rerail::tests::signed_wire(base);
+            let cars = crate::train::rows(
+                wire.send(
+                    reqwest::Method::GET,
+                    "/api/jobs?kind=ship-a-change&status=open&full=true&limit=500&offset=0",
+                    None,
+                )
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+            let car = parked_car_for(&cars, PARKED_BRANCH)
+                .expect("the car is at the dock")
+                .clone();
+            if let Some(race) = race {
+                wire.send(
+                    reqwest::Method::PATCH,
+                    &format!("/api/jobs/{car_id}/metadata"),
+                    Some(race),
+                )
+                .await
+                .unwrap();
+            }
+            let receipt = Receipt {
+                raw: json!({"verdict": "green", "head": REFRESHED_TO, "mode": "full", "fails": []})
+                    .to_string(),
+                head: REFRESHED_TO.into(),
+                mode: "full".into(),
+            };
+            let extra = boss_jobs::car::regate_prose("now does x", "", "", "");
+            let answer =
+                refresh_in_place(&wire, &car, &receipt, "re-gated", None, extra, Some(&car)).await;
+            (
+                answer,
+                crate::car_retire::read_via(&wire, &car_id).await.unwrap(),
+            )
+        }
+
+        let (answer, landed) = guarded(None).await;
+        answer.expect("the control: a guarded refresh of an unmoved car lands");
+        assert!(
+            landed["metadata"]["regate_receipt"]
+                .to_string()
+                .contains(REFRESHED_TO)
+        );
+
+        let (answer, after) = guarded(Some(json!({ PROOF_EXPECT: "moved" }))).await;
+        assert!(
+            answer.is_err(),
+            "a proof moved after the read refuses the refresh"
+        );
+        assert!(
+            after["metadata"].get("regate_receipt").is_none(),
+            "nothing landed: {}",
+            after["metadata"]
+        );
+        assert_eq!(after["metadata"][PROOF_EXPECT], "moved");
     }
 
     /// And `boss dispatch` then reads a car that owes a REVIEW, where the
@@ -1603,36 +1873,178 @@ mod tests {
     const HEAD: &str = "e16708f69bc5b0a0a3f4bd1572f9db6dec76e7c8";
     const GREEN: &str = r#"{"verdict": "green", "head": "e16708f69bc5b0a0a3f4bd1572f9db6dec76e7c8", "mode": "full", "fails": []}"#;
 
+    #[test]
+    fn a_park_file_carries_missing_proof_on_a_bare_green() {
+        let gate = packet("feat/x", Some("green"), Some(GREEN));
+        let mut file_proof =
+            boss_jobs::car::proof_intent(Some("echo proof:ok"), Some("proof:ok"), None);
+        let proof = proof_for_park(&gate, "feat/x", None, &file_proof)
+            .expect("the file supplies the missing proof");
+        file_proof.insert(boss_jobs::car::PROOF_PROBE_UNPRODUCED.into(), Value::Null);
+        assert_eq!(proof, file_proof);
+        assert_eq!(receipt_for(&[gate], "feat/x", HEAD).unwrap().raw, GREEN);
+    }
+
+    #[test]
+    fn a_hand_park_carries_the_submitted_gate_proof() {
+        use boss_jobs::car::{PARK_PROOF_EVENT, PROOF_EVENT};
+        use boss_jobs::gate_reservation::{LaunchIntent, SUBMISSION, Submission};
+
+        let mut gate = packet("feat/x", Some("green"), Some(GREEN));
+        let mut source = gate["metadata"].as_object().unwrap().clone();
+        source.insert(PARK_PROOF_EVENT.into(), json!("settled.fixture"));
+        let submission = serde_json::to_value(Submission {
+            contract_version: 1,
+            command: uuid::Uuid::new_v4(),
+            submitted_by: "agent:fixture".into(),
+            supervisor: "automation:fixture".into(),
+            intent: LaunchIntent {
+                contract_version: 1,
+                packet: "fixture-packet".into(),
+                namespace: "fixture".into(),
+                name: "fixture-job".into(),
+                head: HEAD.into(),
+                mode: "full".into(),
+                transition_generation: None,
+                file_id: "fixture-file".into(),
+                sha256: "a".repeat(64),
+                size_bytes: 1,
+            },
+            source,
+        })
+        .unwrap();
+        gate["metadata"][SUBMISSION] = submission.clone();
+        gate["metadata"][boss_jobs::metadata_immutability::KEY][SUBMISSION] = submission;
+        let proof = proof_for_park(&gate, "feat/x", None, &serde_json::Map::new())
+            .expect("the selected gate supplied proof at submission");
+        assert_eq!(proof[PROOF_EVENT], "settled.fixture");
+    }
+
+    #[test]
+    fn file_proof_requires_readable_gate_source() {
+        let mut gate = packet("feat/x", Some("green"), Some(GREEN));
+        gate["metadata"][boss_jobs::gate_reservation::SUBMISSION] = json!({});
+        let requested = boss_jobs::car::proof_intent(None, None, Some("settled.fixture"));
+        let err = proof_for_park(&gate, "feat/x", None, &requested)
+            .expect_err("an unreadable source cannot qualify file proof");
+        assert!(err.to_string().contains("gate source"), "{err}");
+    }
+
+    #[test]
+    fn file_proof_treats_cleared_legacy_hold_markers_as_unheld() {
+        let requested = boss_jobs::car::proof_intent(None, None, Some("settled.fixture"));
+        for marker in [json!(false), json!(" ")] {
+            let mut gate = packet("feat/x", Some("green"), Some(GREEN));
+            gate["metadata"]["hold"] = marker;
+            let proof = proof_for_park(&gate, "feat/x", None, &requested)
+                .expect("the shared hold convention treats this marker as cleared");
+            let mut expected = requested.clone();
+            expected.insert(boss_jobs::car::PROOF_PROBE_UNPRODUCED.into(), Value::Null);
+            assert_eq!(proof, expected);
+        }
+    }
+
+    #[test]
+    fn a_park_file_cannot_override_recorded_proof_or_park_a_held_green() {
+        use boss_jobs::car::{PARK_PROOF_EVENT, PROOF_EVENT, proof_intent};
+        let experimental = proof_intent(Some("echo proof:ok"), Some("proof:ok"), None);
+        let bare = packet("feat/x", Some("green"), Some(GREEN));
+        let mut gate_with_proof = bare.clone();
+        gate_with_proof["metadata"][PARK_PROOF_EVENT] = json!("an observed event");
+        let mut car_with_proof = car("c1", "feat/x", "feat/x");
+        car_with_proof["metadata"][PROOF_EVENT] = json!("an observed event");
+        let mut held = bare.clone();
+        held["metadata"]["hold"] = json!("await the operator");
+        for (gate, existing, message) in [
+            (&gate_with_proof, None, "gate receipt already names"),
+            (&bare, Some(&car_with_proof), "car already names"),
+            (&held, None, "gate is held"),
+        ] {
+            let err = proof_for_park(gate, "feat/x", existing, &experimental).expect_err(message);
+            assert!(err.to_string().contains(message), "{err}");
+        }
+    }
+
+    #[test]
+    fn file_proof_cannot_overwrite_an_intent_changed_after_the_read() {
+        use boss_core::job::{Job, JobStatus, Priority, Subject};
+        use boss_jobs::car::{PROOF_EVENT, PROOF_EXPECT, PROOF_PROBE};
+        let mut current = car("c1", "feat/x", "feat/x");
+        current["metadata"][PROOF_PROBE] = Value::Null;
+        let command = park_patch_command(
+            &current,
+            boss_jobs::car::proof_intent(None, None, Some("a settled review")),
+        );
+        assert!(command.validate().is_ok());
+        for key in [PROOF_EXPECT, PROOF_EVENT] {
+            assert!(!command.expected[key].present, "{key} was absent");
+        }
+        assert!(command.expected[PROOF_PROBE].present);
+        assert_eq!(command.expected[PROOF_PROBE].value, Value::Null);
+        assert_eq!(command.expected["branch"].value, "feat/x");
+
+        let mut job = Job::new(
+            "ship-a-change",
+            Subject::new("custom", "feat/x"),
+            "a car",
+            "operator",
+            Priority::Standard,
+            chrono::NaiveDate::from_ymd_opt(2026, 11, 27).unwrap(),
+        );
+        job.status = JobStatus::Open;
+        job.metadata = current["metadata"].clone();
+        assert!(command.matches(&job));
+        job.metadata[PROOF_EVENT] = json!("a different settled review");
+        assert!(!command.matches(&job));
+    }
+
     /// A HAND PARK IS A PARK DOOR (backlog 031a3ca9): it files, finishes
-    /// or refreshes a car, and it has no flag to state a probe. So it
+    /// or refreshes a car. With no file proof, it
     /// carries the proof the green it copies stated, keeps the one the
     /// car already holds, and refuses when there is neither.
     #[test]
     fn a_hand_park_carries_the_greens_proof_and_refuses_a_car_with_none() {
-        let bare = vec![packet("feat/x", Some("green"), Some(GREEN))];
-        let e = proof_for_park(&bare, "feat/x", GREEN, None)
+        let bare = packet("feat/x", Some("green"), Some(GREEN));
+        let none = serde_json::Map::new();
+        let e = proof_for_park(&bare, "feat/x", None, &none)
             .expect_err("a bare green files an unprovable car")
             .to_string();
         assert!(e.contains(boss_jobs::car::UNPROVEN_PARK), "{e}");
         let unprobed = car("c1", "feat/x", "feat/x");
-        assert!(proof_for_park(&bare, "feat/x", GREEN, Some(&unprobed)).is_err());
+        assert!(proof_for_park(&bare, "feat/x", Some(&unprobed), &none).is_err());
 
         let mut probed_car = unprobed.clone();
         probed_car["metadata"][boss_jobs::car::PROOF_PROBE] = json!("echo ok");
         probed_car["metadata"][boss_jobs::car::PROOF_EXPECT] = json!("ok");
-        let kept = proof_for_park(&bare, "feat/x", GREEN, Some(&probed_car))
+        let kept = proof_for_park(&bare, "feat/x", Some(&probed_car), &none)
             .expect("the car's own probe stands");
         assert!(kept.is_empty(), "a bare green writes no proof: {kept:?}");
 
         let mut stated = bare.clone();
-        stated[0]["metadata"][boss_jobs::car::PARK_PROBE] = json!("git show HEAD:a | grep -c b");
-        stated[0]["metadata"][boss_jobs::car::PARK_EXPECT] = json!("1");
-        let carried = proof_for_park(&stated, "feat/x", GREEN, None).expect("a stated probe parks");
+        stated["metadata"][boss_jobs::car::PARK_PROBE] = json!("git show HEAD:a | grep -c b");
+        stated["metadata"][boss_jobs::car::PARK_EXPECT] = json!("1");
+        let carried = proof_for_park(&stated, "feat/x", None, &none).expect("a stated probe parks");
         assert_eq!(
             carried[boss_jobs::car::PROOF_PROBE],
             "git show HEAD:a | grep -c b"
         );
         assert_eq!(carried[boss_jobs::car::PROOF_EXPECT], "1");
+    }
+
+    #[test]
+    fn a_hand_park_keeps_the_gates_sample_when_the_file_matches_its_proof() {
+        use boss_jobs::car::{
+            PARK_EXPECT, PARK_PROBE, PARK_PROBE_UNPRODUCED, PROOF_PROBE_UNPRODUCED, proof_intent,
+        };
+        let sample = json!([{ "kind": "maintenance-run", "key": "result", "sampled": 40 }]);
+        let mut gate = packet("feat/x", Some("green"), Some(GREEN));
+        gate["metadata"][PARK_PROBE] = json!("echo proof");
+        gate["metadata"][PARK_EXPECT] = json!("proof");
+        gate["metadata"][PARK_PROBE_UNPRODUCED] = sample.clone();
+        let file = proof_intent(Some("echo proof"), Some("proof"), None);
+        let proof = proof_for_park(&gate, "feat/x", None, &file)
+            .expect("a diagnostic does not change the stated proof");
+        assert_eq!(proof.get(PROOF_PROBE_UNPRODUCED), Some(&sample));
     }
 
     #[test]
@@ -2224,7 +2636,7 @@ mod tests {
 
         // At the proved head: the receipt, nothing else.
         let door = Writes::default();
-        refresh_in_place(&door, &carrier, &receipt(H1), "n", None, extra())
+        refresh_in_place(&door, &carrier, &receipt(H1), "n", None, extra(), None)
             .await
             .unwrap();
         let sent = door.0.into_inner().unwrap();
@@ -2234,7 +2646,7 @@ mod tests {
         // At a head no fold was proved on: the hold first, judged, then
         // the receipt.
         let door = Writes::default();
-        refresh_in_place(&door, &carrier, &receipt(H2), "n", None, extra())
+        refresh_in_place(&door, &carrier, &receipt(H2), "n", None, extra(), None)
             .await
             .unwrap();
         let sent = door.0.into_inner().unwrap();
@@ -2258,6 +2670,30 @@ mod tests {
             sent[1].1["regate_receipt"].as_str().unwrap().contains(H2),
             "the receipt lands after the hold: {sent:?}"
         );
+    }
+
+    /// The same linked-item check covers both forms of manual admission
+    /// before the car can move to review (design 543c7ee1 Q1).
+    #[test]
+    fn a_new_manual_park_reads_linked_trust_marks_with_or_without_file_proof() {
+        let source = include_str!("park.rs");
+        let run = source
+            .split_once("pub(crate) async fn run(")
+            .expect("park entry point")
+            .1
+            .split_once("#[cfg(test)]")
+            .expect("tests follow the park entry point")
+            .0;
+        let check = run
+            .find("if file_proof || parked_car.is_none()")
+            .expect("check every new admission, including an early car's first park");
+        let refusal = run
+            .find("crate::trust_boundary::declared(&item)")
+            .expect("check the linked item's mark");
+        let filing = run
+            .find("let car = match &building")
+            .expect("file or finish the car");
+        assert!(check < refusal && refusal < filing);
     }
 
     /// THE PIN ON THE READ ITSELF. The two tests above show that the

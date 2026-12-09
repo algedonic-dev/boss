@@ -24,14 +24,20 @@ pub const JOB_CREATED: &str = "jobs.job.created";
 pub const JOB_UPDATED: &str = "jobs.job.updated";
 pub const STEP_CREATED: &str = "jobs.step.created";
 pub const STEP_UPDATED: &str = "jobs.step.updated";
+/// Station frame history is replayed from these events. The step
+/// state of the same packet rides the ordinary step events.
+pub const STATION_FRAME_PUSHED: &str = "jobs.job.station_frame_pushed";
+pub const STATION_FRAME_POPPED: &str = "jobs.job.station_frame_popped";
 /// The close of a packet whose whole row cannot ride one event (backlog
 /// b96df4f8). A state event, but a DELTA, not a row: the close's own
 /// fields — `status`, `closed_on`, and `merged`, the metadata keys the
 /// close owns — beside `row_sha256` / `row_bytes`, the digest and size
 /// of the whole post-close row the [`JOB_UPDATED`] would have carried.
 /// The rebuild applies the delta to the row the log already built and
-/// refuses to go on unless the result hashes to `row_sha256`, so the
-/// log still proves the row the close left. Staged only when that
+/// goes on either way: a result that does not hash to `row_sha256` is
+/// warned by name and counted in the rebuild report's
+/// `bounded_closes_unreproduced`, so a rebuild that finishes proves every
+/// bounded close only when that count is zero. Staged only when that
 /// [`JOB_UPDATED`] would encode over the outbox bound
 /// (`crate::packet_budget::close_event`): 044b189b, ~984 KB, stood open
 /// with every step terminal because its close re-emitted the whole row.
@@ -164,6 +170,9 @@ pub const STEP_PLUGIN_RETIRED: &str = "jobs.step_plugin.retired";
 /// not live). Recorded by the registry adapter atomically with the
 /// stations row; payload is the full `StationSpec`.
 pub const STATION_DRAFT_SAVED: &str = "jobs.station.draft_saved";
+/// A parent routing declaration was saved as an immutable draft. The
+/// event preserves the declaration and its author without activating it.
+pub const STATION_ROUTING_DRAFT_SAVED: &str = "jobs.station.routing_draft_saved";
 /// A `StationSpec` version went live: the latest draft flipped to
 /// active, retiring any prior active row. Payload is the promoted
 /// `StationSpec`.

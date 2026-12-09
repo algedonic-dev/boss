@@ -31,6 +31,62 @@ fn job(id: &str, partition: Partition) -> Job {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn assignment_scope_agrees_in_memory_and_postgres() {
+    async fn read(
+        repo: &impl JobsRepository,
+        job: &Job,
+        steps: &[Step],
+    ) -> (Vec<String>, Vec<String>) {
+        repo.create_job(job).await.unwrap();
+        for step in steps {
+            repo.add_step(step).await.unwrap();
+        }
+
+        let titles = |rows: Vec<boss_jobs::port::AssignmentRow>| {
+            rows.into_iter()
+                .map(|row| row.step.title)
+                .collect::<Vec<_>>()
+        };
+        let role = ["platform-admin".to_string()];
+        let personal = repo
+            .list_assignments(Some("viewer"), &[], 20)
+            .await
+            .unwrap();
+        let broad = repo
+            .list_assignments(Some("viewer"), &role, 20)
+            .await
+            .unwrap();
+        (titles(personal), titles(broad))
+    }
+
+    let db = TestDb::new().await;
+    let memory = boss_jobs::InMemoryJobs::new();
+    let postgres = boss_jobs::PgJobs::new(db.pool.clone());
+    let job = job("00000000-0000-0000-0000-00000000c001", Partition::Real);
+    let make = |title: &str, order, assignee: Option<&str>, status| {
+        let mut step = Step::new(job.id, "procurement", title, order);
+        step.assignee_id = assignee.map(str::to_string);
+        step.status = status;
+        step.metadata = serde_json::json!({"authority_role": "platform-admin"});
+        step
+    };
+    let steps = [
+        make("personal", 0, Some("viewer"), StepStatus::Ready),
+        make("available", 1, None, StepStatus::Ready),
+        make("active peer", 2, Some("peer"), StepStatus::Active),
+        make("ready peer", 3, Some("peer"), StepStatus::Ready),
+    ];
+    let expected = (
+        vec!["personal".to_string()],
+        ["personal", "available", "active peer"]
+            .map(str::to_string)
+            .to_vec(),
+    );
+    assert_eq!(read(&memory, &job, &steps).await, expected);
+    assert_eq!(read(&postgres, &job, &steps).await, expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn partition_round_trips_and_update_cannot_flip_it() {
     let db = TestDb::new().await;
     let repo = boss_jobs::PgJobs::new(db.pool.clone());

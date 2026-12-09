@@ -1047,17 +1047,22 @@ pub(crate) fn admission_branch(
     Ok(branch.to_string())
 }
 
-/// PURE: the car a dock-red repair run was dispatched onto, read off the
-/// run's own `repair` record (`dispatch::Repair::record`) — `None` for
-/// every other run.
+/// PURE: the car a dock-red or dock-conflict repair run was dispatched
+/// onto, read off the run's own `repair` record (`dispatch::Repair::record`)
+/// — `None` for every other run. A conflict repair (09530543) takes its
+/// parked car the same way, so the dock does not replay the car again
+/// under the builder who is merging main into it.
 fn dock_red_car(run: &Value) -> Option<&str> {
+    use crate::dispatch::RepairOrigin::{DockConflict, DockRed};
     let repair = run.pointer("/metadata/repair")?;
-    (repair.get("origin").and_then(Value::as_str)
-        == Some(crate::dispatch::RepairOrigin::DockRed.as_str()))
-    .then(|| repair.get("car").and_then(Value::as_str))
-    .flatten()
-    .map(str::trim)
-    .filter(|c| !c.is_empty())
+    let origin = repair.get("origin").and_then(Value::as_str);
+    [DockRed, DockConflict]
+        .iter()
+        .any(|o| origin == Some(o.as_str()))
+        .then(|| repair.get("car").and_then(Value::as_str))
+        .flatten()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
 }
 
 /// THE DOCK-RED REPAIR TAKES ITS CAR (backlog 5d0758dc): its `agent_run`
@@ -1087,12 +1092,12 @@ async fn take_dock_red_car(
             .await
         {
             Ok(_) => format!(
-                "boss dispatch --started: garaged car {short} now names this repair run as its \
+                "boss dispatch --started: parked car {short} now names this repair run as its \
                  agent_run — the dock holds it, unreplayed and ungated, while this run builds \
                  (5d0758dc)"
             ),
             Err(e) => format!(
-                "boss dispatch --started: garaged car {short}'s agent_run could not be set to this \
+                "boss dispatch --started: parked car {short}'s agent_run could not be set to this \
                  repair run ({e:#}) — the dock may replay and re-gate it while this run builds"
             ),
         },
@@ -1425,6 +1430,26 @@ fn start_profile_isolation(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A dock-conflict repair takes its parked car as a dock-red repair
+    /// does (09530543), so the dock holds the car while its builder merges
+    /// main into it; every other run takes none.
+    #[test]
+    fn a_dock_conflict_repair_takes_its_car_as_a_dock_red_repair_does() {
+        use crate::dispatch::RepairOrigin;
+        let run = |origin: &str| json!({"metadata": {"repair": {"origin": origin, "car": "c1"}}});
+        for origin in [RepairOrigin::DockRed, RepairOrigin::DockConflict] {
+            assert_eq!(dock_red_car(&run(origin.as_str())), Some("c1"));
+        }
+        for origin in [
+            RepairOrigin::Review,
+            RepairOrigin::Build,
+            RepairOrigin::ReturnedGate,
+        ] {
+            assert_eq!(dock_red_car(&run(origin.as_str())), None);
+        }
+        assert_eq!(dock_red_car(&json!({"metadata": {}})), None);
+    }
 
     // tree-wide pin — the rule and its writer can change in different gate scopes.
     #[test]

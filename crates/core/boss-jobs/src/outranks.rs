@@ -120,6 +120,22 @@ pub enum StepRun {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         selected_by: Option<String>,
     },
+    /// An open run names it and has HANDED its car to the gate: its
+    /// `building` step completed [`crate::gate_handoff::HANDED`] and its
+    /// [`crate::gate_handoff::VERDICT_SLUG`] step is still open (backlog
+    /// 8edfe21c). The gate owns the verdict and the run holds no robot
+    /// slot, so this is not a held build and not stalled: the source step
+    /// stays active only until a gate rule completes the run. It read
+    /// `building` until then, the word of a run at work, and a seat
+    /// reading MY WORK held new builds to reconcile it (codex-factory
+    /// turns 623-631, 2026-12-02). The same shape `boss dispatch` refuses
+    /// a second run on (`awaiting_verdict` in boss-cli's dispatch.rs).
+    AwaitingVerdict {
+        run: String,
+        /// As on [`StepRun::Building`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected_by: Option<String>,
+    },
     /// An open run names it, its `building` step has not started, and
     /// the run is still inside the bound its protocol declares for the
     /// worker's own start receipt (backlog 57326714): `boss dispatch`
@@ -420,7 +436,7 @@ pub fn claim_run(
     // one starting, which outranks one never started; within a reading,
     // newest first, so the run reported is the latest attempt.
     let rank = |r: &StepRun| match r {
-        StepRun::Building { .. } => 0,
+        StepRun::Building { .. } | StepRun::AwaitingVerdict { .. } => 0,
         StepRun::Starting { .. } => 1,
         _ => 2,
     };
@@ -551,6 +567,24 @@ fn reading(run: &Job, steps: &[Step], now: chrono::DateTime<chrono::Utc>) -> Ste
             .iter()
             .filter(|s| s.spec_slug.as_deref() == Some("building"))
     };
+    // Handed to the gate, verdict still open: the gate's, not a build
+    // (8edfe21c). A run with no verdict step predates the hand-off and
+    // keeps its old reading.
+    let handed = building().any(|s| {
+        s.status == StepStatus::Completed
+            && s.metadata.get("result").and_then(serde_json::Value::as_str)
+                == Some(crate::gate_handoff::HANDED)
+    });
+    let verdict_open = steps.iter().any(|s| {
+        s.spec_slug.as_deref() == Some(crate::gate_handoff::VERDICT_SLUG)
+            && s.status != StepStatus::Completed
+    });
+    if handed && verdict_open {
+        return StepRun::AwaitingVerdict {
+            run: id,
+            selected_by,
+        };
+    }
     if building().any(|s| matches!(s.status, StepStatus::Active | StepStatus::Completed)) {
         return StepRun::Building {
             run: id,
@@ -1166,6 +1200,94 @@ mod tests {
             wire("unrecorded"),
             json!({ "state": "building", "run": old.0.id.to_string() })
         );
+    }
+
+    /// A RUN THAT HANDED ITS CAR TO THE GATE IS NOT A HELD BUILD
+    /// (backlog 8edfe21c). Measured 2026-12-02: codex-factory turns
+    /// 623-631 started nothing while waiting to reconcile gate 954ff98a,
+    /// with two builder slots free. The source step stays ACTIVE on the
+    /// builder while its gate owns the verdict, and this reading said
+    /// `building` of it, the same word as a run at work, so MY WORK and
+    /// OUTRANKS showed every such claim as a build in hand. The shape is
+    /// the one triage read live on run ad6b84b4 and dispatch refused on
+    /// run 6f3f4525: `building` completed `handed`, `verdict` ready. A
+    /// run still building, one whose verdict is in, and a legacy run with
+    /// no verdict step keep their old reading.
+    #[test]
+    fn a_run_handed_to_its_gate_reads_awaiting_its_verdict_not_building() {
+        let items: Vec<_> = ["handed", "at-work", "judged", "legacy"]
+            .into_iter()
+            .map(|t| held(t, "build", StepStatus::Active, "agent-claude"))
+            .collect();
+        let with = |item: &(Job, Vec<Step>), building: StepStatus, verdict: Option<StepStatus>| {
+            let mut r = run(&item.0, "build", "2026-09-27T11:00:00Z", building);
+            for s in
+                r.1.iter_mut()
+                    .filter(|s| s.spec_slug.as_deref() == Some("building"))
+            {
+                s.metadata = json!({ "result": crate::gate_handoff::HANDED });
+            }
+            if let Some(status) = verdict {
+                let v = step(&r.0, crate::gate_handoff::VERDICT_SLUG, 3, status);
+                r.1.push(v);
+            }
+            r
+        };
+        let handed = with(&items[0], StepStatus::Completed, Some(StepStatus::Ready));
+        let at_work = with(&items[1], StepStatus::Active, Some(StepStatus::Pending));
+        let judged = with(
+            &items[2],
+            StepStatus::Completed,
+            Some(StepStatus::Completed),
+        );
+        let legacy = with(&items[3], StepStatus::Completed, None);
+        let open = vec![
+            handed.clone(),
+            at_work.clone(),
+            judged.clone(),
+            legacy.clone(),
+        ];
+        let agents: std::collections::BTreeSet<String> =
+            std::iter::once("agent-claude".to_string()).collect();
+        let board = outranks(
+            &items,
+            Some(&[]),
+            Some(Runs {
+                open: &open,
+                named: &NamedRuns::default(),
+            }),
+            Some(&agents),
+            t(NOW),
+        );
+        let at = |title: &str| {
+            board
+                .iter()
+                .find(|o| o.title == title)
+                .and_then(|o| o.at.as_ref())
+                .and_then(|a| a.run.clone())
+                .expect("a run reading")
+        };
+        let wire = |title: &str| {
+            serde_json::to_value(board.iter().find(|o| o.title == title).unwrap()).unwrap()["at"]
+                ["run"]
+                .clone()
+        };
+        assert_eq!(
+            wire("handed"),
+            json!({ "state": "awaiting-verdict", "run": handed.0.id.to_string() })
+        );
+        assert!(!at("handed").stalled(), "its gate is working it");
+        for (title, r) in [
+            ("at-work", &at_work),
+            ("judged", &judged),
+            ("legacy", &legacy),
+        ] {
+            assert_eq!(
+                wire(title),
+                json!({ "state": "building", "run": r.0.id.to_string() }),
+                "{title}"
+            );
+        }
     }
 
     /// A RUN STILL INSIDE ITS OWN START BOUND IS STARTING, NOT STALLED

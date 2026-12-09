@@ -1,4 +1,6 @@
 // Membership is the module declaration itself; the gate reads these same paths.
+#[path = "../a_rules_change_runs_the_bounded_start_check_in_the_preflight.rs"]
+mod a_rules_change_runs_the_bounded_start_check_in_the_preflight;
 #[path = "../converge_hold_sh.rs"]
 mod converge_hold_sh;
 #[path = "../every_rebuild_step_takes_its_lock.rs"]
@@ -31,3 +33,5 @@ mod the_reclaim_follows_the_build;
 mod the_tax_regime_lives_once_in_the_tenant_seed;
 #[path = "../the_wide_runner_sets_what_tests_read_of_cargo.rs"]
 mod the_wide_runner_sets_what_tests_read_of_cargo;
+#[path = "../the_worker_reclaim_knows_every_run_terminal.rs"]
+mod the_worker_reclaim_knows_every_run_terminal;

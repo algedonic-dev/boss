@@ -1,0 +1,123 @@
+# gate-seed-trial — the Job a width trial freezes, checks and thaws the
+# gate seed through, and nothing else.
+#
+# WHY IT IS A FILE (backlog 4d3550a8; design f9cad6eb D2 and its amended
+# D5, 2026-11-27). D2 refreshes the seed to the trial's source head and
+# then FREEZES it for all six arms: no arm refreshes it, and an arm that
+# finds it moved is void. seed-refresh.sh has carried `freeze`, `frozen`
+# and `thaw` since car 9c4ec971 (2026-11-27), reserved for "the trusted
+# trial executor, never the gate's workspace handoff" - and run ee66e071
+# (2026-12-03) found nothing that calls them. They act on the seed
+# directory of the claim `gate`, which only a pod on the build node
+# mounts, so the executor is a pod, and this file is that pod. The forge
+# verb that applies it and reads its log back is the next slice; until it
+# lands nothing applies this file.
+#
+# WHAT IS HELD EQUAL, and by what (CLAUDE.md §9a). The seed mount, the
+# ConfigMap of main's scripts, the helper's path and the uid/gid/fsGroup
+# are the `seed-refresh` container's in gate-runner.yaml: the freeze
+# takes the same lock, on the same directory, with the same helper, that
+# every green's refresh takes, and writes a marker that container can
+# read. Each is read out of both files by
+# crates/core/boss-testing/tests/the_trial_seed_freeze_is_a_tree_job.rs,
+# never typed there.
+#
+# FOUR SUBSTITUTIONS, THREE FROM A CALLER, each in an env value and never
+# in the command. $GATE_SEED_TRIAL_ACTION is freeze, frozen or thaw;
+# $GATE_SEED_TRIAL_HEAD the trial's 40-hex source head; $GATE_SEED_TRIAL_ID
+# the trial's packet UUID. The script below refuses any other action before
+# the helper runs, and the helper refuses a head or id of any other shape
+# (exit 64): `refresh` and `maintain` are the gate's own, and a caller who
+# could name them could refresh past a freeze. $GATE_SEED_TRIAL_IMAGE is
+# the gate container's image, read by the verb off the line after
+# `- name: gate` in gate-runner.yaml, so the digest lives in one file
+# (dafb35b4).
+#
+# A FIXED NAME. The API server itself refuses a second freeze, check or
+# thaw while one stands (AlreadyExists), so two actions never race on one
+# seed. It keeps its finished history an hour, the floor
+# every_job_bounds_its_finished_history.rs holds every Job to.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: gate-seed-trial
+  namespace: boss-dev
+  labels:
+    app: gate-seed-trial
+spec:
+  # A freeze that failed is reported, never retried by the controller: a
+  # second attempt is the caller's decision, with the first one's log read.
+  backoffLimit: 0
+  # Five minutes: the helper reads two small files and renames one under a
+  # non-blocking lock. A pod that cannot start fails the Job here.
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels: {app: gate-seed-trial}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      imagePullSecrets:
+        - {name: forgejo-registry}
+      # The claim's local PV binds the pod to the build node; the
+      # control-plane term is the gate's own rule (incident a398c4d3).
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: node-role.kubernetes.io/control-plane, operator: DoesNotExist}
+      # The restricted profile, met as the gate runner meets it.
+      securityContext:
+        fsGroup: 1500
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: seed-trial
+          image: $GATE_SEED_TRIAL_IMAGE
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsUser: 65534
+            runAsGroup: 1500
+            capabilities: {drop: ["ALL"]}
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+            limits: {cpu: "1", memory: 256Mi}
+          env:
+            - {name: SEED_TRIAL_ACTION, value: "$GATE_SEED_TRIAL_ACTION"}
+            - {name: SEED_TRIAL_HEAD, value: "$GATE_SEED_TRIAL_HEAD"}
+            - {name: SEED_TRIAL_ID, value: "$GATE_SEED_TRIAL_ID"}
+          command: ["/bin/bash", "-c"]
+          # Admit the three trial actions, run main's helper, and leave ONE
+          # RESULT line carrying the helper's own exit, which is what the
+          # verb parses; the helper's lines above it say why. Every line
+          # this script prints opens with `gate-seed-trial: `.
+          # SEED_TRIAL_HELPER is a test seam: this pod's env sets none.
+          args:
+            - |
+              set -u
+              action="${SEED_TRIAL_ACTION:-}"
+              case "$action" in
+                  freeze|frozen|thaw) ;;
+                  *)
+                      printf 'gate-seed-trial: REFUSED - action %q is not freeze, frozen or thaw; the helper was not run\n' "$action"
+                      exit 64
+                      ;;
+              esac
+              bash "${SEED_TRIAL_HELPER:-/repo-script/seed-refresh.sh}" "$action" "${SEED_TRIAL_HEAD:-}" "${SEED_TRIAL_ID:-}" 2>&1
+              rc=$?
+              printf 'gate-seed-trial: RESULT action=%s head=%s trial=%s exit=%s\n' "$action" "${SEED_TRIAL_HEAD:-}" "${SEED_TRIAL_ID:-}" "$rc"
+              exit "$rc"
+          # The seed and main's scripts, mounted as the seed-refresh
+          # container mounts them. Not /gate-runs, not a workspace, not the
+          # database, not the forge token.
+          volumeMounts:
+            - {name: gate-disk, mountPath: /gate-seed, subPath: seed}
+            - {name: run-script, mountPath: /repo-script}
+      volumes:
+        - name: gate-disk
+          persistentVolumeClaim: {claimName: gate}
+        - name: run-script
+          configMap: {name: gate-runner-script, defaultMode: 0755}

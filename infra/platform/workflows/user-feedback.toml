@@ -170,6 +170,30 @@ authority_role = "platform-admin"
 # packet as agent_profile / agent_model / agent_budget_usd /
 # agent_effort at materialisation.
 agent = { profile = "builder", model = "opus-5-5", budget_usd = 5, effort = "high" }
+# A BUILDER MAY REFUTE (backlog 5b9e1a34) — backlog-item's `build` has
+# carried this since 6c114a23, and this is the same step. Measured
+# 2026-11-17 on d170b1c9: David's /it top-panel request was approved,
+# its surface was then retired (R3 of 23a4b4d7) and the board it was
+# folded into (abf34cd0) closed stale, so its builder refused to build.
+# With no disposition here and `duplicate` and `declined` reading only
+# triage, investigate and the review, the only terminal left from an
+# open build was `closed`, whose outcome says the work was done. Six
+# approved /it feedback packets stood at `build` that way on
+# 2026-12-02. OPTIONAL and enum-checked at completion: a build that
+# built leaves it absent, and `closed` still takes it. It omits the
+# routes (a builder refutes a packet, it does not re-route one) and
+# backlog-item's `delivered`, which needs a read-back step this row
+# does not have.
+[[workflow.step.fields]]
+name = "disposition"
+field_type = "stale|duplicate|decline"
+required = false
+# What the refusal measured, on the step it closes, so the reporter's
+# terminal notice and every later reader see why, not only that.
+[[workflow.step.fields]]
+name = "evidence"
+field_type = "string"
+required = false
 
 [[workflow.step]]
 title = "needs-info"
@@ -181,15 +205,31 @@ authority_role = "platform-admin"
 [[workflow.step]]
 title = "duplicate"
 kind = "outcome"
-ready_when = "(steps.triage.done AND steps.triage.metadata.disposition = \"duplicate\") OR (steps.investigate.done AND steps.investigate.metadata.disposition = \"duplicate\") OR (steps.draft-design.done AND steps.draft-design.metadata.disposition = \"duplicate\")"
+# The build arm (5b9e1a34) — see `disposition` on `build`. Naming
+# `build` also keeps this Pending across an open build instead of
+# Skipped once triage and the review are done: a Pending step is
+# skipped only when EVERY step it references is terminal.
+ready_when = "(steps.triage.done AND steps.triage.metadata.disposition = \"duplicate\") OR (steps.investigate.done AND steps.investigate.metadata.disposition = \"duplicate\") OR (steps.draft-design.done AND steps.draft-design.metadata.disposition = \"duplicate\") OR (steps.build.done AND steps.build.metadata.disposition = \"duplicate\")"
 title_template = "Closed as a duplicate"
 terminal = { outcome = "duplicate" }
+metadata_defaults = { outcome_kind = "withdrawn" }
+
+# A request that died while it waited for its build (5b9e1a34): the
+# surface it was about is gone, so it was withdrawn by what happened
+# since, which is neither declined nor done.
+[[workflow.step]]
+title = "stale"
+kind = "outcome"
+ready_when = "steps.build.done AND steps.build.metadata.disposition = \"stale\""
+title_template = "Closed — the request no longer applies"
+terminal = { outcome = "stale" }
 metadata_defaults = { outcome_kind = "withdrawn" }
 
 [[workflow.step]]
 title = "declined"
 kind = "outcome"
-ready_when = "(steps.triage.done AND steps.triage.metadata.disposition = \"decline\") OR (steps.investigate.done AND steps.investigate.metadata.disposition = \"decline\") OR (steps.design-review.done AND steps.design-review.metadata.verdict = \"declined\")"
+# The build arm (5b9e1a34), as on `duplicate`.
+ready_when = "(steps.triage.done AND steps.triage.metadata.disposition = \"decline\") OR (steps.investigate.done AND steps.investigate.metadata.disposition = \"decline\") OR (steps.design-review.done AND steps.design-review.metadata.verdict = \"declined\") OR (steps.build.done AND steps.build.metadata.disposition = \"decline\")"
 title_template = "Closed without action"
 terminal = { outcome = "declined" }
 metadata_defaults = { outcome_kind = "aborted" }
@@ -197,7 +237,14 @@ metadata_defaults = { outcome_kind = "aborted" }
 [[workflow.step]]
 title = "closed"
 kind = "outcome"
-ready_when = "(steps.investigate.done AND steps.investigate.metadata.disposition = \"resolved\") OR (steps.design-review.done AND steps.design-review.metadata.verdict = \"answered\") OR steps.build.done OR steps.needs-info.done"
+# NOT A BARE `steps.build.done` since 5b9e1a34: a build that refutes the
+# packet routes to a withdrawal terminal, and two terminals Ready off one
+# write is a race. So the build disjunct is the NEGATIVE of the three
+# refutations, as backlog-item's `closed` states it (6c114a23): a build
+# that built carries no disposition, which is Absent in boss-expr and
+# false against every literal, so the ordinary path is unchanged, and an
+# unreadable value still lands here and closes rather than wedging.
+ready_when = "(steps.investigate.done AND steps.investigate.metadata.disposition = \"resolved\") OR (steps.design-review.done AND steps.design-review.metadata.verdict = \"answered\") OR (steps.build.done AND NOT (steps.build.metadata.disposition = \"stale\" OR steps.build.metadata.disposition = \"duplicate\" OR steps.build.metadata.disposition = \"decline\")) OR steps.needs-info.done"
 title_template = "Feedback closed"
 terminal = { outcome = "completed" }
 metadata_defaults = { outcome_kind = "completed" }

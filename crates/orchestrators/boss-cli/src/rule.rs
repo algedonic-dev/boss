@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 
 use crate::steps::Wire;
 
+pub(crate) mod seat_limit;
+
 fn show_path(name: &str, before: Option<i32>) -> String {
     let name = percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC);
     match before {
@@ -158,7 +160,7 @@ mod tests {
 
     type Exchange = (Method, &'static str, Value, StatusCode, Value);
 
-    async fn serve(
+    pub(super) async fn serve(
         exchanges: impl Into<VecDeque<Exchange>>,
     ) -> (Wire, Arc<Mutex<VecDeque<Exchange>>>) {
         let exchanges = Arc::new(Mutex::new(exchanges.into()));

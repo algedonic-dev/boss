@@ -50,6 +50,10 @@ jobs:
   # Bootstrap stays in the workflow trust boundary: a candidate helper cannot
   # grant its own skip. Both inline copies are execution-tested and held equal
   # by test_delivery_ci_workflow.py (review6600844d, urgent271a2f6e).
+  # The plan is scratch and lives in $RUNNER_TEMP, never in the checkout:
+  # lighter-validation runs gate.sh --quick on that checkout, which refuses
+  # any untracked file, so a plan written there turned every data-route
+  # train red whatever it carried (train fed892a6, backlog 8e124ab9).
   delivery-plan:
     runs-on: docker
     container:
@@ -75,7 +79,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -eu
-          python3 -I - "$BASE_SHA" "$GITHUB_SHA" > delivery-plan.json <<'PY'
+          python3 -I - "$BASE_SHA" "$GITHUB_SHA" > "$RUNNER_TEMP/delivery-plan.json" <<'PY'
           import json, re, subprocess, sys
           base, head = sys.argv[1:]
           try:
@@ -104,8 +108,8 @@ jobs:
                       "failure": {"kind": type(error).__name__, "message": str(error), "stderr": stderr}}
           print(json.dumps(plan, sort_keys=True, separators=(",", ":")))
           PY
-          cat delivery-plan.json
-          printf 'route=%s\n' "$(python3 -c 'import json; print(json.load(open("delivery-plan.json"))["route"])')" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/delivery-plan.json"
+          printf 'route=%s\n' "$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["route"])' "$RUNNER_TEMP/delivery-plan.json")" >> "$GITHUB_OUTPUT"
       - name: Name the runner image by its recipe
         # sha256(Dockerfile + required-tools.txt) at this head: the stamp
         # the Dockerfile bakes into /etc/boss-ci-stamp and locomotive.sh
@@ -139,7 +143,7 @@ jobs:
           git remote add origin "http://x-access-token:${FORGE_TOKEN}@10.20.0.15:3000/${GITHUB_REPOSITORY}.git"
           git fetch -q origin "${GITHUB_SHA}" "${BASE_SHA}"
           git checkout -q --force "${GITHUB_SHA}"
-          python3 -I - "$BASE_SHA" "$GITHUB_SHA" > delivery-plan.json <<'PY'
+          python3 -I - "$BASE_SHA" "$GITHUB_SHA" > "$RUNNER_TEMP/delivery-plan.json" <<'PY'
           import json, re, subprocess, sys
           base, head = sys.argv[1:]
           try:
@@ -168,9 +172,13 @@ jobs:
                       "failure": {"kind": type(error).__name__, "message": str(error), "stderr": stderr}}
           print(json.dumps(plan, sort_keys=True, separators=(",", ":")))
           PY
-          cat delivery-plan.json
-          python3 -c 'import json; assert json.load(open("delivery-plan.json"))["route"] == "data", "lighter inputs or cached runner changed"'
-          bash infra/gate.sh --quick
+          cat "$RUNNER_TEMP/delivery-plan.json"
+          python3 -c 'import json, sys; assert json.load(open(sys.argv[1]))["route"] == "data", "lighter inputs or cached runner changed"' "$RUNNER_TEMP/delivery-plan.json"
+          # This checkout holds no branch, so the lints that judge a car
+          # against its trunk find none by name and refuse (train d9a64f97,
+          # backlog cd31090c). The trunk is the PR's base: fetched above and,
+          # by the assert just run, the full sha the trusted plan was bound to.
+          BOSS_TRUNK_REF="$BASE_SHA" bash infra/gate.sh --quick
 
   # THE IMAGE IS BUILT BY THE PIPELINE, FROM THE TREE.
   #

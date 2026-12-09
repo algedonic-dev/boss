@@ -129,9 +129,9 @@
 #     its `building` step pending, ready or active — the agent read off
 #     the agents registry, every name it goes by, and a run counted as
 #     its own when its building is placed on one of them or the run is
-#     signed by one (`metadata.agent`). The turn then runs the seat's own
-#     prompt, which tells the executor to finish what it holds before it
-#     claims anything;
+#     signed by one (`metadata.agent`). The turn receives the seat's
+#     prompt with the run IDs from that judgment, so the executor can
+#     finish what it holds before claiming anything;
 #   - a FREE slot (no such run) pulls with `boss dispatch --next`, the
 #     native station pull, which takes the first admissible step at the
 #     seats the actor's agents row declares, in their order, and claims
@@ -198,6 +198,12 @@
 # Every row is `-` until a reviewed car turns one on: this changes who
 # claims work unattended (trust boundary, mutating-verb).
 #
+# A factory standing turn receives the same held-run judgment
+# (8edfe21c). A run that has handed its work to a gate can stay open
+# after its building step ends. Keep the judgment separate from host
+# capacity and the gate feed, and leave the standing turn able to read
+# orders and report a stale or unavailable judgment.
+#
 # THE CONVERSATION IS ON THE RECORD (backlog 774cc869, car 1). From
 # 2026-11-22 to 2026-11-26 Codex's seat resumed ONE conversation for
 # 1257 turns. Over 2026-11-25 it stopped acting on its rewritten
@@ -256,6 +262,11 @@ if [ -r "$here/door-freshness.sh" ]; then
     echo "factory-loop: WARNING - $stale" >&2
   fi
 fi
+
+# shellcheck source=factory-seat-alarm.sh
+. "$here/factory-seat-alarm.sh"
+# shellcheck source=../lib/jq.sh
+. "$here/../lib/jq.sh"
 
 # The seat: its row of seats.tsv, or with none, the list's FIRST row,
 # every column of it (review 0d65ef4c B2, 2026-11-20). The loop used to
@@ -353,12 +364,13 @@ policy='approval_policy="never"'
 # minutes for every failure after (628dc540's decision).
 backoff=(120 300 600 1200 1800)
 
-# A limit, as codex-cli 0.159.3 words one: read off the installed binary
-# ("rate limit exceeded", "flex capacity unavailable", "server
-# overloaded", "Quota exceeded", "usage limit", "too many requests",
-# "Codex is currently experiencing high load."), matched case-blind on
-# a failed turn's LAST lines or on the CLI's own error line — never on a
-# clean turn's work, which may mention capacity or relay a restart note.
+# The loop's own version-one recognition. It reads a turn whenever the
+# reader returns no decision: while the reader command is absent (a
+# pre-reader binary during a rollout), and when the reader fails or
+# prints something that is not a decision, so a broken reader is never
+# worse than an absent one (review 250b8289 B1, 2026-12-02). The reader
+# falls back to the same pinned compiled baseline itself on a jobs
+# outage or a refused read.
 limit_re='rate[ _-]?limit|usage[ _-]?limit|capacity[ _-]?(limit|unavailable)|at capacity|model capacity|overloaded|too many requests|quota exceeded|currently experiencing high load|\b(weekly|daily|session)[ _-]limit\b|\bhit your ([[:alpha:]]+[[:blank:]]+){0,4}limit\b'
 
 # A resume that failed on the ID, read only off the CLI's own error line:
@@ -390,8 +402,47 @@ pulled=$log.pulled
 pull_err=$log.pull.err
 turn_prompt=$log.prompt
 unseen_file=$log.unseen
+limit_err=$log.limit.err
+limit_cache=null
 
 say() { printf 'factory-loop %s: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" | tee -a "$log"; }
+
+# The same supervisor keeps the last validated live row between turns.
+# A refused read clears that cache, and the reader still classifies the
+# turn with its compiled default. Anything that is not a decision falls
+# through to limit_re below (review 250b8289 B1, 2026-12-02).
+classify_limit_turn() {
+  local decision rc=127
+  limit_rule='seat-limit-wordings v1 (compiled, reader command absent)'
+  if command -v boss >/dev/null 2>&1; then
+    decision=$(boss rule classify-seat-limit "$kind" "$code" "$turn_out" 2>"$limit_err" <<<"$limit_cache")
+    rc=$?
+    if [ "$rc" -eq 0 ] && jq_doc_text "$decision" && jq -es '
+      length == 1 and (.[0] |
+        (.rule | type == "string" and length > 0 and length <= 256)
+        and (.limit | type == "boolean")
+        and (.reset_hints | type == "array" and length <= 20 and all(.[]; type == "string" and length <= 4096))
+        and (.cache == null or (.cache | type == "object")))
+    ' >/dev/null 2>&1 <<<"$decision"; then
+      limit_rule=$(jq -r '.rule' <<<"$decision")
+      limit_cache=$(jq -c '.cache' <<<"$decision")
+      if [ "$(jq -r '.limit' <<<"$decision")" = true ]; then
+        reason='model rate or capacity limit'
+        limit_lines=$(jq -r '.reset_hints[]' <<<"$decision")
+      fi
+      return
+    fi
+    if [ "$rc" -ne 2 ] || ! grep -Fq -e "error: unrecognized subcommand 'classify-seat-limit'" \
+      -e "error: unrecognized subcommand 'rule'" "$limit_err"; then
+      limit_rule="seat-limit-wordings v1 (compiled, reader did not return a decision, exit $rc)"
+    fi
+  fi
+  limit_cache=null
+  if limit_lines=$(grep -Ei "$limit_re" <<<"$cli_errors") ||
+    { [ "$code" -ne 0 ] && limit_lines=$(grep -Ei "$limit_re" <<<"$(tail -n 20 "$turn_out")"); }; then
+    reason='model rate or capacity limit'
+  fi
+}
 
 # Five files of 10 MB: the log, then .1 (newest) to .4 (oldest).
 rotate_log() {
@@ -497,7 +548,7 @@ end_session() {
 
 # The restart note: reason, exit code, wait, log. Best-effort.
 note_restart() {
-  local reason=$1 code=$2 wait=$3 resets_at=${4:-} sid stamp note_key
+  local reason=$1 code=$2 wait=$3 resets_at=${4:-} decision_rule=${5:-} sid stamp note_key
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
   note_key=factory_restart_$stamp
   if ! sid=$(open_session) || [ -z "$sid" ]; then
@@ -506,10 +557,11 @@ note_restart() {
   fi
   jq -n --arg k "$note_key" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg by "$actor" \
     --arg reason "$reason" --argjson code "$code" --argjson wait "$wait" --arg log "$log" \
-    --arg cli "$cli" --arg seat "$seat_name" --arg resets_at "$resets_at" \
+    --arg cli "$cli" --arg seat "$seat_name" --arg resets_at "$resets_at" --arg limit_rule "$decision_rule" \
     '{($k): ({at: $at, by: ($by + " factory-loop"), seat: $seat, reason: $reason, exit_code: $code,
       backoff_seconds: $wait, cli: $cli, log: $log}
-      + (if $resets_at == "" then {} else {resets_at: $resets_at} end))}' >"$note_body"
+      + (if $resets_at == "" then {} else {resets_at: $resets_at} end)
+      + (if $limit_rule == "" then {} else {limit_rule: $limit_rule} end))}' >"$note_body"
   if boss-api PATCH "/api/jobs/$sid/metadata" "$note_body" >/dev/null 2>&1; then
     say "restart note $note_key written on work-session $sid"
   else
@@ -689,6 +741,8 @@ conversation_named() {
 
 turn=0
 failures=0
+seat_alarm_failures=0
+seat_alarm_reconcile=true
 resume_failures=0
 pull_outcome=''
 pull_run=''
@@ -748,7 +802,7 @@ reported_limit_reset() (
   [ -n "$result" ] && printf '%s\n' "$result"
 )
 
-# The identity the pull signs as, resolved as `boss` resolves it
+# The identity the seat signs as, resolved as `boss` resolves it
 # (crates/orchestrators/boss-cli/src/identity.rs, review f8cbaa0e
 # scenario M): BOSS_ACTOR, else the actor file — $BOSS_ACTOR_FILE when it
 # names one, else $HOME/.config/boss/actor — each trimmed, and a blank
@@ -805,9 +859,11 @@ own_runs() {
     slot_why='the open agent-runs could not be read (unreachable or refused)'
     return 1
   }
-  held_runs=$(jq -r --argjson me "$names" '
-    if (.data | type) != "array" or (.total | type) != "number" then error("not a listing")
-    elif (.data | length) < .total then error("cut short of its total")
+  held_runs=$(jq -sr --argjson me "$names" '
+    if length == 1 then .[0] else error("expected one listing") end
+    | if (.data | type) != "array" or (.total | type) != "number" then error("not a listing")
+    elif (.data | length) != .total then error("listing does not match its total")
+    elif any(.data[]; (.steps | type) != "array") then error("run steps are unreadable")
     else [.data[] | . as $run
       | select(any(.steps[]?; .spec_slug == "building"
           and (.status == "pending" or .status == "ready" or .status == "active")
@@ -815,7 +871,7 @@ own_runs() {
             or ($run.metadata.agent as $g | any($me[]; . == $g)))))
       | .id] | join(" ") end' <<<"$body" 2>/dev/null) || {
     held_runs=''
-    slot_why='the open agent-runs listing was not whole (cut short of its total, or not a listing)'
+    slot_why='the open agent-runs listing was not whole (missing steps, cut short of its total, or not a listing)'
     return 1
   }
   return 0
@@ -842,6 +898,35 @@ seen_runs() {
   [ -n "$control_run" ] && return 0
   slot_why="the record lists no run of any status signed by $signer, so an empty listing cannot be told from a read that cannot see its runs (a denied scope, or a wrong or dark instance, answers 200 with nothing in it)"
   return 1
+}
+
+write_held_prompt() {
+  if {
+    cat "$prompt_file" &&
+      printf '\n## Held work at turn start\n\nHeld runs to finish: %s\n' "$1"
+  } 2>/dev/null >"$turn_prompt"; then
+    turn_from=$turn_prompt
+  else
+    say "pass $turn: held work could not be added to $turn_prompt; running the standing prompt alone"
+  fi
+}
+
+# Enrich the standing prompt even when the slot is unknown. The role
+# can still reconcile other work and report; this read claims nothing.
+standing_prompt() {
+  local judgment
+  judgment='unknown.'
+  if resolve_signer && own_runs; then
+    if [ -n "$held_runs" ]; then
+      judgment=$held_runs
+    elif seen_runs; then
+      judgment='none.'
+    fi
+  fi
+  if [ "$judgment" = 'unknown.' ]; then
+    say "pass $turn: held runs unknown - $slot_why"
+  fi
+  write_held_prompt "$judgment"
 }
 
 # The kept belief that a pull's run was not read back (B3; see the
@@ -893,6 +978,7 @@ pull_pass() {
     clear_unseen "the record lists run(s) $held_runs of the seat's agent building"
     pull_outcome=held
     pull_run=${held_runs%% *}
+    write_held_prompt "$held_runs"
     say "pass $turn: the slot is held by run(s) $held_runs, whose building step is open: this turn finishes it under the seat's prompt, and nothing is pulled"
     return 0
   fi
@@ -1029,6 +1115,8 @@ while :; do
       end_pass
       continue
     fi
+  elif [[ $seat_prompt == "$here/../../infra/dev/factory-drain.md" ]]; then
+    standing_prompt
   fi
   resumed=$session
   if [ "$kind" = claude ]; then
@@ -1065,17 +1153,15 @@ while :; do
     fi
     conversation_named "$seen"
   fi
+  seat_alarm_session=$session
 
   cli_errors=$(grep -E "$err_re" "$turn_out")
-  last=$(tail -n 20 "$turn_out")
   reason=''
   limit_lines=''
   reset_at=''
-  if limit_lines=$(grep -Ei "$limit_re" <<<"$cli_errors"); then
-    reason='model rate or capacity limit'
-  elif [ "$code" -ne 0 ] && limit_lines=$(grep -Ei "$limit_re" <<<"$last"); then
-    reason='model rate or capacity limit'
-  elif [ "$code" -ne 0 ]; then
+  classify_limit_turn
+  say "turn $turn limit rule: $limit_rule"
+  if [ -z "$reason" ] && [ "$code" -ne 0 ]; then
     reason="exit $code"
   fi
 
@@ -1106,8 +1192,9 @@ while :; do
       wait_s=$((reset - now))
     fi
     say "turn $turn FAILED ($reason, exit $code); relaunching in ${wait_s}s (failure $failures in a row)"
-    note_restart "$reason" "$code" "$wait_s" "$reset_at"
+    note_restart "$reason" "$code" "$wait_s" "$reset_at" "$limit_rule"
   fi
 
+  seat_alarm_observe "$reason" "$code" "${reset_at:-}"
   end_pass
 done

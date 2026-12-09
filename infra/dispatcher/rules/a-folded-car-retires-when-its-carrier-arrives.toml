@@ -1,0 +1,30 @@
+# The end of a fold (design 2f75d67d D2, car 2 of the plan; backlog
+# 6e6ab9ac).
+#
+# WHY. `boss car fold <car> --into <carrier>` makes two changes that must
+# land together ONE car: the car's commits ride on the carrier's branch,
+# and the car stands held at the dock, released by no one. Car 1
+# (f82e386f) left its end to a person — `boss car retire <car>
+# --carried-by <carrier>` once the carrier landed. This rule is that end:
+# when the carrier's train ARRIVES (merged and converged, past any
+# merge-lost arm) every car folded into a car aboard it closes through
+# `landed-twin`, judged by `boss_jobs::car_fold::carried_home` on the
+# head the fold's proof was bound to, with the same writes `boss car
+# retire` sends. A car whose carriage that judgement cannot prove stays
+# folded and held, and the reason is logged.
+[[rule]]
+name = "a-folded-car-retires-when-its-carrier-arrives"
+why = """
+A CROSS-PROTOCOL REACTOR: a `pr-train` packet's `arrived` close retires
+`ship-a-change` cars folded into a car it carried — two protocols, so no
+single Workflow definition can declare it. Decided as data by design
+2f75d67d D2 (David, 2026-11-13): a dispatcher rule retires a folded car
+landed-twin when its carrier merges, because the retirement boss car
+retire writes already covers the terminal. Until it, a folded car stood held at the
+dock after its carrier landed until someone retired it by hand.
+"""
+version = 1
+on_event = "jobs.job.closed"
+when = 'kind = "pr-train" AND outcome = "arrived"'
+[[rule.do]]
+handler = "jobs.retire_folded_cars"

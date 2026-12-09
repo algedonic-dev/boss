@@ -97,6 +97,21 @@ pub fn woken_by_step(metadata: &Value, slug: &str) -> bool {
     waits_on_step(metadata) == Some(slug)
 }
 
+/// When the packet's last block ended, as its clear recorded it: the
+/// `at` of [`WAITING_ON_CLEARED`], in UTC. `None` while no block has
+/// ended, and for a clear written with no instant or an unreadable one —
+/// the record names no time, so none is supplied (backlog d7c6223c: the
+/// overdue watch dates an agent's wait from here, and a guessed instant
+/// would date it from a guess).
+pub fn cleared_at(metadata: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
+    metadata
+        .get(WAITING_ON_CLEARED)
+        .and_then(|cleared| cleared.get("at"))
+        .and_then(Value::as_str)
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at.trim()).ok())
+        .map(|at| at.with_timezone(&chrono::Utc))
+}
+
 /// The merge that records a block. `job` is the blocker's FULL id;
 /// `step` the blocker's step slug, `None` to wait for its close.
 pub fn block_patch(job: &str, step: Option<&str>, why: &str, by: &str, at: &str) -> Value {
@@ -284,6 +299,30 @@ mod tests {
         free.metadata = json!({ "waiting_on": "", "note": "kept" });
         assert!(block.matches(&free));
         assert!(!block.matches(&job), "a block landed in between");
+    }
+
+    /// THE INSTANT A BLOCK ENDED, as its clear recorded it (backlog
+    /// d7c6223c): the overdue watch dates a wait from it, so it is read
+    /// here, beside the writer, and nowhere else. A clear written with no
+    /// instant, or with one that is not RFC 3339, dates nothing.
+    #[test]
+    fn a_cleared_block_says_when_it_ended() {
+        let md = block_patch(BLOCKER, None, "after the deposit", "a", "t0");
+        assert_eq!(cleared_at(&md), None, "a live block has not ended");
+        let cleared = clear_patch(&md, "closed", "rule:x", Some("2026-12-02T09:30:00Z"));
+        assert_eq!(
+            cleared_at(&cleared).map(|t| t.to_rfc3339()).as_deref(),
+            Some("2026-12-02T09:30:00+00:00")
+        );
+        let offset = json!({ WAITING_ON_CLEARED: { "at": "2026-12-02T10:30:00+01:00" } });
+        assert_eq!(cleared_at(&offset), cleared_at(&cleared), "read as UTC");
+        assert_eq!(
+            cleared_at(&clear_patch(&md, "closed", "rule:x", None)),
+            None
+        );
+        let garbled = json!({ WAITING_ON_CLEARED: { "at": "t1" } });
+        assert_eq!(cleared_at(&garbled), None);
+        assert_eq!(cleared_at(&json!({})), None);
     }
 
     #[test]

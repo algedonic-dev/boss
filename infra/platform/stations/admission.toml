@@ -1,0 +1,21 @@
+# Engineering's standing Admission station (187ab077 D2, 00fa31bf).
+# The top bay above Build keeps the existing Engineering floor intact.
+# Only explicitly tagged arrivals match until the admission protocol and
+# parent routing are wired. This row reserves no capacity.
+
+[[station]]
+name = "admission"
+version = 1
+status = "active"
+title = "Admission — receives work for Engineering"
+kind = "group"
+discipline = ["priority", "age"]
+id = "f337ece7-8cb3-46b2-830b-14f9c0e079e9"
+parent = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
+mode = "standing"
+placement = { x = 300, y = 120, w = 230, h = 120 }
+
+[station.predicate]
+kind = "backlog-item"
+status = "open"
+tags_any = ["station:admission"]

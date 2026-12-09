@@ -401,6 +401,7 @@ mod tests {
             gate_queue_owner: boss_jobs::delivery::legacy_gate_queue_owner(),
             car_gate_age_bound_mins: 45,
             held_review_bound: boss_jobs::delivery::DEFAULT_HELD_REVIEW_BOUND,
+            gate_queue_floor: boss_jobs::delivery::DEFAULT_GATE_QUEUE_FLOOR,
             channels: serde_json::Value::Null,
         }
     }

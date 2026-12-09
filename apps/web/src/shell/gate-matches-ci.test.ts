@@ -62,7 +62,7 @@ describe('web coverage across both required train lanes', () => {
       ['        id: plan\n', '        id: plan\n        continue-on-error: true\n'],
       ['        id: plan\n', '        id: plan\n        shell: /usr/bin/true {0}\n'],
       ['  delivery-plan:\n', '  delivery-plan:\n    defaults: {run: {shell: null}}\n'],
-      ['          cat delivery-plan.json\n', '          cat delivery-plan.json\n          echo route=data >> "$GITHUB_OUTPUT"\n'],
+      ['          cat "$RUNNER_TEMP/delivery-plan.json"\n', '          cat "$RUNNER_TEMP/delivery-plan.json"\n          echo route=data >> "$GITHUB_OUTPUT"\n'],
     ] as const) {
       expect(webCoverage({ ...residual, workflow: residual.workflow.replace(before, after) }).length).toBeGreaterThan(0);
     }

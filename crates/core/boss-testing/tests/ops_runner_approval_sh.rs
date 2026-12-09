@@ -3612,6 +3612,180 @@ fn an_approval_whose_review_no_longer_holds_runs_nothing() {
     assert_refused(&f, &out, &writes, &["review", "has not landed"]);
 }
 
+// ------------------------------------------------- an export's author
+//
+// AN EXPORT BRANCH IS AUTHORED BY THE EXPORT-TENANT REQUEST THAT PUSHED
+// IT (backlog 7be8a3ea, design 77e36e73 car c2). No agent-run builds
+// export/<instance>/<sha12>: the export-tenant verb does, as an
+// ops-request the credentialed runner executed. Until this car the
+// runner refused any source that was not an agent-run, so the reviewed
+// merge of an export branch, the only road into tenant main, could
+// never reach the passkey. The request counts as the author only when
+// its runner-written execute record says it ran export-tenant to exit 0
+// and its effect, a line of the output the runner recorded, is the
+// first push of exactly the merge branch the plan names at the commit
+// the plan lands (infra/ops/tenant-export-first-push.jq).
+
+const EXPORT_SOURCE: &str = "eeeeeeee-0000-4000-8000-0000000000e1";
+const EXPORT_REPO: &str = "david/algedonic-llc";
+const EXPORT_MAIN: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+fn export_branch() -> String {
+    format!("export/prod/{}", &EXPORT_MAIN[..12])
+}
+
+/// A merge plan in plan-a-tenant-merge's header shape, landing the
+/// export branch at [`SOURCE_SHA`].
+fn export_plan() -> String {
+    format!(
+        "plan: merge-tenant-main\ninstance: prod\ntenant repo: {EXPORT_REPO}\n\
+         lands on: refs/heads/main\nmain now: {EXPORT_MAIN}\nmerge branch: {}\n\
+         lands as: {SOURCE_SHA}\ntree: {}\n\nthe merged tree's check: PASS\n",
+        export_branch(),
+        "7".repeat(40)
+    )
+}
+
+/// The line export-tenant.sh prints once the branch it pushed reads back.
+fn export_effect() -> String {
+    format!(
+        "export-tenant: {EXPORT_REPO} {} is {SOURCE_SHA}",
+        export_branch()
+    )
+}
+
+/// The export-tenant request as its runner closed it, `effect` being
+/// the line its execute step records and its output ends on.
+fn export_request(effect: &str) -> Value {
+    json!({
+        "id": EXPORT_SOURCE, "kind": "ops-request", "status": "closed",
+        "metadata": {"verb": "export-tenant", "host": "forge", "args": ["prod"]},
+        "steps": [
+            {"spec_slug": "filed", "status": "completed"},
+            {"spec_slug": "execute", "status": "completed", "metadata": {
+                "disposition": "answered", "exit_code": "0",
+                "output": format!(
+                    "boss tenant export: 1 changed\nexport-tenant: pushing {SOURCE_SHA} as {} on {EXPORT_REPO}\n{effect}\n",
+                    export_branch()
+                ),
+                "executed": {"verb": "export-tenant", "verb_file_sha256": "a".repeat(64),
+                             "host": "forge", "argv": ["infra/forge/export-tenant.sh", "prod"]},
+                "effect": effect}}
+        ]
+    })
+}
+
+/// A review fixture whose plan is [`export_plan`] and whose released
+/// review names the export request as its source.
+fn export_fixture(case: &str) -> (Fixture, Value) {
+    let f = review_fixture(case);
+    std::fs::write(f.root.join("review-plan.txt"), export_plan()).unwrap();
+    f.run_file(EXPORT_SOURCE, export_request(&export_effect()));
+    let mut j = released_job();
+    let plan = export_plan();
+    let sha = sha256_hex(plan.as_bytes());
+    let md = &mut j["steps"][1]["metadata"];
+    md["plan"] = json!(plan);
+    md["rendered_plan_sha256"] = json!(sha);
+    md["reviewed_plan_sha256"] = json!(sha);
+    md["source_run"] = json!(EXPORT_SOURCE);
+    (f, j)
+}
+
+#[test]
+fn an_export_tenant_request_that_pushed_the_branch_is_its_source() {
+    needs_tools!();
+    let (f, j) = export_fixture("export-source");
+    f.packet(j);
+    let (out, writes) = f.run_review();
+    let patch = writes_to(&writes, "s-approve")
+        .into_iter()
+        .find(|w| w["method"] == "PATCH")
+        .unwrap_or_else(|| panic!("no plan was written onto the approve step: {writes:?}\n{out}"));
+    assert_eq!(patch["body"]["plan"], export_plan(), "{patch}");
+    assert_eq!(patch["body"]["review_run"], REVIEW_RUN, "{patch}");
+    assert!(writes_to(&writes, "s-refused").is_empty(), "{writes:?}");
+}
+
+/// Each way an ops-request named as the source fails to be the export
+/// that pushed these bytes, refused at the plan stage, by name.
+#[test]
+fn an_ops_request_is_a_source_only_as_the_export_that_pushed_the_plans_branch() {
+    needs_tools!();
+    type Mutate = fn(&mut Value);
+    let cases: [(&str, Mutate, &[&str]); 7] = [
+        (
+            "another-verb",
+            |r| r["steps"][1]["metadata"]["executed"]["verb"] = json!("publish-tenant"),
+            &[EXPORT_SOURCE, "publish-tenant", "export-tenant"],
+        ),
+        (
+            "no-executed-record",
+            |r| r["steps"][1]["metadata"]["executed"] = json!(null),
+            &[EXPORT_SOURCE, "export-tenant"],
+        ),
+        (
+            "failed",
+            |r| r["steps"][1]["metadata"]["exit_code"] = json!("1"),
+            &[EXPORT_SOURCE, "exit 1"],
+        ),
+        (
+            "not-finished",
+            |r| r["steps"][1]["status"] = json!("active"),
+            &[EXPORT_SOURCE, "active"],
+        ),
+        (
+            "effect-not-in-output",
+            |r| r["steps"][1]["metadata"]["output"] = json!("boss tenant export: 1 changed\n"),
+            &[EXPORT_SOURCE, "output"],
+        ),
+        (
+            "another-commit",
+            |r| {
+                let other = export_effect().replace(SOURCE_SHA, &"1".repeat(40));
+                let md = &mut r["steps"][1]["metadata"];
+                md["output"] = json!(format!("{other}\n"));
+                md["effect"] = json!(other);
+            },
+            &[EXPORT_SOURCE, "does not land", "1111111111"],
+        ),
+        (
+            "not-a-push",
+            |r| {
+                let held = format!(
+                    "{} — it already held this export, so nothing was pushed",
+                    export_effect()
+                );
+                let md = &mut r["steps"][1]["metadata"];
+                md["output"] = json!(format!("{held}\n"));
+                md["effect"] = json!(held);
+            },
+            &[EXPORT_SOURCE, "does not land", "already held"],
+        ),
+    ];
+    for (case, mutate, names) in cases {
+        let (f, j) = export_fixture(&format!("export-source-refused-{case}"));
+        let mut r = export_request(&export_effect());
+        mutate(&mut r);
+        f.run_file(EXPORT_SOURCE, r);
+        f.packet(j);
+        let (out, writes) = f.run_review();
+        assert!(
+            !writes_to(&writes, "s-approve")
+                .iter()
+                .any(|w| w["method"] == "PATCH"),
+            "{case}: no plan reaches the passkey: {writes:?}\n{out}"
+        );
+        let reason = refused_reason(&writes, &out);
+        for n in names {
+            assert!(
+                reason.contains(n),
+                "{case}: the refusal names {n:?}: {reason}"
+            );
+        }
+    }
+}
+
 /// THE PROTOCOL HALF, read off the tree: the review step exists, waits
 /// on the flag, funds the profile whose rules document exists; approve
 /// waits for a release; a CHANGES verdict closes the request on its own

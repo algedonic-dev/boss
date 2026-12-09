@@ -33,10 +33,179 @@ mod legacy_pool_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod account_claim_tests {
+    use super::{Effect, ReplayEvent, Step, StepStatus, flow, reconstruct};
+    use boss_core::job::JobId;
+    use serde_json::{Value, json};
+
+    fn slot_ledger(mut token: Value, pool: &str, pool_shape: &str) -> Vec<ReplayEvent> {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-02T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let publication = json!({
+            "name": pool, "version": 1, "status": "active", "unit": "slot",
+            "kind": "flow", "shape": pool_shape,
+            "capacity": {"state": "configured", "amount": "4"}
+        });
+        let observed = [flow::Demand::flow(
+            pool,
+            1,
+            flow::Amount::parse("1").unwrap(),
+            flow::Capacity::Known(flow::Amount::parse("4").unwrap()),
+            flow::Amount::zero(),
+        )];
+        let mut step = Step::new(JobId::new(), "task", "Building", 0).with_assignee("agent-test");
+        step.status = StepStatus::Active;
+        let facts = json!({
+            "id": uuid::Uuid::new_v4(), "step_id": step.id, "job_id": step.job_id,
+            "generation": 1, "holder": "agent-test",
+            "workflow_kind": "agent-run", "workflow_version": 1,
+            "allocations": flow::plan(&observed).unwrap(), "observed": observed,
+            "claimed_at": at, "resolved_duration_ms": 1_000,
+            "lease_until": at + chrono::Duration::milliseconds(2_000)
+        });
+        token
+            .as_object_mut()
+            .unwrap()
+            .extend(facts.as_object().unwrap().clone());
+        step.metadata[flow::TOKEN_KEY] = token.clone();
+        let active = json!(step);
+        step.status = StepStatus::Ready;
+        step.assignee_id = None;
+        let ready = json!(step);
+        let event = |kind: &str, payload: Value, audit_id| ReplayEvent {
+            raw_payload: None,
+            audit_id,
+            event_id: uuid::Uuid::new_v4(),
+            kind: kind.into(),
+            ts: at,
+            payload,
+        };
+        let reserve = event(
+            flow::RESERVED,
+            json!({
+                "_actor": "agent-test", "job_id": step.job_id, "step_id": step.id,
+                "step": active, "claim": token
+            }),
+            3,
+        );
+        let mut cause = ready.clone();
+        cause["_actor"] = "agent-test".into();
+        let exit = event(crate::events::STEP_UPDATED, cause, 4);
+        let release = event(
+            flow::RELEASED,
+            json!({
+                "_actor": "agent-test", "job_id": step.job_id, "step_id": step.id,
+                "step": ready, "claim": token, "cause_event_id": exit.event_id, "reason": "released"
+            }),
+            5,
+        );
+        vec![
+            event(crate::pools::PUBLISHED, publication, 1),
+            event(crate::events::STEP_UPDATED, active, 2),
+            reserve,
+            exit,
+            release,
+        ]
+    }
+
+    #[test]
+    fn an_account_token_replays_its_exact_slot_then_releases_it() {
+        let events = slot_ledger(
+            json!({"version": 4, "account_pool": "account:test:one", "bill": {}}),
+            "account:test:one",
+            "capacity",
+        );
+        let rebuilt = reconstruct(&events).unwrap();
+        for (event, active) in [(&events[2], true), (&events[4], false)] {
+            let Effect::Claim(entry) = &rebuilt[&event.event_id] else {
+                panic!("expected an acquisition effect");
+            };
+            assert_eq!(entry.active, active);
+            assert_eq!(json!(entry.claim), event.payload["claim"]);
+            assert_eq!(entry.claim.allocations[0].pool, "account:test:one");
+            assert!(entry.obligations.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_legacy_token_replays_with_the_same_canonical_bytes() {
+        let events = slot_ledger(
+            json!({"version": 3, "bill": {"model": "sol"}}),
+            "robots:sol",
+            "capacity",
+        );
+        let rebuilt = reconstruct(&events).unwrap();
+        for event in [&events[2], &events[4]] {
+            let Effect::Claim(entry) = &rebuilt[&event.event_id] else {
+                panic!("expected a legacy acquisition effect");
+            };
+            let read = serde_json::to_value(&entry.claim).unwrap();
+            assert_eq!(
+                serde_json::to_vec(&read).unwrap(),
+                serde_json::to_vec(&event.payload["claim"]).unwrap()
+            );
+            assert!(read.get("account_pool").is_none());
+        }
+    }
+
+    #[test]
+    fn account_token_refuses_missing_wrong_dual_legacy_and_non_capacity_edges() {
+        for (token, pool, shape) in [
+            (
+                json!({"version": 4, "bill": {}}),
+                "account:test:one",
+                "capacity",
+            ),
+            (
+                json!({"version": 4, "account_pool": "account:test:two", "bill": {}}),
+                "account:test:one",
+                "capacity",
+            ),
+            (
+                json!({"version": 4, "account_pool": "account:test:one", "bill": {"model": "sol"}}),
+                "account:test:one",
+                "capacity",
+            ),
+            (
+                json!({"version": 3, "account_pool": "account:test:one", "bill": {}}),
+                "account:test:one",
+                "capacity",
+            ),
+            (
+                json!({"version": 3, "account_pool": null, "bill": {"model": "sol"}}),
+                "robots:sol",
+                "capacity",
+            ),
+            (
+                json!({"version": 4, "account_pool": "account:test:one", "bill": {}}),
+                "account:test:one",
+                "rate",
+            ),
+            (
+                json!({"version": 4, "account_pool": "account::one", "bill": {}}),
+                "account::one",
+                "capacity",
+            ),
+            (
+                json!({"version": 5, "account_pool": "account:test:one", "bill": {}}),
+                "account:test:one",
+                "capacity",
+            ),
+        ] {
+            assert!(
+                reconstruct(&slot_ledger(token.clone(), pool, shape)).is_err(),
+                "{token} {shape}"
+            );
+        }
+    }
+}
 use serde_json::Value;
 
 use crate::flow_resources::{self as flow, Amount, Capacity, Claim};
-use crate::pools::{PoolCapacity, PoolKind, PoolSpec};
+use crate::pools::{PoolCapacity, PoolKind, PoolShape, PoolSpec};
 use crate::resource_leases::{self as leases, IdentityBinding, StockObligation};
 
 #[derive(Clone)]
@@ -294,6 +463,13 @@ pub(crate) fn reconstruct(events: &[ReplayEvent]) -> Result<HashMap<uuid::Uuid, 
                 let pool = pools
                     .get(&observed.pool)
                     .ok_or("resource reservation lacks its published pool fact")?;
+                if claim.account_pool.as_deref() == Some(observed.pool.as_str())
+                    && (pool.kind != PoolKind::Flow
+                        || pool.shape != Some(PoolShape::Capacity)
+                        || pool.unit != "slot")
+                {
+                    return Err("account slot requires its published capacity pool".into());
+                }
                 let capacity = match &pool.capacity {
                     PoolCapacity::Unknown {} => Capacity::Unknown,
                     PoolCapacity::Configured { amount } => Capacity::Known(amount.amount()?),

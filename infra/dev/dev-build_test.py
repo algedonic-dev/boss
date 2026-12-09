@@ -4535,7 +4535,8 @@ sys.exit(mod.cli())
                 self.assertEqual(len(slept), job_reads - 1)
                 self.assertLessEqual(sum(slept), 12, "three tries span about 10 s")
                 self.assertTrue(all(call[0] == "get" for call in calls))
-                self.assertEqual(len(list(root.glob(name + ".observation-*.json"))), len(calls), "every read keeps its receipt")
+                self.assertEqual(len(list((root / "observations" / name).glob(name + ".observation-*.json"))),
+                                 len(calls), "every read keeps its receipt")
 
     def test_observation_publication_orders_originals_under_the_session_lock(self):
         from unittest.mock import patch
@@ -4558,7 +4559,8 @@ sys.exit(mod.cli())
 
             with patch.object(self.mod, "save_record", side_effect=save_while_locked):
                 self.assertEqual(self.mod.observe(session, root, transport), objects["pod"])
-            records = sorted((self.mod.load_record(p) for p in root.glob(name + ".observation-*.json")),
+            shard = root / "observations" / name
+            records = sorted((self.mod.load_record(p) for p in shard.glob(name + ".observation-*.json")),
                              key=lambda row: row["publication_order"]["monotonic_ns"])
             self.assertEqual([row["argv"][1] for row in records], ["job", "pod", "pvc"])
             self.assertEqual(len({(row["publication_order"]["boot_id"], row["publication_order"]["time_namespace"])
@@ -4579,11 +4581,86 @@ sys.exit(mod.cli())
 
             with patch.object(self.mod, "BOOT_ID", root / "unavailable-boot-id"):
                 self.assertEqual(self.mod.observe(session, root, transport), objects["pod"])
-            records = [self.mod.load_record(p) for p in root.glob(name + ".observation-*.json")]
+            shard = root / "observations" / name
+            records = [self.mod.load_record(p) for p in shard.glob(name + ".observation-*.json")]
             self.assertEqual(len(records), 3)
             for row in records:
                 self.assertIsNone(row["publication_order"])
                 self.assertEqual(json.loads(base64.b64decode(row["stdout_base64"])), objects[case[row["argv"][1]]])
+
+    def test_observation_receipts_live_in_their_sessions_shard_not_the_flat_store(self):
+        # Backlog ca0349c1: every observe() wrote three receipts into the one
+        # flat store, and nothing retires them. Measured 2026-12-04 00:12Z:
+        # 333,401 entries, 202,617 of them observations, 15,882 observations
+        # written in the last day out of about 28,000 new entries. Every
+        # controller scan of the store (bindings, owned-runs) pays for each
+        # one. A session's shard is the unit its run owns, so the flat store
+        # stops growing by observations and the whole shard is the future
+        # retirement unit; no existing receipt moves.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            name, objects, _, _ = self.recovery_fixture(root)
+            session = self.mod.Session(name, "job-uid", name + "-pod", "pod-uid",
+                                       "container-id", "a" * 40, "volume-uid")
+            case = {"job": "job", "pod": "pod", "pvc": "volume"}
+
+            def transport(argv):
+                return subprocess.CompletedProcess(argv, 0, json.dumps(objects[case[argv[1]]]).encode(), b"")
+
+            flat_before = sorted(p.name for p in root.iterdir())
+            self.assertEqual(self.mod.observe(session, root, transport), objects["pod"])
+            self.assertEqual(self.mod.observation_shard(root, name), root / "observations" / name)
+            shard = root / "observations" / name
+            self.assertEqual(len(list(shard.glob(name + ".observation-*.json"))), 3)
+            self.assertEqual(sorted(p.name for p in root.iterdir() if ".observation-" in p.name), [],
+                             "no observation receipt is written into the flat store")
+            self.assertEqual(sorted(set(p.name for p in root.iterdir()) - set(flat_before)),
+                             sorted(["observations", name + ".observation.lock"]),
+                             "the flat store gains one shard root, not one entry per read")
+            for directory in (root / "observations", shard):
+                self.assertTrue(directory.is_dir() and not directory.is_symlink())
+                self.assertEqual(directory.stat().st_mode & 0o077, 0, "a shard is private to the controller")
+
+    def test_an_unsafe_observation_shard_refuses_before_any_read(self):
+        # The shard is a path the controller writes evidence into, so it is
+        # held to the store's own rule (run_verb): a directory, ours, private.
+        # A symlink is never followed and a shard open to others is refused.
+        cases = {"symlinked shard": lambda root, name, elsewhere: (
+                     (root / "observations").mkdir(mode=0o700),
+                     (root / "observations" / name).symlink_to(elsewhere, target_is_directory=True)),
+                 "symlinked shard root": lambda root, name, elsewhere: (
+                     (root / "observations").symlink_to(elsewhere, target_is_directory=True)),
+                 "shard open to others": lambda root, name, elsewhere: (
+                     (root / "observations").mkdir(mode=0o700),
+                     (root / "observations" / name).mkdir(mode=0o700),
+                     (root / "observations" / name).chmod(0o755)),
+                 "shard is a file": lambda root, name, elsewhere: (
+                     (root / "observations").mkdir(mode=0o700),
+                     (root / "observations" / name).write_text("not a directory"))}
+        for mode, plant in cases.items():
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp, \
+                    tempfile.TemporaryDirectory() as elsewhere:
+                root = Path(tmp)
+                name, objects, _, _ = self.recovery_fixture(root)
+                session = self.mod.Session(name, "job-uid", name + "-pod", "pod-uid",
+                                           "container-id", "a" * 40, "volume-uid")
+                plant(root, name, Path(elsewhere))
+                reads = []
+
+                def transport(argv):
+                    reads.append(argv)
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"job": objects["job"]}).encode(), b"")
+
+                with self.assertRaisesRegex(ValueError, "observation shard"):
+                    self.mod.observe(session, root, transport)
+                self.assertEqual(reads, [], "the shard is judged before any read it would leave unrecorded")
+                self.assertEqual(list(Path(elsewhere).iterdir()), [], "nothing is written through a symlink")
+                self.assertEqual([p.name for p in root.iterdir() if ".observation-" in p.name], [])
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad in ("../dev-build-1234567890abcdef", "dev-build-12/4567890abcdef", "worker"):
+                with self.subTest(session=bad), self.assertRaisesRegex(ValueError, "observation shard"):
+                    self.mod.observation_shard(Path(tmp), bad)
+            self.assertEqual(list(Path(tmp).iterdir()), [], "a refused session name creates nothing")
 
     def test_observation_clock_refuses_shifted_or_unjoined_time_namespaces(self):
         from unittest.mock import patch
@@ -5158,6 +5235,102 @@ class ExecReceipts(unittest.TestCase):
 
     def receipts(self, root, **filters):
         return self.mod.exec_receipts(root, self.RUN, **filters)
+
+    def placement_failures(self, root):
+        import io
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(self.mod.main(["receipt", "--run", self.RUN, "--placement-failures"], root), 0)
+        return json.loads(output.getvalue())
+
+    def test_placement_receipt_keeps_a_capacity_miss_after_readmission(self):
+        replacement = "dev-build-1122334455667788"
+        job_uid = "39484880-cdb7-481a-b6fc-80bc11b95267"
+        pod_uid = "bb5a8352-2e63-4fd1-9b18-267706019a7f"
+        observation = {"namespace": "boss-dev", "name": self.SESSION + "-abcde", "uid": pod_uid,
+                       "read_started_at": "2026-12-02T05:00:00Z", "read_finished_at": "2026-12-02T05:00:01Z",
+                       "assigned_node": None, "required_node": "w-1"}
+        message = "0/6 nodes available: Insufficient cpu"
+        failure = {"name": self.SESSION, "head": "a" * 40, "job_uid": job_uid,
+                   "cause_class": "capacity", "pod_observation": observation,
+                   "cause": "PodScheduled Unschedulable: " + message,
+                   "pod_status": {"conditions": [{"type": "PodScheduled", "status": "False",
+                                                 "reason": "Unschedulable", "message": message}]}}
+        for cause_class in ("capacity", None):
+            with self.subTest(cause_class=cause_class):
+                root = self.store()
+                claim = self.mod.load_record(self.mod.run_worker_path(root, self.RUN, "intent.json"))
+                self.mod.save_record(self.mod.run_worker_path(root, self.RUN, "readmit-1.json"),
+                                     dict(claim, session=replacement, replaces=self.SESSION))
+                path = root / (self.SESSION + ".failure.json")
+                self.mod.save_record(path, dict(failure, cause_class=cause_class))
+                original = path.read_bytes()
+                self.assertEqual(self.placement_failures(root), {
+                    "schema": 1, "run": self.RUN, "attempts": [
+                        {"session": self.SESSION, "state": "capacity", "head": "a" * 40,
+                         "job_uid": job_uid, "pod": observation},
+                        {"session": replacement, "state": "unknown", "why": "no retained launch failure"},
+                    ],
+                })
+                self.assertEqual(path.read_bytes(), original)
+
+    def test_placement_receipt_keeps_legacy_capacity_without_a_pod_witness_unknown(self):
+        replacement = "dev-build-1122334455667788"
+        for cause in ("FailedScheduling: 0/6 nodes available: Insufficient cpu", "Pod volume affinity conflict"):
+            with self.subTest(cause=cause):
+                root = self.store()
+                claim = self.mod.load_record(self.mod.run_worker_path(root, self.RUN, "intent.json"))
+                self.mod.save_record(self.mod.run_worker_path(root, self.RUN, "readmit-1.json"),
+                                     dict(claim, session=replacement, replaces=self.SESSION, cause_class="capacity"))
+                path = root / (self.SESSION + ".failure.json")
+                self.mod.save_record(path, {"name": self.SESSION, "head": "a" * 40,
+                                           "cause_class": None, "cause": cause})
+                failed, _replacement = self.placement_failures(root)["attempts"]
+                self.assertEqual(failed["state"], "unknown")
+                self.assertNotIn("pod", failed)
+
+    def test_placement_receipt_refuses_an_absent_worker_chain(self):
+        root = self.store()
+        self.mod.run_worker_path(root, self.RUN, "intent.json").unlink()
+        with self.assertRaisesRegex(ValueError, "no retained worker chain"):
+            self.mod.main(["receipt", "--run", self.RUN, "--placement-failures"], root)
+
+    def test_placement_receipt_rejects_a_scheduler_event_for_a_different_pod_uid(self):
+        for matching in (True, False):
+            with self.subTest(matching=matching):
+                root = self.store()
+                pod = {"namespace": "boss-dev", "name": self.SESSION + "-abcde",
+                       "uid": "bb5a8352-2e63-4fd1-9b18-267706019a7f"}
+                witness = dict(pod, read_started_at="2026-12-02T05:00:00Z",
+                               read_finished_at="2026-12-02T05:00:01Z", assigned_node=None, required_node="w-1")
+                target = dict(pod, kind="Pod")
+                if not matching:
+                    target["uid"] = "dc823143-5671-4151-82c8-34ffa1953ae3"
+                message = "0/6 nodes available: Insufficient memory"
+                failure = {"name": self.SESSION, "head": "a" * 40, "cause_class": "capacity",
+                           "job_uid": "39484880-cdb7-481a-b6fc-80bc11b95267", "pod_observation": witness,
+                           "cause": "FailedScheduling: " + message,
+                           "events": [{"type": "Warning", "reason": "FailedScheduling",
+                                       "message": message, "involvedObject": target}]}
+                self.mod.save_record(root / (self.SESSION + ".failure.json"), failure)
+                attempt, = self.placement_failures(root)["attempts"]
+                self.assertEqual(attempt["state"], "capacity" if matching else "unknown")
+
+    def test_placement_receipt_refuses_to_attribute_unbound_or_unverified_failures(self):
+        for name, head, cause_class, expected in [
+            (self.SESSION, "b" * 40, "capacity", "unknown"),
+            (self.SESSION, "a" * 40, "capacity", "unknown"),
+            (self.SESSION, "a" * 40, None, "other"),
+            ("dev-build-0000000000000000", "a" * 40, "capacity", "unknown"),
+        ]:
+            with self.subTest(name=name, head=head, cause_class=cause_class):
+                root = self.store()
+                self.mod.save_record(root / (self.SESSION + ".failure.json"),
+                                     {"name": name, "head": head, "cause_class": cause_class,
+                                      "cause": "Pod volume affinity conflict"})
+                attempt, = self.placement_failures(root)["attempts"]
+                self.assertEqual(attempt["state"], expected)
+                self.assertNotIn("pod", attempt)
 
     def test_a_pass_printed_before_exit_1_is_recorded_as_exit_1_after_a_started_record(self):
         root = self.store()

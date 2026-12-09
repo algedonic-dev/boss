@@ -248,6 +248,11 @@ impl<R: JobsRepository + 'static, B: EventBus> JobsApiState<R, B> {
     pub(crate) fn contracts_in_force(&self) -> crate::completion_contract::Contracts {
         let mut contracts = self.completion_contracts.clone();
         if self.kind_registry.is_some() {
+            use crate::agent_runs::evidence_only::{ACCEPTANCE_CONTRACT, EvidenceAcceptance};
+
+            contracts
+                .entry(ACCEPTANCE_CONTRACT.into())
+                .or_insert_with(|| Arc::new(EvidenceAcceptance));
             contracts
                 .entry(crate::item_awaits_its_car::NAME.into())
                 .or_insert_with(|| {
@@ -569,6 +574,10 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
         // publish path enforces.
         .route("/api/stations/_validate", post(validate_station::<R, B>))
         .route("/api/stations/{name}/queue", get(station_queue::<R, B>))
+        .route(
+            "/api/stations/{name}/queue/summary",
+            get(station_queue_summary::<R, B>),
+        )
         .route(
             "/api/stations/{name}/claim-next",
             post(claim_next_at_station::<R, B>),

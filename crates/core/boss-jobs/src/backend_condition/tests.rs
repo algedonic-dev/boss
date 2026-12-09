@@ -38,6 +38,257 @@ fn fact(binding: &Binding, revision: u64, condition: Condition) -> ObservationFa
 }
 
 #[test]
+fn retained_replay_preserves_the_original_and_qualifies_it_at_read_time() {
+    let b = binding("agent-codex", "account-a");
+    let old = observation(&b, 1, Condition::Exhausted);
+    let next = observation(&b, 2, Condition::Usable);
+    let old_bytes = serde_json::to_vec(&old).unwrap();
+    let next_bytes = serde_json::to_vec(&next).unwrap();
+    let retained = Projection::replay_retained(
+        scope([b.clone()]),
+        [Ok(old_bytes.as_slice()), Ok(next_bytes.as_slice())],
+    )
+    .unwrap();
+    assert_eq!(
+        retained,
+        Projection::replay(scope([b.clone()]), [old, next.clone()]).unwrap()
+    );
+    let expired = retained.read(&b, at(200));
+    assert_eq!(expired.condition, Condition::Unknown);
+    assert_eq!(expired.observation, Some(next));
+    assert!(Projection::replay_retained(scope([b]), [Ok(next_bytes.as_slice())]).is_err());
+}
+
+#[test]
+fn unread_or_malformed_retained_facts_cannot_be_filtered_out_by_scope() {
+    let selected = binding("agent-codex", "account-a");
+    let excluded = binding("agent-claude", "account-b");
+    let source = serde_json::to_value(observation(&excluded, 1, Condition::Usable)).unwrap();
+    let excluded_bytes = serde_json::to_vec(&source).unwrap();
+    let retained =
+        Projection::replay_retained(scope([selected.clone()]), [Ok(excluded_bytes.as_slice())])
+            .unwrap();
+    assert_eq!(
+        retained.read(&selected, at(150)).condition,
+        Condition::Unknown
+    );
+
+    for (path, replacement) in [
+        ("/schema", serde_json::json!(2)),
+        ("/binding/actor", serde_json::json!("alias@example.org")),
+        ("/evidence/sha256", serde_json::json!("unverified")),
+        ("/revision", serde_json::json!(0)),
+    ] {
+        let mut malformed = source.clone();
+        *malformed.pointer_mut(path).unwrap() = replacement;
+        let bytes = serde_json::to_vec(&malformed).unwrap();
+        assert!(
+            Projection::replay_retained(scope([selected.clone()]), [Ok(bytes.as_slice())]).is_err()
+        );
+    }
+    assert!(
+        Projection::replay_retained(scope([selected.clone()]), [Err("retained read failed")])
+            .is_err()
+    );
+    let mut oversized = excluded_bytes;
+    oversized.extend(std::iter::repeat_n(b' ', 8192));
+    assert!(Projection::replay_retained(scope([selected]), [Ok(oversized.as_slice())]).is_err());
+}
+
+fn audit_row(audit_id: i64, event_id: Uuid, raw_payload: &[u8]) -> ObservationAuditRow<'_> {
+    ObservationAuditRow {
+        audit_id,
+        event_id,
+        source: "jobs",
+        kind: BACKEND_CONDITION_OBSERVED,
+        raw_payload,
+    }
+}
+
+#[test]
+fn audited_replay_reuses_exact_binding_history_and_accepts_sequence_gaps() {
+    let selected = binding("agent-codex", "account-a");
+    let excluded = binding("agent-claude", "account-b");
+    let stopped = observation(&selected, 1, Condition::Exhausted);
+    let recovered = observation(&selected, 2, Condition::Usable);
+    let other = observation(&excluded, 1, Condition::Unavailable);
+    let stop_payload = serde_json::to_vec(&stopped).unwrap();
+    let other_payload = serde_json::to_vec(&other).unwrap();
+    let recovered_payload = serde_json::to_vec(&recovered).unwrap();
+
+    let replayed = Projection::replay_audited(
+        scope([selected.clone()]),
+        [
+            Ok(audit_row(3, Uuid::from_u128(30), &stop_payload)),
+            Ok(audit_row(6, Uuid::from_u128(60), &other_payload)),
+            Ok(audit_row(10, Uuid::from_u128(100), &recovered_payload)),
+        ],
+    )
+    .unwrap();
+
+    assert_eq!(
+        replayed,
+        Projection::replay(scope([selected.clone()]), [stopped, recovered.clone()]).unwrap()
+    );
+    let transition = replayed.latest_transition(&selected).unwrap();
+    assert_eq!(transition.kind, ConditionTransitionKind::Recovered);
+    assert_eq!(transition.observation, recovered);
+    assert_eq!(
+        replayed.read(&excluded, at(120)).reason,
+        "binding-outside-scope"
+    );
+}
+
+#[test]
+fn audited_replay_rejects_unread_or_misbound_rows_before_scope_selection() {
+    let selected = binding("agent-codex", "account-a");
+    let excluded = binding("agent-claude", "account-b");
+    let observation = observation(&excluded, 1, Condition::Usable);
+    let payload = serde_json::to_vec(&observation).unwrap();
+    let row = audit_row(3, Uuid::from_u128(30), &payload);
+    let bad_rows = [
+        (
+            ObservationAuditRow {
+                source: "worker",
+                ..row
+            },
+            "backend observation audit source or kind is invalid",
+        ),
+        (
+            ObservationAuditRow {
+                kind: "jobs.other.recorded",
+                ..row
+            },
+            "backend observation audit source or kind is invalid",
+        ),
+        (
+            ObservationAuditRow {
+                event_id: Uuid::nil(),
+                ..row
+            },
+            "backend observation audit identity is missing",
+        ),
+        (
+            ObservationAuditRow { audit_id: 0, ..row },
+            "backend observation audit sequence did not advance",
+        ),
+        (
+            ObservationAuditRow {
+                raw_payload: b"broken",
+                ..row
+            },
+            "retained backend observation has an invalid record shape",
+        ),
+    ];
+    for (bad_row, reason) in bad_rows {
+        assert_eq!(
+            Projection::replay_audited(scope([selected.clone()]), [Ok(bad_row)]),
+            Err(reason),
+        );
+    }
+    assert_eq!(
+        Projection::replay_audited(
+            scope([selected.clone()]),
+            [Ok(row), Err("audit cursor failed")]
+        ),
+        Err("audit cursor failed"),
+    );
+    for audit_id in [2, 3] {
+        assert_eq!(
+            Projection::replay_audited(
+                scope([selected.clone()]),
+                [Ok(row), Ok(ObservationAuditRow { audit_id, ..row })],
+            ),
+            Err("backend observation audit sequence did not advance"),
+        );
+    }
+}
+
+#[tokio::test]
+async fn audited_reader_answers_only_its_exact_bound_scope() {
+    use crate::flow_resources::Amount;
+    use crate::port::JobsError;
+    use crate::resource_occupancy::PoolRoom;
+
+    let previous = binding("agent-codex", "account-a");
+    let current = Binding::new("agent-codex", "account-a", "harness", "generation-2").unwrap();
+    let unobserved = binding("agent-claude", "account-b");
+    let old_fact = Observation::new(ObservationFact {
+        id: Uuid::from_u128(10),
+        ..fact(&previous, 1, Condition::Unavailable)
+    })
+    .unwrap();
+    let exact = observation(&current, 1, Condition::Usable);
+    let old_payload = serde_json::to_vec(&old_fact).unwrap();
+    let exact_payload = serde_json::to_vec(&exact).unwrap();
+    let reader = AuditedObservationReader::replay(
+        scope([current.clone(), unobserved.clone()]),
+        [
+            Ok(audit_row(3, Uuid::from_u128(30), &old_payload)),
+            Ok(audit_row(6, Uuid::from_u128(60), &exact_payload)),
+        ],
+    )
+    .unwrap();
+
+    assert_eq!(reader.latest(&current).await.unwrap(), Some(exact.clone()));
+    let missing = read(&reader, &unobserved, || at(150)).await.unwrap();
+    assert_eq!(missing.reason, "binding-unobserved");
+    assert_eq!(missing.observation, None);
+    assert!(matches!(
+        reader.latest(&previous).await,
+        Err(JobsError::Storage(reason)) if reason == "binding-outside-scope"
+    ));
+    let room = PoolRoom {
+        pool_key: "robots:opus".into(),
+        pool: None,
+        held: Amount::zero(),
+        unreserved: Some(Amount::parse("2").unwrap()),
+        unavailable: None,
+        line: Vec::new(),
+        line_room: Some(Amount::parse("2").unwrap()),
+    };
+    let snapshot = pool::read(&reader, &room, &[current.clone(), unobserved], || at(150))
+        .await
+        .unwrap();
+    assert_eq!(snapshot.condition, pool::PoolCondition::Admissible);
+    let selected = snapshot
+        .executors
+        .iter()
+        .find(|entry| entry.binding == current)
+        .unwrap();
+    assert_eq!(selected.reading.observation, Some(exact.clone()));
+    let expired = read(&reader, &current, || at(200)).await.unwrap();
+    assert_eq!(expired.reason, "observation-expired");
+    assert_eq!(expired.observation, Some(exact));
+    assert!(
+        pool::read(&reader, &room, &[previous], || at(150))
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn an_unread_audit_cannot_supply_an_observation_reader() {
+    use crate::port::JobsError;
+
+    let selected = binding("agent-codex", "account-a");
+    let fact = observation(&selected, 1, Condition::Usable);
+    let payload = serde_json::to_vec(&fact).unwrap();
+    let partial = AuditedObservationReader::replay(
+        scope([selected]),
+        [
+            Ok(audit_row(3, Uuid::from_u128(30), &payload)),
+            Err("audit cursor failed"),
+        ],
+    );
+    assert!(matches!(
+        partial,
+        Err(JobsError::Storage(reason))
+            if reason == "backend observation projection unread: audit cursor failed"
+    ));
+}
+
+#[test]
 fn exhausted_account_does_not_stop_another_actor_using_the_same_harness() {
     let a = binding("agent-claude", "account-a");
     let b = binding("agent-claude-b", "account-b");
@@ -83,6 +334,74 @@ fn explicit_new_evidence_restores_only_the_bound_generation() {
     assert_eq!(p.read(&b, at(160)).condition, Condition::Usable);
     let other = Binding::new("agent-codex", "account-a", "harness", "generation-2").unwrap();
     assert_eq!(p.read(&other, at(160)).condition, Condition::Unknown);
+}
+
+#[test]
+fn material_account_transitions_keep_their_original_fact() {
+    let a = binding("agent-claude", "account-a");
+    let b = binding("agent-claude-b", "account-b");
+    let next_generation = Binding::new("agent-claude", "account-a", "harness", "2").unwrap();
+    let requested = scope([a.clone(), b.clone(), next_generation.clone()]);
+    let initial = Projection::new(requested.clone());
+    let stop = observation(&a, 1, Condition::Exhausted);
+    let stopped = initial.apply(stop.clone()).unwrap();
+    let edge = stopped.latest_transition(&a).unwrap();
+    assert_eq!(edge.kind, ConditionTransitionKind::Stopped);
+    assert_eq!(edge.observation, stop);
+    assert_eq!(stopped, stopped.apply(stop.clone()).unwrap());
+    assert_eq!(stopped.read(&a, at(151)).condition, Condition::Exhausted);
+    assert_eq!(stopped.read(&a, at(200)).condition, Condition::Unknown);
+    assert_eq!(stopped.latest_transition(&a), Some(edge));
+
+    let still_stopped = observation(&a, 2, Condition::Unavailable);
+    let unknown = observation(&a, 3, Condition::Unknown);
+    let other_account = observation(&b, 1, Condition::Usable);
+    let other_generation = observation(&next_generation, 1, Condition::Usable);
+    let waiting = stopped
+        .apply(still_stopped.clone())
+        .unwrap()
+        .apply(unknown.clone())
+        .unwrap()
+        .apply(other_account.clone())
+        .unwrap()
+        .apply(other_generation.clone())
+        .unwrap();
+    assert_eq!(waiting.latest_transition(&a), Some(edge));
+    assert_eq!(waiting.read(&a, at(160)).condition, Condition::Unknown);
+    assert_eq!(waiting.latest_transition(&b), None);
+    assert_eq!(waiting.latest_transition(&next_generation), None);
+    assert!(
+        waiting
+            .apply(observation(&a, 5, Condition::Usable))
+            .is_err()
+    );
+
+    let mut recovery_fact = fact(&a, 4, Condition::Usable);
+    recovery_fact.observed_at = at(220);
+    recovery_fact.valid_until = at(300);
+    recovery_fact.retry_at = None;
+    let recovery = Observation::new(recovery_fact).unwrap();
+    let recovered = waiting.apply(recovery.clone()).unwrap();
+    let edge = recovered.latest_transition(&a).unwrap();
+    assert_eq!(edge.kind, ConditionTransitionKind::Recovered);
+    assert_eq!(edge.observation, recovery);
+    assert_eq!(recovered.read(&a, at(220)).condition, Condition::Usable);
+    assert_eq!(recovered.read(&a, at(300)).condition, Condition::Unknown);
+    assert_eq!(
+        recovered,
+        Projection::replay(
+            requested,
+            [
+                stop,
+                still_stopped,
+                unknown,
+                other_account,
+                other_generation,
+                recovery
+            ],
+        )
+        .unwrap()
+    );
 }
 
 #[test]
@@ -227,7 +546,13 @@ fn oversized_scope_and_wrapped_revision_refuse_without_partial_state() {
         .map(|i| {
             let b = binding("agent-codex", &format!("account-{i}"));
             let o = observation(&b, 1, Condition::Unknown);
-            (b, o)
+            (
+                b,
+                ProjectedBinding {
+                    latest: o,
+                    transition: None,
+                },
+            )
         })
         .collect::<BTreeMap<_, _>>();
     let requested = scope(entries.keys().cloned());
@@ -260,7 +585,13 @@ fn oversized_scope_and_wrapped_revision_refuse_without_partial_state() {
     let last = observation(&b, u64::MAX, Condition::Exhausted);
     let p = Projection {
         scope: scope([b.clone()]),
-        observations: BTreeMap::from([(b.clone(), last)]),
+        observations: BTreeMap::from([(
+            b.clone(),
+            ProjectedBinding {
+                latest: last,
+                transition: None,
+            },
+        )]),
     };
     assert!(p.apply(observation(&b, 1, Condition::Usable)).is_err());
 }

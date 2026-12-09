@@ -1807,6 +1807,7 @@ pub fn ending_rest(car: &Value) -> Result<Vec<EndingWrite>, String> {
 /// handler and the prove verb, so the writer and the readers cannot
 /// drift (CLAUDE.md 9a).
 pub const PROOF_PROBE: &str = "proof_probe";
+pub const PROOF_PROBE_UNPRODUCED: &str = "proof_probe_unproduced";
 /// The string the recorded probe must print — never optional: a probe
 /// with no expectation is `echo hi`, which exits 0 too.
 pub const PROOF_EXPECT: &str = "proof_expect";
@@ -1854,8 +1855,8 @@ pub fn proof_intent(
 
 /// The proof intent a gate-run's park keys state (`park_probe`,
 /// `park_expect`, `park_proof_event`), as the car carries it — empty
-/// for a bare re-gate. ONE reading for both doors that refresh a car
-/// from a green: the auto-park handler and `boss rerail --finish`.
+/// for a bare re-gate. Manual park, auto-park and rerail copy it from
+/// the same gate as the receipt.
 /// Until 2026-09-28 only the handler read it, so `--finish` kept the
 /// first gate's probe whatever the re-gate carried; car bfb219b4 was
 /// then proven FAILING on correct code, because the review's fold had
@@ -1864,7 +1865,20 @@ pub fn proof_intent_of_park(
     gate_run_md: &serde_json::Map<String, Value>,
 ) -> serde_json::Map<String, Value> {
     let s = |k: &str| gate_run_md.get(k).and_then(Value::as_str);
-    proof_intent(s(PARK_PROBE), s(PARK_EXPECT), s(PARK_PROOF_EVENT))
+    let mut proof = proof_intent(s(PARK_PROBE), s(PARK_EXPECT), s(PARK_PROOF_EVENT));
+    if proof.contains_key(PROOF_PROBE) || proof.contains_key(PROOF_EVENT) {
+        // A sample belongs to the explicit probe on this gate. Clear the
+        // old sample when a replacement brings none (04cc6bab, review
+        // 2bd19c15). A bare green leaves both the old probe and its sample.
+        let sample = proof
+            .contains_key(PROOF_PROBE)
+            .then(|| gate_run_md.get(PARK_PROBE_UNPRODUCED))
+            .flatten()
+            .and_then(crate::probe::key_sample_stamp)
+            .unwrap_or(Value::Null);
+        proof.insert(PROOF_PROBE_UNPRODUCED.to_string(), sample);
+    }
+    proof
 }
 
 /// What every park door says when a car would stand at the dock owing a
@@ -1875,8 +1889,8 @@ pub const UNPROVEN_PARK: &str = "a car parks carrying neither a probe nor a proo
      once it lands nothing can prove it: the shed reads it owed for good and proven-in-prod \
      means nothing for it. Measured 2026-11-08 (backlog 031a3ca9): 65 of 81 landed cars owed a \
      proof carried neither, because no park door refused them.\n\n\
-     These are boss gate's flags (boss park and boss rerail take none): re-gate the branch \
-     with the probe the forge runs, boss gate <branch> --park-probe '<shell>' with \
+     For a current green without proof, boss park <branch> --park-file <path> accepts the \
+     proof in the file. A new gate also accepts boss gate <branch> --park-probe '<shell>' with \
      --park-expect '<the string it prints>' (park-file keys `probe` and `expect`), or, when \
      only something that has to happen can prove the car, --park-proof-event '<the event, and \
      how to prove it when it fires>' (park-file key `proof_event`). A car that already \
@@ -2653,6 +2667,7 @@ pub const PARK_TEST: &str = "park_test";
 pub const PARK_VERIFIED: &str = "park_verified";
 pub const PARK_BACKLOG_ITEM: &str = "park_backlog_item";
 pub const PARK_PROBE: &str = "park_probe";
+pub const PARK_PROBE_UNPRODUCED: &str = "park_probe_unproduced";
 pub const PARK_EXPECT: &str = "park_expect";
 pub const PARK_PROOF_EVENT: &str = "park_proof_event";
 pub const PARK_NO_ITEM: &str = "park_no_item";
@@ -4049,13 +4064,44 @@ mod tests {
             PARK_SUMMARY: "not proof",
         });
         let p = proof_intent_of_park(md.as_object().unwrap());
-        assert_eq!(p.len(), 2, "{p:?}");
+        assert_eq!(p.len(), 3, "{p:?}");
         assert_eq!(p[PROOF_PROBE], "git show HEAD:x | grep -c 'y'");
         assert_eq!(p[PROOF_EXPECT], "1");
         let obj = |v: Value| v.as_object().cloned().unwrap();
         let e = proof_intent_of_park(&obj(json!({ PARK_PROOF_EVENT: "event-bound" })));
         assert_eq!(e[PROOF_EVENT], "event-bound");
         assert!(proof_intent_of_park(&obj(json!({ "branch": "fix/x" }))).is_empty());
+    }
+
+    #[test]
+    fn park_proof_intent_moves_or_clears_the_probe_sample() {
+        let finding = json!([{ "kind": "maintenance-run", "key": "result", "sampled": 40 }]);
+        let mut gate = json!({
+            PARK_PROBE: "echo next",
+            PARK_EXPECT: "next",
+            PARK_PROBE_UNPRODUCED: finding,
+        });
+        let carried = |gate: &Value| proof_intent_of_park(gate.as_object().unwrap());
+        assert_eq!(carried(&gate).get(PROOF_PROBE_UNPRODUCED), Some(&finding));
+
+        for no_sample in [json!([]), json!([{ "sampled": 900 }]), Value::Null] {
+            gate[PARK_PROBE_UNPRODUCED] = no_sample;
+            assert_eq!(
+                carried(&gate).get(PROOF_PROBE_UNPRODUCED),
+                Some(&Value::Null)
+            );
+        }
+        gate.as_object_mut().unwrap().remove(PARK_PROBE_UNPRODUCED);
+        assert_eq!(
+            carried(&gate).get(PROOF_PROBE_UNPRODUCED),
+            Some(&Value::Null)
+        );
+        assert!(carried(&json!({ PARK_PROBE_UNPRODUCED: finding })).is_empty());
+        assert_eq!(
+            carried(&json!({ PARK_PROOF_EVENT: "a measured dispatch" }))
+                .get(PROOF_PROBE_UNPRODUCED),
+            Some(&Value::Null)
+        );
     }
 
     /// A PARK THAT LEAVES THE CAR UNPROVABLE IS REFUSED (backlog
@@ -4104,10 +4150,9 @@ mod tests {
     }
 
     /// THE REFUSAL NAMES THE VERB ITS FLAGS BELONG TO (backlog 92a51856).
-    /// One text serves four doors, and only `boss gate` takes a probe:
-    /// printed by `boss park`, a bare `--park-probe` read as if that verb
-    /// had the flag. And it says a car already carrying a probe keeps it,
-    /// because the documented repair is a park-flagged re-gate.
+    /// One text serves four doors. It names the file option for parking a
+    /// green and the inline options for a new gate. A car that already
+    /// carries proof can keep it.
     #[test]
     fn the_unproven_refusal_names_the_verb_its_flags_belong_to() {
         assert!(
@@ -4115,7 +4160,7 @@ mod tests {
             "{UNPROVEN_PARK}"
         );
         assert!(
-            UNPROVEN_PARK.contains("boss park and boss rerail take none"),
+            UNPROVEN_PARK.contains("boss park <branch> --park-file <path>"),
             "{UNPROVEN_PARK}"
         );
         assert!(

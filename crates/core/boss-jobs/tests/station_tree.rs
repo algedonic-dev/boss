@@ -118,6 +118,11 @@ const DECIDED_OWNERS: [(&str, &[&str]); 4] = [
             // registry Engineering's tier door writes, as
             // publish-a-protocol guards the workflow registry.
             "record-an-automation-tier",
+            // Not placed by c0ae096f, which predates it: the weekly
+            // comparison of the agent CLI pin with its published release
+            // (backlog be33c405) guards the tools Engineering's agents
+            // run on, beside enroll-a-managed-agent.
+            "agent-cli-version-review",
         ],
     ),
     (
@@ -144,6 +149,9 @@ const DECIDED_OWNERS: [(&str, &[&str]); 4] = [
             // measures the estate Operations runs and asks before any
             // hardware is bought for it.
             "capacity-review",
+            // The seat supervisor raises an operational alarm for the
+            // platform owner, including while the seat cannot run (1bbbd7c5).
+            "factory-seat-alarm",
         ],
     ),
     (
@@ -642,10 +650,11 @@ enum Placed {
 /// - `probe-shed` and `landed-review` are the queues of a landed car's
 ///   two debts, `proven` and `landed-review`.
 /// - `design-review` is the queue of a design's open questions, and
-///   `design` the stage where decided designs fold into current truth.
+///   `design` the stage where decided designs fold into current truth
+///   and where protocols are experimented on and reviewed (sweep 3).
 /// - A step that WAITS on another packet names it as a hand-off: a car's
 ///   gate and a run's verdict are a gate-run's, which stands at `gates`.
-const ENGINEERING_PLACED: [(&str, &str, Placed); 26] = [
+const ENGINEERING_PLACED: [(&str, &str, Placed); 35] = [
     ("ship-a-change", "scope", Placed::At("build")),
     ("ship-a-change", "build", Placed::At("build")),
     ("ship-a-change", "gate", Placed::By("gate-run")),
@@ -676,13 +685,30 @@ const ENGINEERING_PLACED: [(&str, &str, Placed); 26] = [
     ("doc-flatten", "curate", Placed::At("design")),
     ("doc-flatten", "verify", Placed::At("design")),
     ("doc-flatten", "review", Placed::At("design")),
+    // Sweep 3 (backlog baac0b65): two of the four rows sweep 1 moved
+    // into engineering. `design` is the stage of "drafting design docs,
+    // workflow design and protocol experiments" (design.toml, design
+    // c0ae096f §2), so an experiment on a protocol and the weekly retro
+    // that proposes protocol changes both stand there. The other two,
+    // workflow-design and enroll-a-managed-agent, are passkey-held rows
+    // (infra/platform/workflow-holds/) that go live only at the platform
+    // owner's signed publish, so they keep MOVED_IN_BY_SWEEP_1 for now.
+    ("protocol-experiment", "state", Placed::At("design")),
+    ("protocol-experiment", "run", Placed::At("design")),
+    ("protocol-experiment", "measure", Placed::At("design")),
+    ("protocol-experiment", "decide", Placed::At("design")),
+    ("protocol-retro", "collect", Placed::At("design")),
+    ("protocol-retro", "analyze", Placed::At("design")),
+    ("protocol-retro", "gaps", Placed::At("design")),
+    ("protocol-retro", "report", Placed::At("design")),
+    ("protocol-retro", "review", Placed::At("design")),
 ];
 
 /// The engineering steps that name no station, each with why. A step
 /// leaves this list in the car that places it: the pin refuses an entry
 /// whose step has since been placed, so the list cannot outlive its
 /// reason.
-const ENGINEERING_UNPLACED: [(&str, &str, &str); 59] = [
+const ENGINEERING_UNPLACED: [(&str, &str, &str); 51] = [
     ("pr-train", "deployed", PR_TRAIN_PAST_THE_IMAGE),
     ("pr-train", "converged", PR_TRAIN_PAST_THE_IMAGE),
     (
@@ -804,15 +830,6 @@ const ENGINEERING_UNPLACED: [(&str, &str, &str); 59] = [
     ("workflow-design", "validate", MOVED_IN_BY_SWEEP_1),
     ("workflow-design", "approve", MOVED_IN_BY_SWEEP_1),
     ("workflow-design", "publish", MOVED_IN_BY_SWEEP_1),
-    ("protocol-experiment", "state", MOVED_IN_BY_SWEEP_1),
-    ("protocol-experiment", "run", MOVED_IN_BY_SWEEP_1),
-    ("protocol-experiment", "measure", MOVED_IN_BY_SWEEP_1),
-    ("protocol-experiment", "decide", MOVED_IN_BY_SWEEP_1),
-    ("protocol-retro", "collect", MOVED_IN_BY_SWEEP_1),
-    ("protocol-retro", "analyze", MOVED_IN_BY_SWEEP_1),
-    ("protocol-retro", "gaps", MOVED_IN_BY_SWEEP_1),
-    ("protocol-retro", "report", MOVED_IN_BY_SWEEP_1),
-    ("protocol-retro", "review", MOVED_IN_BY_SWEEP_1),
     ("enroll-a-managed-agent", "scope", MOVED_IN_BY_SWEEP_1),
     ("enroll-a-managed-agent", "enroll", MOVED_IN_BY_SWEEP_1),
     ("enroll-a-managed-agent", "install", MOVED_IN_BY_SWEEP_1),
@@ -821,6 +838,11 @@ const ENGINEERING_UNPLACED: [(&str, &str, &str); 59] = [
         "record-an-automation-tier",
         "approve",
         "the platform owner's own passkey on the website (design 308ccde1 Q1); a person's seat is no station of the tree yet",
+    ),
+    (
+        "agent-cli-version-review",
+        "compare",
+        "a weekly read of the dev pod's installed CLIs against a published release (backlog be33c405); what it files enters at the backlog, and no stage of the line builds or reviews the reading itself",
     ),
 ];
 
@@ -925,6 +947,28 @@ fn every_engineering_work_step_names_where_it_runs_or_why_not() {
 }
 
 // -- the bundle is one tree --------------------------------------------------
+
+#[test]
+fn engineering_admission_only_selects_explicit_arrivals() {
+    let rows = stations();
+    let admission = named(&rows, "admission");
+    assert_eq!(admission.parent, named(&rows, "engineering").id);
+    assert_eq!(
+        admission.mode,
+        Some(boss_jobs::stations::StationMode::Standing)
+    );
+    assert!(admission.allocation.is_empty());
+    assert_eq!(
+        address_of(&rows, "admission"),
+        Some(format!("/{ROOT}/engineering/admission"))
+    );
+    assert_eq!(admission.predicate.tags_any, ["station:admission"]);
+
+    let mut item = open_job("backlog-item");
+    assert!(!admission.predicate.matches(&item, &[]));
+    item.tags.push("station:admission".into());
+    assert!(admission.predicate.matches(&item, &[]));
+}
 
 #[test]
 fn the_platform_stations_make_one_tree_with_every_row_in_it() {
@@ -2249,7 +2293,7 @@ async fn the_tree_read_serves_the_real_hosts_from_the_estate_registry() {
     // SET limit allocation item 5 landed (design 012822ea Q1), never one
     // derived from max_concurrent_runs. The SHAPE is asserted, never the
     // NUMBER: a slot count is a tunable that lives in its row
-    // (infra/platform/pools/robots:<model>.toml) and nowhere else
+    // (infra/platform/pools/robots+<model>.toml) and nowhere else
     // (CLAUDE.md 9a). Until backlog f399458f this loop pinned 6 and 2, so
     // raising robots:opus (item 89b17d21, 4 -> 6) rode a code car, a gate
     // and a train to keep it green, and a publish through the live pools

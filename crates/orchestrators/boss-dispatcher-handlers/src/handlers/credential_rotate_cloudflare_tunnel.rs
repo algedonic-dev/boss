@@ -550,6 +550,10 @@ impl CredentialRotateCloudflareTunnel {
     ) -> Result<HashMap<String, StepView>, HandlerError> {
         let url = format!("{}/api/jobs/{job_id}", self.jobs());
         let packet = get_json(&self.client, &url).await?;
+        // A body that is not a job is a bad answer, refused before it
+        // is judged (backlog 602640e1).
+        let packet = super::common::row_or_refuse(packet, &format!("GET {url}"))
+            .map_err(HandlerError::Downstream)?;
         judge_packet(&packet, credential_id)?;
         Ok(steps_of(&packet))
     }

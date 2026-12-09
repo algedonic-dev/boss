@@ -112,6 +112,8 @@ mod the_receipt_says_where_the_runner_spent_its_time;
 mod the_role_report_owners_cover_the_service_registry;
 #[path = "../the_stack_keeps_memory_pressure_off_cp1.rs"]
 mod the_stack_keeps_memory_pressure_off_cp1;
+#[path = "../the_trial_seed_freeze_is_a_tree_job.rs"]
+mod the_trial_seed_freeze_is_a_tree_job;
 #[path = "../the_tunnel_connector_runs_in_the_cluster.rs"]
 mod the_tunnel_connector_runs_in_the_cluster;
 #[path = "../the_verdict_does_not_wait_for_the_seed.rs"]

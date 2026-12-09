@@ -564,6 +564,68 @@ impl Cluster {
         (String::from_utf8_lossy(&o.stdout).to_string(), hash)
     }
 
+    /// A copy of the verb and the tree it sources under this cluster's
+    /// dir, the script's text passed through `edit` — so a test can run
+    /// the verb as a reviewed edit of it would read, without touching the
+    /// tree. Returns the copied script's path.
+    fn script_copy(&self, edit: impl Fn(String) -> String) -> PathBuf {
+        let infra = self.dir.join("source/infra");
+        std::fs::create_dir_all(infra.join("forge")).unwrap();
+        std::fs::create_dir_all(infra.join("lib")).unwrap();
+        for dir in ["cluster", "estate"] {
+            std::os::unix::fs::symlink(repo_root().join("infra").join(dir), infra.join(dir))
+                .unwrap();
+        }
+        std::os::unix::fs::symlink(
+            repo_root().join("examples"),
+            self.dir.join("source/examples"),
+        )
+        .unwrap();
+        for file in ["sor.sh", "sor-reader.sh", "jq.sh", "longhorn-ledger.sh"] {
+            write_file(
+                &infra.join("lib").join(file),
+                &std::fs::read_to_string(repo_root().join("infra/lib").join(file)).unwrap(),
+            );
+        }
+        write_file(
+            &infra.join("forge/standalone-pvc.py"),
+            &std::fs::read_to_string(repo_root().join("infra/forge/standalone-pvc.py")).unwrap(),
+        );
+        let script = infra.join("forge/expand-instance-volume.sh");
+        write_file(
+            &script,
+            &edit(std::fs::read_to_string(repo_root().join(SCRIPT)).unwrap()),
+        );
+        script
+    }
+
+    /// The claim and its Longhorn volume at `gib`, request = capacity.
+    fn sized(&self, gib: u64) {
+        let size = format!("{gib}Gi");
+        self.put(&format!("pvc-{NS}-{PVC}.json"), pvc(&size, &size, "Bound"));
+        self.put(&format!("vol-{VOL}.json"), volume(gib, "healthy"));
+    }
+
+    /// Both replica disks roomy enough that no Longhorn sum binds, so the
+    /// bound that refuses is the verb's own.
+    fn roomy(&self) {
+        self.nodes(json!([
+            lh_node("cp-1", BIG_DISK_UUID, 2000 * GIB, 0, 200 * GIB, 1800 * GIB),
+            lh_node("w-2", SMALL_DISK_UUID, 2000 * GIB, 0, 200 * GIB, 1800 * GIB),
+        ]));
+    }
+
+    /// The same estate with the claim renamed — a claim no scoped ceiling
+    /// names, bound to the same volume.
+    fn renamed_claim(&self, claim: &str) {
+        let mut p = self.pvc_now();
+        p["metadata"]["name"] = json!(claim);
+        self.put(&format!("pvc-{NS}-{claim}.json"), p);
+        let mut v = self.get(&format!("vol-{VOL}.json"));
+        v["status"]["kubernetesStatus"]["pvcName"] = json!(claim);
+        self.put(&format!("vol-{VOL}.json"), v);
+    }
+
     /// A plan that must be refused: exit 78, nothing patched; its words.
     fn refused(&self, size: &str) -> String {
         let o = self.run(&["--plan", NS, PVC, size], &[]);
@@ -1143,12 +1205,10 @@ fn largest_fit_holds_physical_space_two_times_and_ceiling_without_changing_appro
         assert_eq!(c.plan(expected).1, hash);
         assert!(!c.patched());
     }
+    // The SoR's claim at the default 100Gi: its reviewed scoped ceiling
+    // (135Gi, design ac19d2e1) binds below 2x and below the disk's fit.
     let c = largest_fit_cluster("eiv-largest-ceiling");
-    c.put(
-        &format!("pvc-{NS}-{PVC}.json"),
-        pvc("60Gi", "60Gi", "Bound"),
-    );
-    c.put(&format!("vol-{VOL}.json"), volume(60, "healthy"));
+    c.sized(100);
     c.nodes(json!([lh_node(
         "w-2",
         SMALL_DISK_UUID,
@@ -1160,7 +1220,7 @@ fn largest_fit_holds_physical_space_two_times_and_ceiling_without_changing_appro
     let out = c.run(&["--plan-largest", NS, PVC], &[]);
     assert!(out.status.success(), "{}", text(&out));
     let proposal: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(proposal["args"], json!([NS, PVC, "100Gi"]));
+    assert_eq!(proposal["args"], json!([NS, PVC, "135Gi"]));
     assert!(!c.patched());
 }
 
@@ -1442,36 +1502,14 @@ fn an_approved_growth_is_refused_when_live_physical_space_no_longer_fits() {
 #[test]
 fn expansion_reads_the_shared_physical_function_instead_of_an_inline_copy() {
     let c = Cluster::new("eiv-shared-arithmetic-door");
-    let infra = c.dir.join("source/infra");
-    std::fs::create_dir_all(infra.join("forge")).unwrap();
-    std::fs::create_dir_all(infra.join("lib")).unwrap();
-    for dir in ["cluster", "estate"] {
-        std::os::unix::fs::symlink(repo_root().join("infra").join(dir), infra.join(dir)).unwrap();
-    }
-    std::os::unix::fs::symlink(repo_root().join("examples"), c.dir.join("source/examples"))
-        .unwrap();
-    for file in ["sor.sh", "sor-reader.sh", "jq.sh"] {
-        write_file(
-            &infra.join("lib").join(file),
-            &std::fs::read_to_string(repo_root().join("infra/lib").join(file)).unwrap(),
-        );
-    }
+    let script = c.script_copy(|s| s);
     let library =
         std::fs::read_to_string(repo_root().join("infra/lib/longhorn-ledger.sh")).unwrap();
     write_file(
-        &infra.join("lib/longhorn-ledger.sh"),
+        &c.dir.join("source/infra/lib/longhorn-ledger.sh"),
         &format!(
             "{library}\nLONGHORN_LEDGER_JQ+='def lh_physical($required; $opct; $mpct): if $required <= 0 then [] else [\"shared-physical-refusal-sentinel\"] end;'\n"
         ),
-    );
-    let script = infra.join("forge/expand-instance-volume.sh");
-    write_file(
-        &infra.join("forge/standalone-pvc.py"),
-        &std::fs::read_to_string(repo_root().join("infra/forge/standalone-pvc.py")).unwrap(),
-    );
-    write_file(
-        &script,
-        &std::fs::read_to_string(repo_root().join(SCRIPT)).unwrap(),
     );
     let out = c.run_script(script, &["--plan", NS, PVC, "30Gi"], &[]);
     assert_eq!(out.status.code(), Some(78), "{}", text(&out));
@@ -1626,14 +1664,145 @@ fn it_grows_only_by_at_most_double_and_under_the_ceiling() {
     assert!(out.contains("at most 2x") && out.contains("40Gi"), "{out}");
     c.plan("40Gi");
 
-    c.put(
-        &format!("pvc-{NS}-{PVC}.json"),
-        pvc("80Gi", "80Gi", "Bound"),
+    // The fixture is the SoR's own claim, which carries the one reviewed
+    // scoped ceiling (design ac19d2e1): 135Gi, not the default 100Gi.
+    c.sized(80);
+    let out = c.refused("136Gi");
+    assert!(out.contains("ceiling") && out.contains("135Gi"), "{out}");
+    c.plan("135Gi");
+}
+
+// ------------------------------------------------- the scoped ceiling
+
+// Design ac19d2e1 Q1 (backlog 70feebed, decided 2026-12-03): the SoR's
+// database claim reached the 100Gi default with ~11 days of headroom
+// left, and discovery refused (ops-request 63adc7df, exit 78). The
+// decision: 100Gi stays every claim's default; ONE reviewed declaration
+// lets boss/pgdata-postgres-0, bound to its named volume and no other,
+// plan to 135Gi — still under 2x, the ledger and physical fit, and the
+// passkey-signed hash.
+
+#[test]
+fn the_reviewed_postgres_claim_plans_discovers_and_grows_to_its_scoped_ceiling() {
+    let c = Cluster::new("eiv-scoped-ceiling");
+    c.sized(100);
+    c.roomy();
+    let out = c.refused("136Gi");
+    assert!(
+        out.contains("over the ceiling 135Gi") && out.contains(VOL) && out.contains("ac19d2e1"),
+        "the refusal names the scoped ceiling and where it comes from: {out}"
     );
-    c.put(&format!("vol-{VOL}.json"), volume(80, "healthy"));
-    let out = c.refused("120Gi");
-    assert!(out.contains("ceiling") && out.contains("100Gi"), "{out}");
-    c.plan("100Gi");
+    let (plan, hash) = c.plan("135Gi");
+    // The signed bytes bind the ceiling's provenance with the volume.
+    assert!(
+        plan.contains(&format!(
+            "the ceiling 135Gi (SCOPED_CEILING_GIB in {SCRIPT}, reviewed for {NS}/{PVC} bound to {VOL} only; design ac19d2e1)"
+        )),
+        "{plan}"
+    );
+    assert!(plan.contains(&format!("volume: {VOL}")), "{plan}");
+    assert!(
+        plan.contains("the largest size one run grants is 135Gi"),
+        "{plan}"
+    );
+    // Discovery resolves the same ceiling, and proposes the same bytes.
+    let out = c.run(&["--plan-largest", NS, PVC], &[]);
+    assert!(out.status.success(), "{}", text(&out));
+    let proposal: Value = serde_json::from_slice(&out.stdout).expect("one typed proposal");
+    assert_eq!(proposal["args"], json!([NS, PVC, "135Gi"]));
+    assert_eq!(proposal["plan"], plan);
+    assert_eq!(proposal["plan_sha256"], hash);
+    assert!(!c.patched(), "{:?}", c.calls());
+    // And the executor, given the signed hash, grows it and proves it.
+    let o = c.run(&[NS, PVC, "135Gi", &hash], &[]);
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+    assert_eq!(
+        c.pvc_now()["spec"]["resources"]["requests"]["storage"],
+        "135Gi"
+    );
+    assert_eq!(effect_lines(&out).len(), 1, "{out}");
+}
+
+#[test]
+fn every_other_claim_keeps_the_default_ceiling() {
+    let c = Cluster::new("eiv-default-ceiling");
+    c.sized(80);
+    c.roomy();
+    c.renamed_claim("pgdata-other");
+    let o = c.run(&["--plan", NS, "pgdata-other", "101Gi"], &[]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(78), "{out}");
+    assert!(
+        out.contains(&format!("over the ceiling 100Gi (CEILING_GIB in {SCRIPT})")),
+        "{out}"
+    );
+    let o = c.run(&["--plan", NS, "pgdata-other", "100Gi"], &[]);
+    let plan = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(o.status.success(), "{}", text(&o));
+    // The default line is byte-for-byte what it was, so no default plan's
+    // hash moved with this change.
+    assert!(
+        plan.contains(&format!("the ceiling 100Gi (CEILING_GIB in {SCRIPT})\n")),
+        "{plan}"
+    );
+    let o = c.run(&["--plan-largest", NS, "pgdata-other"], &[]);
+    assert!(o.status.success(), "{}", text(&o));
+    let proposal: Value = serde_json::from_slice(&o.stdout).expect("proposal");
+    assert_eq!(proposal["args"], json!([NS, "pgdata-other", "100Gi"]));
+    // The same claim name in another namespace is another claim.
+    let o = c.run(&["--plan", "playground", PVC, "101Gi"], &[]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(78), "{out}");
+    assert!(out.contains("over the ceiling 100Gi"), "{out}");
+    assert!(!c.patched(), "{:?}", c.calls());
+}
+
+#[test]
+fn a_rebound_postgres_claim_is_refused_rather_than_given_its_reviewed_ceiling() {
+    const OTHER_VOL: &str = "pvc-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let c = Cluster::new("eiv-scoped-rebound");
+    let mut p = pvc("100Gi", "100Gi", "Bound");
+    p["spec"]["volumeName"] = json!(OTHER_VOL);
+    c.put(&format!("pvc-{NS}-{PVC}.json"), p);
+    for size in ["101Gi", "135Gi"] {
+        let out = c.refused(size);
+        assert!(
+            out.contains(OTHER_VOL) && out.contains(VOL) && out.contains("ac19d2e1"),
+            "{size}: names both volumes and the review: {out}"
+        );
+    }
+    let o = c.run(&["--plan-largest", NS, PVC], &[]);
+    assert_eq!(o.status.code(), Some(78), "{}", text(&o));
+    assert!(o.stdout.is_empty(), "no proposal: {}", text(&o));
+    assert!(!c.patched(), "{:?}", c.calls());
+}
+
+#[test]
+fn a_changed_scoped_ceiling_voids_a_plan_signed_under_the_old_one() {
+    let c = Cluster::new("eiv-scoped-changed");
+    c.sized(100);
+    c.roomy();
+    let (_, hash) = c.plan("120Gi");
+    let edited = c.script_copy(|s| {
+        assert!(s.contains("\nSCOPED_CEILING_GIB=135\n"), "the declaration");
+        s.replace("\nSCOPED_CEILING_GIB=135\n", "\nSCOPED_CEILING_GIB=130\n")
+    });
+    let o = c.run_script(edited.clone(), &["--plan", NS, PVC, "120Gi"], &[]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("the ceiling 130Gi (SCOPED_CEILING_GIB"),
+        "{}",
+        text(&o)
+    );
+    let o = c.run_script(edited, &[NS, PVC, "120Gi", &hash], &[]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(78), "{out}");
+    assert!(
+        out.contains(&format!("not the approved plan {hash}")),
+        "{out}"
+    );
+    assert!(!c.patched(), "{:?}", c.calls());
 }
 
 #[test]

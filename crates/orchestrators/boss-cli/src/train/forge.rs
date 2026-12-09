@@ -13,6 +13,12 @@ use super::*;
 /// The code host as the conductor sees it: five verbs.
 #[async_trait]
 pub(super) trait Forge: Send + Sync {
+    /// The configured native Forge origin and repository, if this is the
+    /// estate forge. A mirror does not issue native train evidence.
+    fn native_repository(&self) -> Option<(&str, &str)> {
+        None
+    }
+
     /// -> {state, mergeCommit, mergedAt, statusCheckRollup} for a PR url.
     async fn pr_info(&self, url: &str) -> Result<Value>;
     /// Open a PR head->main on repo; return its url.
@@ -464,6 +470,10 @@ impl ForgejoForge {
 
 #[async_trait]
 impl Forge for ForgejoForge {
+    fn native_repository(&self) -> Option<(&str, &str)> {
+        Some((&self.base, &self.repo))
+    }
+
     /// Shape Forgejo's PR + combined status into the exact dict the
     /// GitHub adapter returns, so reconcile stays forge-blind.
     async fn pr_info(&self, url: &str) -> Result<Value> {

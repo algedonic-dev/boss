@@ -1,0 +1,55 @@
+# THE SWEEP BEHIND `a-closed-run-releases-its-unfinished-claims`
+# (design 834c9d5e D1 and D4, item 740b25b2).
+#
+# The close rule frees a run's claims on the run's own close event.
+# Three populations never see that event: the claims that already stood
+# when it landed — about 50 of 56 on 2026-12-01 23:46Z, which D4 says
+# are released once, by the same rule — a claim whose close was missed
+# (a dispatcher down across the close, a dead-lettered firing), and a
+# run that LANDED, which the close rule leaves here because the car its
+# green files may not exist at the instant it lands. This is the same
+# judgement, with the same arguments but one (pinned by
+# `the_close_rule_and_its_sweep_judge_with_the_same_arguments`), swept
+# over the open board.
+#
+# THE ONE ARGUMENT THAT DIFFERS: `after_hours = 0.25`. A close is judged
+# here only once it is fifteen minutes old, so the car a landing's green
+# files has been filed and the open-car guard reads it.
+#
+# ITS FIRST TICK IS THE ONE-TIME RELEASE. It frees every claimed step on
+# the open board whose run closed more than fifteen minutes ago and whose
+# packet no open car names; each carries `released_on_run_close` naming
+# its run, so the count is read off the record afterwards, never kept in
+# a log line. A released step is `ready` with no edge, so a second tick
+# finds nothing to write.
+#
+# A LANDED RUN'S LEFTOVER GOES BACK TO ITS NOMINEE. This sweep is the
+# one that releases what a landed run left (the close rule waits for
+# it), which is the live case: a sliced build nominated to agent-codex,
+# claimed by its run, with scope left after the run landed one slice.
+# When the step's standing nomination names the actor that held the
+# claim, the step returns `ready` ASSIGNED to that nominee, as `boss step
+# nominate` left it, and `released_on_run_close.returned_to` names it;
+# otherwise unassigned (item 740b25b2: 00fa31bf and dbcc0fed on
+# 2026-12-03 were released to nobody while their nomination refused
+# every other assignment, until a hand re-nominated them).
+#
+# FIFTEEN MINUTES, as the refused return.
+[[rule]]
+name = "a-closed-runs-leftover-claims-are-released-every-fifteen-minutes"
+why = """
+A TIMER, the standing exemption the reclaim rules share: the condition
+is a step still CLAIMED by a run that has already closed, and the
+claims that stood before the close rule existed have no close event
+left to react to. Measured 2026-12-01 23:46Z (design 834c9d5e): about
+50 of 56 open claims named a closed run, and D4 decided they are
+released once, by the same rule, when this lands. The step returns to
+`ready` at its own station: assigned to its nominee when the step's
+standing nomination names the actor that held the claim and the run did
+not end `refused` (item 740b25b2, 2026-12-03), otherwise unassigned.
+"""
+version = 1
+schedule = { cadence = "every-15-minutes", anchor_date = "2026-12-02" }
+[[rule.do]]
+handler = "jobs.reclaim_abandoned_step"
+args = { ended = "\"closed\"", run_kind = "\"agent-run\"", link = "\"agent_run\"", evidence_key = "\"released_on_run_close\"", carry_run = "\"report\"", after_hours = "\"0.25\"" }

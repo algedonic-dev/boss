@@ -94,7 +94,9 @@
 //! re-claimed and re-abandoned is judged against its own run. Nothing
 //! is ever written twice.
 
-use super::common::{api_client, get_json, open_jobs, row_or_refuse, write_json};
+use super::common::{
+    Judged, api_client, get_json, open_jobs, row_or_refuse, write_json, write_json_expecting,
+};
 use super::jobs_age_out_step::last_moved;
 use super::jobs_complete_linked_step::{step_by_slug, unusable_link};
 use async_trait::async_trait;
@@ -474,6 +476,421 @@ pub(crate) fn release_put() -> serde_json::Value {
     })
 }
 
+/// The `ended` arg's one word: the run packet is CLOSED, by any outcome
+/// (design 834c9d5e D1, item 740b25b2). A rule naming it judges the
+/// packet's own status, never one step's `result`, so `run_step`,
+/// `dead_result` and `after_hours` are not read: a claim lives no longer
+/// than its run, and the run's close is the act that ends it.
+const ENDED_CLOSED: &str = "closed";
+
+/// The evidence key a closed-mode release writes when the rule names
+/// none.
+const CLOSED_EVIDENCE_KEY: &str = "released_on_run_close";
+
+/// The outcome a run records when its executor said it stopped.
+const REFUSED: &str = "refused";
+
+/// The record `boss step nominate` leaves beside the assignee it PUTs,
+/// spelled here as this crate's other handlers spell it
+/// (`jobs_release_executor_refused`, `jobs_return_stranded_review`):
+/// boss-jobs keeps no public constant for it on main, and the one open
+/// car ea9d24f4 adds (`human_only::NOMINATION_KEY`) is what this can
+/// adopt once that car lands (review b729d875 of car a1707620, B2).
+const NOMINATION: &str = "nomination_requested";
+
+/// PURE: the actor a closed run's released claim goes back to — the
+/// step's STANDING nomination (`boss_jobs::step_release::standing_nomination`,
+/// the jobs API's own reading) when it names the actor that held the
+/// claim — or `None`, which returns the step to nobody.
+///
+/// Item 740b25b2, evidence 20261203T0958Z and 20261203T1625Z: a build
+/// nominated to agent-codex was claimed by its run, the run LANDED one
+/// slice of a sliced item, and the release put the step back to nobody
+/// while its nomination stayed. The jobs API then refused every automatic
+/// assignment to anyone but the nominee, the nominee's MY WORK no longer
+/// listed it, and the step sat until a hand ran `boss step nominate`
+/// again (00fa31bf for an hour with a builder slot free; dbcc0fed). A
+/// release is a restoration, not a routing opinion: the claim took the
+/// step from `ready` assigned to its nominee, so that is where it goes
+/// back.
+///
+/// Never on `refused`: that is the executor's own word that it stopped
+/// (`a-refused-run-returns-its-step-to-its-station`), and handing the
+/// step straight back would overrule it. Never to another actor: a
+/// nomination of someone else is not this claim's, and an alias the
+/// record does not spell identically is left to the station rather than
+/// guessed.
+fn returns_to_nominee<'a>(
+    step: &'a serde_json::Value,
+    holder: Option<&str>,
+    ended: &str,
+) -> Option<&'a str> {
+    if ended == REFUSED {
+        return None;
+    }
+    let nominee = boss_jobs::step_release::standing_nomination(step.get("metadata")?, NOMINATION)?;
+    (Some(nominee) == holder).then_some(nominee)
+}
+
+/// PURE: the OPEN car on `board` that carries `packet` — as its item,
+/// a partial item, the packet its build intent names, or one of its
+/// `also_answers` — or `None`.
+///
+/// A run that landed leaves its item's `build` claimed while the car it
+/// built rides the dock (`item-awaits-its-car-v1` completes that step on
+/// the merge), and that claim is the car's, not a leftover: released to
+/// `ready`, the build station would offer an item a car already carries,
+/// and nothing in the station's queue reads cars to pass over it. The
+/// dock's own rules (`a-dock-red-returns-the-build-to-its-station`,
+/// `a-changes-verdict-returns-the-build-to-its-station`,
+/// `complete-feedback-branch-on-car-merged`) are what move that step.
+fn car_in_flight<'a>(board: &'a [serde_json::Value], packet: &str) -> Option<&'a str> {
+    board
+        .iter()
+        .filter(|j| j.get("kind").and_then(|v| v.as_str()) == Some("ship-a-change"))
+        .filter(|j| j.get("status").and_then(|v| v.as_str()) == Some("open"))
+        .find(|car| {
+            boss_jobs::car::build_packet(car) == Some(packet)
+                || car
+                    .pointer(&format!("/metadata/{}", boss_jobs::car::ALSO_ANSWERS))
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(packet)))
+        })
+        .and_then(|car| car.get("id").and_then(|v| v.as_str()))
+}
+
+impl JobsReclaimAbandonedStep {
+    /// THE CLOSED MODE (`ended = "closed"`): release leftover claims
+    /// whose run edge names a run that has CLOSED.
+    ///
+    /// Two triggers, one judgement. On a `jobs.job.closed` event the
+    /// close names its run, and only that run's packet — the one it was
+    /// dispatched for, `metadata.packet` — is read, so the claim ends in
+    /// the same act as the run. On a clock tick (`_at`) the whole open
+    /// board is swept, which is how the claims that stood before the
+    /// event rule existed are released once (D4) and how a missed close
+    /// is caught.
+    ///
+    /// The guards the death reclaim keeps that still mean something
+    /// here are kept: a step with no edge is left alone (D2's bound is
+    /// another car's), a newer open run naming the step holds it (guard
+    /// 5), and the write is judged on a fresh read (guard 6). Guard 4
+    /// measured a dead run's later movement and has nothing to measure
+    /// here: a closed packet is the run's own last word. Guard 3's bound
+    /// survives as `after_hours`, measured from the run's `closed_at`:
+    /// zero on the close event, and above zero on the sweep so a run
+    /// that landed is judged only once the car its green files exists.
+    /// A step whose packet an open car carries stays with the car
+    /// ([`car_in_flight`]). A released step goes back to its standing
+    /// nominee when that is the actor that held it ([`returns_to_nominee`]),
+    /// else to nobody.
+    async fn release_closed(
+        &self,
+        args: &[(String, Value)],
+        ctx: &InvocationContext,
+    ) -> Result<(), HandlerError> {
+        let run_kind = arg_string(args, "run_kind")?;
+        let link = arg_string(args, "link")?;
+        let evidence_key = match arg(args, "evidence_key") {
+            Some(Value::String(s)) if !s.is_empty() => s.as_str(),
+            _ => CLOSED_EVIDENCE_KEY,
+        };
+        let carry_run = match arg(args, "carry_run") {
+            Some(Value::String(s)) if !s.is_empty() => Some(s.as_str()),
+            _ => None,
+        };
+        // How long a close must stand before the sweep frees what it left.
+        // Zero on the close event, which reacts once; above zero on the
+        // sweep, so a run that LANDED a moment ago is not judged before
+        // the car its green files exists (the land and the park react to
+        // the same green in no fixed order).
+        let bound = match arg(args, "after_hours") {
+            Some(_) => after_hours(args)?,
+            None => 0.0,
+        };
+        let now = ctx.firing_instant()?;
+        let swept = ctx.event_payload.get(TICK_AT).is_some();
+        let (scan, board, only_run) = if swept {
+            let board = open_jobs(&self.client, self.base(), None, &ctx.rule_name).await?;
+            (board.clone(), board, None)
+        } else {
+            // A malformed close is nothing a redelivery can fix.
+            let Some(closing) = ctx
+                .event_payload
+                .get("id")
+                .or_else(|| ctx.event_payload.get("job_id"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            else {
+                return Ok(());
+            };
+            if unusable_link(&closing).is_some() {
+                return Ok(());
+            }
+            let run = get_json(
+                &self.client,
+                &format!("{}/api/jobs/{closing}", self.base()),
+                &ctx.rule_name,
+            )
+            .await?;
+            let run = row_or_refuse(run, &format!("GET /api/jobs/{closing}"))
+                .map_err(HandlerError::Downstream)?;
+            // The close is the run's own word, and only its packet says
+            // it: an event the packet does not confirm frees nothing.
+            if run.get("kind").and_then(|v| v.as_str()) != Some(run_kind)
+                || run.get("status").and_then(|v| v.as_str()) != Some("closed")
+            {
+                return Ok(());
+            }
+            let Some(packet) = run
+                .pointer("/metadata/packet")
+                .and_then(|v| v.as_str())
+                .filter(|p| unusable_link(p).is_none())
+            else {
+                tracing::warn!(
+                    rule = %ctx.rule_name,
+                    run = %closing,
+                    "the closed run names no `packet`; the sweep judges its claims"
+                );
+                return Ok(());
+            };
+            let item = get_json(
+                &self.client,
+                &format!("{}/api/jobs/{packet}", self.base()),
+                &ctx.rule_name,
+            )
+            .await?;
+            let item = row_or_refuse(item, &format!("GET /api/jobs/{packet}"))
+                .map_err(HandlerError::Downstream)?;
+            let mut board =
+                open_jobs(&self.client, self.base(), Some(run_kind), &ctx.rule_name).await?;
+            board.extend(
+                open_jobs(
+                    &self.client,
+                    self.base(),
+                    Some("ship-a-change"),
+                    &ctx.rule_name,
+                )
+                .await?,
+            );
+            (vec![item], board, Some(closing))
+        };
+
+        let mut released = 0usize;
+        for job in &scan {
+            if job.get("status").and_then(|v| v.as_str()) != Some("open") {
+                continue;
+            }
+            let job_id = job.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let is_car =
+                job.get("kind").and_then(|v| v.as_str()) == Some(boss_jobs::regions::CAR_KIND);
+            // The population the death reclaim and `boss dispatch --next`
+            // share: an agent-workable step, claimed.
+            let claimed = job
+                .get("steps")
+                .and_then(|s| s.as_array())
+                .into_iter()
+                .flatten()
+                .filter(|s| s.get("status").and_then(|v| v.as_str()) == Some(CLAIMED))
+                .filter(|s| {
+                    s.pointer(&format!("/metadata/{}", boss_jobs::agent_spec::MODEL_KEY))
+                        .is_some()
+                });
+            for step in claimed {
+                let slug = step.get("spec_slug").and_then(|v| v.as_str());
+                // The dock needs this edge after a reviewer delivers. It
+                // identifies whose exact-head verdict stands (review d5811799).
+                if is_car && slug == Some(boss_jobs::car::REVIEW_SLUG) {
+                    continue;
+                }
+                let Some(step_id) = step.get("id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let Some(run_id) = step
+                    .pointer(&format!("/metadata/{link}"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && unusable_link(s).is_none())
+                else {
+                    continue;
+                };
+                if only_run.as_deref().is_some_and(|r| r != run_id) {
+                    continue;
+                }
+                let run = get_json(
+                    &self.client,
+                    &format!("{}/api/jobs/{run_id}", self.base()),
+                    &ctx.rule_name,
+                )
+                .await?;
+                let run = row_or_refuse(run, &format!("GET /api/jobs/{run_id}"))
+                    .map_err(HandlerError::Downstream)?;
+                if run.get("kind").and_then(|v| v.as_str()) != Some(run_kind)
+                    || run.get("status").and_then(|v| v.as_str()) != Some("closed")
+                {
+                    continue;
+                }
+                if bound > 0.0 {
+                    // The server stamps `closed_at` at the close; a close
+                    // with no instant cannot be aged, so it is not.
+                    let Some(closed_at) = run
+                        .pointer("/metadata/closed_at")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .map(|t| t.with_timezone(&Utc))
+                    else {
+                        continue;
+                    };
+                    if ((now - closed_at).num_seconds() as f64 / 3600.0) < bound {
+                        continue;
+                    }
+                }
+                if let Some(newer) = newer_open_run(&board, run_kind, run_id, job_id, slug) {
+                    tracing::warn!(
+                        rule = %ctx.rule_name,
+                        packet = %job_id,
+                        step = %step_id,
+                        run = %run_id,
+                        "its run closed, and open run {newer} names this step — a newer \
+                         run is working it; left alone"
+                    );
+                    continue;
+                }
+                if let Some(car) = car_in_flight(&board, job_id) {
+                    tracing::info!(
+                        rule = %ctx.rule_name,
+                        packet = %job_id,
+                        step = %step_id,
+                        run = %run_id,
+                        "its run closed and open car {car} carries this packet — the step \
+                         stays with the car; the dock's rules move it"
+                    );
+                    continue;
+                }
+                let fresh = get_json(
+                    &self.client,
+                    &format!("{}/api/jobs/{job_id}", self.base()),
+                    &ctx.rule_name,
+                )
+                .await?;
+                let fresh = row_or_refuse(fresh, &format!("GET /api/jobs/{job_id}"))
+                    .map_err(HandlerError::Downstream)?;
+                let holder = step.get("assignee_id").and_then(|v| v.as_str());
+                if let Some(why) = moved_since_judged(&fresh, step_id, run_id, holder) {
+                    tracing::warn!(
+                        rule = %ctx.rule_name,
+                        packet = %job_id,
+                        step = %step_id,
+                        run = %run_id,
+                        "the claim moved since it was judged ({why}); left alone"
+                    );
+                    continue;
+                }
+                let ended = run
+                    .pointer("/metadata/outcome")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(ENDED_CLOSED);
+                let nominee = returns_to_nominee(step, holder, ended);
+                let mut fields = json!({
+                    "from_run": run_id,
+                    "from_actor": run.pointer("/metadata/agent"),
+                    "ended": ended,
+                    "closed_at": run.pointer("/metadata/closed_at"),
+                    "at": now.to_rfc3339(),
+                    "rule": ctx.rule_name,
+                });
+                if let Some(key) = carry_run {
+                    fields[key] = carried_from_run(&run, key);
+                }
+                if let Some(nominee) = nominee {
+                    fields["returned_to"] = json!(nominee);
+                }
+                let step_url = format!("{}/api/jobs/{job_id}/steps/{step_id}", self.base());
+                // Keep the acquisition from the same read that selected
+                // the closed run. A new edge or generation can arrive
+                // between the fresh read and either write.
+                let mut expect = serde_json::Map::from_iter([
+                    (link.to_string(), json!(run_id)),
+                    (
+                        boss_jobs::flow_resources::TOKEN_KEY.to_string(),
+                        step["metadata"][boss_jobs::flow_resources::TOKEN_KEY].clone(),
+                    ),
+                ]);
+                // A step handed back to its nominee is handed back only
+                // while that nomination is the one judged. A re-nomination
+                // before the edge comes off leaves the step untouched; one
+                // between the two writes refuses the PUT and leaves it
+                // half-released — `active`, holder kept, no edge, and a
+                // `returned_to` that did not happen — the shape a token
+                // change between the writes already has (review b729d875,
+                // N3). The nominators write only `ready` steps, so neither
+                // window is expected to open.
+                if nominee.is_some() {
+                    expect.insert(NOMINATION.to_string(), step["metadata"][NOMINATION].clone());
+                }
+                // The edge comes off first, while the step is still
+                // active (ce3a4b16). Both doors judge the acquisition
+                // as read. The status PUT additionally names its ID.
+                if write_json_expecting(
+                    &self.client,
+                    reqwest::Method::PATCH,
+                    &format!("{step_url}/metadata"),
+                    &release_patch(link, evidence_key, fields),
+                    &expect,
+                    &ctx.rule_name,
+                )
+                .await?
+                    == Judged::Moved
+                {
+                    tracing::warn!(rule = %ctx.rule_name, step = %step_id, run = %run_id,
+                        "the claim moved before its run edge was cleared");
+                    continue;
+                }
+                expect.insert(link.to_string(), serde_json::Value::Null);
+                let mut put = release_put();
+                if let Some(nominee) = nominee {
+                    put["assignee_id"] = json!(nominee);
+                }
+                let exit = boss_jobs::flow_resources::exiting(step, put);
+                if write_json_expecting(
+                    &self.client,
+                    reqwest::Method::PUT,
+                    &step_url,
+                    &exit,
+                    &expect,
+                    &ctx.rule_name,
+                )
+                .await?
+                    == Judged::Moved
+                {
+                    tracing::warn!(rule = %ctx.rule_name, step = %step_id, run = %run_id,
+                        "the claim moved before it could be returned to its station");
+                    continue;
+                }
+                released += 1;
+                tracing::info!(
+                    rule = %ctx.rule_name,
+                    packet = %job_id,
+                    step = %step_id,
+                    run = %run_id,
+                    "its run closed — step released to `{WAITING}`, {}",
+                    nominee.map_or_else(
+                        || "unassigned".to_string(),
+                        |n| format!("back to its nominee {n}")
+                    )
+                );
+            }
+        }
+        tracing::info!(
+            rule = %ctx.rule_name,
+            released,
+            swept,
+            "claims of closed runs released"
+        );
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl Handler for JobsReclaimAbandonedStep {
     fn name(&self) -> &'static str {
@@ -485,6 +902,9 @@ impl Handler for JobsReclaimAbandonedStep {
         args: &[(String, Value)],
         ctx: &InvocationContext,
     ) -> Result<(), HandlerError> {
+        if matches!(arg(args, "ended"), Some(Value::String(s)) if s == ENDED_CLOSED) {
+            return self.release_closed(args, ctx).await;
+        }
         let run_kind = arg_string(args, "run_kind")?;
         let run_step = arg_string(args, "run_step")?;
         let dead_result = arg_string(args, "dead_result")?;
@@ -806,11 +1226,25 @@ mod tests {
         })
     }
 
-    /// Every write the handler makes, as (method, job id, step id, body).
+    /// Every write the handler makes, with its body and metadata expectation.
     /// The METHOD is recorded because which door a release uses is the
     /// whole subject of ce3a4b16: the same body through a PUT and
     /// through the merge door do not have the same effect.
-    type Writes = Arc<Mutex<Vec<(String, String, String, serde_json::Value)>>>;
+    type Write = (
+        String,
+        String,
+        String,
+        serde_json::Value,
+        Option<serde_json::Value>,
+    );
+    type Writes = Arc<Mutex<Vec<Write>>>;
+
+    fn judged_metadata(headers: &axum::http::HeaderMap) -> Option<serde_json::Value> {
+        let header = headers.get(boss_jobs::step_metadata_write::EXPECT_HEADER)?;
+        let expect = boss_jobs::step_metadata_write::expectation_from_header(header.as_bytes())
+            .expect("the metadata expectation is valid");
+        Some(serde_json::Value::Object(expect))
+    }
 
     /// A jobs API that answers the way the real one does on the two
     /// doors this handler writes through — because the bug this test
@@ -878,6 +1312,7 @@ mod tests {
                 "/api/jobs/{id}/steps/{step_id}",
                 axum::routing::put(
                     move |Path((id, step_id)): Path<(String, String)>,
+                          headers: axum::http::HeaderMap,
                           Json(body): Json<serde_json::Value>| {
                         let writes = put_log.clone();
                         let by_id = put_jobs.clone();
@@ -887,6 +1322,7 @@ mod tests {
                                 id.clone(),
                                 step_id.clone(),
                                 body.clone(),
+                                judged_metadata(&headers),
                             ));
                             if let Some(job) = by_id.lock().unwrap().get_mut(&id)
                                 && let Some(steps) =
@@ -902,6 +1338,20 @@ mod tests {
                                         return (
                                             axum::http::StatusCode::CONFLICT,
                                             boss_jobs::step_metadata_write::METADATA_BODY_HINT,
+                                        )
+                                            .into_response();
+                                    }
+                                    let claim =
+                                        boss_jobs::flow_resources::held_claim_id(&step["metadata"]);
+                                    if claim.is_some()
+                                        && body
+                                            .get(boss_jobs::flow_resources::EXIT_CLAIM_KEY)
+                                            .and_then(serde_json::Value::as_str)
+                                            != claim
+                                    {
+                                        return (
+                                            axum::http::StatusCode::CONFLICT,
+                                            boss_jobs::flow_resources::EXIT_REFUSAL,
                                         )
                                             .into_response();
                                     }
@@ -924,6 +1374,7 @@ mod tests {
                 "/api/jobs/{id}/steps/{step_id}/metadata",
                 axum::routing::patch(
                     move |Path((id, step_id)): Path<(String, String)>,
+                          headers: axum::http::HeaderMap,
                           Json(body): Json<serde_json::Value>| {
                         let writes = patch_log.clone();
                         let by_id = patch_jobs.clone();
@@ -933,6 +1384,7 @@ mod tests {
                                 id.clone(),
                                 step_id.clone(),
                                 body.clone(),
+                                judged_metadata(&headers),
                             ));
                             if let Some(job) = by_id.lock().unwrap().get_mut(&id)
                                 && let Some(steps) =
@@ -995,7 +1447,7 @@ mod tests {
             2,
             "one step released, through the two doors a release needs: {written:?}"
         );
-        for (_, job, step, _) in &written {
+        for (_, job, step, _, _) in &written {
             assert_eq!(job, PACKET);
             assert_eq!(step, &format!("{PACKET}-build"));
         }
@@ -1820,5 +2272,434 @@ mod tests {
             Some(vec!["jobs.step.updated"]),
             "the cascade table knows what this handler emits"
         );
+    }
+
+    // -- A CLAIM LIVES NO LONGER THAN ITS RUN (design 834c9d5e D1, item
+    // 740b25b2). Measured 2026-12-01 23:46Z: of 56 open claims, about 50
+    // named a run that had already closed, landed, refused or died.
+
+    const CLOSE_RULE: &str = "a-closed-run-releases-its-unfinished-claims";
+    const CLOSE_SWEEP: &str = "a-closed-runs-leftover-claims-are-released-every-fifteen-minutes";
+    const CAR: &str = "cccccccc-3333-4333-8333-333333333333";
+
+    /// An `agent-run` CLOSED `landed`, the way run abab44a2 stood on
+    /// 2026-12-02: its packet closed, its outcome on the packet, while
+    /// the item's step it was dispatched for is still claimed by it.
+    fn landed_run(id: &str) -> serde_json::Value {
+        let mut r = run(id, "delivered", Some("2026-12-01T23:00:00Z"));
+        r["metadata"]["agent"] = json!("agent-codex");
+        r["metadata"]["outcome"] = json!("landed");
+        r["metadata"]["closed_at"] = json!("2026-12-01T23:00:01Z");
+        r
+    }
+
+    /// The `jobs.job.closed` firing an `on_event` rule is handed.
+    fn close_ctx(run: &str, outcome: &str) -> InvocationContext {
+        InvocationContext {
+            event_timestamp: Some(
+                DateTime::parse_from_rfc3339("2026-12-02T00:00:00Z")
+                    .expect("an instant")
+                    .with_timezone(&Utc),
+            ),
+            rule_name: CLOSE_RULE.into(),
+            triggering_event_id: "close-1".into(),
+            triggering_topic: "jobs.job.closed".into(),
+            event_payload: json!({ "id": run, "kind": "agent-run", "outcome": outcome }),
+        }
+    }
+
+    /// An open car that names `item` as the item it answers.
+    fn car_naming(item: &str) -> serde_json::Value {
+        json!({ "id": CAR, "kind": "ship-a-change", "status": "open",
+                "metadata": { "backlog_item": item }, "steps": [] })
+    }
+
+    /// The rule's args as plain strings, to compare two rules.
+    fn arg_strings(rule: &str) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = shipped_args(rule)
+            .into_iter()
+            .map(|(k, v)| match v {
+                Value::String(s) => (k, s),
+                _ => (k, String::from("<not a string>")),
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// THE CLOSE RELEASES ITS CLAIM IN THE SAME ACT. A refused run's
+    /// claimed step on a packet no car carries goes back to its station
+    /// on the close event itself: `ready`, nobody's, the edge gone, and
+    /// the run, how it ended and why it stopped on the step.
+    #[tokio::test]
+    async fn a_closed_runs_unfinished_claim_is_released_on_its_close() {
+        let (base, _) =
+            mock_jobs(vec![claimed_build(PACKET, DEAD_RUN), refused_run(DEAD_RUN)]).await;
+        let h = JobsReclaimAbandonedStep::with_client(crate::handlers::common::api_client(), &base);
+        h.invoke(&shipped_args(CLOSE_RULE), &close_ctx(DEAD_RUN, "refused"))
+            .await
+            .expect("the close is handled");
+
+        let step = stored_step(&base, PACKET, &format!("{PACKET}-build")).await;
+        assert_eq!(step["status"], "ready", "{step}");
+        assert_eq!(step["assignee_id"], serde_json::Value::Null, "{step}");
+        assert!(step["metadata"].get("agent_run").is_none(), "{step}");
+        let note = &step["metadata"]["released_on_run_close"];
+        assert_eq!(note["from_run"], DEAD_RUN, "{note}");
+        assert_eq!(note["from_actor"], "agent-codex", "{note}");
+        assert_eq!(note["ended"], "refused", "{note}");
+        assert_eq!(note["report"], REFUSAL, "{note}");
+        assert_eq!(note["rule"], CLOSE_RULE, "{note}");
+    }
+
+    #[tokio::test]
+    async fn a_closed_run_releases_the_resource_claim_it_judged() {
+        let mut item = claimed_build(PACKET, DEAD_RUN);
+        let acquisition = "dddddddd-4444-4444-8444-444444444444";
+        let token = json!({ "id": acquisition, "generation": 3, "holder": "agent-codex" });
+        let token_key = boss_jobs::flow_resources::TOKEN_KEY;
+        item["steps"][1]["metadata"][token_key] = token.clone();
+        let (base, writes) = mock_jobs(vec![item, refused_run(DEAD_RUN)]).await;
+        let h = JobsReclaimAbandonedStep::with_client(crate::handlers::common::api_client(), &base);
+        h.invoke(&shipped_args(CLOSE_RULE), &close_ctx(DEAD_RUN, "refused"))
+            .await
+            .expect("the close releases the acquisition it judged");
+
+        let step = stored_step(&base, PACKET, &format!("{PACKET}-build")).await;
+        assert_eq!(step["status"], "ready", "{step}");
+        assert!(step["metadata"].get("agent_run").is_none(), "{step}");
+        let writes = writes.lock().unwrap();
+        assert_eq!(writes.len(), 2, "{writes:?}");
+        assert_eq!(writes[0].0, "PATCH");
+        assert_eq!(
+            writes[0].4,
+            Some(json!({ "agent_run": DEAD_RUN, (token_key): token }))
+        );
+        assert_eq!(writes[1].0, "PUT");
+        assert_eq!(
+            writes[1].4,
+            Some(json!({ "agent_run": null, (token_key): token }))
+        );
+        assert_eq!(
+            writes[1].3[boss_jobs::flow_resources::EXIT_CLAIM_KEY],
+            acquisition
+        );
+    }
+
+    /// A LANDING IS JUDGED ONLY ONCE ITS CAR CAN EXIST. The land and the
+    /// park react to one gate green in no fixed order, so the sweep
+    /// leaves a close younger than its bound alone — the open-car guard
+    /// could not yet see the car — and frees it on a later tick.
+    #[tokio::test]
+    async fn the_sweep_waits_out_its_bound_before_judging_a_landing() {
+        let (base, writes) =
+            mock_jobs(vec![claimed_build(PACKET, DEAD_RUN), landed_run(DEAD_RUN)]).await;
+        let h = JobsReclaimAbandonedStep::with_client(crate::handlers::common::api_client(), &base);
+        let args = shipped_args(CLOSE_SWEEP);
+        // landed_run closed at 23:00:01; five minutes is inside the bound.
+        h.invoke(&args, &ctx(tick("2026-12-01T23:05:00Z")))
+            .await
+            .expect("the tick runs");
+        assert!(
+            writes.lock().unwrap().is_empty(),
+            "{:?}",
+            writes.lock().unwrap()
+        );
+        h.invoke(&args, &ctx(tick("2026-12-01T23:20:00Z")))
+            .await
+            .expect("the later tick runs");
+        let step = stored_step(&base, PACKET, &format!("{PACKET}-build")).await;
+        assert_eq!(step["status"], "ready", "{step}");
+        assert_eq!(
+            step["metadata"]["released_on_run_close"]["ended"], "landed",
+            "{step}"
+        );
+    }
+
+    /// A STEP WHOSE CAR IS IN FLIGHT STAYS WITH ITS CAR. A landed build
+    /// is finished work riding a car; returned to `ready`, the station
+    /// would offer an item a car already carries, and the dock's own
+    /// rules (red, changes, merged) are what move that step.
+    #[tokio::test]
+    async fn a_claim_whose_packet_rides_an_open_car_is_left_with_the_car() {
+        let (base, writes) = mock_jobs(vec![
+            claimed_build(PACKET, DEAD_RUN),
+            landed_run(DEAD_RUN),
+            car_naming(PACKET),
+        ])
+        .await;
+        let h = JobsReclaimAbandonedStep::with_client(crate::handlers::common::api_client(), &base);
+        h.invoke(&shipped_args(CLOSE_RULE), &close_ctx(DEAD_RUN, "landed"))
+            .await
+            .expect("the close is handled");
+        assert!(
+            writes.lock().unwrap().is_empty(),
+            "{:?}",
+            writes.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_sweep_keeps_a_held_cars_delivered_review() {
+        let review_id = format!("{CAR}-review");
+        let review = json!({
+            "id": review_id, "spec_slug": "review", "status": "active",
+            "assignee_id": "agent-reviewer",
+            "metadata": {
+                "agent_model": "opus-5-5", "agent_run": DEAD_RUN,
+                "hold": "trust-boundary car (area policy)", "hold_sha": "reviewed-head"
+            }
+        });
+        let mut car = car_naming(PACKET);
+        car["steps"] = json!([review.clone()]);
+        let mut reviewer = landed_run(DEAD_RUN);
+        reviewer["metadata"]["packet"] = json!(CAR);
+        reviewer["metadata"]["step"] = json!("review");
+        reviewer["metadata"]["agent"] = json!("agent-reviewer");
+        reviewer["metadata"]["review"] = json!({
+            "car": CAR, "reviewed_sha": "reviewed-head", "verdict": "changes"
+        });
+
+        let (base, writes) = mock_jobs(vec![car, reviewer]).await;
+        let h = JobsReclaimAbandonedStep::with_client(crate::handlers::common::api_client(), &base);
+        h.invoke(
+            &shipped_args(CLOSE_SWEEP),
+            &ctx(tick("2026-12-02T00:15:00Z")),
+        )
+        .await
+        .expect("the closed-run sweep runs");
+        assert_eq!(stored_step(&base, CAR, &review_id).await, review);
+        assert!(writes.lock().unwrap().is_empty());
+    }
+
+    /// ONLY THE CLOSED RUN'S OWN CLAIMS. A step whose edge names another,
+    /// open run is that run's work, and a close the run itself does not
+    /// confirm (the packet still reads open) frees nothing.
+    #[tokio::test]
+    async fn a_close_frees_nothing_another_run_holds_or_the_run_denies() {
+        let mut still_open = running(LIVE_RUN);
+        still_open["metadata"]["packet"] = json!(PACKET);
+        let (base, writes) = mock_jobs(vec![
+            claimed_build(PACKET, LIVE_RUN),
+            still_open,
+            landed_run(DEAD_RUN),
+        ])
+        .await;
+        let h = JobsReclaimAbandonedStep::with_client(crate::handlers::common::api_client(), &base);
+        h.invoke(&shipped_args(CLOSE_RULE), &close_ctx(DEAD_RUN, "landed"))
+            .await
+            .expect("the close is handled");
+        h.invoke(&shipped_args(CLOSE_RULE), &close_ctx(LIVE_RUN, "landed"))
+            .await
+            .expect("a close the run does not confirm is handled");
+        assert!(
+            writes.lock().unwrap().is_empty(),
+            "{:?}",
+            writes.lock().unwrap()
+        );
+    }
+
+    /// THE SWEEP RELEASES THE LEFTOVERS, ONCE (D4). Every claimed step on
+    /// the open board whose run has closed is released on the first tick
+    /// — the claims that stood when this landed — and a step under an
+    /// open run is untouched. The next tick writes nothing.
+    #[tokio::test]
+    async fn the_sweep_releases_every_leftover_once_and_leaves_live_work() {
+        let (base, writes) = mock_jobs(vec![
+            claimed_build(PACKET, DEAD_RUN),
+            landed_run(DEAD_RUN),
+            claimed_build(OTHER, LIVE_RUN),
+            running(LIVE_RUN),
+        ])
+        .await;
+        let h = JobsReclaimAbandonedStep::with_client(crate::handlers::common::api_client(), &base);
+        let args = shipped_args(CLOSE_SWEEP);
+        h.invoke(&args, &ctx(tick("2026-12-02T00:15:00Z")))
+            .await
+            .expect("the tick runs");
+        let released = stored_step(&base, PACKET, &format!("{PACKET}-build")).await;
+        assert_eq!(released["status"], "ready", "{released}");
+        let live = stored_step(&base, OTHER, &format!("{OTHER}-build")).await;
+        assert_eq!(live["status"], "active", "{live}");
+        assert_eq!(live["metadata"]["agent_run"], LIVE_RUN, "{live}");
+        let after_first = writes.lock().unwrap().len();
+        assert_eq!(after_first, 2, "one merge and one status write");
+        h.invoke(&args, &ctx(tick("2026-12-02T00:30:00Z")))
+            .await
+            .expect("the next tick runs");
+        assert_eq!(writes.lock().unwrap().len(), after_first, "nothing twice");
+    }
+
+    // -- A RELEASE KEEPS THE STEP'S STANDING NOMINATION (item 740b25b2,
+    // evidence 20261203T0958Z and 20261203T1625Z). Twice on 2026-12-03 a
+    // build nominated to agent-codex, claimed by its run, and left with
+    // scope after that run LANDED one slice was released to nobody: the
+    // nomination stayed on the step, so the jobs API refused every
+    // automatic assignment to anyone else, and nobody was assigned until
+    // a hand nominated agent-codex again (00fa31bf, an hour; dbcc0fed).
+
+    /// The `nomination_requested` record `boss step nominate` leaves.
+    fn nominated(mut item: serde_json::Value, to: &str, at: &str) -> serde_json::Value {
+        item["steps"][1]["metadata"]["nomination_requested"] = json!({ "assignee_id": to, "at": at, "by": "claude@algedonic.dev",
+                    "why": "the next slice of a sliced build" });
+        item
+    }
+
+    /// THE LIVE CASE. A landed run's leftover build whose nomination
+    /// names the actor that held the claim goes back to `ready` ASSIGNED
+    /// to that nominee — the state `boss step nominate` puts a step in —
+    /// with the edge gone and the evidence naming whom it went to. The
+    /// status write is judged against the nomination it honours.
+    #[tokio::test]
+    async fn a_landed_slices_build_goes_back_to_its_standing_nominee() {
+        let item = nominated(
+            claimed_build(PACKET, DEAD_RUN),
+            "agent-codex",
+            "2026-12-01T20:00:00Z",
+        );
+        let record = item["steps"][1]["metadata"]["nomination_requested"].clone();
+        let (base, writes) = mock_jobs(vec![item, landed_run(DEAD_RUN)]).await;
+        let h = JobsReclaimAbandonedStep::with_client(crate::handlers::common::api_client(), &base);
+        h.invoke(
+            &shipped_args(CLOSE_SWEEP),
+            &ctx(tick("2026-12-02T00:15:00Z")),
+        )
+        .await
+        .expect("the sweep runs");
+
+        let step = stored_step(&base, PACKET, &format!("{PACKET}-build")).await;
+        assert_eq!(step["status"], "ready", "{step}");
+        assert_eq!(step["assignee_id"], "agent-codex", "{step}");
+        assert!(step["metadata"].get("agent_run").is_none(), "{step}");
+        assert_eq!(step["metadata"]["nomination_requested"], record, "{step}");
+        let note = &step["metadata"]["released_on_run_close"];
+        assert_eq!(note["ended"], "landed", "{note}");
+        assert_eq!(note["returned_to"], "agent-codex", "{note}");
+        let writes = writes.lock().unwrap();
+        assert_eq!(writes.len(), 2, "{writes:?}");
+        for (method, _, _, _, expect) in writes.iter() {
+            assert_eq!(
+                expect.as_ref().map(|e| e["nomination_requested"].clone()),
+                Some(record.clone()),
+                "the {method} is judged against the nomination it honours"
+            );
+        }
+    }
+
+    /// A REFUSAL IS THE EXECUTOR'S OWN WORD THAT IT STOPPED, so its step
+    /// goes back to nobody even when the nomination names it: handing
+    /// the work straight back would overrule that word.
+    #[tokio::test]
+    async fn a_refused_runs_nominated_step_still_goes_back_to_nobody() {
+        let item = nominated(
+            claimed_build(PACKET, DEAD_RUN),
+            "agent-codex",
+            "2026-11-26T20:00:00Z",
+        );
+        let (base, _) = mock_jobs(vec![item, refused_run(DEAD_RUN)]).await;
+        let h = JobsReclaimAbandonedStep::with_client(crate::handlers::common::api_client(), &base);
+        h.invoke(&shipped_args(CLOSE_RULE), &close_ctx(DEAD_RUN, "refused"))
+            .await
+            .expect("the close is handled");
+        let step = stored_step(&base, PACKET, &format!("{PACKET}-build")).await;
+        assert_eq!(step["status"], "ready", "{step}");
+        assert_eq!(step["assignee_id"], serde_json::Value::Null, "{step}");
+        assert!(
+            step["metadata"]["released_on_run_close"]
+                .get("returned_to")
+                .is_none(),
+            "{step}"
+        );
+    }
+
+    /// ONLY A NOMINATION THAT STANDS, OF THE ACTOR THAT HELD THE CLAIM.
+    /// One naming somebody else is not this claim's, and one a later
+    /// hand release retired (`released.at` after its `at`, the jobs API's
+    /// own reading) is no longer an intent: both go back to nobody.
+    #[tokio::test]
+    async fn a_nomination_of_another_actor_or_retired_by_a_release_is_not_honoured() {
+        let elsewhere = nominated(
+            claimed_build(PACKET, DEAD_RUN),
+            "agent-claude-b",
+            "2026-12-01T20:00:00Z",
+        );
+        let mut retired = nominated(
+            claimed_build(OTHER, LIVE_RUN),
+            "agent-codex",
+            "2026-12-01T20:00:00Z",
+        );
+        retired["steps"][1]["metadata"]["released"] =
+            json!({ "at": "2026-12-01T21:00:00Z", "from": "agent-codex", "by": "agent-codex" });
+        let mut other_run = landed_run(LIVE_RUN);
+        other_run["metadata"]["packet"] = json!(OTHER);
+        let (base, _) = mock_jobs(vec![elsewhere, landed_run(DEAD_RUN), retired, other_run]).await;
+        let h = JobsReclaimAbandonedStep::with_client(crate::handlers::common::api_client(), &base);
+        h.invoke(
+            &shipped_args(CLOSE_SWEEP),
+            &ctx(tick("2026-12-02T00:15:00Z")),
+        )
+        .await
+        .expect("the sweep runs");
+        for (job, why) in [(PACKET, "another actor's"), (OTHER, "retired")] {
+            let step = stored_step(&base, job, &format!("{job}-build")).await;
+            assert_eq!(step["status"], "ready", "{why}: {step}");
+            assert_eq!(
+                step["assignee_id"],
+                serde_json::Value::Null,
+                "{why}: {step}"
+            );
+        }
+    }
+
+    /// ONE JUDGEMENT, TWO TRIGGERS (CLAUDE.md §9a): the close event and
+    /// the sweep carry the same handler arguments but the bound, so the
+    /// leftovers the sweep frees are freed exactly as a close would have
+    /// freed them. The close reacts once, so its bound is zero; the
+    /// sweep's is not, or it would judge a landing before its car exists.
+    #[test]
+    fn the_close_rule_and_its_sweep_judge_with_the_same_arguments() {
+        let without_bound = |rule: &str| -> Vec<(String, String)> {
+            arg_strings(rule)
+                .into_iter()
+                .filter(|(k, _)| k != "after_hours")
+                .collect()
+        };
+        assert_eq!(without_bound(CLOSE_RULE), without_bound(CLOSE_SWEEP));
+        let bound = |rule: &str| -> f64 {
+            arg_strings(rule)
+                .into_iter()
+                .find(|(k, _)| k == "after_hours")
+                .and_then(|(_, v)| v.parse().ok())
+                .unwrap_or_else(|| panic!("{rule} declares its bound"))
+        };
+        assert_eq!(bound(CLOSE_RULE), 0.0);
+        assert!(bound(CLOSE_SWEEP) > 0.0);
+    }
+
+    /// THE RULES SAY WHAT THE RELEASE DOES (review b729d875 of car
+    /// a1707620, B1). Each rule's `why` is the justification the
+    /// registry requires and serves beside its row; once a released step
+    /// goes back to its standing nominee, a `why` saying the release
+    /// "adds no routing" and always leaves the step unassigned tells
+    /// every reader the opposite of what the handler does.
+    #[test]
+    fn both_release_rules_say_a_released_step_goes_back_to_its_nominee() {
+        let dir = boss_testing::dispatcher_rules_dir();
+        let why = boss_dispatcher::rules::registry::authored_why(&dir)
+            .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()));
+        for rule in [CLOSE_RULE, CLOSE_SWEEP] {
+            let text = why
+                .get(rule)
+                .unwrap_or_else(|| panic!("{rule} states its why"));
+            let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                flat.contains("standing nomination") && flat.contains("nominee"),
+                "{rule}'s why names the nominee a release goes back to: {flat}"
+            );
+            assert!(
+                !flat.contains("adds no routing"),
+                "{rule}'s why still says the release never routes: {flat}"
+            );
+        }
     }
 }

@@ -4,6 +4,7 @@ import json
 import os
 import pathlib
 import subprocess
+import tempfile
 import textwrap
 
 import test_delivery_plan_git as git_tests
@@ -21,9 +22,48 @@ def workflow_selectors():
         # stdin program. Do not substitute a test-owned adapter for that command.
         lines = body.splitlines()
         start = next(i for i, line in enumerate(lines) if line.startswith("          python3 "))
-        end = next(i for i in range(start, len(lines)) if lines[i] == "          cat delivery-plan.json")
-        selectors.append(textwrap.dedent("\n".join(lines[start:end])) + "\n")
+        # Through the step's own `cat` of the plan, so the path it prints is
+        # the YAML's and not one this test assumes (backlog 8e124ab9).
+        end = next(i for i in range(start, len(lines)) if lines[i].startswith("          cat "))
+        selectors.append(textwrap.dedent("\n".join(lines[start:end + 1])) + "\n")
     return selectors
+
+
+def lighter_validation_lines():
+    source = (ROOT / ".forgejo/workflows/ci.yml").read_text()
+    body = source.split("  lighter-validation:\n", 1)[1].split("\n  # THE IMAGE", 1)[0]
+    lines = body.splitlines()
+    # The gate line is found by its command, not matched whole, so whatever
+    # environment the step hands the gate rides with it (backlog cd31090c).
+    gate = next(i for i, line in enumerate(lines) if line.endswith("bash infra/gate.sh --quick"))
+    return lines, gate
+
+
+def lighter_validation_before_the_gate():
+    """The lighter-validation step's commands after its checkout, up to the
+    `gate.sh --quick` that judges the tree those commands leave behind."""
+    lines, end = lighter_validation_lines()
+    start = lines.index('          git checkout -q --force "${GITHUB_SHA}"') + 1
+    return textwrap.dedent("\n".join(lines[start:end])) + "\n"
+
+
+# The step's one remote line; a fixture points it at its own repository in
+# place of the forge, whose address lives only in infra/estate/estate.toml.
+FORGE_REMOTE = "git remote add origin "
+
+# The lints that compare a car against its trunk and REFUSE when they cannot
+# resolve one (infra/lint/lib/trunk-ref.sh). Three more resolve it and skip.
+TRUNK_LINTS = ("a-rule-edit-bumps-its-version", "break-glass-awaiting-re-enrolment-only-shrinks",
+               "migrations-append-only", "native-proof-evidence-is-adversarially-checked",
+               "steptype-bundle-ratchet")
+
+
+def lighter_validation_step():
+    """The lighter-validation step's whole run block: its own checkout, its
+    plan check and the `gate.sh --quick` line, exactly as the YAML has them."""
+    lines, end = lighter_validation_lines()
+    start = lines.index("          set -eu")
+    return textwrap.dedent("\n".join(lines[start:end + 1])) + "\n"
 
 
 class WorkflowSelector(git_tests.GitPlan):
@@ -36,17 +76,30 @@ class WorkflowSelector(git_tests.GitPlan):
         self.base = self.commit()
         self.stamp = self.repo / ".git/runner-stamp"
         self.stamp.write_text(hashlib.sha256(b"FROM trusted\ngit\npython3\n").hexdigest())
+        # The runner's temp dir, outside the checkout as the runner's is.
+        runner_temp = tempfile.TemporaryDirectory(prefix="delivery-runner-temp-")
+        self.addCleanup(runner_temp.cleanup)
+        self.runner_temp = runner_temp.name
+
+    def run_step(self, script, base, head):
+        # The fixture stamp replaces only the runner's absolute stamp path;
+        # every command and its bootstrap program come from YAML.
+        script = script.replace("/etc/boss-ci-stamp", str(self.stamp))
+        return subprocess.run(["bash", "-eu"], input=script, cwd=self.repo,
+                              env={**os.environ, "BASE_SHA": base, "GITHUB_SHA": head,
+                                   "RUNNER_TEMP": self.runner_temp},
+                              text=True, capture_output=True)
+
+    def untracked(self):
+        # gate.sh's refuse_untracked_files asks exactly this question.
+        listing = subprocess.check_output(
+            ["git", "-C", str(self.repo), "ls-files", "-z", "--others", "--exclude-standard"])
+        return [name for name in listing.decode().split("\0") if name]
 
     def selections(self, base, head):
         results = []
         for script in workflow_selectors():
-            # The fixture stamp replaces only the runner's absolute stamp path;
-            # every selector command and its bootstrap program come from YAML.
-            script = script.replace("/etc/boss-ci-stamp", str(self.stamp))
-            script += "cat delivery-plan.json\n"
-            out = subprocess.run(["bash", "-eu"], input=script, cwd=self.repo,
-                                 env={**os.environ, "BASE_SHA": base, "GITHUB_SHA": head},
-                                 text=True, capture_output=True)
+            out = self.run_step(script, base, head)
             self.assertEqual(out.returncode, 0, out.stderr)
             results.append(json.loads(out.stdout))
         return results
@@ -111,6 +164,96 @@ class WorkflowSelector(git_tests.GitPlan):
     def test_both_jobs_execute_the_identical_trusted_bootstrap(self):
         first, second = workflow_selectors()
         self.assertEqual(first, second)
+
+    def test_lighter_validation_hands_its_gate_a_checkout_with_nothing_untracked(self):
+        # Train fed892a6 (2026-12-03): the step wrote delivery-plan.json into
+        # the checkout and then ran gate.sh --quick, whose untracked-file
+        # refusal turned every data-route train red whatever it carried
+        # (backlog 8e124ab9). Run the step's own commands on a data-route
+        # head and ask the gate's own question of the tree they leave.
+        self.write("docs/original.md", "qualified docs\n")
+        head = self.commit()
+        out = self.run_step(lighter_validation_before_the_gate(), self.base, head)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(json.loads(out.stdout.splitlines()[0])["route"], "data")
+        self.assertEqual(self.untracked(), [])
+        # Control: the same question still names a stray file, so the empty
+        # answer above is the step's tree and not a blind listing.
+        self.write("stray.txt", "scratch\n")
+        self.assertEqual(self.untracked(), ["stray.txt"])
+
+    def ci_checkout(self, base, head):
+        """Run the lighter-validation step whole — its own git-init, two-sha
+        fetch and checkout, its plan check and its gate line — in a fresh
+        directory, as the forge runner does, against this fixture as origin."""
+        lines = lighter_validation_step().splitlines()
+        remotes = [i for i, line in enumerate(lines) if line.startswith(FORGE_REMOTE)]
+        self.assertEqual(len(remotes), 1, lines)
+        lines[remotes[0]] = FORGE_REMOTE + '"' + str(self.repo) + '"'
+        step = "\n".join(lines).replace("/etc/boss-ci-stamp", str(self.stamp)) + "\n"
+        checkout = tempfile.TemporaryDirectory(prefix="lighter-checkout-")
+        self.addCleanup(checkout.cleanup)
+        # Nothing the test runner exports may hand the lints a trunk the
+        # step itself did not.
+        env = {k: v for k, v in os.environ.items()
+               if k != "BOSS_TRUNK_REF" and not k.startswith("GIT_")}
+        out = subprocess.run(["bash", "-eu"], input=step, cwd=checkout.name,
+                             env={**env, "BASE_SHA": base, "GITHUB_SHA": head,
+                                  "FORGE_TOKEN": "unused", "GITHUB_REPOSITORY": "unused",
+                                  "RUNNER_TEMP": self.runner_temp},
+                             text=True, capture_output=True)
+        # The runner's checkout holds no branch at all: no forge/main, no
+        # origin/main, no main for lib/trunk-ref.sh to find by name.
+        refs = subprocess.check_output(["git", "-C", checkout.name, "for-each-ref",
+                                        "refs/heads", "refs/remotes"], text=True)
+        self.assertEqual(refs, "")
+        return out
+
+    def test_lighter_validation_judges_the_trunk_lints_against_the_base(self):
+        # Train d9a64f97 (2026-12-04, alert 4c53ea43): the step's checkout
+        # has no trunk ref, so the five lints that refuse without one failed
+        # every data-route train whatever it carried (backlog cd31090c).
+        # The fixture carries main's infra/ — the five real lints and what
+        # they read — and a gate.sh that runs exactly those five, so the
+        # step's own gate line is what hands them (or fails to hand them) a
+        # trunk. A migration edit is admitted as data by the fixture policy
+        # so the negative control reaches the gate line too.
+        tracked = subprocess.check_output(["git", "-C", str(ROOT), "ls-files", "-z", "infra",
+                                           "crates/core/boss-jobs/seeds/step_types.toml"])
+        for name in filter(None, tracked.decode().split("\0")):
+            target = self.repo / name
+            if target.exists():
+                continue  # the fixture's own policy, planner and runner recipe stand
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes((ROOT / name).read_bytes())
+        self.write(POLICY, "[[delivery_policy]]\nname='train-conductor'\nversion=8\n"
+                   "[delivery_policy.channels]\nschema=1\nenabled=true\n"
+                   "[[delivery_policy.channels.rules]]\nprefix='docs/'\nsuffix='.md'\nevidence='forge_blob'\n"
+                   "[[delivery_policy.channels.rules]]\nprefix='infra/postgres/schema/'\nsuffix='.sql'\n"
+                   "evidence='forge_blob'\n")
+        self.write("infra/gate.sh", "".join(
+            ["# Fixture stand-in for gate.sh --quick: the five trunk lints, real.\n", "failed=0\n"]
+            + ['bash infra/lint/%s.sh || { echo "FIXTURE GATE FAIL %s"; failed=1; }\n' % (n, n)
+               for n in TRUNK_LINTS]
+            + ["exit $failed\n"]))
+        base = self.commit()
+
+        self.write("docs/original.md", "qualified docs\n")
+        out = self.ci_checkout(base, self.commit())
+        log = out.stdout + out.stderr
+        self.assertEqual(json.loads(out.stdout.splitlines()[0])["route"], "data", log)
+        self.assertNotIn("no trunk ref found", log)
+        self.assertEqual(out.returncode, 0, log)
+
+        # Negative control: with the trunk in hand, a ratchet still refuses.
+        migration = sorted((self.repo / "infra/postgres/schema").glob("*.sql"))[0]
+        migration.write_text(migration.read_text() + "-- an edit to an applied migration\n")
+        out = self.ci_checkout(base, self.commit())
+        log = out.stdout + out.stderr
+        self.assertEqual(json.loads(out.stdout.splitlines()[0])["route"], "data", log)
+        self.assertNotIn("no trunk ref found", log)
+        self.assertIn("FIXTURE GATE FAIL migrations-append-only", log)
+        self.assertNotEqual(out.returncode, 0, log)
 
     def test_tool_lint_ignores_python_body_but_checks_commands_after_heredoc(self):
         for name in ("infra/lint/ci-tools-declared.sh", "infra/lint/lib/scanned.sh",

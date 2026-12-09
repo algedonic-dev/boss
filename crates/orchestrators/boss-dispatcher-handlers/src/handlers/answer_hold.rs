@@ -15,7 +15,7 @@
 //! replaced: the hold is refused, and its caller leaves the design-review
 //! open for the design's publish to complete.
 
-use super::common::{dispatcher_actor_header, get_json, sim_origin_value};
+use super::common::{dispatcher_actor_header, get_row, sim_origin_value};
 use super::jobs_complete_linked_step::step_by_slug;
 use boss_dispatcher::rules::handler::{HandlerError, InvocationContext};
 use boss_jobs::block;
@@ -106,14 +106,14 @@ pub(super) async fn hold(
     // the waiters after the fold's completion commits, so a block that
     // landed before that listing is woken by it, and one that landed
     // after it is followed by this read, which sees the fold done.
-    let design = get_json(
+    let design = get_row(
         client,
         &format!("{base}/api/jobs/{design_id}"),
         &ctx.rule_name,
     )
     .await?;
     if over(&design, until) {
-        let item = get_json(
+        let item = get_row(
             client,
             &format!("{base}/api/jobs/{}", id(item)),
             &ctx.rule_name,

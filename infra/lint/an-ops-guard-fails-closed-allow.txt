@@ -19,21 +19,20 @@
 
 # --- failed-read-as-number ---------------------------------------------
 failed-read-as-number infra/forge/checkout-lock.sh 1 mtime=0 when stat fails makes the lock look ancient, but the removal still waits on git_holds_checkout finding no live git in the repo, the check that decides
-failed-read-as-number infra/forge/journal-read.sh 1 grep -c exits 1 with 0 on no match, the answer; its producer is printf of a variable, which cannot fail. The curl feeding it is the swallowed-read entry below
+failed-read-as-number infra/forge/journal-read.sh 1 grep -c exits 1 with 0 on no match, the answer; its producer is printf of a variable, which cannot fail. The curl feeding it skips on its own exit and HTTP status first (backlog f280dd01)
 
 # --- swallowed-read -----------------------------------------------------
 swallowed-read infra/forge/checkout-lock.sh 2 an unreadable /proc/<pid>/cwd or cmdline is told apart on the next lines by asking whether /proc/<pid> still exists, and a live git it cannot inspect keeps the lock
 swallowed-read infra/forge/ci-image-report.sh 1 a read-only report: empty metadata prints the tag as (metadata unreadable), never an age or a size
-swallowed-read infra/forge/cluster-deploy-lib.sh 1 FOLLOW-UP: a failed manifest key read leaves required empty, so boss-secrets is minted from the standard three-key recipe without the key check; the instance gate after it still reads presence
 swallowed-read infra/forge/cluster-deploy-runner.sh 1 check_summary is display text for the run summary; the verdict is check_rc, read on the next line
 swallowed-read infra/forge/credential-deposit.sh 4 args and when lines: an empty one refuses on the literal-fields check below them; the remote URL: empty is FAILED on the next line; the helper read: empty re-writes the wanted helper, which converges and never widens
 swallowed-read infra/forge/forge-backup.sh 2 repos: an empty or non-numeric count is set to 0 and refused on the next line; leak: an unreadable listing already refused on the repos count, one line earlier, from the same file
 swallowed-read infra/forge/forge-log.sh 1 created_s only decides whether a NOTE about a replaced container is printed; empty prints no note and changes no count
-swallowed-read infra/forge/journal-read.sh 2 FOLLOW-UP: a failed entries curl reads as 0 rows and prints a real nothing-to-report; the tail curl only narrows the freshness bar, and an empty one leaves the machine cutoff as the reading
+swallowed-read infra/forge/journal-read.sh 1 the tail curl only narrows the freshness bar, and an empty one leaves the machine cutoff as the reading (the entries curl skips on a failed read since backlog f280dd01)
 swallowed-read infra/forge/landed-train-shas.lib.sh 3 three counts for one stderr narrative line; the collectable set is the comm output itself, printed after, never these numbers
-swallowed-read infra/forge/merge-tenant-main.sh 2 owner_home: an empty home becomes / for runuser, which authenticates nothing; merge-tree: exit 1 is its conflict answer. FOLLOW-UP: exit 128 there reads as clean in the report
+swallowed-read infra/forge/merge-tenant-main.sh 1 owner_home: an empty home becomes / for runuser, which authenticates nothing (merge-tree's exit is read since backlog f280dd01: 0 and 1 are answers, any other fails the plan)
 swallowed-read infra/forge/prune-ci-images.lib.sh 1 grep -c over printf of a variable: printf cannot fail, and exit 1 with 0 is the no-landed-shas answer
-swallowed-read infra/forge/prune-registry-versions.sh 13 each counts a file this script creates with : > before it is filled, so grep -c exits 1 only for zero lines; LANDED_COUNT empty refuses on the next line. FOLLOW-UP: the awk pipelines also swallow an awk failure as 0
+swallowed-read infra/forge/prune-registry-versions.sh 7 six count a file this script creates with : > before it is filled, so grep -c exits 1 only for zero lines, and LANDED_COUNT empty refuses on the next line; the seventh is a created_at date cannot parse, whose empty epoch is the unclassified (kept) arm. The awk counts refuse or fail on their own exit since backlog f280dd01
 swallowed-read infra/forge/publish-github-pr.sh 4 push URL: empty falls to sor_require, which refuses by name; the three counts are over files written by redirection just above, under set -e, and feed a report
 swallowed-read infra/forge/read-publish-checks.sh 1 an empty opened_s takes the explicit empty arm of the case on the next line: age unknown, past 0
 swallowed-read infra/gcp/retire-cloudflared.sh 1 an empty obs_epoch is refused on the next line: nothing was stopped

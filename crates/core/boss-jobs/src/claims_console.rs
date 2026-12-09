@@ -47,6 +47,7 @@ mod roster_tests {
         let generic: BTreeSet<_> = [
             crate::events::JOB_CREATED,
             crate::events::JOB_UPDATED,
+            crate::events::JOB_CLOSED_OVER_BOUND,
             crate::events::STEP_CREATED,
             crate::events::STEP_UPDATED,
             crate::events::STATION_CLAIMED,
@@ -54,6 +55,14 @@ mod roster_tests {
         ]
         .into_iter()
         .collect();
+        // The filter below drops these from the comparison, so a state kind
+        // the source does not select is named here (backlog 0dae5378).
+        let read: BTreeSet<_> = super::source::selected_kinds().into_iter().collect();
+        assert_eq!(
+            generic.difference(&read).collect::<Vec<_>>(),
+            Vec::<&&str>::new(),
+            "state kinds the native selection never reads"
+        );
         let selected: BTreeSet<_> = super::source::selected_kinds()
             .into_iter()
             .filter(|kind| !generic.contains(kind))
@@ -88,7 +97,7 @@ mod roster_tests {
                 original_group: None,
             };
             assert!(
-                !matches!(super::memory::projected_rows(&fact,None,None,None,None),Ok(rows) if rows.is_empty()),
+                !matches!(super::memory::projected_rows(&fact,None,None,None,None,None),Ok(rows) if rows.is_empty()),
                 "declared resource kind silently skipped by fold: {kind}"
             );
         }
@@ -210,6 +219,26 @@ pub struct HistoryBatch {
     pub through_at: DateTime<Utc>,
     pub facts: Vec<SequencedFact>,
 }
+
+/// D2 of design 834c9d5e (item 740b25b2). Timing evidence at the claims
+/// projection's cut. A resource lease bounds the reservation, and the
+/// fallback measures the age of the activation. Both are diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "basis", content = "deadline_at", rename_all = "kebab-case")]
+pub enum RunlessClaimTiming {
+    ResourceLease(DateTime<Utc>),
+    ClaimAgeFallback(DateTime<Utc>),
+}
+
+/// The exact activation whose recorded deadline elapsed at the claims
+/// reading's audit cut. This is observational evidence (834c9d5e D2).
+/// A release still needs current workflow authorization and a live fence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunlessClaimExpiry {
+    pub activation_seq: i64,
+    pub station_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OpenClaim {
     pub step_id: String,
@@ -225,6 +254,24 @@ pub struct OpenClaim {
     /// Executing run edge recorded on the step at this cut, never actor inference.
     pub run: Option<String>,
     pub run_unavailable: Option<String>,
+    /// Whether the run `run` names is still OPEN (design 834c9d5e D3,
+    /// item 740b25b2): `true` is work in progress, `false` a claim its
+    /// run left behind when it closed. `null` when the claim names no
+    /// run, or names one the jobs API holds no packet for: not answered,
+    /// never guessed. The fold does not know it; the `GET /api/claims`
+    /// read fills it from the run packets themselves, so every reader
+    /// tells work from leftovers the same way instead of joining claims
+    /// to open runs on its own (measured 2026-12-01: about 50 of 56
+    /// claims named a closed run and every reader drew them as work).
+    #[serde(default)]
+    pub run_open: Option<bool>,
+    /// Present for a runless robot claim whose activation, station and
+    /// timing basis are recorded, with no recorded native identity binding.
+    /// Workflow ownership and release authorization are judged separately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runless_claim_timing: Option<RunlessClaimTiming>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runless_claim_expiry: Option<RunlessClaimExpiry>,
     /// Original station-claim receipt provenance, never current membership.
     pub station: Option<String>,
     #[serde(default)]

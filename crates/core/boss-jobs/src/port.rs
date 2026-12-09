@@ -1503,6 +1503,23 @@ pub(crate) fn node_declared_event_with_disk(
 /// overloads pass no events (test-path ergonomics).
 #[async_trait]
 pub trait JobsRepository: Send + Sync {
+    /// Commit a resolved station acceptance after its route has been authorized.
+    ///
+    /// The caller retains one push ID for retries of the same acceptance.
+    /// An active station without a declaration has no frame to write. The
+    /// activation edge must wait for frame-aware completion and routing.
+    async fn admit_station_frame_at(
+        &self,
+        _job: &JobId,
+        _station_id: &str,
+        _push_id: uuid::Uuid,
+        _stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<Option<crate::station_frames::FramePushed>, JobsError> {
+        Err(JobsError::Storage(
+            "station frame admission is unsupported by this adapter".into(),
+        ))
+    }
+
     /// Read the active row and the newest bounded page in one snapshot.
     /// The optional cursor bounds the history page, independently of the active row.
     async fn operating_rule_lineage(
@@ -2958,8 +2975,10 @@ pub trait JobsRepository: Send + Sync {
     /// Open, workable steps for an executor — the pull side of the
     /// "human-powered state machine" dispatcher. Returns steps whose
     /// status is `Ready | Active` AND that are either assigned to
-    /// `assignee_id` OR unassigned with a `metadata.authority_role`
-    /// in `roles` (claimable by role). Only steps on `Open` Jobs.
+    /// `assignee_id` or match a `metadata.authority_role` in `roles`
+    /// while unassigned or active. An active peer match is visible to
+    /// the workforce. A ready step assigned to a peer is excluded.
+    /// Pass no roles for a personal assignment read. Only steps on `Open` Jobs.
     /// `limit` caps the result.
     ///
     /// The default impl scans open Jobs + their steps in Rust — correct

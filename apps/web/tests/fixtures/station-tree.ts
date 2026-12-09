@@ -41,6 +41,8 @@ type Row = Readonly<{
   /** Where the row stands on its parent's floor, as car A serves it
    *  (`placement`, backlog e3a927c3): a box in floor units. */
   placement?: Readonly<{ x: number; y: number; w: number; h: number }>;
+  /** How long work may stand still here (`still_bound`, backlog f54fa212). */
+  still_bound?: Readonly<{ waiting_hours?: number; held_hours?: number; quiet_hours?: number }>;
 }>;
 
 const ROOT = 'company';
@@ -109,6 +111,7 @@ export const treeNode = (rows: ReadonlyArray<Row>, r: Row) => ({
     ...(r.allocation === undefined ? {} : { allocation: r.allocation }),
     ...(r.edges === undefined ? {} : { edges: r.edges }),
     ...(r.placement === undefined ? {} : { placement: r.placement }),
+    ...(r.still_bound === undefined ? {} : { still_bound: r.still_bound }),
     predicate: r.predicate ?? { tags_any: [`station:${r.name}`] },
     created_at: '2026-11-06T00:00:00Z',
   },
@@ -244,26 +247,30 @@ export const heldClaim = (
   ...over,
 });
 
-/** One queue member, as `GET /api/stations/{name}/queue` serves a packet. */
-type QueueMember = Readonly<{ id: string; title: string; kind?: string; priority?: string; openedAt?: string }>;
+/** One queue member, as a summary lists it. */
+type QueueMember = Readonly<{ id: string; title: string; priority?: string; openedAt?: string; movedAt?: string; working?: boolean }>;
 
-/** `GET /api/stations/{name}/queue` — the station's members in its
- *  `discipline` order (stations.rs `station_queue`). */
-export const queueRead = (station: string, members: ReadonlyArray<QueueMember> = [], discipline: ReadonlyArray<string> = ['priority', 'age']) => ({
-  station,
-  kind: 'group',
-  discipline,
-  terminal_window_days: null,
-  lens: null,
-  total: members.length,
-  data: members.map((m) => ({
-    id: m.id,
-    kind: m.kind ?? 'ship-a-change',
-    title: m.title,
-    priority: m.priority ?? 'standard',
-    status: 'open',
-    opened_on: (m.openedAt ?? '2026-11-08').slice(0, 10),
-    opened_at: m.openedAt ?? '2026-11-08T05:00:00Z',
-    metadata: {},
-  })),
-});
+/** `GET /api/stations/{name}/queue/summary?head=N` — the first N members
+ *  nobody works and every one somebody does, in the station's order, and
+ *  every member's id in its age band (station_summary.rs `summarize`). */
+export const queueSummary = (station: string, members: ReadonlyArray<QueueMember> = [], head: number = 100, now: number = Date.now()) => {
+  const opened = (m: QueueMember): string => m.openedAt ?? '2026-11-08T05:00:00Z';
+  const days = (m: QueueMember): number => (now - Date.parse(opened(m))) / 86_400_000;
+  const bandOf = (d: number): number => (d < 1 ? 0 : d < 8 ? 1 : d <= 30 ? 2 : 3);
+  const moved = (m: QueueMember): string => m.movedAt ?? opened(m);
+  const waiting = members.filter((m) => m.working !== true).slice(0, head);
+  return {
+    station,
+    as_of: new Date(now).toISOString(),
+    total: members.length,
+    moved_at: members.map(moved).sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null,
+    rows: members
+      .filter((m) => m.working === true || waiting.includes(m))
+      .map((m) => ({ id: m.id, title: m.title, priority: m.priority ?? 'standard', opened_at: opened(m), moved_at: moved(m) })),
+    by_priority: { standard: members.length },
+    age_bands: ['under a day', '1 to 7 days', '8 to 30 days', 'over 30 days'].map((label, i) => {
+      const ids = members.filter((m) => bandOf(days(m)) === i).map((m) => m.id);
+      return { label, count: ids.length, ids };
+    }),
+  };
+};

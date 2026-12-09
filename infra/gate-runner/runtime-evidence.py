@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
 import zlib
@@ -50,6 +51,40 @@ PGDATA_FULL = 0.95
 # when it starts, one for its first failed reading, one if it dies. Never a
 # line per reading.
 WATCH_BYTES = 4096
+# THE POSTGRES SIDECAR'S OWN MEMORY PEAK (backlog 4d3550a8; design f9cad6eb
+# D3). The width trial judges each arm by the sidecar's lifetime memory.peak
+# against its limit. This container cannot read the sidecar's cgroup (a
+# private cgroup namespace; another container's /proc/<pid>/root is not this
+# uid's) and holds no Pod API token, and two runs stopped there. But a
+# Postgres backend runs IN the sidecar's cgroup, and pg_read_file of
+# /sys/fs/cgroup/memory.peak there is the kernel's own file for that
+# container (measured 2026-12-02 on the dev pod's sidecar: 104910848 against
+# its 4 GiB memory.max, while the reading container's own read 15.9 GB of
+# 32 GiB). So the runner-finish sample, after every check and while the
+# sidecar still runs, asks the server the tests used for both files once and
+# keeps the text verbatim. Which container that server ran in, and whether it
+# restarted, is the kubelet's to say: the conductor records it beside the
+# receipt as recorded_by.containers (carried_verdict.rs), and
+# postgres-sidecar-evidence.py joins the two. The gate's tests are superuser
+# on that server, so this reading is exactly as trustworthy as every other
+# number this collector takes from inside the gate: evidence for a trial run
+# at a fixed source, never a verdict.
+SIDECAR_LABEL = "runner-finish"
+SIDECAR_URL_ENV = "BOSS_TEST_POSTGRES_ADMIN_URL"
+# The psql to run, for tests; unset, the one on PATH.
+SIDECAR_PSQL_ENV = "BOSS_GATE_SIDECAR_PSQL"
+SIDECAR_BYTES = 4096
+SIDECAR_TIMEOUT_S = 30
+SIDECAR_QUERY = (
+    "SELECT pg_catalog.json_build_object("
+    "'memory.peak', pg_catalog.pg_read_file('/sys/fs/cgroup/memory.peak'), "
+    "'memory.max', pg_catalog.pg_read_file('/sys/fs/cgroup/memory.max'), "
+    "'postmaster_started_at', pg_catalog.to_char(pg_catalog.pg_postmaster_start_time() "
+    "AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'))")
+SIDECAR_METHOD = ("cgroup v2 memory.peak and memory.max of the PostgreSQL sidecar, read by "
+                  "pg_read_file in a backend of the server the gate's tests used, once, after "
+                  "every check")
+SIDECAR_COUNTER = re.compile(r"[0-9]{1,20}\n?")
 # GATE.LOG, FRAMED WHOLE BEFORE ANYTHING REDUCES IT (backlog 7c49bd38; design
 # 5a274e7c car 1, decided 2026-11-13). The bound is on the GZIP, 4 MiB: about
 # 5.6 MiB of base64 frames beside an outer log measured at ~1.5 MB, so the pod
@@ -688,6 +723,106 @@ def watcher_report(path):
     return output
 
 
+def sidecar_file(path):
+    return path.with_suffix(path.suffix + ".sidecar")
+
+
+def note_sidecar(path, label):
+    """At runner-finish, the sidecar's memory.peak and memory.max, read
+    through its own server; one reading, kept whole or kept as its error.
+
+    The instant is taken BEFORE the query, so the peak read covers at
+    least up to it: a lifetime high-water mark only grows.
+    """
+    if label != SIDECAR_LABEL:
+        return False
+    row = {"label": label,
+           "at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+           "gate_run": os.environ.get("GATE_RUN_JOB_ID") or None,
+           "pod_uid": os.environ.get("POD_UID") or None}
+    url = os.environ.get(SIDECAR_URL_ENV)
+    psql = os.environ.get(SIDECAR_PSQL_ENV) or "psql"
+    if not url:
+        row["error"] = "no " + SIDECAR_URL_ENV + ": this process names no gate Postgres to ask"
+    else:
+        try:
+            done = subprocess.run(
+                [psql, url, "-X", "-q", "-t", "-A", "-v", "ON_ERROR_STOP=1", "-c", SIDECAR_QUERY],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=SIDECAR_TIMEOUT_S,
+                env={**os.environ, "PGCONNECT_TIMEOUT": "5",
+                     "PGOPTIONS": "-c statement_timeout=5000"})
+            said = done.stderr[:300].decode("utf-8", errors="replace").strip()
+            if done.returncode != 0:
+                row["error"] = "psql exited %d: %s" % (done.returncode, said or "it said nothing")
+            elif len(done.stdout) > SIDECAR_BYTES:
+                row["error"] = "the sidecar's answer exceeds %d bytes" % SIDECAR_BYTES
+            else:
+                row["answer"] = done.stdout.decode("utf-8", errors="replace")
+        except subprocess.TimeoutExpired:
+            row["error"] = "psql did not answer within %d s" % SIDECAR_TIMEOUT_S
+        except OSError as error:
+            row["error"] = "psql could not be run (%s): %s" % (psql, str(error)[:200])
+    # One reading, written whole: a second runner-finish replaces it.
+    try:
+        sidecar_file(path).write_text(json.dumps(row, separators=(",", ":")))
+    except OSError as error:
+        print("gate-runtime-evidence: sidecar reading not recorded: " + str(error)[:200], file=sys.stderr)
+    return True
+
+
+def sidecar_counter(answer, name):
+    raw = answer.get(name)
+    if not isinstance(raw, str) or SIDECAR_COUNTER.fullmatch(raw) is None:
+        return raw, None
+    value = int(raw)
+    return raw, value if value <= (1 << 64) - 1 else None
+
+
+def sidecar_report(path):
+    """The sidecar's reading for the receipt; absent is never a zero."""
+    try:
+        with sidecar_file(path).open("rb") as stream:
+            raw = stream.read(2 * SIDECAR_BYTES + 1)
+    except OSError:
+        return {"state": "unavailable",
+                "reason": "no reading of the PostgreSQL sidecar: no " + SIDECAR_LABEL + " sample "
+                          "ran, or its collector predates this reading"}
+    try:
+        row = json.loads(raw[:2 * SIDECAR_BYTES])
+    except (ValueError, RecursionError):
+        row = None
+    if not isinstance(row, dict) or len(raw) > 2 * SIDECAR_BYTES:
+        return {"state": "unavailable", "reason": "the sidecar reading's own record is unreadable"}
+    output = {"state": "unavailable", "container": "postgres",
+              "gate_run": row.get("gate_run"), "pod_uid": row.get("pod_uid"),
+              "label": row.get("label"), "captured_at": row.get("at")}
+    if text(row.get("error"), 400):
+        return {**output, "reason": row["error"]}
+    try:
+        answer = json.loads(row.get("answer") or "")
+    except (ValueError, RecursionError):
+        answer = None
+    if not isinstance(answer, dict):
+        return {**output, "reason": "the sidecar's answer is malformed: "
+                                    + json.dumps(str(row.get("answer"))[:200])}
+    peak_raw, peak = sidecar_counter(answer, "memory.peak")
+    limit_raw, limit = sidecar_counter(answer, "memory.max")
+    if peak is None:
+        return {**output, "reason": "the sidecar's memory.peak is not a counter: "
+                                    + json.dumps(str(peak_raw)[:100])}
+    # memory.max reads `max` for a container with no limit: a peak with no
+    # limit, never a zero limit.
+    if limit is None and limit_raw != "max\n":
+        return {**output, "reason": "the sidecar's memory.max is neither a counter nor max: "
+                                    + json.dumps(str(limit_raw)[:100])}
+    started = answer.get("postmaster_started_at")
+    return {**output, "state": "measured", "method": SIDECAR_METHOD,
+            "postmaster_started_at": started if text(started, 100) else None,
+            "cgroup": {"memory.peak": peak_raw, "memory.max": limit_raw},
+            "peak_bytes": peak, "limit_bytes": limit,
+            "headroom_bytes": None if limit is None else limit - peak}
+
+
 def integer(reading_):
     raw = reading_.get("raw", "").strip() if reading_.get("state") == "measured" else ""
     return int(raw) if raw.isdigit() else None
@@ -770,7 +905,8 @@ def report(path):
               "samples": kept, "intervals": intervals,
               # Summaries over EVERY row and reading, computed before the
               # reductions below, which keep neither.
-              "pgdata": pgdata_report(path), "memory": memory_report(rows),
+              "pgdata": pgdata_report(path), "postgres_sidecar": sidecar_report(path),
+              "memory": memory_report(rows),
               "io": io_report(rows, bool(errors)),
               "io_pressure": io_pressure_report(rows, bool(errors)),
               "browser": {"state": "unavailable", "reason": "no observed browser runtime record"},
@@ -1014,6 +1150,7 @@ if __name__ == "__main__":
     if action == "sample":
         append(path, sample(sys.argv[3]))
         note_pgdata(path, sys.argv[3])
+        note_sidecar(path, sys.argv[3])
     elif action == "watch":
         watch(path, float(sys.argv[3]) if len(sys.argv) > 3 else 15.0,
               int(sys.argv[4]) if len(sys.argv) > 4 else None)

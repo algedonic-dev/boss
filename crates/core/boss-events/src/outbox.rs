@@ -135,16 +135,56 @@ pub async fn record_event_with_budget_in_tx(
     event: &Event,
     budget: Option<crate::statement_budget::StatementBudget>,
 ) -> Result<(), String> {
-    let size = encoded_len(event)?;
+    record_event_with_cause_in_tx(tx, event, budget)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// The source of a failed outbox write. Preserve the database error so a
+/// caller can recognize a constraint or serialization failure by SQLSTATE.
+#[derive(Debug)]
+pub enum StageEventError {
+    Rejected(String),
+    Database(sqlx::Error),
+}
+
+impl std::fmt::Display for StageEventError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected(reason) => formatter.write_str(reason),
+            Self::Database(error) => std::fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl std::error::Error for StageEventError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Rejected(_) => None,
+            Self::Database(error) => Some(error),
+        }
+    }
+}
+
+/// Stage the same event as [`record_event_with_budget_in_tx`], keeping
+/// the database's structured cause for callers that need to classify it.
+pub async fn record_event_with_cause_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    event: &Event,
+    budget: Option<crate::statement_budget::StatementBudget>,
+) -> Result<(), StageEventError> {
+    let size = encoded_len(event).map_err(StageEventError::Rejected)?;
     if size > MAX_STAGED_EVENT_BYTES {
-        return Err(format!(
+        return Err(StageEventError::Rejected(format!(
             "event kind {} encodes to {size} bytes, over the {MAX_STAGED_EVENT_BYTES}-byte \
              staging bound: the bus (NATS max_payload, 1 MiB) could never publish it, so it \
              is refused here rather than staged",
             event.kind
-        ));
+        )));
     }
-    crate::statement_budget::refresh(tx, budget).await?;
+    crate::statement_budget::refresh(tx, budget)
+        .await
+        .map_err(StageEventError::Rejected)?;
     sqlx::query(
         "INSERT INTO event_outbox (event_id, timestamp, source, kind, payload) \
          VALUES ($1, $2, $3, $4, $5)",
@@ -156,7 +196,7 @@ pub async fn record_event_with_budget_in_tx(
     .bind(&event.payload)
     .execute(&mut **tx)
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(StageEventError::Database)?;
     Ok(())
 }
 
@@ -1152,17 +1192,18 @@ pub async fn drain_outbox_once(
     }
 
     let mut audit_inserted = 0u64;
-    for (outbox_id, event_id, timestamp, source, kind, payload) in &rows {
+    for (outbox_id, event_id, ..) in &rows {
+        // Copy the locked staged row (859c901b, D4). The bus Event's
+        // representation can round numbers that PostgreSQL stores
+        // exactly, so the audit copy must never derive from that value.
         let res = sqlx::query(
             "INSERT INTO audit_log (event_id, timestamp, source, kind, payload) \
-             SELECT $1, $2, $3, $4, $5 \
-             WHERE NOT EXISTS (SELECT 1 FROM audit_log WHERE event_id = $1)",
+             SELECT o.event_id, o.timestamp, o.source, o.kind, o.payload \
+             FROM event_outbox o \
+             WHERE o.id = $1 \
+               AND NOT EXISTS (SELECT 1 FROM audit_log a WHERE a.event_id = o.event_id)",
         )
-        .bind(event_id)
-        .bind(timestamp)
-        .bind(source)
-        .bind(kind)
-        .bind(payload)
+        .bind(outbox_id)
         .execute(&mut *tx)
         .await;
         let res = match res {
@@ -1179,24 +1220,21 @@ pub async fn drain_outbox_once(
         };
         audit_inserted += res.rows_affected();
         // A prior audit row proves a retry only when it holds this
-        // whole fact (ee2176c6). Judge in PostgreSQL so both timestamps
-        // have the same persistence precision. Never publish a reused
-        // identity's different fact, or discard its queued evidence.
+        // whole fact (ee2176c6). Compare the stored values so timestamp
+        // and numeric precision match what was committed. A conflicting
+        // fact stops the batch with its queued evidence intact.
         let changed: Vec<String> = sqlx::query_scalar(
             "SELECT array_remove(ARRAY[ \
-                 CASE WHEN timestamp <> $2 THEN 'timestamp' END, \
-                 CASE WHEN source <> $3 THEN 'source' END, \
-                 CASE WHEN kind <> $4 THEN 'kind' END, \
-                 CASE WHEN payload <> $5 THEN 'payload' END, \
-                 CASE WHEN (payload->'_actor') IS DISTINCT FROM ($5::jsonb->'_actor') \
+                 CASE WHEN a.timestamp <> o.timestamp THEN 'timestamp' END, \
+                 CASE WHEN a.source <> o.source THEN 'source' END, \
+                 CASE WHEN a.kind <> o.kind THEN 'kind' END, \
+                 CASE WHEN a.payload <> o.payload THEN 'payload' END, \
+                 CASE WHEN (a.payload->'_actor') IS DISTINCT FROM (o.payload->'_actor') \
                       THEN 'actor' END], NULL) \
-             FROM audit_log WHERE event_id = $1 FOR KEY SHARE",
+             FROM audit_log a JOIN event_outbox o ON o.event_id = a.event_id \
+             WHERE o.id = $1 FOR KEY SHARE OF a",
         )
-        .bind(event_id)
-        .bind(timestamp)
-        .bind(source)
-        .bind(kind)
-        .bind(payload)
+        .bind(outbox_id)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
